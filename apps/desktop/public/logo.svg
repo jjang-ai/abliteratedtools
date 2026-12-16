@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Apple HIG macOS squircle drop shadow -->
+    <filter id="chassisShadow" x="40" y="52" width="944" height="952" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#000000" flood-opacity="0.64" />
+    </filter>
+
+    <!-- Titanium-white vector blade specular bloom -->
+    <filter id="titaniumGlow" x="160" y="310" width="704" height="390" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="14" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <!-- Anodized carbon-graphite layered base gradient (dark grey mixed) -->
+    <linearGradient id="chassisBase" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#282A30" />
+      <stop offset="36%" stop-color="#17181D" />
+      <stop offset="72%" stop-color="#0E0F13" />
+      <stop offset="100%" stop-color="#070709" />
+    </linearGradient>
+
+    <!-- Subtle brushed-silver ambient studio sheen -->
+    <radialGradient id="silverAmbient" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(560 540) rotate(-25) scale(450 350)">
+      <stop offset="0%" stop-color="#E4E7EE" stop-opacity="0.16" />
+      <stop offset="52%" stop-color="#8A909E" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#070709" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Top-left studio key light -->
+    <radialGradient id="topKeyLight" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(270 165) rotate(36) scale(520 360)">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18" />
+      <stop offset="55%" stop-color="#D4D8E0" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Machined titanium bevel rim stroke -->
+    <linearGradient id="rimGradient" x1="180" y1="100" x2="844" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42" />
+      <stop offset="46%" stop-color="#8F94A0" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#E5E8EF" stop-opacity="0.34" />
+    </linearGradient>
+
+    <!-- Crisp pure-white to brushed-silver structural A facets -->
+    <linearGradient id="whitePillarLeft" x1="300" y1="236" x2="476" y2="756" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="58%" stop-color="#ECEEF2" />
+      <stop offset="100%" stop-color="#B8BDC7" />
+    </linearGradient>
+
+    <linearGradient id="whitePillarRight" x1="520" y1="248" x2="744" y2="756" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D4D8E0" />
+      <stop offset="48%" stop-color="#9CA2AE" />
+      <stop offset="100%" stop-color="#6B707C" />
+    </linearGradient>
+
+    <!-- Liquid Silver / Titanium-White vector blade -->
+    <linearGradient id="silverBladeUpper" x1="210" y1="624" x2="820" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6D727E" />
+      <stop offset="42%" stop-color="#C8CDD7" />
+      <stop offset="78%" stop-color="#F4F6F9" />
+      <stop offset="100%" stop-color="#FFFFFF" />
+    </linearGradient>
+
+    <linearGradient id="silverBladeLower" x1="210" y1="636" x2="820" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E424B" />
+      <stop offset="52%" stop-color="#8B919E" />
+      <stop offset="100%" stop-color="#D9DDE6" />
+    </linearGradient>
+
+    <clipPath id="squircleClip">
+      <rect x="100" y="100" width="824" height="824" rx="186" />
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Chassis with macOS Dock proportions (824x824 centered in 1024x1024) -->
+  <g filter="url(#chassisShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#chassisBase)" />
+  </g>
+
+  <g clip-path="url(#squircleClip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#silverAmbient)" />
+    <rect x="100" y="100" width="824" height="824" fill="url(#topKeyLight)" />
+
+    <!-- Subtle precision reticle geometry -->
+    <g stroke="#D4D8E0" stroke-opacity="0.065" stroke-width="2">
+      <line x1="512" y1="100" x2="512" y2="924" />
+      <line x1="100" y1="512" x2="924" y2="512" />
+      <circle cx="512" cy="512" r="274" />
+    </g>
+
+    <!-- Corner tactical scope brackets (machined silver-grey) -->
+    <g stroke="#E4E7EE" stroke-opacity="0.34" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M182 216V182H216" />
+      <path d="M842 216V182H808" />
+      <path d="M182 808V842H216" />
+      <path d="M842 808V842H808" />
+    </g>
+
+    <!-- Right structural prism leg of the 'A' — cleanly sheared across the vector plane -->
+    <path d="M516 238H562L648 448L562 483L494 312L516 238Z" fill="url(#whitePillarRight)" />
+    <path d="M598 567L684 532L766 742H658L598 567Z" fill="url(#whitePillarRight)" />
+
+    <!-- Left structural prism pillar & apex of the 'A' -->
+    <path d="M464 238H552L436 534L334 575L464 238Z" fill="url(#whitePillarLeft)" />
+    <path d="M312 637L414 596L358 742H256L312 637Z" fill="url(#whitePillarLeft)" />
+
+    <!-- Dual-bevel Liquid-Titanium / Chrome-White Vector Blade -->
+    <g filter="url(#titaniumGlow)">
+      <path d="M202 628L498 486L824 374L512 504L202 628Z" fill="url(#silverBladeUpper)" />
+      <path d="M202 628L512 504L824 374L526 522L202 628Z" fill="url(#silverBladeLower)" />
+    </g>
+
+    <!-- High-luminance pure-white laser core filament -->
+    <path
+      d="M206 626L820 376"
+      stroke="#FFFFFF"
+      stroke-opacity="0.96"
+      stroke-width="4"
+      stroke-linecap="round"
+    />
+
+    <!-- Precision diamond reticle node at core intersection -->
+    <g transform="translate(512 504) rotate(-22)">
+      <rect x="-15" y="-15" width="30" height="30" rx="5" fill="#0B0C0F" stroke="#E4E7EE" stroke-width="4.5" />
+      <rect x="-5" y="-5" width="10" height="10" rx="2" fill="#FFFFFF" />
+    </g>
+  </g>
+
+  <!-- Crisp inner machined squircle rim -->
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" stroke="url(#rimGradient)" stroke-width="3" />
+</svg>

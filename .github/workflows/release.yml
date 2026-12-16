@@ -1,0 +1,472 @@
+# Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+# Proprietary — All Rights Reserved. See LICENSE for terms.
+
+name: Release macOS Signed & Notarized
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.2.0; leave empty to use package.json version)"
+        required: false
+        default: ""
+      extra_notes:
+        description: "Optional headline highlights to prepend to the generated release notes"
+        required: false
+        default: ""
+      publish_website:
+        description: "Upload signed DMG, SHA256SUMS.txt & version.json to abliterated.tools"
+        type: boolean
+        default: true
+      publish_homebrew:
+        description: "Auto-update Homebrew Cask in jjang-ai/homebrew-abliterated"
+        type: boolean
+        default: true
+      publish_pypi:
+        description: "Publish Python CLI installer/launcher to PyPI (if PYPI_API_TOKEN configured)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-macos:
+    name: Build, Sign, Notarize & Publish (macOS Apple Silicon)
+    runs-on: macos-14
+    timeout-minutes: 45
+    env:
+      MACOS_TARGET: aarch64-apple-darwin
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository (full history for changelog & tag diff)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            RAW_TAG="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            RAW_TAG="${INPUT_TAG}"
+          else
+            RAW_TAG="v${PKG_VER}"
+          fi
+          VER="${RAW_TAG#v}"
+          TAG="v${VER}"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$VER" =~ $SEMVER_RE ]]; then
+            echo "ERROR: invalid SemVer tag '$RAW_TAG'" >&2
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const expected = process.argv[1];
+            const checks = [
+              ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version],
+              ["apps/desktop/package.json", JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8")).version],
+              ["apps/desktop/src-tauri/tauri.conf.json", JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version],
+              ["Cargo.toml", (fs.readFileSync("Cargo.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1]],
+              ["apps/desktop/src-tauri/Cargo.toml", (() => {
+                const raw = fs.readFileSync("apps/desktop/src-tauri/Cargo.toml", "utf8");
+                return /version\.workspace\s*=\s*true/.test(raw) ? expected : (raw.match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1];
+              })()],
+              ["pypi/pyproject.toml", (fs.readFileSync("pypi/pyproject.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1]],
+              ["pypi/src/abliterated_tools/__init__.py", (fs.readFileSync("pypi/src/abliterated_tools/__init__.py", "utf8").match(/__version__\s*=\s*"([^"]+)"/) || [])[1]],
+            ];
+            for (const [file, actual] of checks) {
+              if (actual !== expected) {
+                console.error(`ERROR: release version (${expected}) does not match ${file} (${actual})`);
+                process.exit(1);
+              }
+            }
+          ' "$VER"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=abliterated.tools-${VER}-arm64.dmg" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust stable (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run full test suite, strict TypeScript, Python CLI tests & Clippy
+        run: |
+          npm run typecheck
+          npm test
+          python3 -m unittest discover -s pypi/tests -v
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Import Apple Developer ID certificate into ephemeral CI keychain
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" || -z "${APPLE_CERTIFICATE_PASSWORD:-}" || -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "ERROR: Missing required Apple signing secrets (APPLE_CERTIFICATE_P12_BASE64, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY)." >&2
+            exit 1
+          fi
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          KEYCHAIN_PATH="$RUNNER_TEMP/abliterated-ci.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/dev-id.p12"
+          printf "%s" "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Build Tauri app bundle, sign, notarize, staple & package verified DMG
+        id: build
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          OUT_DIR="$RUNNER_TEMP/release-out"
+          mkdir -p "$OUT_DIR"
+
+          npm --workspace @abliterated/desktop run tauri -- build --target "$MACOS_TARGET" --bundles app
+
+          APP_PATH="target/${MACOS_TARGET}/release/bundle/macos/abliterated.tools.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "ERROR: built app bundle missing at $APP_PATH" >&2
+            exit 1
+          fi
+
+          # Sign nested binaries & main bundle with Hardened Runtime + Apple Timestamp
+          codesign --force --options runtime --timestamp --entitlements apps/desktop/src-tauri/Entitlements.plist --sign "$APPLE_SIGNING_IDENTITY" --deep "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          # Submit archive/DMG to Apple Notary Service (API key or Apple ID)
+          NOTARY_ARGS=()
+          if [[ -n "${APPLE_API_KEY_P8_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+            API_KEY_FILE="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf "%s" "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$API_KEY_FILE"
+            NOTARY_ARGS=(--key "$API_KEY_FILE" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+          elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            NOTARY_ARGS=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          else
+            echo "ERROR: Configure either (APPLE_API_KEY_P8_BASE64 + APPLE_API_KEY_ID + APPLE_API_ISSUER_ID) or (APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID)." >&2
+            exit 1
+          fi
+
+          # Helper: submit to Apple Notary Service, verify Accepted JSON status, and dump log on failure
+          submit_notarization() {
+            local artifact="$1"
+            local out_json
+            out_json="$(xcrun notarytool submit "$artifact" "${NOTARY_ARGS[@]}" --wait --output-format json)"
+            local status sub_id
+            status="$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.status || "");' "$out_json")"
+            sub_id="$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.id || "");' "$out_json")"
+            if [[ "$status" != "Accepted" ]]; then
+              echo "ERROR: Apple notarization failed for $artifact (status=${status:-unknown}, id=${sub_id:-none})" >&2
+              if [[ -n "$sub_id" ]]; then
+                xcrun notarytool log "$sub_id" "${NOTARY_ARGS[@]}" >&2 || true
+              fi
+              exit 1
+            fi
+          }
+
+          # Notarize & staple .app first so mounted app passes Gatekeeper offline
+          APP_ZIP="$RUNNER_TEMP/abliterated.tools.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$APP_ZIP"
+          submit_notarization "$APP_ZIP"
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+          rm -f "$APP_ZIP"
+
+          # Package UDZO DMG with Applications symlink (using ditto to preserve xattrs/signatures), sign, notarize & staple
+          STAGE_DIR="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          ditto "$APP_PATH" "$STAGE_DIR/abliterated.tools.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          DMG_PATH="$OUT_DIR/$DMG_NAME"
+          hdiutil create -volname "abliterated.tools ${VER}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+          submit_notarization "$DMG_PATH"
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
+
+          # Verify mounted app Gatekeeper status
+          MNT_DIR="$RUNNER_TEMP/verify-mnt"
+          mkdir -p "$MNT_DIR"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MNT_DIR"
+          trap 'hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true' EXIT
+          spctl --assess --type exec -vv "$MNT_DIR/abliterated.tools.app"
+          hdiutil detach "$MNT_DIR" -force
+          trap - EXIT
+
+          SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+          DMG_BYTES="$(stat -f%z "$DMG_PATH")"
+          printf "%s  %s\n" "$SHA256" "$DMG_NAME" > "$OUT_DIR/SHA256SUMS.txt"
+
+          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "dmg_bytes=$DMG_BYTES" >> "$GITHUB_OUTPUT"
+          echo "out_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Generate structured release notes & version.json manifest
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          DMG_BYTES: ${{ steps.build.outputs.dmg_bytes }}
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
+          EXTRA_NOTES: ${{ inputs.extra_notes }}
+        run: |
+          set -euo pipefail
+          node scripts/generate-release-notes.mjs \
+            --version "$VER" \
+            --sha256 "$SHA256" \
+            --dmg "$DMG_NAME" \
+            --extra "${EXTRA_NOTES:-}" \
+            --out "$OUT_DIR/RELEASE-NOTES.md"
+
+          node -e '
+            const fs = require("fs");
+            const ver = process.argv[1];
+            const dmg = process.argv[2];
+            const sha = process.argv[3];
+            const bytes = Number(process.argv[4]);
+            const extra = (process.argv[5] || "").trim();
+            let changelogSummary = "";
+            if (fs.existsSync("CHANGELOG.md")) {
+              const raw = fs.readFileSync("CHANGELOG.md", "utf8");
+              const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const m = new RegExp(`^##\\s+\\[${esc}\\][^\\n]*$`, "m").exec(raw);
+              if (m) {
+                const rest = raw.slice(m.index + m[0].length);
+                const next = rest.search(/^##\s+\[/m);
+                const sec = (next >= 0 ? rest.slice(0, next) : rest);
+                const bullets = sec
+                  .split("\n")
+                  .map((l) => l.trim())
+                  .filter((l) => l.startsWith("- "))
+                  .map((l) => l.replace(/^- \*\*([^*]+)\*\*:?/, "$1:").replace(/`/g, ""))
+                  .slice(0, 4);
+                if (bullets.length) changelogSummary = bullets.join(" · ").slice(0, 420);
+              }
+            }
+            const manifest = {
+              version: ver,
+              publishedAt: new Date().toISOString().slice(0, 10),
+              releaseUrl: "https://abliterated.tools/#platforms",
+              downloadUrl: `https://abliterated.tools/downloads/${dmg}`,
+              macosDmgUrl: `https://abliterated.tools/downloads/${dmg}`,
+              checksumUrl: "https://abliterated.tools/downloads/SHA256SUMS.txt",
+              dmgSizeBytes: bytes,
+              sha256: sha,
+              homebrew: "brew install --cask jjang-ai/abliterated/abliterated-tools",
+              notes: extra || changelogSummary || `abliterated.tools v${ver} — Signed & Apple Notarized macOS Apple Silicon release.`,
+            };
+            fs.writeFileSync(process.argv[6], JSON.stringify(manifest, null, 2) + "\n");
+          ' "$VER" "$DMG_NAME" "$SHA256" "$DMG_BYTES" "${EXTRA_NOTES:-}" "$OUT_DIR/version.json"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
+          DMG_PATH: ${{ steps.build.outputs.dmg_path }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" "$OUT_DIR/SHA256SUMS.txt" --clobber
+            gh release edit "$TAG" --title "abliterated.tools ${TAG}" --notes-file "$OUT_DIR/RELEASE-NOTES.md"
+          else
+            gh release create "$TAG" "$DMG_PATH" "$OUT_DIR/SHA256SUMS.txt" \
+              --title "abliterated.tools ${TAG}" \
+              --notes-file "$OUT_DIR/RELEASE-NOTES.md"
+          fi
+
+      - name: Host signed DMG & version.json on abliterated.tools + purge Cloudflare cache
+        if: ${{ inputs.publish_website != false && secrets.VPS_SSH_KEY != '' && secrets.VPS_HOST != '' }}
+        env:
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
+          DMG_PATH: ${{ steps.build.outputs.dmg_path }}
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "${VPS_KNOWN_HOSTS:-}" ]]; then
+            echo "ERROR: VPS_KNOWN_HOSTS secret is required for pinned StrictHostKeyChecking=yes deploy." >&2
+            exit 1
+          fi
+          SSH_USER="${VPS_USER:-root}"
+          KEY_PATH="$RUNNER_TEMP/vps_deploy_key"
+          KH_PATH="$RUNNER_TEMP/vps_known_hosts"
+          printf "%s\n" "$VPS_SSH_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          printf "%s\n" "$VPS_KNOWN_HOSTS" > "$KH_PATH"
+          SSH_OPTS=(-i "$KEY_PATH" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KH_PATH" -o BatchMode=yes)
+
+          STAMP="$$"
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${VPS_HOST}" "mkdir -p /var/www/abliterated.tools/downloads"
+          # Upload to temporary files first, then atomically swap DMG -> symlink -> SHA256SUMS -> version.json
+          scp "${SSH_OPTS[@]}" "$DMG_PATH" "${SSH_USER}@${VPS_HOST}:/var/www/abliterated.tools/downloads/.${DMG_NAME}.tmp.${STAMP}"
+          scp "${SSH_OPTS[@]}" "$OUT_DIR/SHA256SUMS.txt" "${SSH_USER}@${VPS_HOST}:/var/www/abliterated.tools/downloads/.SHA256SUMS.txt.tmp.${STAMP}"
+          scp "${SSH_OPTS[@]}" "$OUT_DIR/version.json" "${SSH_USER}@${VPS_HOST}:/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${VPS_HOST}" bash -s -- "$DMG_NAME" "$STAMP" <<'REMOTE_EOF'
+          set -euo pipefail
+          DMG_NAME="$1"
+          STAMP="$2"
+          DL_DIR="/var/www/abliterated.tools/downloads"
+          chmod 0644 "${DL_DIR}/.${DMG_NAME}.tmp.${STAMP}" "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
+          mv -f "${DL_DIR}/.${DMG_NAME}.tmp.${STAMP}" "${DL_DIR}/${DMG_NAME}"
+          ln -sfn "${DL_DIR}/${DMG_NAME}" "${DL_DIR}/abliterated.tools-latest-arm64.dmg"
+          mv -f "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "${DL_DIR}/SHA256SUMS.txt"
+          mv -f "/var/www/abliterated.tools/.version.json.tmp.${STAMP}" "/var/www/abliterated.tools/version.json"
+          chown -R nginx:nginx "${DL_DIR}" /var/www/abliterated.tools/version.json 2>/dev/null || true
+          restorecon -Rv "${DL_DIR}" /var/www/abliterated.tools/version.json 2>/dev/null || true
+          REMOTE_EOF
+          rm -f "$KEY_PATH" "$KH_PATH"
+
+          if [[ -n "${CLOUDFLARE_API_TOKEN:-}" && -n "${CLOUDFLARE_ZONE_ID:-}" ]]; then
+            curl -fsSL -X POST "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache" \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data '{"purge_everything":true}' >/dev/null
+          fi
+
+      - name: Auto-update Homebrew Cask tap (jjang-ai/homebrew-abliterated)
+        if: ${{ inputs.publish_homebrew != false && secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          TAP_DIR="$RUNNER_TEMP/homebrew-abliterated"
+          rm -rf "$TAP_DIR"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://github.com/jjang-ai/homebrew-abliterated.git" "$TAP_DIR"
+          mkdir -p "$TAP_DIR/Casks"
+          cat > "$TAP_DIR/Casks/abliterated-tools.rb" <<EOF
+          # frozen_string_literal: true
+
+          cask "abliterated-tools" do
+            version "${VER}"
+            sha256 "${SHA256}"
+
+            url "https://abliterated.tools/downloads/abliterated.tools-#{version}-arm64.dmg"
+            name "abliterated.tools"
+            desc "Agent-first security engineering, smart-contract audit, and autonomous harness IDE"
+            homepage "https://abliterated.tools"
+
+            livecheck do
+              url "https://abliterated.tools/version.json"
+              strategy :json do |json|
+                json["version"]
+              end
+            end
+
+            depends_on macos: ">= :monterey"
+            depends_on arch: :arm64
+
+            app "abliterated.tools.app"
+
+            zap trash: [
+              "~/Library/Application Support/abliterated.tools",
+              "~/Library/Application Support/tools.abliterated.desktop",
+              "~/Library/Caches/tools.abliterated.desktop",
+              "~/Library/Preferences/tools.abliterated.desktop.plist",
+              "~/Library/Saved Application State/tools.abliterated.desktop.savedState",
+            ]
+          end
+          EOF
+          cd "$TAP_DIR"
+          git config user.name "Eric Jang"
+          git config user.email "eric@dealign.ai"
+          git add Casks/abliterated-tools.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "abliterated-tools ${VER}"
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin main
+          fi
+          rm -rf "$TAP_DIR"
+
+      - name: Build & verify Python CLI package (isolated venv without publish credentials)
+        if: ${{ (inputs.publish_pypi == true || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && secrets.PYPI_API_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          PYPI_VENV="$RUNNER_TEMP/pypi-venv"
+          python3 -m venv "$PYPI_VENV"
+          "$PYPI_VENV/bin/python" -m pip install --upgrade pip build twine
+          rm -rf pypi/dist
+          "$PYPI_VENV/bin/python" -m build pypi
+          "$PYPI_VENV/bin/python" -m twine check pypi/dist/*
+
+      - name: Upload Python CLI launcher to PyPI
+        if: ${{ (inputs.publish_pypi == true || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && secrets.PYPI_API_TOKEN != '' }}
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/pypi-venv/bin/python" -m twine upload --skip-existing pypi/dist/*
+
+      - name: Clean up ephemeral keychain & signing artifacts
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/abliterated-ci.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/homebrew-abliterated" "$RUNNER_TEMP/dmg-stage"
+          rm -f "$RUNNER_TEMP/dev-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/vps_deploy_key" "$RUNNER_TEMP/vps_known_hosts"

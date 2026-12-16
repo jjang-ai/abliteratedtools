@@ -1,0 +1,28 @@
+{
+  "name": "abliterated-tools",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "author": "Eric Jang <eric@dealign.ai> (https://x.com/dealignai)",
+  "homepage": "https://abliterated.tools",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jjang-ai/abliteratedtools.git"
+  },
+  "description": "abliterated.tools — Agent-first security engineering & code audit IDE (Tauri v2 + Rust + React 19)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace @abliterated/desktop run tauri:dev",
+    "dev:web": "npm --workspace @abliterated/desktop run dev",
+    "build": "npm --workspace @abliterated/desktop run tauri:build",
+    "build:web": "npm --workspace @abliterated/desktop run build",
+    "typecheck": "npm --workspace @abliterated/desktop run typecheck",
+    "test:web": "node scripts/run-web-tests.mjs",
+    "rust:check": "cargo check --workspace",
+    "rust:test": "cargo test --workspace",
+    "test": "npm run test:web && npm run rust:test"
+  }
+}

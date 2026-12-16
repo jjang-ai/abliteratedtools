@@ -1,0 +1,340 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+use abliterated_platform::{resolve_home_dir, scrubbed_worker_env};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::Command;
+use url::Url;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabBrowserLaunchResult {
+    pub ok: bool,
+    pub browser_name: String,
+    pub binary_path: String,
+    pub proxy_url: String,
+    pub profile_dir: String,
+    pub error: Option<String>,
+}
+
+fn resolve_private_lab_browser_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let home = resolve_home_dir();
+        if !home.is_empty() && home != "." {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("abliterated.tools")
+                .join("lab-browser");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let p = PathBuf::from(xdg.trim());
+            if p.is_absolute() {
+                return p.join("abliterated.tools").join("lab-browser");
+            }
+        }
+        let home = resolve_home_dir();
+        if !home.is_empty() && home != "." {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("abliterated.tools")
+                .join("lab-browser");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("abliterated.tools")
+                    .join("lab-browser");
+            }
+        }
+    }
+    let user_tag: String = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "local".into())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let suffix = if user_tag.is_empty() { "local" } else { user_tag.as_str() };
+    std::env::temp_dir().join(format!("abliterated-lab-browser-{suffix}"))
+}
+
+pub fn find_chromium_browser() -> Option<(&'static str, PathBuf)> {
+    // 1. Explicit validated CHROME_PATH override
+    if let Ok(env_path) = std::env::var("CHROME_PATH") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_absolute() && p.is_file() {
+            return Some(("Chromium (CHROME_PATH)", p));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &str)] = &[
+        ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ("Google Chrome Beta", "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"),
+        ("Google Chrome Canary", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+        ("Google Chrome for Testing", "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+        ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ("Arc", "/Applications/Arc.app/Contents/MacOS/Arc"),
+        ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+    ];
+
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &str)] = &[
+        ("Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        ("Google Chrome (x86)", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ("Microsoft Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        ("Brave Browser", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ];
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let candidates: &[(&str, &str)] = &[
+        ("Chromium", "/usr/bin/chromium"),
+        ("Chromium Browser", "/usr/bin/chromium-browser"),
+        ("Google Chrome", "/usr/bin/google-chrome"),
+        ("Google Chrome Beta", "/usr/bin/google-chrome-beta"),
+        ("Brave", "/usr/bin/brave-browser"),
+        ("Microsoft Edge", "/usr/bin/microsoft-edge"),
+    ];
+
+    for (name, path) in candidates {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some((*name, p));
+        }
+    }
+
+    // 2. Non-admin ~/Applications installs on macOS + Playwright cached Chromium across OSes
+    let home_str = abliterated_platform::resolve_home_dir();
+    if !home_str.is_empty() && home_str != "." {
+        let home = PathBuf::from(&home_str);
+        if home.is_absolute() {
+            #[cfg(target_os = "macos")]
+            {
+                for (name, rel) in [
+                    ("Google Chrome (User)", "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                    ("Chromium (User)", "Applications/Chromium.app/Contents/MacOS/Chromium"),
+                    ("Brave Browser (User)", "Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                    ("Microsoft Edge (User)", "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                ] {
+                    let p = home.join(rel);
+                    if p.is_file() {
+                        return Some((name, p));
+                    }
+                }
+                let pw_dir = home.join("Library").join("Caches").join("ms-playwright");
+                if let Ok(entries) = std::fs::read_dir(&pw_dir) {
+                    let mut dirs: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("chromium-"))
+                        })
+                        .collect();
+                    dirs.sort();
+                    for dir in dirs.into_iter().rev() {
+                        for rel in [
+                            "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+                            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                            "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                        ] {
+                            let bin = dir.join(rel);
+                            if bin.is_file() {
+                                return Some(("Playwright Chromium", bin));
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let pw_dir = home.join(".cache").join("ms-playwright");
+                if let Ok(entries) = std::fs::read_dir(&pw_dir) {
+                    let mut dirs: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("chromium-"))
+                        })
+                        .collect();
+                    dirs.sort();
+                    for dir in dirs.into_iter().rev() {
+                        let bin = dir.join("chrome-linux").join("chrome");
+                        if bin.is_file() {
+                            return Some(("Playwright Chromium", bin));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Launches an isolated Chromium-based browser profile pre-wired to the local abliterated.tools proxy.
+/// Keeps the untrusted browser profile in OS temp dir (completely outside credential `app_data_dir`)
+/// and scrubs API keys/secrets from the spawned browser environment.
+pub fn launch_lab_browser(
+    proxy_host: &str,
+    proxy_port: u16,
+    start_url: Option<&str>,
+) -> LabBrowserLaunchResult {
+    let clean_host = proxy_host.trim();
+    if !matches!(clean_host, "127.0.0.1" | "localhost" | "::1") {
+        return LabBrowserLaunchResult {
+            ok: false,
+            browser_name: String::new(),
+            binary_path: String::new(),
+            proxy_url: String::new(),
+            profile_dir: String::new(),
+            error: Some("Lab Browser proxy host must be loopback (127.0.0.1, localhost, or ::1)".into()),
+        };
+    }
+    if proxy_port == 0 {
+        return LabBrowserLaunchResult {
+            ok: false,
+            browser_name: String::new(),
+            binary_path: String::new(),
+            proxy_url: String::new(),
+            profile_dir: String::new(),
+            error: Some("Lab Browser proxy port must be between 1 and 65535".into()),
+        };
+    }
+
+    let host_fmt = if clean_host.contains(':') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host.to_string()
+    };
+    let proxy_url = format!("http://{host_fmt}:{proxy_port}");
+
+    let Some((browser_name, bin)) = find_chromium_browser() else {
+        return LabBrowserLaunchResult {
+            ok: false,
+            browser_name: String::new(),
+            binary_path: String::new(),
+            proxy_url,
+            profile_dir: String::new(),
+            error: Some(
+                "No Chromium-based browser found (checked Google Chrome, Chromium, Brave, Arc, Edge)."
+                    .into(),
+            ),
+        };
+    };
+
+    // Place untrusted browser profile inside a user-private cache directory (separate from credential app_data_dir),
+    // rejecting pre-existing symlinks/non-directories and enforcing owner UID + 0700 permissions on Unix.
+    let profile_dir = resolve_private_lab_browser_dir();
+    if let Err(err) =
+        abliterated_platform::ensure_private_dir(&profile_dir, "lab browser profile directory")
+    {
+        return LabBrowserLaunchResult {
+            ok: false,
+            browser_name: browser_name.to_string(),
+            binary_path: bin.to_string_lossy().to_string(),
+            proxy_url,
+            profile_dir: profile_dir.to_string_lossy().to_string(),
+            error: Some(err),
+        };
+    }
+
+    let safe_url = match start_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if !raw.chars().any(char::is_control) => match Url::parse(raw) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => parsed.to_string(),
+            _ => "about:blank".to_string(),
+        },
+        _ => "about:blank".to_string(),
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.env_clear();
+    for (k, v) in scrubbed_worker_env(true) {
+        cmd.env(k, v);
+    }
+    // Preserve benign GUI display vars required on Linux/macOS without leaking secrets
+    for gui_var in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY", "XDG_RUNTIME_DIR"] {
+        if let Ok(val) = std::env::var(gui_var) {
+            cmd.env(gui_var, val);
+        }
+    }
+    cmd.args([
+        &format!("--proxy-server={proxy_url}"),
+        "--proxy-bypass-list=<-loopback>",
+        &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+    ]);
+    // Trust ONLY the local abliterated.tools MITM CA SPKI pin so HTTPS/HSTS lab targets load
+    // cleanly through the local proxy without weakening WebPKI globally.
+    if let Some(spki_pin) = crate::ca::local_ca_spki_sha256_pin() {
+        cmd.arg(format!("--ignore-certificate-errors-spki-list={spki_pin}"));
+    }
+    cmd.args(["--", &safe_url]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let pid = child.id();
+            abliterated_platform::register_active_child_pgid(pid);
+            // Reap spawned browser process asynchronously so exited children never accumulate as zombies
+            let _ = std::thread::Builder::new()
+                .name("lab-browser-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                    abliterated_platform::unregister_active_child_pgid(pid);
+                });
+            LabBrowserLaunchResult {
+                ok: true,
+                browser_name: browser_name.to_string(),
+                binary_path: bin.to_string_lossy().to_string(),
+                proxy_url,
+                profile_dir: profile_dir.to_string_lossy().to_string(),
+                error: None,
+            }
+        }
+        Err(e) => LabBrowserLaunchResult {
+            ok: false,
+            browser_name: browser_name.to_string(),
+            binary_path: bin.to_string_lossy().to_string(),
+            proxy_url,
+            profile_dir: profile_dir.to_string_lossy().to_string(),
+            error: Some(format!("Failed to spawn {browser_name}: {e}")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_loopback_host_and_port_zero() {
+        let bad_host = launch_lab_browser("0.0.0.0", 8080, None);
+        assert!(!bad_host.ok);
+        assert!(bad_host.error.unwrap_or_default().contains("loopback"));
+
+        let bad_port = launch_lab_browser("127.0.0.1", 0, None);
+        assert!(!bad_port.ok);
+        assert!(bad_port.error.unwrap_or_default().contains("1 and 65535"));
+    }
+}

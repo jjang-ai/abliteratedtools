@@ -1,0 +1,998 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+use crate::proxy_pool::{
+    global_proxy_pool, is_forbidden_proxy_ip, is_loopback_url, sanitize_proxy_error, SelectedProxy,
+};
+use crate::scope::{evaluate_scope, validate_resolved_ips_against_scope, ScopeRule};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+const MAX_REPEATER_REQ_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPEATER_RESP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPEATER_URL_BYTES: usize = 64 * 1024;
+const MAX_REPEATER_HEADERS: usize = 128;
+const MAX_REPEATER_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BATCH_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_BATCH_PAYLOADS: usize = 64;
+const MAX_BATCH_DURATION: Duration = Duration::from_secs(90);
+static REPEATER_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static REPEATER_INSECURE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[derive(Default)]
+pub struct BatchCancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl BatchCancelToken {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+static UI_BATCH_TOKENS: OnceLock<Mutex<Vec<Arc<BatchCancelToken>>>> = OnceLock::new();
+
+fn ui_batch_tokens() -> &'static Mutex<Vec<Arc<BatchCancelToken>>> {
+    UI_BATCH_TOKENS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Signals any in-flight UI `run_repeater_batch` fuzzer loop to stop immediately without
+/// interfering with concurrent agent `http_fuzz_batch` runs.
+pub fn cancel_repeater_batch() {
+    if let Ok(guard) = ui_batch_tokens().lock() {
+        for tok in guard.iter() {
+            tok.cancel();
+        }
+    }
+}
+
+fn is_stripped_repeater_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "proxy-connection" | "host"
+    )
+}
+
+/// Replaces `marker` in `template` with `replacement` while enforcing `max_bytes` BEFORE allocation,
+/// preventing memory amplification when templates repeat `§FUZZ§` thousands of times.
+fn bounded_replace_marker(
+    template: &str,
+    marker: &str,
+    replacement: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if marker.is_empty() {
+        if template.len() > max_bytes {
+            return Err(format!("Expanded value exceeds {max_bytes}-byte safety limit"));
+        }
+        return Ok(template.to_string());
+    }
+    let count = template.matches(marker).count();
+    let base_len = template.len().saturating_sub(count.saturating_mul(marker.len()));
+    let expanded_len = count
+        .checked_mul(replacement.len())
+        .and_then(|added| base_len.checked_add(added))
+        .unwrap_or(usize::MAX);
+    if expanded_len > max_bytes {
+        return Err(format!(
+            "Expanded template exceeds {max_bytes}-byte safety limit"
+        ));
+    }
+    if count == 0 {
+        return Ok(template.to_string());
+    }
+    let mut out = String::with_capacity(expanded_len);
+    let mut rest = template;
+    while let Some(idx) = rest.find(marker) {
+        out.push_str(&rest[..idx]);
+        out.push_str(replacement);
+        rest = &rest[idx + marker.len()..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn shared_repeater_client(insecure_tls: bool) -> Result<&'static reqwest::Client, String> {
+    if insecure_tls {
+        if let Some(client) = REPEATER_INSECURE_CLIENT.get() {
+            return Ok(client);
+        }
+        let built = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        return Ok(REPEATER_INSECURE_CLIENT.get_or_init(|| built));
+    }
+    if let Some(client) = REPEATER_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(REPEATER_CLIENT.get_or_init(|| built))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepeaterRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub body: Option<String>,
+    pub enforce_scope: bool,
+    pub scope_rules: Vec<ScopeRule>,
+    #[serde(default)]
+    pub insecure_tls: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepeaterResponse {
+    pub ok: bool,
+    pub blocked_by_scope: bool,
+    pub scope_reason: String,
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: String,
+    pub duration_ms: u64,
+    pub size_bytes: usize,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_proxy: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTestRequest {
+    pub method: String,
+    pub url_template: String,
+    pub headers: HashMap<String, String>,
+    pub body_template: Option<String>,
+    pub payloads: Vec<String>,
+    pub enforce_scope: bool,
+    pub scope_rules: Vec<ScopeRule>,
+    #[serde(default)]
+    pub insecure_tls: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchResultRow {
+    pub payload: String,
+    pub url: String,
+    pub status: u16,
+    pub length: usize,
+    pub duration_ms: u64,
+    pub blocked_by_scope: bool,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_preview: Option<String>,
+}
+
+/// Scope-brokered parameter variation runner (Automate / Fuzzer) replacing `§FUZZ§` markers.
+/// UI callers use `run_repeater_batch` (cancellable via `cancel_repeater_batch`); agent callers
+/// use `run_repeater_batch_with_control` with isolated cancel tokens and per-request RPS pacing.
+pub async fn run_repeater_batch(req: BatchTestRequest) -> Vec<BatchResultRow> {
+    let token = BatchCancelToken::new();
+    if let Ok(mut guard) = ui_batch_tokens().lock() {
+        guard.push(Arc::clone(&token));
+    }
+    struct UiTokenDrop(Arc<BatchCancelToken>);
+    impl Drop for UiTokenDrop {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = ui_batch_tokens().lock() {
+                guard.retain(|t| !Arc::ptr_eq(t, &self.0));
+            }
+        }
+    }
+    let _guard = UiTokenDrop(Arc::clone(&token));
+    run_repeater_batch_with_control(req, Some(token), None).await
+}
+
+pub async fn run_repeater_batch_with_control(
+    req: BatchTestRequest,
+    cancel_token: Option<Arc<BatchCancelToken>>,
+    max_rps: Option<u32>,
+) -> Vec<BatchResultRow> {
+    let cancel_tok = cancel_token.unwrap_or_default();
+    let batch_started = Instant::now();
+    let total_payloads = req.payloads.len();
+    let min_interval = max_rps
+        .filter(|&rps| rps > 0)
+        .map(|rps| Duration::from_secs_f64(1.0 / (rps as f64)));
+    let mut last_send_at: Option<Instant> = None;
+    let mut rows = Vec::new();
+    for payload in req.payloads.into_iter().take(MAX_BATCH_PAYLOADS) {
+        if cancel_tok.is_cancelled() {
+            rows.push(BatchResultRow {
+                payload: "(cancelled)".to_string(),
+                url: req.url_template.chars().take(256).collect(),
+                status: 0,
+                length: 0,
+                duration_ms: batch_started.elapsed().as_millis() as u64,
+                blocked_by_scope: false,
+                error: Some("Batch run cancelled by operator".to_string()),
+                response_preview: None,
+            });
+            break;
+        }
+        if batch_started.elapsed() >= MAX_BATCH_DURATION {
+            rows.push(BatchResultRow {
+                payload: payload.chars().take(120).collect(),
+                url: req.url_template.chars().take(256).collect(),
+                status: 0,
+                length: 0,
+                duration_ms: batch_started.elapsed().as_millis() as u64,
+                blocked_by_scope: false,
+                error: Some("Batch run exceeded 90s aggregate safety timeout".to_string()),
+                response_preview: None,
+            });
+            break;
+        }
+        if payload.len() > MAX_BATCH_PAYLOAD_BYTES {
+            rows.push(BatchResultRow {
+                payload: payload.chars().take(120).collect(),
+                url: req.url_template.chars().take(256).collect(),
+                status: 0,
+                length: 0,
+                duration_ms: 0,
+                blocked_by_scope: false,
+                error: Some("Batch payload exceeds 64 KiB safety cap".to_string()),
+                response_preview: None,
+            });
+            continue;
+        }
+        if req.headers.len() > MAX_REPEATER_HEADERS {
+            rows.push(BatchResultRow {
+                payload: payload.chars().take(120).collect(),
+                url: req.url_template.chars().take(256).collect(),
+                status: 0,
+                length: 0,
+                duration_ms: 0,
+                blocked_by_scope: false,
+                error: Some(format!(
+                    "Request exceeds maximum {MAX_REPEATER_HEADERS} headers safety limit"
+                )),
+                response_preview: None,
+            });
+            continue;
+        }
+        let url = match bounded_replace_marker(
+            &req.url_template,
+            "§FUZZ§",
+            &payload,
+            MAX_REPEATER_URL_BYTES,
+        ) {
+            Ok(u) => u,
+            Err(err) => {
+                rows.push(BatchResultRow {
+                    payload: payload.chars().take(120).collect(),
+                    url: req.url_template.chars().take(256).collect(),
+                    status: 0,
+                    length: 0,
+                    duration_ms: 0,
+                    blocked_by_scope: false,
+                    error: Some(format!("Expanded URL exceeds 64 KiB safety limit ({err})")),
+                    response_preview: None,
+                });
+                continue;
+            }
+        };
+        let mut headers: HashMap<String, String> = HashMap::with_capacity(req.headers.len());
+        let mut total_hdr_bytes = 0usize;
+        let mut hdr_err: Option<String> = None;
+        for (k, v) in &req.headers {
+            let remaining = MAX_REPEATER_TOTAL_HEADER_BYTES
+                .saturating_sub(total_hdr_bytes)
+                .saturating_sub(k.len());
+            if total_hdr_bytes.saturating_add(k.len()) > MAX_REPEATER_TOTAL_HEADER_BYTES {
+                hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
+                break;
+            }
+            match bounded_replace_marker(v, "§FUZZ§", &payload, remaining) {
+                Ok(expanded_v) => {
+                    total_hdr_bytes = total_hdr_bytes
+                        .saturating_add(k.len())
+                        .saturating_add(expanded_v.len());
+                    headers.insert(k.clone(), expanded_v);
+                }
+                Err(_) => {
+                    hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = hdr_err {
+            rows.push(BatchResultRow {
+                payload: payload.chars().take(120).collect(),
+                url: url.chars().take(256).collect(),
+                status: 0,
+                length: 0,
+                duration_ms: 0,
+                blocked_by_scope: false,
+                error: Some(err),
+                response_preview: None,
+            });
+            continue;
+        }
+        let body = match req.body_template.as_ref() {
+            Some(tmpl) => match bounded_replace_marker(
+                tmpl,
+                "§FUZZ§",
+                &payload,
+                MAX_REPEATER_REQ_BYTES,
+            ) {
+                Ok(expanded_b) => Some(expanded_b),
+                Err(_) => {
+                    rows.push(BatchResultRow {
+                        payload: payload.chars().take(120).collect(),
+                        url: url.chars().take(256).collect(),
+                        status: 0,
+                        length: 0,
+                        duration_ms: 0,
+                        blocked_by_scope: false,
+                        error: Some("Expanded request body exceeds 4 MiB safety limit".to_string()),
+                        response_preview: None,
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
+        // Enforce per-request max_rps pacing cleanly while remaining preemptively cancellable
+        if let (Some(interval), Some(prev)) = (min_interval, last_send_at) {
+            let elapsed = prev.elapsed();
+            if elapsed < interval {
+                let wait = interval - elapsed;
+                let was_cancelled = tokio::select! {
+                    _ = cancel_tok.cancelled() => true,
+                    _ = tokio::time::sleep(wait) => false,
+                };
+                if was_cancelled {
+                    rows.push(BatchResultRow {
+                        payload: "(cancelled)".to_string(),
+                        url: url.chars().take(256).collect(),
+                        status: 0,
+                        length: 0,
+                        duration_ms: batch_started.elapsed().as_millis() as u64,
+                        blocked_by_scope: false,
+                        error: Some("Batch run cancelled by operator".to_string()),
+                        response_preview: None,
+                    });
+                    break;
+                }
+            }
+        }
+        last_send_at = Some(Instant::now());
+        let resp_opt = tokio::select! {
+            _ = cancel_tok.cancelled() => None,
+            r = send_repeater_request(RepeaterRequest {
+                method: req.method.clone(),
+                url: url.clone(),
+                headers,
+                body,
+                enforce_scope: req.enforce_scope,
+                scope_rules: req.scope_rules.clone(),
+                insecure_tls: req.insecure_tls,
+                timeout_secs: req.timeout_secs,
+            }) => Some(r),
+        };
+        let Some(resp) = resp_opt else {
+            rows.push(BatchResultRow {
+                payload: "(cancelled)".to_string(),
+                url: url.chars().take(256).collect(),
+                status: 0,
+                length: 0,
+                duration_ms: batch_started.elapsed().as_millis() as u64,
+                blocked_by_scope: false,
+                error: Some("Batch run cancelled by operator".to_string()),
+                response_preview: None,
+            });
+            break;
+        };
+        let preview = if resp.body.is_empty() {
+            None
+        } else {
+            Some(resp.body.chars().take(1024).collect())
+        };
+        rows.push(BatchResultRow {
+            payload: payload.chars().take(120).collect(),
+            url: url.chars().take(256).collect(),
+            status: resp.status,
+            length: resp.size_bytes,
+            duration_ms: resp.duration_ms,
+            blocked_by_scope: resp.blocked_by_scope,
+            error: resp.error,
+            response_preview: preview,
+        });
+    }
+    if total_payloads > MAX_BATCH_PAYLOADS && !cancel_tok.is_cancelled() {
+        rows.push(BatchResultRow {
+            payload: format!("(+{} truncated)", total_payloads - MAX_BATCH_PAYLOADS),
+            url: req.url_template.chars().take(256).collect(),
+            status: 0,
+            length: 0,
+            duration_ms: 0,
+            blocked_by_scope: false,
+            error: Some(format!(
+                "Batch capped at {MAX_BATCH_PAYLOADS} payloads ({total_payloads} supplied); split into smaller batches to run the rest."
+            )),
+            response_preview: None,
+        });
+    }
+    rows
+}
+
+pub async fn send_repeater_request(req: RepeaterRequest) -> RepeaterResponse {
+    send_repeater_request_with_pool(req, true).await
+}
+
+pub async fn send_repeater_request_with_pool(
+    req: RepeaterRequest,
+    use_proxy_pool: bool,
+) -> RepeaterResponse {
+    let err_resp = |blocked_by_scope: bool, scope_reason: String, error: String| RepeaterResponse {
+        ok: false,
+        blocked_by_scope,
+        scope_reason,
+        status: 0,
+        headers: HashMap::new(),
+        body: String::new(),
+        duration_ms: 0,
+        size_bytes: 0,
+        error: Some(error),
+        via_proxy: None,
+    };
+
+    let trimmed_url = req.url.trim();
+    if trimmed_url.len() > MAX_REPEATER_URL_BYTES {
+        return err_resp(
+            false,
+            "Target URL exceeds 64 KiB safety limit".to_string(),
+            "Target URL exceeds 64 KiB safety limit".to_string(),
+        );
+    }
+    if req.headers.len() > MAX_REPEATER_HEADERS
+        || req
+            .headers
+            .iter()
+            .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()))
+            > MAX_REPEATER_TOTAL_HEADER_BYTES
+    {
+        return err_resp(
+            false,
+            "Request headers exceed safety limit".to_string(),
+            format!(
+                "Request headers exceed {MAX_REPEATER_HEADERS}-header / 64 KiB safety limit"
+            ),
+        );
+    }
+    match url::Url::parse(trimmed_url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {}
+        _ => {
+            return err_resp(
+                false,
+                "Invalid HTTP/HTTPS target URL".to_string(),
+                "Target URL must use http:// or https:// with a valid host".to_string(),
+            );
+        }
+    }
+
+    if req.body.as_ref().is_some_and(|b| b.len() > MAX_REPEATER_REQ_BYTES) {
+        return err_resp(
+            false,
+            "Request body exceeds 4 MiB safety limit".to_string(),
+            "Request body exceeds 4 MiB safety limit".to_string(),
+        );
+    }
+
+    let scope_reason = if req.enforce_scope {
+        let decision = evaluate_scope(trimmed_url, &req.scope_rules);
+        if !decision.allowed {
+            return err_resp(
+                true,
+                decision.reason,
+                "Request blocked by active RoE Scope Broker".to_string(),
+            );
+        }
+        decision.reason
+    } else {
+        "Scope enforcement disabled by operator".to_string()
+    };
+
+    let method_norm = req.method.trim().to_ascii_uppercase();
+    let method = match method_norm.parse::<reqwest::Method>() {
+        Ok(m) if !method_norm.is_empty() => m,
+        _ => {
+            return err_resp(
+                false,
+                "Invalid HTTP method".to_string(),
+                format!("Invalid HTTP request method: '{}'", req.method),
+            );
+        }
+    };
+
+    // Route through active Upstream Proxy Pool if configured & enabled for this call,
+    // with automatic connect-failure failover across up to 3 proxies and credential scrubbing.
+    // Smart loopback bypass: when targeting localhost/127.0.0.1/::1 (e.g. local Anvil :8545,
+    // Solana test validator :8899, or local dev servers), automatically skip remote non-loopback
+    // proxies so local RPC/HTTP workflows never break when an external proxy pool is active.
+    let target_is_loopback = is_loopback_url(trimmed_url);
+    let mut tried_proxy_ids: Vec<String> = Vec::new();
+    let max_attempts = if use_proxy_pool { 3 } else { 1 };
+    let mut last_err_resp: Option<RepeaterResponse> = None;
+
+    for attempt in 0..max_attempts {
+        let selected_proxy: Option<SelectedProxy> = if use_proxy_pool {
+            global_proxy_pool().select_next_excluding_for_target(
+                false,
+                target_is_loopback,
+                &tried_proxy_ids,
+            )
+        } else {
+            None
+        };
+        if attempt > 0 && selected_proxy.is_none() {
+            break;
+        }
+        if let Some(ref sel) = selected_proxy {
+            tried_proxy_ids.push(sel.id.clone());
+        }
+
+        let eff_timeout = Duration::from_secs(req.timeout_secs.unwrap_or(20).clamp(1, 90));
+        let mut pinned_direct_client: Option<reqwest::Client> = None;
+        let proxied_client_owned: Option<reqwest::Client> = if let Some(ref sel) = selected_proxy {
+            // Verify upstream proxy hostname does not resolve to forbidden metadata/link-local IPs
+            let proxy_dns_err = if let Ok(pu) = url::Url::parse(&sel.raw_url) {
+                if let (Some(ph), Some(pp)) = (pu.host_str(), pu.port_or_known_default()) {
+                    let clean_ph = ph.trim_start_matches('[').trim_end_matches(']');
+                    if clean_ph.parse::<IpAddr>().is_err() {
+                        match tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tokio::net::lookup_host((clean_ph, pp)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(addrs)) => addrs
+                                .into_iter()
+                                .find(|a| is_forbidden_proxy_ip(a.ip()))
+                                .map(|bad| format!("proxy host resolved to forbidden IP {}", bad.ip())),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(bad_msg) = proxy_dns_err {
+                global_proxy_pool().record_outcome(&sel.id, false, None, Some(bad_msg.clone()));
+                last_err_resp = Some(RepeaterResponse {
+                    ok: false,
+                    blocked_by_scope: true,
+                    scope_reason: scope_reason.clone(),
+                    status: 0,
+                    headers: HashMap::new(),
+                    body: String::new(),
+                    duration_ms: 0,
+                    size_bytes: 0,
+                    error: Some(format!("Upstream proxy '{}' blocked: {bad_msg}", sel.masked_url)),
+                    via_proxy: Some(sel.masked_url.clone()),
+                });
+                continue;
+            }
+            match reqwest::Proxy::all(&sel.raw_url).and_then(|px| {
+                reqwest::Client::builder()
+                    .proxy(px)
+                    .danger_accept_invalid_certs(req.insecure_tls)
+                    .timeout(eff_timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            }) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let clean_e = sanitize_proxy_error(&e.to_string(), sel);
+                    global_proxy_pool().record_outcome(&sel.id, false, None, Some(clean_e.clone()));
+                    last_err_resp = Some(RepeaterResponse {
+                        ok: false,
+                        blocked_by_scope: false,
+                        scope_reason: scope_reason.clone(),
+                        status: 0,
+                        headers: HashMap::new(),
+                        body: String::new(),
+                        duration_ms: 0,
+                        size_bytes: 0,
+                        error: Some(format!("Upstream proxy '{}' init failed: {clean_e}", sel.masked_url)),
+                        via_proxy: Some(sel.masked_url.clone()),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            // Direct request DNS-rebinding & CIDR-DENY guard: resolve once, validate all IPs, and pin SocketAddr
+            if req.enforce_scope {
+                if let Ok(parsed_target) = url::Url::parse(trimmed_url) {
+                    if let (Some(th), Some(tp)) = (parsed_target.host_str(), parsed_target.port_or_known_default()) {
+                        let clean_th = th.trim_start_matches('[').trim_end_matches(']');
+                        if clean_th.parse::<IpAddr>().is_err() {
+                            let has_ip_or_cidr_deny = req
+                                .scope_rules
+                                .iter()
+                                .any(|r| r.enabled && r.mode == "deny" && !r.pattern.trim().starts_with('/'));
+                            if has_ip_or_cidr_deny {
+                                let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    tokio::net::lookup_host((clean_th, tp)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(iter)) => iter.collect(),
+                                    Ok(Err(e)) => {
+                                        return err_resp(
+                                            true,
+                                            format!("DNS resolution failed while verifying RoE IP/CIDR deny rules: {e}"),
+                                            "Request failed closed: unable to verify resolved target IP against active RoE deny rules".to_string(),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        return err_resp(
+                                            true,
+                                            "DNS resolution timed out while verifying RoE IP/CIDR deny rules".to_string(),
+                                            "Request failed closed: DNS lookup timed out before RoE IP/CIDR deny verification".to_string(),
+                                        );
+                                    }
+                                };
+                                if resolved.is_empty() {
+                                    return err_resp(
+                                        true,
+                                        format!("DNS returned no addresses for '{clean_th}' while verifying RoE IP/CIDR deny rules"),
+                                        "Request failed closed: empty DNS result during RoE IP/CIDR deny verification".to_string(),
+                                    );
+                                }
+                                let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
+                                if let Err(deny_reason) =
+                                    validate_resolved_ips_against_scope(&ips, Some(tp), &req.scope_rules)
+                                {
+                                    return err_resp(
+                                        true,
+                                        deny_reason,
+                                        "Request blocked by active RoE Scope Broker (DNS IP check)".to_string(),
+                                    );
+                                }
+                                let pinned = resolved[0];
+                                match reqwest::Client::builder()
+                                    .no_proxy()
+                                    .resolve(clean_th, pinned)
+                                    .danger_accept_invalid_certs(req.insecure_tls)
+                                    .timeout(eff_timeout)
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .build()
+                                {
+                                    Ok(c) => {
+                                        pinned_direct_client = Some(c);
+                                    }
+                                    Err(e) => {
+                                        return err_resp(
+                                            true,
+                                            format!("Pinned DNS client build failed: {e}"),
+                                            "Request failed closed: could not pin verified target IP".to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let client: &reqwest::Client = match proxied_client_owned.as_ref().or(pinned_direct_client.as_ref()) {
+            Some(c) => c,
+            None => match shared_repeater_client(req.insecure_tls) {
+                Ok(c) => c,
+                Err(e) => return err_resp(false, "Client init failed".to_string(), e),
+            },
+        };
+
+        let mut builder = client.request(method.clone(), trimmed_url).timeout(eff_timeout);
+        for (k, v) in &req.headers {
+            if !k.trim().is_empty() && !is_stripped_repeater_header(k) {
+                builder = builder.header(k.trim(), v.trim());
+            }
+        }
+        if let Some(ref body) = req.body {
+            if !body.is_empty() {
+                builder = builder.body(body.clone());
+            }
+        }
+
+        let via_proxy = selected_proxy.as_ref().map(|s| s.masked_url.clone());
+        let started = Instant::now();
+        match builder.send().await {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                let mut headers: HashMap<String, String> = HashMap::new();
+                for (k, v) in resp.headers() {
+                    let key = k.to_string();
+                    let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
+                    headers
+                        .entry(key)
+                        .and_modify(|existing| {
+                            let sep = if k.as_str().eq_ignore_ascii_case("set-cookie") {
+                                "\n"
+                            } else {
+                                ", "
+                            };
+                            existing.push_str(sep);
+                            existing.push_str(&val);
+                        })
+                        .or_insert(val);
+                }
+                let mut buf = Vec::new();
+                let mut truncated = false;
+                let mut stream_err: Option<String> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let remaining = MAX_REPEATER_RESP_BYTES.saturating_sub(buf.len());
+                            if remaining == 0 {
+                                truncated = true;
+                                break;
+                            }
+                            if chunk.len() > remaining {
+                                buf.extend_from_slice(&chunk[..remaining]);
+                                truncated = true;
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let raw_e = e.to_string();
+                            stream_err = Some(match selected_proxy.as_ref() {
+                                Some(sel) => sanitize_proxy_error(&raw_e, sel),
+                                None => raw_e,
+                            });
+                            break;
+                        }
+                    }
+                }
+                let size_bytes = buf.len();
+                let mut body = String::from_utf8_lossy(&buf).into_owned();
+                if truncated {
+                    body.push_str("\n\n[abliterated.tools: response body truncated at 4 MiB limit]");
+                }
+                if let Some(ref err_msg) = stream_err {
+                    body.push_str(&format!("\n\n[abliterated.tools: upstream stream error: {err_msg}]"));
+                }
+                let duration_ms = started.elapsed().as_millis() as u64;
+                if let Some(ref sel) = selected_proxy {
+                    global_proxy_pool().record_outcome(
+                        &sel.id,
+                        stream_err.is_none(),
+                        Some(duration_ms),
+                        stream_err.clone(),
+                    );
+                }
+                return RepeaterResponse {
+                    ok: stream_err.is_none(),
+                    blocked_by_scope: false,
+                    scope_reason,
+                    status,
+                    headers,
+                    body,
+                    duration_ms,
+                    size_bytes,
+                    error: stream_err,
+                    via_proxy,
+                };
+            }
+            Err(e) => {
+                let raw_err = e.to_string();
+                let err_msg = match selected_proxy.as_ref() {
+                    Some(sel) => sanitize_proxy_error(&raw_err, sel),
+                    None => raw_err,
+                };
+                if let Some(ref sel) = selected_proxy {
+                    global_proxy_pool().record_outcome(&sel.id, false, None, Some(err_msg.clone()));
+                }
+                let can_failover = selected_proxy.is_some() && (e.is_connect() || e.is_timeout());
+                last_err_resp = Some(RepeaterResponse {
+                    ok: false,
+                    blocked_by_scope: false,
+                    scope_reason: scope_reason.clone(),
+                    status: 0,
+                    headers: HashMap::new(),
+                    body: String::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    size_bytes: 0,
+                    error: Some(err_msg),
+                    via_proxy,
+                });
+                if !can_failover {
+                    break;
+                }
+            }
+        }
+    }
+
+    last_err_resp.unwrap_or_else(|| err_resp(false, scope_reason, "HTTP request failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeater_validates_scheme_caps_body_and_batch_payloads() {
+        let bad_scheme = send_repeater_request(RepeaterRequest {
+            method: "GET".into(),
+            url: "file:///etc/passwd".into(),
+            headers: HashMap::new(),
+            body: None,
+            enforce_scope: false,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert!(!bad_scheme.ok);
+        assert!(bad_scheme.error.unwrap_or_default().contains("http:// or https://"));
+
+        let huge_body = send_repeater_request(RepeaterRequest {
+            method: "POST".into(),
+            url: "https://example.invalid/api".into(),
+            headers: HashMap::new(),
+            body: Some("a".repeat(MAX_REPEATER_REQ_BYTES + 1)),
+            enforce_scope: false,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert!(!huge_body.ok);
+        assert!(huge_body.error.unwrap_or_default().contains("4 MiB"));
+
+        let oversized_batch = run_repeater_batch(BatchTestRequest {
+            method: "GET".into(),
+            url_template: "https://example.invalid/§FUZZ§".into(),
+            headers: HashMap::new(),
+            body_template: None,
+            payloads: vec!["p".repeat(MAX_BATCH_PAYLOAD_BYTES + 1)],
+            enforce_scope: true,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert_eq!(oversized_batch.len(), 1);
+        assert!(oversized_batch[0].error.as_deref().unwrap_or("").contains("64 KiB"));
+
+        // Pre-allocation marker expansion blocks amplification DoS in URL, headers, and body
+        let url_bomb = run_repeater_batch(BatchTestRequest {
+            method: "GET".into(),
+            url_template: format!("https://example.invalid/{}", "§FUZZ§".repeat(20)),
+            headers: HashMap::new(),
+            body_template: None,
+            payloads: vec!["x".repeat(4_096)],
+            enforce_scope: true,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert_eq!(url_bomb.len(), 1);
+        assert!(url_bomb[0].error.as_deref().unwrap_or("").contains("64 KiB"));
+
+        let mut hdr_bomb_headers = HashMap::new();
+        hdr_bomb_headers.insert("X-Test".into(), "§FUZZ§".repeat(20));
+        let hdr_bomb = run_repeater_batch(BatchTestRequest {
+            method: "GET".into(),
+            url_template: "https://example.invalid/".into(),
+            headers: hdr_bomb_headers,
+            body_template: None,
+            payloads: vec!["h".repeat(4_096)],
+            enforce_scope: true,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert_eq!(hdr_bomb.len(), 1);
+        assert!(hdr_bomb[0].error.as_deref().unwrap_or("").contains("64 KiB"));
+
+        let body_bomb = run_repeater_batch(BatchTestRequest {
+            method: "POST".into(),
+            url_template: "https://example.invalid/".into(),
+            headers: HashMap::new(),
+            body_template: Some("§FUZZ§".repeat(100)),
+            payloads: vec!["b".repeat(MAX_BATCH_PAYLOAD_BYTES)],
+            enforce_scope: true,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert_eq!(body_bomb.len(), 1);
+        assert!(body_bomb[0].error.as_deref().unwrap_or("").contains("4 MiB"));
+
+        // Normal/scope-blocked batch rows cap echoed payload (120 chars) and url (256 chars)
+        let scope_echo = run_repeater_batch(BatchTestRequest {
+            method: "GET".into(),
+            url_template: "https://example.invalid/item/§FUZZ§".into(),
+            headers: HashMap::new(),
+            body_template: None,
+            payloads: vec!["q".repeat(512)],
+            enforce_scope: true,
+            scope_rules: Vec::new(),
+            insecure_tls: false,
+            timeout_secs: None,
+        })
+        .await;
+        assert_eq!(scope_echo.len(), 1);
+        assert!(scope_echo[0].blocked_by_scope);
+        assert_eq!(scope_echo[0].payload.chars().count(), 120);
+        assert_eq!(scope_echo[0].url.chars().count(), 256);
+
+        // Isolated BatchCancelToken cancels only its own batch without affecting a fresh sibling token
+        let cancelled_tok = BatchCancelToken::new();
+        cancelled_tok.cancel();
+        let cancelled_rows = run_repeater_batch_with_control(
+            BatchTestRequest {
+                method: "GET".into(),
+                url_template: "https://example.invalid/§FUZZ§".into(),
+                headers: HashMap::new(),
+                body_template: None,
+                payloads: vec!["one".into(), "two".into()],
+                enforce_scope: true,
+                scope_rules: Vec::new(),
+                insecure_tls: false,
+                timeout_secs: None,
+            },
+            Some(cancelled_tok),
+            None,
+        )
+        .await;
+        assert_eq!(cancelled_rows.len(), 1);
+        assert_eq!(cancelled_rows[0].payload, "(cancelled)");
+
+        let sibling_tok = BatchCancelToken::new();
+        assert!(!sibling_tok.is_cancelled());
+    }
+}

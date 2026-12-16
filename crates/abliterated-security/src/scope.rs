@@ -1,0 +1,909 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use url::Url;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeRule {
+    pub id: String,
+    pub pattern: String,
+    pub mode: String, // "allow" | "deny"
+    pub enabled: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeDecision {
+    pub allowed: bool,
+    pub target: String,
+    pub matched_rule: Option<String>,
+    pub reason: String,
+}
+
+/// Deterministic Rust Scope Broker: evaluates a URL, hostname, or IP against RoE rules.
+/// Enforces http/https schemes, normalizes percent-encoding & duplicate slashes,
+/// blocks path-only allow rules (prevents accidental global allow), and strips IPv6 brackets.
+pub fn evaluate_scope(target: &str, rules: &[ScopeRule]) -> ScopeDecision {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return ScopeDecision {
+            allowed: false,
+            target: trimmed.to_string(),
+            matched_rule: None,
+            reason: "Empty target is blocked by default".to_string(),
+        };
+    }
+
+    let (scheme_ok, target_scheme, host, target_port, path) = extract_host_and_path(trimmed);
+    if !scheme_ok {
+        return ScopeDecision {
+            allowed: false,
+            target: trimmed.to_string(),
+            matched_rule: None,
+            reason: "Only http:// and https:// schemes with valid RFC-1035 host or IP are permitted".to_string(),
+        };
+    }
+
+    let norm_path = normalize_path(&path);
+    let norm_path_no_matrix = normalize_path_strip_matrix(&path);
+
+    // 1. Explicit deny rules always take precedence (including path exclusions like /logout
+    //    and Servlet/Spring matrix-parameter evasions like /logout;jsessionid=1 or /a/..;v=1/logout)
+    for rule in rules.iter().filter(|r| r.enabled && r.mode == "deny") {
+        if matches_pattern(&host, target_scheme.as_deref(), target_port, &norm_path, &rule.pattern, true)
+            || (norm_path_no_matrix != norm_path
+                && matches_pattern(
+                    &host,
+                    target_scheme.as_deref(),
+                    target_port,
+                    &norm_path_no_matrix,
+                    &rule.pattern,
+                    true,
+                ))
+        {
+            return ScopeDecision {
+                allowed: false,
+                target: trimmed.to_string(),
+                matched_rule: Some(rule.pattern.clone()),
+                reason: format!("Explicitly excluded by deny rule '{}'", rule.pattern),
+            };
+        }
+    }
+
+    // 2. Check allow rules (standalone path-only allow rules are ignored to prevent global allow)
+    let allow_rules: Vec<&ScopeRule> = rules
+        .iter()
+        .filter(|r| r.enabled && r.mode == "allow")
+        .collect();
+
+    if allow_rules.is_empty() {
+        return ScopeDecision {
+            allowed: false,
+            target: trimmed.to_string(),
+            matched_rule: None,
+            reason: "No active RoE allow rules defined — default deny".to_string(),
+        };
+    }
+
+    for rule in allow_rules {
+        if matches_pattern(&host, target_scheme.as_deref(), target_port, &norm_path, &rule.pattern, false) {
+            return ScopeDecision {
+                allowed: true,
+                target: trimmed.to_string(),
+                matched_rule: Some(rule.pattern.clone()),
+                reason: format!("Authorized by RoE rule '{}'", rule.pattern),
+            };
+        }
+    }
+
+    ScopeDecision {
+        allowed: false,
+        target: trimmed.to_string(),
+        matched_rule: None,
+        reason: format!("Host '{}' is outside active RoE scope", host),
+    }
+}
+
+/// Evaluates an HTTPS `CONNECT authority` tunnel against active RoE scope rules.
+/// - When `mitm_enabled == true`: allows `CONNECT` if no host-wide `DENY` matches AND at least
+///   one enabled `ALLOW` rule matches the host/scheme/port (ignoring rule path prefixes, which
+///   are enforced precisely on every decrypted inner HTTP request).
+/// - When `mitm_enabled == false`: fails CLOSED if any enabled path-scoped `DENY` rule applies
+///   to this host (or global `/path` deny), because opaque TLS passthrough cannot inspect paths.
+pub fn evaluate_connect_scope(
+    authority: &str,
+    rules: &[ScopeRule],
+    mitm_enabled: bool,
+) -> ScopeDecision {
+    let target_url = format!("https://{}", authority.trim());
+    let (scheme_ok, target_scheme, host, target_port, _path) = extract_host_and_path(&target_url);
+    if !scheme_ok {
+        return ScopeDecision {
+            allowed: false,
+            target: target_url,
+            matched_rule: None,
+            reason: "Invalid CONNECT authority".to_string(),
+        };
+    }
+
+    // 1. Check enabled DENY rules
+    for rule in rules.iter().filter(|r| r.enabled && r.mode == "deny") {
+        let pat = rule.pattern.trim().to_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        // Global path-only DENY (e.g. `/logout`, `/admin`)
+        if pat.starts_with('/') {
+            if !mitm_enabled {
+                return ScopeDecision {
+                    allowed: false,
+                    target: target_url,
+                    matched_rule: Some(rule.pattern.clone()),
+                    reason: format!(
+                        "Opaque CONNECT blocked: path-scoped DENY rule '{}' cannot be enforced over encrypted HTTPS without Local MITM enabled",
+                        rule.pattern
+                    ),
+                };
+            }
+            continue;
+        }
+        // Check whether rule carries an explicit path component
+        let (_, body) = if let Some(rest) = pat.strip_prefix("http://") {
+            (Some("http"), rest)
+        } else if let Some(rest) = pat.strip_prefix("https://") {
+            (Some("https"), rest)
+        } else {
+            (None, pat.as_str())
+        };
+        let is_cidr_or_bare_v6 = pat.parse::<IpNet>().is_ok() || pat.parse::<std::net::Ipv6Addr>().is_ok();
+        let (rule_auth, pat_path_opt) = if is_cidr_or_bare_v6 {
+            (body, None)
+        } else {
+            split_rule_authority_and_path(body)
+        };
+        if pat_path_opt.is_some() {
+            // Host matches this path-scoped DENY?
+            if !mitm_enabled
+                && matches_pattern(&host, target_scheme.as_deref(), target_port, "/", rule_auth, true)
+            {
+                return ScopeDecision {
+                    allowed: false,
+                    target: target_url,
+                    matched_rule: Some(rule.pattern.clone()),
+                    reason: format!(
+                        "Opaque CONNECT blocked: path-scoped DENY rule '{}' requires Local MITM decryption to inspect HTTPS paths",
+                        rule.pattern
+                    ),
+                };
+            }
+            continue;
+        }
+        if matches_pattern(&host, target_scheme.as_deref(), target_port, "/", &rule.pattern, true) {
+            return ScopeDecision {
+                allowed: false,
+                target: target_url,
+                matched_rule: Some(rule.pattern.clone()),
+                reason: format!("Explicitly excluded by deny rule '{}'", rule.pattern),
+            };
+        }
+    }
+
+    // 2. Check enabled ALLOW rules
+    let allow_rules: Vec<&ScopeRule> = rules
+        .iter()
+        .filter(|r| r.enabled && r.mode == "allow")
+        .collect();
+    if allow_rules.is_empty() {
+        return ScopeDecision {
+            allowed: false,
+            target: target_url,
+            matched_rule: None,
+            reason: "No active RoE allow rules defined — default deny".to_string(),
+        };
+    }
+
+    for rule in allow_rules {
+        if matches_pattern(&host, target_scheme.as_deref(), target_port, "/", &rule.pattern, false) {
+            return ScopeDecision {
+                allowed: true,
+                target: target_url,
+                matched_rule: Some(rule.pattern.clone()),
+                reason: format!("Authorized by RoE rule '{}'", rule.pattern),
+            };
+        }
+        // Under MITM, permit CONNECT for path-scoped ALLOW rules targeting this host/scheme/port
+        // so inner decrypted HTTP requests can be checked against the exact path rule.
+        if mitm_enabled {
+            let pat = rule.pattern.trim().to_lowercase();
+            if pat.starts_with('/') || pat.parse::<IpNet>().is_ok() || pat.parse::<std::net::Ipv6Addr>().is_ok() {
+                continue;
+            }
+            let (scheme_prefix, body) = if let Some(rest) = pat.strip_prefix("http://") {
+                ("http://", rest)
+            } else if let Some(rest) = pat.strip_prefix("https://") {
+                ("https://", rest)
+            } else {
+                ("", pat.as_str())
+            };
+            let (rule_auth, pat_path_opt) = split_rule_authority_and_path(body);
+            if pat_path_opt.is_some() {
+                let host_only_pat = format!("{scheme_prefix}{rule_auth}");
+                if matches_pattern(&host, target_scheme.as_deref(), target_port, "/", &host_only_pat, false) {
+                    return ScopeDecision {
+                        allowed: true,
+                        target: target_url,
+                        matched_rule: Some(rule.pattern.clone()),
+                        reason: format!("Authorized MITM CONNECT for path-scoped RoE rule '{}'", rule.pattern),
+                    };
+                }
+            }
+        }
+    }
+
+    ScopeDecision {
+        allowed: false,
+        target: target_url,
+        matched_rule: None,
+        reason: format!("Host '{}' is outside active RoE scope", host),
+    }
+}
+
+/// Validates every resolved DNS IP against active IP/CIDR (and port-scoped IP) `DENY` rules so
+/// DNS aliases or rebinding domains pointing to denied internal/metadata networks cannot bypass RoE scope.
+pub fn validate_resolved_ips_against_scope(
+    ips: &[IpAddr],
+    target_port: Option<u16>,
+    rules: &[ScopeRule],
+) -> Result<(), String> {
+    let deny_rules: Vec<&ScopeRule> = rules
+        .iter()
+        .filter(|r| r.enabled && r.mode == "deny")
+        .collect();
+    if deny_rules.is_empty() {
+        return Ok(());
+    }
+    for ip in ips {
+        let ip_str = ip.to_string();
+        for rule in &deny_rules {
+            let pat = rule.pattern.trim().to_lowercase();
+            if pat.starts_with('/') {
+                continue;
+            }
+            if matches_pattern(&ip_str, None, target_port, "/", &rule.pattern, true) {
+                return Err(format!(
+                    "DNS target resolved to '{}', explicitly excluded by RoE deny rule '{}'",
+                    ip, rule.pattern
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns true if any enabled path-scoped or port-scoped DENY rule applies to `host`.
+pub fn has_path_or_port_scoped_deny_for_host(host: &str, rules: &[ScopeRule]) -> bool {
+    let norm_host = normalize_host(host);
+    for rule in rules.iter().filter(|r| r.enabled && r.mode == "deny") {
+        let pat = rule.pattern.trim().to_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.starts_with('/') {
+            return true;
+        }
+        if pat.parse::<IpNet>().is_ok() || pat.parse::<std::net::Ipv6Addr>().is_ok() {
+            continue;
+        }
+        let body = pat
+            .strip_prefix("http://")
+            .or_else(|| pat.strip_prefix("https://"))
+            .unwrap_or(pat.as_str());
+        let (rule_auth, pat_path_opt) = split_rule_authority_and_path(body);
+        let pat_port = parse_explicit_authority_port(rule_auth);
+        if pat_path_opt.is_some() || pat_port.is_some() {
+            // Strip port for host-level applicability check
+            let auth_no_userinfo = rule_auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(rule_auth);
+            let host_only = if auth_no_userinfo.starts_with('[') {
+                auth_no_userinfo
+                    .split_once(']')
+                    .map(|(b, _)| b.trim_start_matches('['))
+                    .unwrap_or(auth_no_userinfo)
+            } else if pat_port.is_some() {
+                auth_no_userinfo
+                    .rsplit_once(':')
+                    .map(|(h, _)| h)
+                    .unwrap_or(auth_no_userinfo)
+            } else {
+                auth_no_userinfo
+            };
+            if matches_pattern(&norm_host, None, None, "/", host_only, true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_valid_rfc1035_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_scope_host(host: &str) -> bool {
+    !host.is_empty() && (host.parse::<IpAddr>().is_ok() || is_valid_rfc1035_hostname(host))
+}
+
+fn normalize_host(raw: &str) -> String {
+    let h = strip_ipv6_brackets(raw)
+        .trim()
+        .trim_end_matches('.')
+        .to_lowercase();
+    match h.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.to_string())
+            .unwrap_or_else(|| v6.to_string()),
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Err(_) => h,
+    }
+}
+
+/// Normalizes a rule hostname (supporting Unicode IDNs via UTS #46 punycode and IPv4-mapped IPv6).
+fn normalize_rule_host(raw: &str) -> Option<String> {
+    let trimmed = strip_ipv6_brackets(raw).trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Some(normalize_host(trimmed));
+    }
+    let probe = format!("http://{trimmed}");
+    let parsed = Url::parse(&probe).ok()?;
+    let host = normalize_host(parsed.host_str()?);
+    if is_valid_scope_host(&host) {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+fn extract_host_and_path(raw: &str) -> (bool, Option<String>, String, Option<u16>, String) {
+    if raw.chars().any(char::is_control) || raw.chars().any(char::is_whitespace) {
+        return (false, None, String::new(), None, "/".to_string());
+    }
+    if raw.contains("://") {
+        if let Ok(parsed) = Url::parse(raw) {
+            let scheme = parsed.scheme().to_lowercase();
+            let host = normalize_host(parsed.host_str().unwrap_or(""));
+            let ok = (scheme == "http" || scheme == "https") && is_valid_scope_host(&host);
+            let port = parsed.port_or_known_default();
+            return (ok, Some(scheme), host, port, parsed.path().to_string());
+        }
+        return (false, None, String::new(), None, "/".to_string());
+    }
+    // Bare IPv6 literal without brackets (e.g. `::1` or `::ffff:127.0.0.1`)
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (true, None, normalize_host(raw), None, "/".to_string());
+    }
+    // Split authority before any path, query, fragment, or backslash delimiter so scheme-less
+    // targets like `[::1]:8443?x=1`, `[::1]:8443#frag`, and `example.com?a=b:c` parse accurately.
+    let authority = raw.split(['/', '?', '#', '\\']).next().unwrap_or(raw);
+    // Reject non-http schemes lacking `://` (e.g. `javascript:alert(1)`, `file:/etc/passwd`, `data:text/html,x`)
+    if !authority.starts_with('[') {
+        if let Some((prefix, rest)) = authority.split_once(':') {
+            let is_port = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+            if !prefix.is_empty() && !is_port {
+                return (false, None, String::new(), None, "/".to_string());
+            }
+        }
+    }
+    let explicit_port = parse_explicit_authority_port(authority);
+    let synthetic = format!("http://{raw}");
+    if let Ok(parsed) = Url::parse(&synthetic) {
+        let host = normalize_host(parsed.host_str().unwrap_or(""));
+        if is_valid_scope_host(&host) {
+            return (
+                true,
+                None,
+                host,
+                explicit_port.or_else(|| parsed.port()),
+                parsed.path().to_string(),
+            );
+        }
+    }
+    (false, None, String::new(), None, "/".to_string())
+}
+
+fn parse_explicit_authority_port(authority: &str) -> Option<u16> {
+    let without_userinfo = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if let Some(rest) = without_userinfo.strip_prefix('[') {
+        let (_, tail) = rest.split_once(']')?;
+        let port_str = tail.strip_prefix(':')?;
+        return port_str.parse::<u16>().ok();
+    }
+    let (h, port_str) = without_userinfo.rsplit_once(':')?;
+    if !h.is_empty() && !port_str.is_empty() && port_str.chars().all(|c| c.is_ascii_digit()) {
+        port_str.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
+fn path_matches_rule(norm_path: &str, raw_rule_path: &str) -> bool {
+    let dir_wildcard = raw_rule_path.ends_with("/*");
+    let wildcard = raw_rule_path.ends_with('*');
+    let clean = normalize_path(raw_rule_path.trim_end_matches('*'));
+    if clean == "/" {
+        return true;
+    }
+    if wildcard && !dir_wildcard {
+        norm_path.starts_with(&clean)
+    } else {
+        norm_path == clean || norm_path.starts_with(&format!("{clean}/"))
+    }
+}
+
+fn strip_ipv6_brackets(h: &str) -> &str {
+    h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h)
+}
+
+fn normalize_path_inner(path: &str, strip_matrix_params: bool) -> String {
+    // Percent-decode once, resolve dot-segments (`.` / `..`), and collapse duplicate slashes
+    // so //logout, /%6cogout, or /a/%2e%2e/logout cannot bypass deny rules.
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    decoded.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8_lossy(&decoded).replace('\\', "/").to_lowercase();
+    let mut segments: Vec<&str> = Vec::new();
+    for raw_seg in s.split('/') {
+        let seg = if strip_matrix_params {
+            raw_seg.split(';').next().unwrap_or("")
+        } else {
+            raw_seg
+        };
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+        } else {
+            segments.push(seg);
+        }
+    }
+    if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn normalize_path(path: &str) -> String {
+    normalize_path_inner(path, false)
+}
+
+fn normalize_path_strip_matrix(path: &str) -> String {
+    normalize_path_inner(path, true)
+}
+
+fn split_rule_authority_and_path(body: &str) -> (&str, Option<String>) {
+    match body.find(['/', '?', '#', '\\']) {
+        Some(idx) => {
+            let authority = &body[..idx];
+            let delim = body.as_bytes()[idx];
+            if delim == b'/' || delim == b'\\' {
+                let raw_p = body[idx..].split(['?', '#']).next().unwrap_or("/");
+                let normalized = raw_p.replace('\\', "/");
+                let clean_p = normalized.trim();
+                let path_opt = if clean_p.is_empty() || clean_p == "/" {
+                    None
+                } else {
+                    Some(clean_p.to_string())
+                };
+                (authority, path_opt)
+            } else {
+                (authority, None)
+            }
+        }
+        None => (body, None),
+    }
+}
+
+/// Returns true if any active DENY rule targets a specific port on `host` (used by multi-port scanners like nmap).
+pub(crate) fn has_port_scoped_deny_for_host(raw_host: &str, rules: &[ScopeRule]) -> bool {
+    let Some(norm_host) = normalize_rule_host(raw_host) else {
+        return true;
+    };
+    for rule in rules.iter().filter(|r| r.enabled && r.mode == "deny") {
+        let pat = rule.pattern.trim().to_lowercase();
+        if pat.is_empty() || pat.starts_with('/') || pat.parse::<IpNet>().is_ok() || pat.parse::<std::net::Ipv6Addr>().is_ok() {
+            continue;
+        }
+        let body = pat
+            .strip_prefix("http://")
+            .or_else(|| pat.strip_prefix("https://"))
+            .unwrap_or(pat.as_str());
+        if body.contains("://") {
+            continue;
+        }
+        let (authority, _) = split_rule_authority_and_path(body);
+        let Some(req_port) = parse_explicit_authority_port(authority) else {
+            continue;
+        };
+        if matches_pattern(&norm_host, None, Some(req_port), "/", authority, true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_pattern(
+    host: &str,
+    target_scheme: Option<&str>,
+    target_port: Option<u16>,
+    norm_path: &str,
+    pattern: &str,
+    is_deny: bool,
+) -> bool {
+    let pat = pattern.trim().to_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+
+    // Path-only rule (only valid on deny rules so ALLOW /api never opens the whole internet)
+    if pat.starts_with('/') {
+        if !is_deny {
+            return false;
+        }
+        return path_matches_rule(norm_path, &pat);
+    }
+
+    // CIDR match like 10.10.0.0/16, 127.0.0.0/8, ::1/128, ::ffff:169.254.0.0/112
+    if let Ok(net) = pat.parse::<IpNet>() {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if net.contains(&ip) {
+                return true;
+            }
+            match (net, ip) {
+                (IpNet::V6(_), IpAddr::V4(v4)) => {
+                    return net.contains(&IpAddr::V6(v4.to_ipv6_mapped()));
+                }
+                (IpNet::V4(_), IpAddr::V6(v6)) => {
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        return net.contains(&IpAddr::V4(v4));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+
+    // Bare IPv6 literal without brackets
+    if pat.parse::<std::net::Ipv6Addr>().is_ok() {
+        return host == normalize_host(&pat);
+    }
+
+    // Parse optional http:// or https:// scheme.
+    // DENY rules remain scheme-broad (fail-closed across http/https); ALLOW rules with an explicit
+    // scheme enforce that scheme so `ALLOW https://api.local` never authorizes plaintext `http://`.
+    let (rule_scheme, body) = if let Some(rest) = pat.strip_prefix("http://") {
+        (Some("http"), rest)
+    } else if let Some(rest) = pat.strip_prefix("https://") {
+        (Some("https"), rest)
+    } else if pat.contains("://") {
+        return false;
+    } else {
+        (None, pat.as_str())
+    };
+    if !is_deny {
+        if let Some(req_scheme) = rule_scheme {
+            if target_scheme != Some(req_scheme) {
+                return false;
+            }
+        }
+    }
+
+    // Split authority from optional /path (respecting earliest /, \, ?, or # delimiter)
+    let (authority, pat_path_opt) = split_rule_authority_and_path(body);
+
+    let pat_port = parse_explicit_authority_port(authority);
+    if let Some(req_port) = pat_port {
+        if target_port != Some(req_port) {
+            return false;
+        }
+    }
+    if let Some(ref rule_path) = pat_path_opt {
+        if !path_matches_rule(norm_path, rule_path) {
+            return false;
+        }
+    }
+
+    // Strip optional :port from authority to extract raw host/wildcard pattern
+    let authority_no_userinfo = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host_part = if authority_no_userinfo.starts_with('[') {
+        if let Some((bracketed, _)) = authority_no_userinfo.split_once(']') {
+            &bracketed[1..]
+        } else {
+            authority_no_userinfo
+        }
+    } else if pat_port.is_some() {
+        authority_no_userinfo
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority_no_userinfo)
+    } else {
+        authority_no_userinfo
+    };
+
+    // Wildcard domain like *.acme-lab.local (supports scheme, port, IDN/punycode, and path suffixes)
+    if let Some(suffix) = host_part.strip_prefix("*.") {
+        let Some(clean_suffix) = normalize_rule_host(suffix) else {
+            return false;
+        };
+        return host == clean_suffix || host.ends_with(&format!(".{clean_suffix}"));
+    }
+
+    let Some(norm_rule_host) = normalize_rule_host(host_part) else {
+        return false;
+    };
+    host == norm_rule_host
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_allow_and_deny_precedence_and_blocks_bypasses() {
+        let rules = vec![
+            ScopeRule {
+                id: "1".into(),
+                pattern: "*.acme-lab.local".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "2".into(),
+                pattern: "/logout".into(),
+                mode: "deny".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "3".into(),
+                pattern: "127.0.0.0/8".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "4".into(),
+                pattern: "::1/128".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "5".into(),
+                pattern: "/api/*".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+        ];
+
+        assert!(evaluate_scope("https://api.acme-lab.local/v1/auth", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/logout", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local//logout", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/%6cogout", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/a/%2e%2e/logout", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/a/../logout", &rules).allowed);
+        // Trailing FQDN dot must not bypass DENY rules
+        let mut with_host_deny = rules.clone();
+        with_host_deny.push(ScopeRule {
+            id: "6".into(),
+            pattern: "prod.acme-lab.local".into(),
+            mode: "deny".into(),
+            enabled: true,
+            note: None,
+        });
+        assert!(!evaluate_scope("https://prod.acme-lab.local./v1", &with_host_deny).allowed);
+        assert!(!evaluate_scope("https://evil.example/api/v1", &rules).allowed);
+        assert!(!evaluate_scope("file:///etc/passwd", &rules).allowed);
+        assert!(!evaluate_scope("file:/etc/passwd", &rules).allowed);
+        assert!(!evaluate_scope("javascript:alert(1)", &rules).allowed);
+        assert!(!evaluate_scope("data:text/html,hi", &rules).allowed);
+        assert!(evaluate_scope("http://127.0.0.1:8080/health", &rules).allowed);
+        assert!(evaluate_scope("http://[::1]:8080/health", &rules).allowed);
+        assert!(evaluate_scope("::1", &rules).allowed);
+
+        // IPv4-mapped IPv6 addresses must normalize to IPv4 so IPv4 DENY CIDRs cannot be bypassed
+        let mapped_rules = vec![
+            ScopeRule {
+                id: "allow-all-v6".into(),
+                pattern: "::/0".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "allow-v4".into(),
+                pattern: "0.0.0.0/0".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "deny-imds".into(),
+                pattern: "169.254.0.0/16".into(),
+                mode: "deny".into(),
+                enabled: true,
+                note: None,
+            },
+        ];
+        assert!(!evaluate_scope("http://[::ffff:169.254.169.254]/latest/meta-data", &mapped_rules).allowed);
+        assert!(!evaluate_scope("http://[::ffff:a9fe:a9fe]/latest/meta-data", &mapped_rules).allowed);
+
+        // URL, host+path, port DENY rules & IPv4-mapped IPv6 DENY CIDRs must never be silently bypassed
+        let w9_rules = vec![
+            ScopeRule { id: "a1".into(), pattern: "*.acme-lab.local".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "a2".into(), pattern: "0.0.0.0/0".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d1".into(), pattern: "https://prod.acme-lab.local".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d2".into(), pattern: "api.acme-lab.local/admin".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d3".into(), pattern: "staging.acme-lab.local:8443".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d4".into(), pattern: "::ffff:169.254.0.0/112".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(!evaluate_scope("https://prod.acme-lab.local/v1", &w9_rules).allowed);
+        assert!(!evaluate_scope("http://prod.acme-lab.local:8080/v1", &w9_rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/admin/users", &w9_rules).allowed);
+        assert!(evaluate_scope("https://api.acme-lab.local/administrator", &w9_rules).allowed);
+        assert!(evaluate_scope("https://api.acme-lab.local/public", &w9_rules).allowed);
+        assert!(!evaluate_scope("https://staging.acme-lab.local:8443/v1", &w9_rules).allowed);
+        assert!(evaluate_scope("https://staging.acme-lab.local:443/v1", &w9_rules).allowed);
+        assert!(!evaluate_scope("http://169.254.169.254/latest/meta-data", &w9_rules).allowed);
+        assert!(!evaluate_scope("http://[::ffff:169.254.169.254]/latest/meta-data", &w9_rules).allowed);
+
+        // Directory wildcard `/*` must enforce segment boundary so /v1/* cannot allow /v1-internal
+        let scoped_dir_rules = vec![ScopeRule {
+            id: "a-v1".into(),
+            pattern: "api.acme-lab.local/v1/*".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(evaluate_scope("https://api.acme-lab.local/v1/users", &scoped_dir_rules).allowed);
+        assert!(evaluate_scope("https://api.acme-lab.local/v1", &scoped_dir_rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/v1-internal/secrets", &scoped_dir_rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/v10/users", &scoped_dir_rules).allowed);
+
+        // Comma-injected or non-RFC-1035 hostnames must never bypass DENY/ALLOW rules
+        let comma_rules = vec![
+            ScopeRule { id: "a-wild".into(), pattern: "*.acme-lab.local".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-imds".into(), pattern: "169.254.0.0/16".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(!evaluate_scope("https://169.254.169.254,staging.acme-lab.local/v1", &comma_rules).allowed);
+        assert!(!evaluate_scope("https://evil!staging.acme-lab.local/v1", &comma_rules).allowed);
+
+        // IDN/Punycode rules & Servlet/Spring matrix-parameter `;` DENY evasions
+        let idn_rules = vec![
+            ScopeRule { id: "a-ex".into(), pattern: "*.example".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-idn".into(), pattern: "bücher.example".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d-idn-wild".into(), pattern: "*.münchen.example".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(!evaluate_scope("https://bücher.example/v1", &idn_rules).allowed);
+        assert!(!evaluate_scope("https://xn--bcher-kva.example/v1", &idn_rules).allowed);
+        assert!(!evaluate_scope("https://api.münchen.example/v1", &idn_rules).allowed);
+        assert!(evaluate_scope("https://safe.example/v1", &idn_rules).allowed);
+
+        assert!(!evaluate_scope("https://api.acme-lab.local/logout;jsessionid=1", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/a/..;v=1/logout", &rules).allowed);
+        assert!(!evaluate_scope("https://api.acme-lab.local/%6cogout%3bfoo=bar", &rules).allowed);
+
+        // Scheme-specified ALLOW enforces scheme; DENY stays scheme-broad fail-closed
+        let scheme_rules = vec![
+            ScopeRule { id: "a-https".into(), pattern: "https://api.acme-lab.local".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-https".into(), pattern: "https://prod.acme-lab.local".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(evaluate_scope("https://api.acme-lab.local/v1", &scheme_rules).allowed);
+        assert!(!evaluate_scope("http://api.acme-lab.local/v1", &scheme_rules).allowed);
+        assert!(!evaluate_scope("api.acme-lab.local", &scheme_rules).allowed);
+        assert!(!evaluate_scope("https://prod.acme-lab.local/v1", &scheme_rules).allowed);
+        assert!(!evaluate_scope("http://prod.acme-lab.local/v1", &scheme_rules).allowed);
+
+        // Scheme-less IPv6 targets with ?query, #fragment, or \ must not bypass port-scoped DENY rules
+        let ipv6_port_rules = vec![
+            ScopeRule { id: "a-v6".into(), pattern: "::1/128".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-v6-port".into(), pattern: "[::1]:8443".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "a-ex".into(), pattern: "example.com".into(), mode: "allow".into(), enabled: true, note: None },
+        ];
+        assert!(!evaluate_scope("[::1]:8443?x=1", &ipv6_port_rules).allowed);
+        assert!(!evaluate_scope("[::1]:8443#frag", &ipv6_port_rules).allowed);
+        assert!(!evaluate_scope(r"[::1]:8443\admin", &ipv6_port_rules).allowed);
+        assert!(evaluate_scope("[::1]:8080?x=1", &ipv6_port_rules).allowed);
+        assert!(evaluate_scope("example.com?a=b:c", &ipv6_port_rules).allowed);
+
+        // Backslash and pre-slash query delimiters in DENY rules must still enforce host/port denies
+        let w24_rules = vec![
+            ScopeRule { id: "a-lo".into(), pattern: "127.0.0.0/8".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "a-prod".into(), pattern: "*.acme-lab.local".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-bs".into(), pattern: r"http://127.0.0.1:8443\admin".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d-q".into(), pattern: "https://prod.acme-lab.local?next=/home".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(has_port_scoped_deny_for_host("127.0.0.1", &w24_rules));
+        assert!(!evaluate_scope("http://127.0.0.1:8443/admin/users", &w24_rules).allowed);
+        assert!(!evaluate_scope("https://prod.acme-lab.local/api", &w24_rules).allowed);
+
+        // Non-canonical IPv6 spellings must canonicalize to RFC 5952 form so exact & port-scoped DENY rules cannot be bypassed
+        let w27_v6_rules = vec![
+            ScopeRule { id: "a-v6-all".into(), pattern: "::/0".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-v6-exact".into(), pattern: "2001:db8::1".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d-v6-port".into(), pattern: "[2001:db8::2]:8443".into(), mode: "deny".into(), enabled: true, note: None },
+            ScopeRule { id: "d-v6-lo".into(), pattern: "0:0:0:0:0:0:0:1".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(!evaluate_scope("http://[2001:0db8:0000:0000:0000:0000:0000:0001]/v1", &w27_v6_rules).allowed);
+        assert!(!evaluate_scope("https://[2001:DB8::0001]/v1", &w27_v6_rules).allowed);
+        assert!(!evaluate_scope("https://[2001:0db8::0002]:8443/admin", &w27_v6_rules).allowed);
+        assert!(evaluate_scope("https://[2001:0db8::0002]:443/public", &w27_v6_rules).allowed);
+        assert!(!evaluate_scope("http://[::1]/", &w27_v6_rules).allowed);
+        assert!(has_port_scoped_deny_for_host("2001:0db8::0002", &w27_v6_rules));
+
+        // CONNECT scope enforcement: fail-closed when MITM is disabled and a path-scoped DENY applies
+        let connect_rules = vec![
+            ScopeRule { id: "a1".into(), pattern: "*.target.local".into(), mode: "allow".into(), enabled: true, note: None },
+            ScopeRule { id: "d-path".into(), pattern: "https://api.target.local/admin".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        assert!(has_path_or_port_scoped_deny_for_host("api.target.local", &connect_rules));
+        assert!(
+            !evaluate_connect_scope("api.target.local:443", &connect_rules, false).allowed,
+            "Opaque CONNECT tunnel without MITM must fail closed on path-scoped DENY"
+        );
+        assert!(
+            evaluate_connect_scope("api.target.local:443", &connect_rules, true).allowed,
+            "MITM CONNECT may proceed so inner decrypted requests enforce path-scoped DENY"
+        );
+
+        // Port-scoped IP DENY must be enforced by validate_resolved_ips_against_scope
+        let port_ip_rules = vec![
+            ScopeRule { id: "d-ip-port".into(), pattern: "10.0.0.1:8080".into(), mode: "deny".into(), enabled: true, note: None },
+        ];
+        let ip_10: IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(validate_resolved_ips_against_scope(&[ip_10], Some(8080), &port_ip_rules).is_err());
+        assert!(validate_resolved_ips_against_scope(&[ip_10], Some(443), &port_ip_rules).is_ok());
+    }
+}

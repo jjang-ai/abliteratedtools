@@ -1,0 +1,62 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Rust / Cargo / Tauri
+target/
+apps/desktop/src-tauri/gen/schemas/
+**/*.rs.bk
+
+# Frontend builds
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Release artifacts & signing (strictly local, never tracked)
+*.dmg
+*.blockmap
+*.app
+*.app.tar.gz
+*.icns.tmp
+*.iconset/
+*.p12
+*.p8
+*.asc
+*.mobileprovision
+*notary*
+signing.env
+.release-local/
+release/
+
+# Local data, private notes & secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+provider-keys.local.json
+.abliterated-worktrees/
+docs/
+notes/
+NOTES*.md
+*AUDIT*.md
+*PLAN*.md
+*HANDOFF*.md
+
+# Python packaging / cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+pypi/dist/
+pypi/build/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*.log

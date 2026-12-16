@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+# Proprietary — All Rights Reserved. See LICENSE for terms.
+
+[package]
+name = "abliterated-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

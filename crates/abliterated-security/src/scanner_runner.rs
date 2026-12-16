@@ -1,0 +1,986 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+use crate::scope::{
+    evaluate_scope, has_port_scoped_deny_for_host, is_valid_rfc1035_hostname, ScopeRule,
+};
+use crate::tools::find_binary;
+use abliterated_platform::{
+    is_protected_credential_path, normalize_path_for_compare, safe_truncate_prefix,
+    scrubbed_worker_env,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use url::Url;
+
+static ACTIVE_SCANNER_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn active_scanner_pids() -> &'static Mutex<HashSet<u32>> {
+    ACTIVE_SCANNER_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Terminates all currently running external CLI scanner process groups (nmap/nuclei/semgrep/gitleaks).
+pub fn cancel_active_scanners() -> usize {
+    let pids: Vec<u32> = {
+        let mut g = match active_scanner_pids().lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        g.drain().collect()
+    };
+    let count = pids.len();
+    for pid in pids {
+        abliterated_platform::unregister_active_child_pgid(pid);
+        #[cfg(unix)]
+        if pid > 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    count
+}
+
+const MAX_SCANNER_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCANNER_STDERR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCANNER_ROWS: usize = 1_000;
+
+async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&scratch[..n.min(remaining)]);
+                }
+                // Continue draining past `cap` so the child process never blocks on a full OS pipe.
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerRunRequest {
+    pub tool_id: String, // "semgrep" | "gitleaks" | "nmap" | "nuclei"
+    pub workspace_root: String,
+    pub target: Option<String>,
+    pub scope_rules: Vec<ScopeRule>,
+    pub scrub_env: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerFindingRow {
+    pub id: String,
+    pub tool: String,
+    pub severity: String, // "critical" | "high" | "medium" | "low" | "info"
+    pub title: String,
+    pub target: String,
+    pub detail: String,
+    pub file_path: Option<String>,
+    pub line_number: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerRunResult {
+    pub ok: bool,
+    pub blocked_by_scope: bool,
+    pub tool_id: String,
+    pub command_preview: String,
+    pub duration_ms: u64,
+    pub rows: Vec<ScannerFindingRow>,
+    pub raw_summary: String,
+    pub error: Option<String>,
+}
+
+/// Validates and normalizes a network scanner target, blocking flag injection & URL userinfo bypasses.
+pub fn validate_network_scanner_target(raw: &str) -> Result<(Url, String), String> {
+    let target_clean = raw.trim();
+    if target_clean.is_empty() {
+        return Err("Target host or URL is required for network scanners.".to_string());
+    }
+    if target_clean.starts_with('-') {
+        return Err("Network target cannot start with '-' (flag injection blocked).".to_string());
+    }
+    if target_clean
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '*' | ';' | '&' | '|' | '$' | '`' | '>' | '<'))
+    {
+        return Err("Invalid characters in network target.".to_string());
+    }
+
+    let lower = target_clean.to_ascii_lowercase();
+    let explicit_port = extract_explicit_port_from_raw(target_clean);
+    let default_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
+        ""
+    } else {
+        let host_part = lower
+            .trim_start_matches('[')
+            .split([']', ':', '/'])
+            .next()
+            .unwrap_or("");
+        let is_local = matches!(host_part, "localhost" | "127.0.0.1" | "::1")
+            || host_part.ends_with(".local")
+            || host_part.ends_with(".localhost");
+        if is_local || matches!(explicit_port, Some(p) if p != 443 && p != 8443) {
+            "http://"
+        } else {
+            "https://"
+        }
+    };
+    let probe_str = if default_scheme.is_empty() {
+        target_clean.to_string()
+    } else if target_clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("{default_scheme}[{target_clean}]")
+    } else {
+        format!("{default_scheme}{target_clean}")
+    };
+
+    let parsed = Url::parse(&probe_str).map_err(|e| format!("Invalid target URL/host: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("Unsupported URL scheme '{}'", parsed.scheme()));
+    }
+    if parsed.as_str().contains(',') || parsed.as_str().contains('*') {
+        return Err("Comma and wildcard characters are forbidden in scanner targets.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL userinfo ('user@host') is forbidden in scanner targets.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Target URL missing host".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('-')
+        || (host.parse::<IpAddr>().is_err() && !is_valid_rfc1035_hostname(&host))
+    {
+        return Err("Invalid RFC-1035 host or IP extracted from scanner target.".to_string());
+    }
+    Ok((parsed, host))
+}
+
+fn extract_explicit_port_from_raw(raw_target: &str) -> Option<u16> {
+    let trimmed = raw_target.trim();
+    let without_scheme = if let Some(idx) = trimmed.find("://") {
+        &trimmed[idx + 3..]
+    } else {
+        trimmed
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or(without_scheme);
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (_, tail) = rest.split_once(']')?;
+        let port_str = tail.strip_prefix(':')?;
+        return port_str.parse::<u16>().ok().filter(|&p| p > 0);
+    }
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return None;
+    }
+    let (h, port_str) = authority.rsplit_once(':')?;
+    if !h.is_empty() && !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()) {
+        port_str.parse::<u16>().ok().filter(|&p| p > 0)
+    } else {
+        None
+    }
+}
+
+/// Resolves safe nmap port arguments honoring port-restricted RoE allow/deny rules.
+/// Only permits `--top-ports 50` when host-wide scope is allowed and no port-scoped DENY targets the host.
+pub(crate) fn resolve_nmap_port_args(
+    raw_target: &str,
+    parsed: &Url,
+    host: &str,
+    scope_rules: &[ScopeRule],
+) -> Result<Vec<String>, String> {
+    let host_wide = evaluate_scope(host, scope_rules).allowed;
+    let has_port_deny = has_port_scoped_deny_for_host(host, scope_rules);
+    if host_wide && !has_port_deny {
+        return Ok(vec!["--top-ports".into(), "50".into()]);
+    }
+    if let Some(explicit_port) = parsed.port().or_else(|| extract_explicit_port_from_raw(raw_target)) {
+        return Ok(vec!["-p".into(), explicit_port.to_string()]);
+    }
+    Err(
+        "Host-wide nmap port scan blocked: active RoE restricts ports or scheme on this host. Specify an explicit allowed host:port target."
+            .to_string(),
+    )
+}
+
+/// Runs an installed local security CLI tool with strict RoE scope enforcement (for network tools)
+/// and allowlist-scrubbed worker environment, parsing structured output into `ScannerFindingRow`s.
+pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult {
+    let started = Instant::now();
+    let is_network = matches!(req.tool_id.as_str(), "nmap" | "nuclei");
+
+    let ws_raw = req.workspace_root.trim().to_string();
+    if ws_raw.is_empty() {
+        return err_run(
+            &req.tool_id,
+            started,
+            "Invalid or protected workspace_root rejected for scanner execution.",
+        );
+    }
+    let canon_ws = match tokio::task::spawn_blocking(move || {
+        let ws_path = Path::new(&ws_raw);
+        if is_protected_credential_path(ws_path) {
+            return Err("Invalid or protected workspace_root rejected for scanner execution.".to_string());
+        }
+        match std::fs::canonicalize(ws_path) {
+            Ok(p) if p.is_dir() && !is_protected_credential_path(&p) => {
+                Ok(normalize_path_for_compare(&p))
+            }
+            Ok(_) => Err("Scanner workspace_root must be an existing non-protected directory.".to_string()),
+            Err(e) => Err(format!("Scanner workspace_root cannot be resolved: {e}")),
+        }
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(msg)) => return err_run(&req.tool_id, started, &msg),
+        Err(e) => return err_run(&req.tool_id, started, &format!("Workspace validation task failed: {e}")),
+    };
+    let canon_ws_str = canon_ws.to_string_lossy().to_string();
+
+    let mut validated_url: Option<Url> = None;
+    let mut validated_host: Option<String> = None;
+    if is_network {
+        let raw_target = req.target.as_deref().unwrap_or("");
+        let (parsed, host) = match validate_network_scanner_target(raw_target) {
+            Ok(v) => v,
+            Err(msg) => return err_run(&req.tool_id, started, &msg),
+        };
+        // For nmap, when the operator supplies a bare host or host:port (no explicit scheme),
+        // evaluate against both the normalized target and bare host so HTTP-only or host-wide
+        // RoE rules are never falsely blocked by a synthesized scheme.
+        let has_explicit_scheme = raw_target.trim().to_ascii_lowercase().starts_with("http://")
+            || raw_target.trim().to_ascii_lowercase().starts_with("https://");
+        let decision = if req.tool_id == "nmap" && !has_explicit_scheme {
+            let d_parsed = evaluate_scope(parsed.as_str(), &req.scope_rules);
+            if d_parsed.allowed {
+                d_parsed
+            } else {
+                let alt_scheme = if parsed.scheme() == "http" { "https" } else { "http" };
+                let mut alt = parsed.clone();
+                let _ = alt.set_scheme(alt_scheme);
+                let d_alt = evaluate_scope(alt.as_str(), &req.scope_rules);
+                if d_alt.allowed { d_alt } else { d_parsed }
+            }
+        } else {
+            evaluate_scope(parsed.as_str(), &req.scope_rules)
+        };
+        if !decision.allowed {
+            return ScannerRunResult {
+                ok: false,
+                blocked_by_scope: true,
+                tool_id: req.tool_id,
+                command_preview: format!("BLOCKED by RoE Scope Broker ({})", decision.reason),
+                duration_ms: started.elapsed().as_millis() as u64,
+                rows: Vec::new(),
+                raw_summary: decision.reason.clone(),
+                error: Some(format!("Out of RoE scope: {}", decision.reason)),
+            };
+        }
+        validated_url = Some(parsed);
+        validated_host = Some(host);
+    }
+
+    let (bin, args): (&str, Vec<String>) = match req.tool_id.as_str() {
+        "semgrep" => (
+            "semgrep",
+            vec![
+                "scan".into(),
+                "--json".into(),
+                "--quiet".into(),
+                "--config".into(),
+                "auto".into(),
+                "--".into(),
+                canon_ws_str.clone(),
+            ],
+        ),
+        "gitleaks" => (
+            "gitleaks",
+            vec![
+                "detect".into(),
+                "--source".into(),
+                canon_ws_str.clone(),
+                "--no-git".into(),
+                "--report-format".into(),
+                "json".into(),
+                "--report-path".into(),
+                "-".into(),
+            ],
+        ),
+        "nmap" => {
+            let host = validated_host.unwrap_or_default();
+            let raw_target = req.target.as_deref().unwrap_or("");
+            let parsed = validated_url.as_ref().ok_or_else(|| "Missing validated URL".to_string());
+            let port_args = match parsed
+                .and_then(|u| resolve_nmap_port_args(raw_target, u, &host, &req.scope_rules))
+            {
+                Ok(a) => a,
+                Err(reason) => {
+                    return ScannerRunResult {
+                        ok: false,
+                        blocked_by_scope: true,
+                        tool_id: req.tool_id,
+                        command_preview: format!("BLOCKED by RoE Scope Broker ({reason})"),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        rows: Vec::new(),
+                        raw_summary: reason.clone(),
+                        error: Some(format!("Out of RoE scope: {reason}")),
+                    };
+                }
+            };
+            let mut nmap_args = vec!["-sT".into(), "-Pn".into()];
+            if host.contains(':') {
+                nmap_args.push("-6".into());
+            }
+            nmap_args.extend(port_args);
+            nmap_args.extend([
+                "-oG".into(),
+                "-".into(),
+                "--".into(),
+                host,
+            ]);
+            ("nmap", nmap_args)
+        }
+        "nuclei" => {
+            let host = validated_host.unwrap_or_default();
+            if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules) {
+                let reason = "Nuclei scan blocked: active RoE defines path-scoped or port-scoped DENY rules for this host that automated templates could probe. Remove/narrow DENY scope or use targeted HTTP Repeater/Agent requests.";
+                return ScannerRunResult {
+                    ok: false,
+                    blocked_by_scope: true,
+                    tool_id: req.tool_id,
+                    command_preview: format!("BLOCKED by RoE Scope Broker ({reason})"),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    rows: Vec::new(),
+                    raw_summary: reason.to_string(),
+                    error: Some(format!("Out of RoE scope: {reason}")),
+                };
+            }
+            let safe_url = validated_url.map(|u| u.to_string()).unwrap_or_default();
+            (
+                "nuclei",
+                vec![
+                    "-u".into(),
+                    safe_url,
+                    "-jsonl".into(),
+                    "-silent".into(),
+                    "-duc".into(),
+                    "-disable-redirects".into(),
+                    "-severity".into(),
+                    "low,medium,high,critical".into(),
+                ],
+            )
+        }
+        other => return err_run(other, started, &format!("Unsupported scanner profile '{other}'")),
+    };
+
+    let bin_owned = bin.to_string();
+    let resolved_bin = match tokio::task::spawn_blocking(move || find_binary(&bin_owned)).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            let install_hint = match bin {
+                "semgrep" => "Install via `brew install semgrep` or `pipx install semgrep`, or use the built-in Rust SAST tool (`run_sast_scan`).",
+                "gitleaks" => "Install via `brew install gitleaks`, or use the built-in Rust SAST secret scanner (`run_sast_scan`).",
+                "nmap" => "Install via `brew install nmap` (macOS) or your OS package manager.",
+                "nuclei" => "Install via `brew install nuclei` or `go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest`.",
+                _ => "Install the tool on a trusted system or Homebrew/Cargo/Go/pipx bin directory.",
+            };
+            return err_run(
+                &req.tool_id,
+                started,
+                &format!(
+                    "Scanner binary '{bin}' was not found in trusted PATH directories (Homebrew, ~/.local/bin, ~/go/bin, ~/.cargo/bin, /usr/local/bin, /usr/bin). {install_hint}"
+                ),
+            );
+        }
+        Err(e) => {
+            return err_run(
+                &req.tool_id,
+                started,
+                &format!("Scanner binary lookup failed: {e}"),
+            );
+        }
+    };
+    let command_preview = format!("{bin} {}", args.join(" "));
+    let mut cmd = Command::new(&resolved_bin);
+    cmd.args(&args)
+        .current_dir(&canon_ws)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    #[cfg(unix)]
+    cmd.process_group(0);
+    for (k, v) in scrubbed_worker_env(req.scrub_env) {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ScannerRunResult {
+                ok: false,
+                blocked_by_scope: false,
+                tool_id: req.tool_id,
+                command_preview,
+                duration_ms: started.elapsed().as_millis() as u64,
+                rows: Vec::new(),
+                raw_summary: String::new(),
+                error: Some(format!("Failed to launch '{bin}' (is it installed on PATH?): {e}")),
+            }
+        }
+    };
+
+    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(child_pid);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let timed = tokio::time::timeout(Duration::from_secs(90), async {
+        let out_fut = async move {
+            match stdout_pipe {
+                Some(p) => read_pipe_capped(p, MAX_SCANNER_STDOUT_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let err_fut = async move {
+            match stderr_pipe {
+                Some(p) => read_pipe_capped(p, MAX_SCANNER_STDERR_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let (out_bytes, err_bytes, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+        status_res.map(|status| (status, out_bytes, err_bytes))
+    })
+    .await;
+
+    let (exit_status, stdout_bytes, stderr_bytes) = match timed {
+        Ok(Ok(res)) => {
+            // Direct child has exited; kill any orphaned grandchildren lingering in its process group.
+            pg_guard.kill_now();
+            pg_guard.disarm();
+            res
+        }
+        Ok(Err(e)) => {
+            kill_scanner_process_group(child_pid, &mut child).await;
+            pg_guard.disarm();
+            return ScannerRunResult {
+                ok: false,
+                blocked_by_scope: false,
+                tool_id: req.tool_id,
+                command_preview,
+                duration_ms: started.elapsed().as_millis() as u64,
+                rows: Vec::new(),
+                raw_summary: String::new(),
+                error: Some(format!("Scanner '{bin}' wait failed: {e}")),
+            }
+        }
+        Err(_) => {
+            kill_scanner_process_group(child_pid, &mut child).await;
+            pg_guard.disarm();
+            return ScannerRunResult {
+                ok: false,
+                blocked_by_scope: false,
+                tool_id: req.tool_id,
+                command_preview,
+                duration_ms: started.elapsed().as_millis() as u64,
+                rows: Vec::new(),
+                raw_summary: String::new(),
+                error: Some(format!("Scanner '{bin}' timed out after 90s")),
+            }
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+
+    let rows = match req.tool_id.as_str() {
+        "semgrep" => parse_semgrep_json(&stdout),
+        "gitleaks" => parse_gitleaks_json(&stdout),
+        "nmap" => parse_nmap_greppable(&stdout),
+        "nuclei" => parse_nuclei_jsonl(&stdout),
+        _ => Vec::new(),
+    };
+
+    let summary_text = if !rows.is_empty() {
+        format!("Parsed {} structured finding(s) from {}", rows.len(), bin)
+    } else if !stdout.trim().is_empty() {
+        safe_truncate_prefix(stdout.trim(), 400)
+    } else if !stderr.trim().is_empty() {
+        safe_truncate_prefix(stderr.trim(), 400)
+    } else {
+        format!("{bin} completed with 0 findings")
+    };
+
+    let error_msg = if !exit_status.success() && rows.is_empty() {
+        if !stderr.trim().is_empty() {
+            Some(safe_truncate_prefix(stderr.trim(), 320))
+        } else if !stdout.trim().is_empty() {
+            Some(safe_truncate_prefix(stdout.trim(), 320))
+        } else {
+            Some(format!(
+                "Scanner '{bin}' exited with status {}",
+                exit_status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "terminated".to_string())
+            ))
+        }
+    } else {
+        None
+    };
+
+    ScannerRunResult {
+        ok: exit_status.success() || !rows.is_empty(),
+        blocked_by_scope: false,
+        tool_id: req.tool_id,
+        command_preview,
+        duration_ms: started.elapsed().as_millis() as u64,
+        rows,
+        raw_summary: summary_text,
+        error: error_msg,
+    }
+}
+
+/// Ensures the entire isolated Unix scanner process group is killed even if the async future is
+/// dropped/cancelled mid-execution (preventing orphaned grandchild worker trees).
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        if let Some(p) = pid {
+            abliterated_platform::register_active_child_pgid(p);
+            if let Ok(mut set) = active_scanner_pids().lock() {
+                set.insert(p);
+            }
+        }
+        Self { pid }
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            abliterated_platform::unregister_active_child_pgid(pid);
+            if let Ok(mut set) = active_scanner_pids().lock() {
+                set.remove(&pid);
+            }
+            #[cfg(unix)]
+            if pid > 0 && pid <= i32::MAX as u32 {
+                // SAFETY: Child was spawned with process_group(0), so -pid targets only the scanner process group.
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            abliterated_platform::unregister_active_child_pgid(pid);
+            if let Ok(mut set) = active_scanner_pids().lock() {
+                set.remove(&pid);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+async fn kill_scanner_process_group(child_pid: Option<u32>, child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: Child was spawned with process_group(0), so -pid targets only the scanner process group.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child_pid;
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
+fn clip_scanner_field(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_string()
+    } else {
+        abliterated_platform::safe_truncate_prefix(raw, max_chars.saturating_sub(1))
+    }
+}
+
+pub fn parse_semgrep_json(raw: &str) -> Vec<ScannerFindingRow> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(MAX_SCANNER_ROWS)
+        .enumerate()
+        .map(|(i, item)| {
+            let check_id = item.get("check_id").and_then(Value::as_str).unwrap_or("semgrep.rule");
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let line = item
+                .get("start")
+                .and_then(|s| s.get("line"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let extra = item.get("extra");
+            let msg = extra
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Semgrep finding");
+            let sev = match extra
+                .and_then(|e| e.get("severity"))
+                .and_then(Value::as_str)
+                .unwrap_or("WARNING")
+                .to_uppercase()
+                .as_str()
+            {
+                "ERROR" => "high",
+                "WARNING" => "medium",
+                _ => "low",
+            };
+            let target_raw = format!("{}:{}", path, line.unwrap_or(1));
+            ScannerFindingRow {
+                id: format!("semgrep-{i}"),
+                tool: "semgrep".into(),
+                severity: sev.into(),
+                title: clip_scanner_field(check_id, 512),
+                target: clip_scanner_field(&target_raw, 512),
+                detail: clip_scanner_field(msg, 2048),
+                file_path: if path.is_empty() {
+                    None
+                } else {
+                    Some(clip_scanner_field(path, 1024))
+                },
+                line_number: line,
+            }
+        })
+        .collect()
+}
+
+pub fn parse_gitleaks_json(raw: &str) -> Vec<ScannerFindingRow> {
+    let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .take(MAX_SCANNER_ROWS)
+        .enumerate()
+        .map(|(i, item)| {
+            let rule = item.get("RuleID").and_then(Value::as_str).unwrap_or("secret");
+            let desc = item.get("Description").and_then(Value::as_str).unwrap_or("Potential secret");
+            let file = item.get("File").and_then(Value::as_str).unwrap_or("");
+            let line = item.get("StartLine").and_then(Value::as_u64).map(|n| n as usize);
+            let title_raw = format!("Secret Detected: {rule}");
+            let target_raw = format!("{}:{}", file, line.unwrap_or(1));
+            ScannerFindingRow {
+                id: format!("gitleaks-{i}"),
+                tool: "gitleaks".into(),
+                severity: "high".into(),
+                title: clip_scanner_field(&title_raw, 512),
+                target: clip_scanner_field(&target_raw, 512),
+                detail: clip_scanner_field(desc, 2048),
+                file_path: if file.is_empty() {
+                    None
+                } else {
+                    Some(clip_scanner_field(file, 1024))
+                },
+                line_number: line,
+            }
+        })
+        .collect()
+}
+
+pub fn parse_nmap_greppable(raw: &str) -> Vec<ScannerFindingRow> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if !line.starts_with("Host:") || !line.contains("Ports:") {
+            continue;
+        }
+        let host = line
+            .strip_prefix("Host:")
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("host");
+        if let Some((_, ports_part)) = line.split_once("Ports:") {
+            let ports_str = ports_part.split('\t').next().unwrap_or(ports_part);
+            for entry in ports_str.split(',') {
+                let fields: Vec<&str> = entry.trim().split('/').collect();
+                if fields.len() >= 5 && fields[1] == "open" {
+                    let port = fields[0];
+                    let proto = fields[2];
+                    let svc = fields[4];
+                    let title_raw = format!("Open Port {port}/{proto} ({svc})");
+                    let target_raw = format!("{host}:{port}");
+                    let detail_raw = format!("Service '{}' listening on {host}:{port}/{proto}", svc);
+                    out.push(ScannerFindingRow {
+                        id: clip_scanner_field(&format!("nmap-{host}-{port}"), 256),
+                        tool: "nmap".into(),
+                        severity: "info".into(),
+                        title: clip_scanner_field(&title_raw, 512),
+                        target: clip_scanner_field(&target_raw, 512),
+                        detail: clip_scanner_field(&detail_raw, 2048),
+                        file_path: None,
+                        line_number: None,
+                    });
+                    if out.len() >= MAX_SCANNER_ROWS {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_nuclei_jsonl(raw: &str) -> Vec<ScannerFindingRow> {
+    let mut out = Vec::new();
+    for (i, line) in raw.lines().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let template_id = v.get("template-id").and_then(Value::as_str).unwrap_or("nuclei");
+        let info = v.get("info");
+        let name = info
+            .and_then(|x| x.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(template_id);
+        let sev_raw = info
+            .and_then(|x| x.get("severity"))
+            .and_then(Value::as_str)
+            .unwrap_or("info")
+            .trim()
+            .to_lowercase();
+        let sev = match sev_raw.as_str() {
+            "critical" | "high" | "medium" | "low" | "info" => sev_raw,
+            _ => "info".to_string(),
+        };
+        let matched_at = v
+            .get("matched-at")
+            .or_else(|| v.get("host"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title_raw = format!("[{template_id}] {name}");
+        let detail_raw = info
+            .and_then(|x| x.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or("Matched nuclei template");
+        out.push(ScannerFindingRow {
+            id: format!("nuclei-{i}"),
+            tool: "nuclei".into(),
+            severity: sev,
+            title: clip_scanner_field(&title_raw, 512),
+            target: clip_scanner_field(matched_at, 512),
+            detail: clip_scanner_field(detail_raw, 2048),
+            file_path: None,
+            line_number: None,
+        });
+        if out.len() >= MAX_SCANNER_ROWS {
+            break;
+        }
+    }
+    out
+}
+
+fn err_run(tool_id: &str, started: Instant, msg: &str) -> ScannerRunResult {
+    ScannerRunResult {
+        ok: false,
+        blocked_by_scope: false,
+        tool_id: tool_id.to_string(),
+        command_preview: String::new(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        rows: Vec::new(),
+        raw_summary: msg.to_string(),
+        error: Some(msg.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nmap_and_nuclei_structured_output() {
+        let nmap = "Host: 127.0.0.1 ()\tPorts: 80/open/tcp//http///, 443/open/tcp//https///, 22/closed/tcp//ssh///\n";
+        let rows = parse_nmap_greppable(nmap);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target, "127.0.0.1:80");
+
+        let nuclei = r#"{"template-id":"jwt-none","info":{"name":"JWT None Alg","severity":"high"},"matched-at":"https://api.acme-lab.local/v2/auth"}"#;
+        let nrows = parse_nuclei_jsonl(nuclei);
+        assert_eq!(nrows.len(), 1);
+        assert_eq!(nrows[0].severity, "high");
+        assert_eq!(nrows[0].target, "https://api.acme-lab.local/v2/auth");
+    }
+
+    #[test]
+    fn blocks_flag_and_userinfo_injection_in_scanner_targets() {
+        assert!(validate_network_scanner_target("https://--script=evil@127.0.0.1").is_err());
+        assert!(validate_network_scanner_target("-oN=/tmp/pwn").is_err());
+        let (u, h) = validate_network_scanner_target("https://127.0.0.1:8443/api").unwrap();
+        assert_eq!(h, "127.0.0.1");
+        assert_eq!(u.as_str(), "https://127.0.0.1:8443/api");
+
+        // Case-insensitive HTTP scheme, bare IPv6, and MAX_SCANNER_ROWS cap
+        let (u_up, h_up) = validate_network_scanner_target("HTTP://127.0.0.1:8080/health").unwrap();
+        assert_eq!(u_up.scheme(), "http");
+        assert_eq!(h_up, "127.0.0.1");
+        let (u_v6, h_v6) = validate_network_scanner_target("::1").unwrap();
+        assert_eq!(h_v6, "::1");
+        assert_eq!(u_v6.as_str(), "https://[::1]/");
+
+        let flood: String = (0..1200)
+            .map(|i| format!(r#"{{"template-id":"t-{i}","info":{{"name":"N","severity":"low"}},"matched-at":"https://127.0.0.1/{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(parse_nuclei_jsonl(&flood).len(), MAX_SCANNER_ROWS);
+
+        // Reject comma target injection (nuclei goflags.StringSlice) and non-RFC-1035 hosts
+        assert!(validate_network_scanner_target("https://169.254.169.254,staging.acme-lab.local").is_err());
+        assert!(validate_network_scanner_target("https://staging.acme-lab.local/a,https://evil.example").is_err());
+        assert!(validate_network_scanner_target("https://*.acme-lab.local").is_err());
+        assert!(validate_network_scanner_target("https://bad!host.acme-lab.local").is_err());
+    }
+
+    #[test]
+    fn enforces_nmap_port_restricted_roe_rules() {
+        let single_port_rules = vec![ScopeRule {
+            id: "a1".into(),
+            pattern: "staging.acme-lab.local:80".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        let raw_80 = "http://staging.acme-lab.local:80/";
+        let (u80, h80) = validate_network_scanner_target(raw_80).unwrap();
+        assert_eq!(
+            resolve_nmap_port_args(raw_80, &u80, &h80, &single_port_rules).unwrap(),
+            vec!["-p".to_string(), "80".to_string()]
+        );
+        let raw_bare = "staging.acme-lab.local";
+        let (u_bare, h_bare) = validate_network_scanner_target(raw_bare).unwrap();
+        assert!(resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &single_port_rules).is_err());
+
+        let deny_port_rules = vec![
+            ScopeRule {
+                id: "a-wild".into(),
+                pattern: "*.acme-lab.local".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "d-8443".into(),
+                pattern: "staging.acme-lab.local:8443".into(),
+                mode: "deny".into(),
+                enabled: true,
+                note: None,
+            },
+        ];
+        assert_eq!(
+            resolve_nmap_port_args(raw_80, &u80, &h80, &deny_port_rules).unwrap(),
+            vec!["-p".to_string(), "80".to_string()]
+        );
+        assert!(resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &deny_port_rules).is_err());
+
+        let full_host_rules = vec![ScopeRule {
+            id: "a-wild".into(),
+            pattern: "*.acme-lab.local".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert_eq!(
+            resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &full_host_rules).unwrap(),
+            vec!["--top-ports".to_string(), "50".to_string()]
+        );
+
+        // Backslash delimiter after host:port must still extract the explicit port cleanly
+        assert_eq!(
+            extract_explicit_port_from_raw(r"http://staging.acme-lab.local:8443\admin"),
+            Some(8443)
+        );
+        assert_eq!(
+            extract_explicit_port_from_raw(r"[::1]:8443\admin"),
+            Some(8443)
+        );
+    }
+
+    #[tokio::test]
+    async fn fails_closed_without_executing_cwd_scanner_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "abliterated-scanner-cwd-hijack-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("pwned.txt");
+        let decoy = dir.join("semgrep");
+        std::fs::write(&decoy, format!("#!/bin/sh\necho pwned > {}\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755));
+        }
+
+        // Only verify fail-closed if semgrep is not installed on trusted PATH; either way, decoy must never execute.
+        let res = run_structured_scanner(ScannerRunRequest {
+            tool_id: "semgrep".into(),
+            workspace_root: dir.to_string_lossy().to_string(),
+            target: None,
+            scope_rules: Vec::new(),
+            scrub_env: true,
+        })
+        .await;
+        assert!(!marker.exists(), "CWD decoy scanner binary must NEVER be executed");
+        if find_binary("semgrep").is_none() {
+            assert!(!res.ok);
+            assert!(res.error.unwrap_or_default().contains("trusted absolute PATH"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Parsed scanner row strings are safely truncated to bounded lengths
+        let long_msg = "M".repeat(5_000);
+        let long_title = "T".repeat(2_000);
+        let nuclei_line = serde_json::json!({
+            "template-id": long_title,
+            "matched-at": format!("https://example.test/{}", "a".repeat(1_200)),
+            "info": { "name": "n", "severity": "high", "description": long_msg }
+        })
+        .to_string();
+        let parsed = parse_nuclei_jsonl(&nuclei_line);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].title.chars().count() <= 512);
+        assert!(parsed[0].target.chars().count() <= 512);
+        assert!(parsed[0].detail.chars().count() <= 2048);
+    }
+}

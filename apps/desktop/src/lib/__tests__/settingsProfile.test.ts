@@ -1,0 +1,194 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { AppSettings, ThemeId } from "@abliterated/contracts";
+import { THEMES, buildMonacoTheme } from "@abliterated/theme";
+import { contrastRatio, parseCssColor } from "@/lib/contrastAudit";
+import {
+  SETTINGS_PROFILE_SCHEMA_VERSION,
+  exportSanitizedSettingsProfile,
+  parseSanitizedSettingsProfile,
+  sanitizeAppSettings,
+} from "@/lib/settingsProfile";
+import { searchSettingsCatalog } from "@/lib/settingsSearch";
+
+const BASE_SETTINGS: AppSettings = {
+  themeId: "lyber-obsidian",
+  accentIntensity: "standard",
+  uiFontSize: 12,
+  uiZoom: 100,
+  editorFontSize: 12.5,
+  editorFontFamily: '"IBM Plex Mono", monospace',
+  editorMinimap: false,
+  editorWordWrap: false,
+  editorStickyScroll: true,
+  editorRenderWhitespace: "selection",
+  editorBracketPairGuides: true,
+  editorTabSize: 2,
+  editorInsertSpaces: true,
+  autoSaveMode: "off",
+  highContrastBorders: false,
+  reducedMotion: false,
+  alwaysFocusRings: false,
+  srVerbosity: "essential",
+  proxyHost: "127.0.0.1",
+  proxyPort: 8080,
+  proxyAutoIntercept: false,
+  defaultScrubWorkerEnv: true,
+  defaultQuarantineUntrusted: true,
+  mandatoryScopeAttestation: true,
+  maxAgentRps: 15,
+  sandboxMode: "none",
+  terminalFontSize: 12,
+  terminalVisibleToAgentByDefault: true,
+  keybindingOverrides: {},
+  customPromptSnippets: [],
+};
+
+test("sanitizeAppSettings validates sticky scroll, render whitespace, and bracket pair guides", () => {
+  const clean = sanitizeAppSettings(
+    {
+      editorStickyScroll: false,
+      editorRenderWhitespace: "boundary",
+      editorBracketPairGuides: false,
+    },
+    BASE_SETTINGS
+  );
+  assert.equal(clean.editorStickyScroll, false);
+  assert.equal(clean.editorRenderWhitespace, "boundary");
+  assert.equal(clean.editorBracketPairGuides, false);
+
+  const rejected = sanitizeAppSettings(
+    {
+      editorStickyScroll: "yes",
+      editorRenderWhitespace: "trailing-malicious",
+      editorBracketPairGuides: 1,
+    },
+    BASE_SETTINGS
+  );
+  assert.equal(rejected.editorStickyScroll, true);
+  assert.equal(rejected.editorRenderWhitespace, "selection");
+  assert.equal(rejected.editorBracketPairGuides, true);
+
+  // Back-compat when base omits optional fields
+  const legacyBase: AppSettings = { ...BASE_SETTINGS };
+  delete legacyBase.editorStickyScroll;
+  delete legacyBase.editorRenderWhitespace;
+  delete legacyBase.editorBracketPairGuides;
+  const fallback = sanitizeAppSettings({}, legacyBase);
+  assert.equal(fallback.editorStickyScroll, true);
+  assert.equal(fallback.editorRenderWhitespace, "selection");
+  assert.equal(fallback.editorBracketPairGuides, true);
+});
+
+test("portable settings profile exports, imports, and rejects invalid whitespace values", () => {
+  const custom: AppSettings = {
+    ...BASE_SETTINGS,
+    editorStickyScroll: false,
+    editorRenderWhitespace: "all",
+    editorBracketPairGuides: false,
+  };
+  const json = exportSanitizedSettingsProfile(custom);
+  const parsed = parseSanitizedSettingsProfile(json);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.patch.editorStickyScroll, false);
+  assert.equal(parsed.patch.editorRenderWhitespace, "all");
+  assert.equal(parsed.patch.editorBracketPairGuides, false);
+
+  const hostile = JSON.stringify({
+    schemaVersion: SETTINGS_PROFILE_SCHEMA_VERSION,
+    preferences: {
+      editorStickyScroll: "true",
+      editorRenderWhitespace: "invalid-mode",
+      editorBracketPairGuides: false,
+      defaultPersona: "nonexistent-persona",
+      defaultOrchestrationMode: "invalid-mode",
+    },
+  });
+  const hostileRes = parseSanitizedSettingsProfile(hostile);
+  assert.equal(hostileRes.ok, true);
+  if (!hostileRes.ok) return;
+  assert.equal(hostileRes.patch.editorStickyScroll, undefined);
+  assert.equal(hostileRes.patch.editorRenderWhitespace, undefined);
+  assert.equal(hostileRes.patch.editorBracketPairGuides, false);
+  assert.equal(hostileRes.patch.defaultPersona, undefined);
+  assert.equal(hostileRes.patch.defaultOrchestrationMode, undefined);
+
+  const validPersonaProfile = exportSanitizedSettingsProfile({
+    ...BASE_SETTINGS,
+    defaultPersona: "protocol-auditor",
+    defaultOrchestrationMode: "planner-workers",
+  });
+  const validParsed = parseSanitizedSettingsProfile(validPersonaProfile);
+  assert.equal(validParsed.ok, true);
+  if (!validParsed.ok) return;
+  assert.equal(validParsed.patch.defaultPersona, "protocol-auditor");
+  assert.equal(validParsed.patch.defaultOrchestrationMode, "planner-workers");
+});
+
+test("settings search discovers new Monaco editor ergonomics preferences", () => {
+  for (const query of ["sticky scroll", "whitespace", "bracket pair", "fold"]) {
+    const res = searchSettingsCatalog(query);
+    assert.ok(
+      res.matches.some((m) => m.entry.id === "appearance.editor-behavior"),
+      `Expected query "${query}" to match appearance.editor-behavior`
+    );
+  }
+});
+
+test("buildMonacoTheme emits sticky scroll, whitespace, indent & WCAG AA bracket tokens across all 5 themes", () => {
+  const requiredKeys = [
+    "editorStickyScroll.background",
+    "editorStickyScrollHover.background",
+    "editorStickyScroll.border",
+    "editorStickyScroll.shadow",
+    "editorWhitespace.foreground",
+    "editorIndentGuide.background1",
+    "editorIndentGuide.activeBackground1",
+    "editorBracketHighlight.foreground1",
+    "editorBracketHighlight.foreground2",
+    "editorBracketHighlight.foreground3",
+    "editorBracketHighlight.unexpectedBracket.foreground",
+    "editorBracketPairGuide.activeBackground1",
+    "editorBracketPairGuide.activeBackground2",
+    "editorBracketPairGuide.activeBackground3",
+  ] as const;
+
+  const fgKeys = [
+    "editorBracketHighlight.foreground1",
+    "editorBracketHighlight.foreground2",
+    "editorBracketHighlight.foreground3",
+    "editorBracketHighlight.unexpectedBracket.foreground",
+  ] as const;
+
+  for (const tid of Object.keys(THEMES) as ThemeId[]) {
+    const theme = buildMonacoTheme(THEMES[tid], { highContrastBorders: false });
+    const bg = parseCssColor(theme.colors["editor.background"]);
+    assert.ok(bg, `Expected valid editor.background for ${tid}`);
+    for (const k of requiredKeys) {
+      assert.equal(typeof theme.colors[k], "string", `Missing Monaco token ${k} in ${tid}`);
+      assert.ok(
+        /^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$/.test(theme.colors[k]),
+        `Invalid hex for ${k} in ${tid}: ${theme.colors[k]}`
+      );
+    }
+    for (const fk of fgKeys) {
+      const fg = parseCssColor(theme.colors[fk]);
+      assert.ok(fg, `Expected valid color for ${fk} in ${tid}`);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `Expected ${fk} (${theme.colors[fk]}) on ${tid} (${theme.colors["editor.background"]}) >= 4.5:1, got ${ratio.toFixed(2)}:1`
+      );
+    }
+    // Verify highContrastBorders lifts whitespace opacity
+    const hcTheme = buildMonacoTheme(THEMES[tid], { highContrastBorders: true });
+    assert.ok(
+      hcTheme.colors["editorWhitespace.foreground"] !== theme.colors["editorWhitespace.foreground"],
+      `Expected highContrastBorders to increase whitespace visibility in ${tid}`
+    );
+  }
+});

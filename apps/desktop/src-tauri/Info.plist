@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 Eric Jang (dealign.ai). All Rights Reserved.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>abliterated.tools connects to local development servers and loopback MCP services on 127.0.0.1.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>abliterated.tools accesses folders you explicitly open in the IDE workspace or select for report exports.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>abliterated.tools accesses project workspaces and assessment reports you explicitly open or export in Documents.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>abliterated.tools accesses project workspaces or artifacts you explicitly open in Downloads.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Folder</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.folder</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

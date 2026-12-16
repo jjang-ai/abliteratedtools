@@ -1,0 +1,5697 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+use crate::tools::{
+    enforce_http_rate_limit, resolve_confined_workspace_path, wrap_quarantine,
+    wrap_quarantine_with_limit, ToolExecutionExtras, ToolExecutionResult,
+};
+use abliterated_db::Database;
+use abliterated_ide::bg_process::{global_bg_process_manager, BgProcessStartRequest};
+use abliterated_ide::search::{self, SearchQuery};
+use abliterated_platform::{normalize_path_for_compare, path_starts_with_platform, safe_truncate_prefix};
+use abliterated_security::httpql::{matches_httpql, HttpRecordSummary};
+use abliterated_security::repeater::{send_repeater_request_with_pool, RepeaterRequest};
+use abliterated_security::scope::{evaluate_scope, ScopeRule};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum AutonomousUiNotification {
+    TodoPlanUpdated {
+        items: Value,
+        notes: Option<String>,
+    },
+    FindingUpserted {
+        finding: Value,
+    },
+    BlackboardUpdated {
+        entry: Value,
+    },
+    HttpExchangeRecorded {
+        record: Value,
+    },
+    SastDiagnosticsUpdated {
+        source: String,
+        replace_source: bool,
+        diagnostics: Value,
+    },
+    SbomUpdated {
+        inventory: Value,
+    },
+    BgProcessChanged {
+        process_id: String,
+        status: String,
+    },
+    ScannerRowsRecorded {
+        scanner: String,
+        rows: Value,
+    },
+    SwarmNodeUpserted {
+        node: Value,
+    },
+    ProxyStateChanged {
+        running: bool,
+        bind_addr: Option<String>,
+        mitm_enabled: bool,
+        intercept_enabled: bool,
+    },
+    AuditSurfaceRadarUpdated {
+        batches: Value,
+    },
+    PeerExchangeRecorded {
+        exchange_id: String,
+        direction: String,
+        from_thread_id: String,
+        from_label: String,
+        to_thread_id: Option<String>,
+        to_label: String,
+        topic: String,
+        title: String,
+        content: String,
+        file_refs: Vec<String>,
+        delivered_live: bool,
+        timestamp: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerStreamDescriptor {
+    pub thread_id: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    pub title: String,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub swarm_lane_role: Option<String>,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub active_tool: Option<String>,
+    #[serde(default)]
+    pub last_summary: String,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub recent_digest: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerMessageEnvelope {
+    pub id: String,
+    pub from_thread_id: String,
+    pub from_label: String,
+    pub to_thread_id: Option<String>,
+    pub to_label: String,
+    pub topic: String,
+    pub title: String,
+    pub content: String,
+    pub file_refs: Vec<String>,
+    pub timestamp: String,
+    pub hop_depth: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDeliveryOutcome {
+    pub entry: BlackboardEntry,
+    pub delivered_live_targets: Vec<String>,
+    pub delivered_live: bool,
+    pub target_label: String,
+}
+
+#[derive(Default)]
+struct PeerStreamBusState {
+    streams: HashMap<String, PeerStreamDescriptor>,
+    running_threads: HashMap<String, String>,
+    deleted_thread_ids: std::collections::HashSet<String>,
+    inboxes: HashMap<String, Vec<PeerMessageEnvelope>>,
+    received_hop_depth: HashMap<String, u8>,
+    direct_send_counts: HashMap<(String, String), usize>,
+    broadcast_counts: HashMap<String, usize>,
+    consumed_blackboard_ids: HashMap<String, std::collections::HashSet<String>>,
+    sync_seq_by_workspace: HashMap<String, u64>,
+}
+
+pub(crate) fn is_bidi_override_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub(crate) fn strip_bidi_controls(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !is_bidi_override_char(c) && (!c.is_control() || c == '\n' || c == '\t'))
+        .collect()
+}
+
+pub(crate) fn sanitize_peer_inline_meta(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if is_bidi_override_char(c) {
+            continue;
+        }
+        let mapped = if c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '&' | '`') {
+            ' '
+        } else {
+            c
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    safe_truncate_prefix(trimmed, max_chars)
+}
+
+fn peer_stream_bus() -> &'static Mutex<PeerStreamBusState> {
+    static BUS: OnceLock<Mutex<PeerStreamBusState>> = OnceLock::new();
+    BUS.get_or_init(|| Mutex::new(PeerStreamBusState::default()))
+}
+
+fn canonical_ws_key(workspace_root: &str) -> String {
+    let trimmed = workspace_root.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    normalize_path_for_compare(&resolved)
+        .to_string_lossy()
+        .to_string()
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn sync_peer_stream_directory(workspace_root: &str, incoming: Vec<PeerStreamDescriptor>) {
+    sync_peer_stream_directory_with_seq(workspace_root, incoming, 0);
+}
+
+/// Synchronizes the workspace peer stream directory with monotonic sequence protection (`sync_seq > 0`
+/// rejects out-of-order async syncs so deleted threads can never be resurrected by a slow earlier task;
+/// Fixes Comms C5 & H3).
+pub fn sync_peer_stream_directory_with_seq(
+    workspace_root: &str,
+    incoming: Vec<PeerStreamDescriptor>,
+    sync_seq: u64,
+) {
+    let ws_key = canonical_ws_key(workspace_root);
+    if ws_key.is_empty() {
+        return;
+    }
+    let now_ms = now_epoch_ms();
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if sync_seq > 0 {
+        let last_seq = bus.sync_seq_by_workspace.get(&ws_key).copied().unwrap_or(0);
+        if sync_seq < last_seq {
+            return;
+        }
+        bus.sync_seq_by_workspace.insert(ws_key.clone(), sync_seq);
+    }
+    let incoming_ids: std::collections::HashSet<String> = incoming
+        .iter()
+        .map(|s| s.thread_id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    // Prune deleted idle threads belonging strictly to this workspace, and mark
+    // deleted currently-running threads so `mark_peer_stream_idle` removes them on unwind.
+    {
+        let bus_ref = &mut *bus;
+        for id in &incoming_ids {
+            bus_ref.deleted_thread_ids.remove(id);
+        }
+        for (tid, running_ws) in &bus_ref.running_threads {
+            if running_ws == &ws_key && !tid.contains("-sub-") && !incoming_ids.contains(tid) {
+                bus_ref.deleted_thread_ids.insert(tid.clone());
+            }
+        }
+        let running_threads = &bus_ref.running_threads;
+        bus_ref.streams.retain(|tid, desc| {
+            desc.workspace_root != ws_key
+                || incoming_ids.contains(tid)
+                || running_threads.get(tid).is_some_and(|w| w == &ws_key)
+        });
+    }
+    for raw in incoming.into_iter().take(64) {
+        let tid = safe_truncate_prefix(raw.thread_id.trim(), 96);
+        if tid.is_empty() {
+            continue;
+        }
+        // Refuse to re-parent a thread actively running in a different workspace
+        if bus.running_threads.get(&tid).is_some_and(|w| w != &ws_key) {
+            continue;
+        }
+        if bus.streams.len() >= 256 && !bus.streams.contains_key(&tid) {
+            if let Some(evict) = bus
+                .streams
+                .iter()
+                .filter(|(k, _)| !bus.running_threads.contains_key(*k))
+                .min_by_key(|(_, v)| v.updated_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                bus.streams.remove(&evict);
+            }
+        }
+        let is_running_live = bus.running_threads.get(&tid).is_some_and(|w| w == &ws_key);
+        let prev_live = if is_running_live {
+            bus.streams.get(&tid).cloned()
+        } else {
+            None
+        };
+        let mut touched: Vec<String> = raw
+            .touched_files
+            .into_iter()
+            .map(|f| safe_truncate_prefix(f.trim(), 180))
+            .filter(|f| !f.is_empty())
+            .take(24)
+            .collect();
+        // Preserve live backend-recorded touched files, active_tool, last_summary, recent_digest,
+        // and swarm_lane_role whenever the thread is actively running live so frontend Date.now()
+        // directory syncs NEVER clobber real-time backend progress or subagent roles (Fixes Comms H3).
+        let mut live_summary = safe_truncate_prefix(raw.last_summary.trim(), 400);
+        let mut live_digest = safe_truncate_prefix(raw.recent_digest.trim(), 8_000);
+        let mut live_role = raw.swarm_lane_role.map(|s| safe_truncate_prefix(s.trim(), 32));
+        if let Some(ref prev) = prev_live {
+            for pf in &prev.touched_files {
+                if !touched.contains(pf) {
+                    touched.push(pf.clone());
+                }
+            }
+            if touched.len() > 24 {
+                let excess = touched.len() - 24;
+                touched.drain(..excess);
+            }
+            if !prev.last_summary.trim().is_empty() {
+                live_summary = prev.last_summary.clone();
+            }
+            if !prev.recent_digest.trim().is_empty() {
+                live_digest = prev.recent_digest.clone();
+            }
+            if live_role.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                live_role = prev.swarm_lane_role.clone();
+            }
+        }
+        let entry = PeerStreamDescriptor {
+            thread_id: tid.clone(),
+            workspace_root: ws_key.clone(),
+            title: safe_truncate_prefix(
+                if raw.title.trim().is_empty() {
+                    "Untitled Mission"
+                } else {
+                    raw.title.trim()
+                },
+                120,
+            ),
+            swarm_id: raw.swarm_id.map(|s| safe_truncate_prefix(s.trim(), 96)),
+            swarm_lane_role: live_role,
+            model_id: safe_truncate_prefix(raw.model_id.trim(), 120),
+            status: if is_running_live {
+                "running".to_string()
+            } else {
+                "idle".to_string()
+            },
+            active_tool: prev_live.as_ref().and_then(|p| p.active_tool.clone()),
+            last_summary: live_summary,
+            touched_files: touched,
+            recent_digest: live_digest,
+            updated_at_ms: prev_live
+                .as_ref()
+                .map(|p| p.updated_at_ms.max(raw.updated_at_ms))
+                .unwrap_or_else(|| if raw.updated_at_ms > 0 { raw.updated_at_ms } else { now_ms }),
+        };
+        bus.streams.insert(tid, entry);
+    }
+}
+
+pub fn mark_peer_stream_running(
+    workspace_root: &str,
+    thread_id: &str,
+    fallback_title: Option<&str>,
+    model_id: Option<&str>,
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let ws_key = canonical_ws_key(workspace_root);
+    let now_ms = now_epoch_ms();
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    bus.running_threads.insert(tid.to_string(), ws_key.clone());
+    bus.inboxes.remove(tid);
+    bus.received_hop_depth.remove(tid);
+    bus.direct_send_counts.retain(|(from, _), _| from != tid);
+    bus.broadcast_counts.remove(tid);
+    if let Some(existing) = bus.streams.get_mut(tid) {
+        if !ws_key.is_empty() {
+            existing.workspace_root = ws_key;
+        }
+        existing.status = "running".to_string();
+        if let Some(m) = model_id.filter(|s| !s.trim().is_empty()) {
+            existing.model_id = safe_truncate_prefix(m.trim(), 120);
+        }
+        existing.updated_at_ms = now_ms;
+    } else if !ws_key.is_empty() {
+        if bus.streams.len() >= 256 {
+            if let Some(evict) = bus
+                .streams
+                .iter()
+                .filter(|(k, _)| !bus.running_threads.contains_key(*k))
+                .min_by_key(|(_, v)| v.updated_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                bus.streams.remove(&evict);
+            }
+        }
+        bus.streams.insert(
+            tid.to_string(),
+            PeerStreamDescriptor {
+                thread_id: tid.to_string(),
+                workspace_root: ws_key,
+                title: safe_truncate_prefix(
+                    fallback_title.filter(|s| !s.trim().is_empty()).unwrap_or(tid),
+                    120,
+                ),
+                swarm_id: None,
+                swarm_lane_role: if tid.contains("-sub-") {
+                    Some("subagent".to_string())
+                } else {
+                    None
+                },
+                model_id: model_id.map(|m| safe_truncate_prefix(m.trim(), 120)).unwrap_or_default(),
+                status: "running".to_string(),
+                active_tool: None,
+                last_summary: String::new(),
+                touched_files: Vec::new(),
+                recent_digest: String::new(),
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+}
+
+pub fn update_peer_stream_activity(
+    thread_id: &str,
+    active_tool: Option<&str>,
+    touched_file: Option<&str>,
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(desc) = bus.streams.get_mut(tid) {
+        desc.active_tool = active_tool.map(|t| safe_truncate_prefix(t.trim(), 64));
+        if let Some(fp) = touched_file.map(str::trim).filter(|s| !s.is_empty()) {
+            let short = safe_truncate_prefix(fp, 180);
+            if !desc.touched_files.contains(&short) {
+                desc.touched_files.push(short);
+                if desc.touched_files.len() > 24 {
+                    desc.touched_files.remove(0);
+                }
+            }
+        }
+        desc.updated_at_ms = now_epoch_ms();
+    }
+}
+
+/// Continuously appends mid-turn narrative or tool progress onto a running stream's live
+/// `PeerStreamBus` descriptor so concurrent sibling streams & sub-agents calling `read_stream`
+/// always see fresh live discoveries instead of empty pre-turn snapshots.
+pub fn update_peer_stream_progress(
+    thread_id: &str,
+    summary_snippet: Option<&str>,
+    digest_line: Option<&str>,
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(desc) = bus.streams.get_mut(tid) {
+        if let Some(s) = summary_snippet.map(str::trim).filter(|v| !v.is_empty()) {
+            desc.last_summary = safe_truncate_prefix(s, 400);
+        }
+        if let Some(line) = digest_line.map(str::trim).filter(|v| !v.is_empty()) {
+            let entry = safe_truncate_prefix(line, 600);
+            if !desc.recent_digest.is_empty() {
+                desc.recent_digest.push('\n');
+            }
+            desc.recent_digest.push_str(&entry);
+            // Keep the newest ~7.5 KiB of rolling live progress (tail-biased so recent discoveries stay visible)
+            if desc.recent_digest.len() > 8_000 {
+                let mut start = desc.recent_digest.len().saturating_sub(7_200);
+                while start < desc.recent_digest.len() && !desc.recent_digest.is_char_boundary(start) {
+                    start += 1;
+                }
+                desc.recent_digest = format!("…\n{}", &desc.recent_digest[start..]);
+            }
+        }
+        desc.updated_at_ms = now_epoch_ms();
+    }
+}
+
+/// Marks a blackboard entry as already consumed by `thread_id` (both in-memory AND on disk when
+/// `workspace_root` is provided so app restarts never duplicate-deliver it; Fixes Comms C4).
+pub fn mark_blackboard_entry_consumed(thread_id: &str, entry_id: &str) {
+    let tid = thread_id.trim();
+    let eid = entry_id.trim();
+    if tid.is_empty() || eid.is_empty() {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let set = bus
+        .consumed_blackboard_ids
+        .entry(tid.to_string())
+        .or_default();
+    if set.len() > 512 {
+        set.clear();
+    }
+    set.insert(eid.to_string());
+}
+
+pub fn commit_consumed_blackboard_entries(
+    workspace_root: &str,
+    thread_id: &str,
+    entry_ids: &[String],
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() || entry_ids.is_empty() {
+        return;
+    }
+    {
+        let mut bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let set = bus
+            .consumed_blackboard_ids
+            .entry(tid.to_string())
+            .or_default();
+        if set.len() > 512 {
+            set.clear();
+        }
+        for id in entry_ids {
+            if !id.trim().is_empty() {
+                set.insert(id.clone());
+            }
+        }
+    }
+    if !workspace_root.trim().is_empty() {
+        mark_blackboard_entries_consumed_on_disk(workspace_root, entry_ids);
+    }
+}
+
+/// Directly enqueues a peer message envelope into another live thread's peer inbox without
+/// elevating it into trusted operator steering (used when a Swarm coordinator/worker forwards
+/// an untrusted peer message to active sibling lanes).
+pub fn enqueue_peer_envelope_for_thread(target_thread_id: &str, envelope: PeerMessageEnvelope) {
+    let tid = target_thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if !bus.running_threads.contains_key(tid) {
+        return;
+    }
+    let inbox = bus.inboxes.entry(tid.to_string()).or_default();
+    if inbox.iter().any(|existing| existing.id == envelope.id) {
+        return;
+    }
+    if inbox.len() >= 32 {
+        inbox.remove(0);
+    }
+    inbox.push(envelope);
+}
+
+/// Drains any undelivered inbox envelopes at turn exit (final round, error, or cancel) WITHOUT
+/// marking them consumed so the next turn will still receive them from the blackboard AND the UI
+/// can surface them as queued `"received"` cards (Fixes Comms C1).
+pub fn drain_undrained_peer_inbox_for_exit(thread_id: &str) -> Vec<PeerMessageEnvelope> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return Vec::new();
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    bus.inboxes.remove(tid).unwrap_or_default()
+}
+
+pub fn mark_peer_stream_idle(thread_id: &str) {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    bus.running_threads.remove(tid);
+    bus.inboxes.remove(tid);
+    bus.received_hop_depth.remove(tid);
+    bus.direct_send_counts.retain(|(from, _), _| from != tid);
+    bus.broadcast_counts.remove(tid);
+    let was_deleted = bus.deleted_thread_ids.remove(tid);
+    if tid.contains("-sub-") || was_deleted {
+        bus.streams.remove(tid);
+    } else if let Some(desc) = bus.streams.get_mut(tid) {
+        desc.status = "idle".to_string();
+        desc.active_tool = None;
+        desc.updated_at_ms = now_epoch_ms();
+    }
+}
+
+pub fn unregister_peer_streams(thread_ids: &[String]) {
+    if thread_ids.is_empty() {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    for raw in thread_ids {
+        let tid = raw.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        bus.inboxes.remove(tid);
+        bus.received_hop_depth.remove(tid);
+        bus.direct_send_counts.retain(|(from, to), _| from != tid && to != tid);
+        bus.broadcast_counts.remove(tid);
+        bus.consumed_blackboard_ids.remove(tid);
+        if bus.running_threads.contains_key(tid) {
+            bus.deleted_thread_ids.insert(tid.to_string());
+        } else {
+            bus.deleted_thread_ids.remove(tid);
+            bus.streams.remove(tid);
+        }
+    }
+}
+
+pub fn cleanup_thread_tool_state(thread_ids: &[String]) {
+    if thread_ids.is_empty() {
+        return;
+    }
+    unregister_peer_streams(thread_ids);
+    for tid in thread_ids {
+        let trimmed = tid.trim();
+        if !trimmed.is_empty() {
+            crate::tools::clear_thread_shell_state(trimmed);
+        }
+    }
+    if let Ok(mut todos) = active_todo_projections().lock() {
+        for tid in thread_ids {
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() {
+                todos.remove(trimmed);
+            }
+        }
+    }
+    if let Ok(mut events) = pending_ui_events().lock() {
+        for tid in thread_ids {
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() {
+                events.remove(trimmed);
+            }
+        }
+    }
+}
+
+pub fn clear_all_peer_inboxes() {
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    bus.running_threads.clear();
+    bus.inboxes.clear();
+    bus.received_hop_depth.clear();
+    bus.direct_send_counts.clear();
+    bus.broadcast_counts.clear();
+    bus.consumed_blackboard_ids.clear();
+    let tombstoned: Vec<String> = bus.deleted_thread_ids.drain().collect();
+    for tid in tombstoned {
+        bus.streams.remove(&tid);
+    }
+    for desc in bus.streams.values_mut() {
+        desc.status = "idle".to_string();
+        desc.active_tool = None;
+    }
+}
+
+pub fn list_peer_streams_for_workspace(
+    workspace_root: &str,
+    exclude_thread_id: Option<&str>,
+) -> Vec<PeerStreamDescriptor> {
+    let ws_key = canonical_ws_key(workspace_root);
+    if ws_key.is_empty() {
+        return Vec::new();
+    }
+    let bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let mut list: Vec<PeerStreamDescriptor> = bus
+        .streams
+        .values()
+        .filter(|d| {
+            d.workspace_root == ws_key
+                && !bus.deleted_thread_ids.contains(&d.thread_id)
+                && exclude_thread_id.is_none_or(|ex| d.thread_id != ex)
+        })
+        .cloned()
+        .collect();
+    list.sort_by(|a, b| {
+        let a_run = a.status == "running";
+        let b_run = b.status == "running";
+        b_run
+            .cmp(&a_run)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    list
+}
+
+pub fn read_peer_stream_digest(
+    workspace_root: &str,
+    target_thread_id: &str,
+) -> Result<PeerStreamDescriptor, String> {
+    let ws_key = canonical_ws_key(workspace_root);
+    let tid = target_thread_id.trim();
+    if ws_key.is_empty() || tid.is_empty() {
+        return Err("target_thread_id and workspace_root are required".into());
+    }
+    let bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if bus.deleted_thread_ids.contains(tid) {
+        return Err(format!("Peer stream '{tid}' was deleted"));
+    }
+    let Some(desc) = bus.streams.get(tid) else {
+        return Err(format!("Peer stream '{tid}' not found in this workspace"));
+    };
+    if desc.workspace_root != ws_key {
+        return Err("BLOCKED cross-workspace stream read: target thread belongs to another workspace".into());
+    }
+    Ok(desc.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_peer_message(
+    workspace_root: &str,
+    from_thread_id: &str,
+    from_label: &str,
+    target_thread_id: &str,
+    topic: &str,
+    title: &str,
+    content: &str,
+    file_refs: Vec<String>,
+    severity: Option<&str>,
+    hop_depth: u8,
+    is_operator: bool,
+    scoped_targets: Option<&[String]>,
+) -> Result<PeerDeliveryOutcome, String> {
+    const MAX_DIRECT_SENDS_PER_PAIR: usize = 4;
+    const MAX_BROADCASTS_PER_TURN: usize = 6;
+    const MAX_INBOX_ENVELOPES: usize = 16;
+
+    let ws_key = canonical_ws_key(workspace_root);
+    let target = target_thread_id.trim();
+    let sender_tid = from_thread_id.trim();
+    if ws_key.is_empty() {
+        return Err("workspace_root is required for peer delivery".into());
+    }
+    if target.is_empty() {
+        return Err("target_thread_id is required (pass a peer thread ID or '*' to broadcast)".into());
+    }
+    if title.trim().is_empty() || content.trim().is_empty() {
+        return Err("Both title and content are required for peer messages.".into());
+    }
+    if target == sender_tid {
+        return Err("Cannot send a peer message to your own thread; use agent_todo_plan or agent_memory instead.".into());
+    }
+    if !is_operator && hop_depth > 2 {
+        return Err("Peer handoff hop limit reached (max depth 2) to prevent echo loops.".into());
+    }
+
+    let scoped_allowlist: Option<std::collections::HashSet<String>> = scoped_targets.map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+
+    let is_broadcast = target == "*" || target.eq_ignore_ascii_case("all");
+    let (resolved_from_label, target_label, live_targets) = {
+        let mut bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let sender_title = if !from_label.trim().is_empty() {
+            safe_truncate_prefix(from_label.trim(), 64)
+        } else {
+            bus.streams
+                .get(sender_tid)
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| {
+                    if sender_tid.contains("-sub-") {
+                        "Sub-Agent".to_string()
+                    } else {
+                        "Agent".to_string()
+                    }
+                })
+        };
+
+        if is_broadcast {
+            if !is_operator {
+                let cnt = bus.broadcast_counts.entry(sender_tid.to_string()).or_insert(0);
+                if *cnt >= MAX_BROADCASTS_PER_TURN {
+                    return Err(format!(
+                        "Peer broadcast rate limit reached ({MAX_BROADCASTS_PER_TURN} per turn). Consolidate updates instead of flooding sibling streams."
+                    ));
+                }
+                *cnt += 1;
+            }
+            let targets: Vec<String> = bus
+                .running_threads
+                .iter()
+                .filter(|(tid, ws)| {
+                    *ws == &ws_key
+                        && tid.as_str() != sender_tid
+                        && !bus.deleted_thread_ids.contains(tid.as_str())
+                        && scoped_allowlist
+                            .as_ref()
+                            .is_none_or(|allow| allow.contains(tid.as_str()))
+                })
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            let bcast_label = if scoped_allowlist.is_some() {
+                "Swarm Lanes".to_string()
+            } else {
+                "All Active Streams".to_string()
+            };
+            (sender_title, bcast_label, targets)
+        } else {
+            if bus.deleted_thread_ids.contains(target) {
+                return Err(format!("Peer stream '{target}' was deleted"));
+            }
+            // Workspace confinement & existence check: reject cross-workspace or hallucinated agent thread IDs
+            if let Some(target_desc) = bus.streams.get(target) {
+                if target_desc.workspace_root != ws_key {
+                    return Err("BLOCKED cross-workspace peer delivery: target stream belongs to another workspace".into());
+                }
+            } else if let Some(run_ws) = bus.running_threads.get(target) {
+                if run_ws != &ws_key {
+                    return Err("BLOCKED cross-workspace peer delivery: target stream belongs to another workspace".into());
+                }
+            } else if !is_operator {
+                return Err(format!(
+                    "Unknown peer stream '{target}' in active workspace. Call agent_blackboard(action='list_streams') to list valid sibling thread IDs, or use target_thread_id='*' to broadcast."
+                ));
+            }
+            if !is_operator {
+                let pair_key = (sender_tid.to_string(), target.to_string());
+                let cnt = bus.direct_send_counts.entry(pair_key).or_insert(0);
+                if *cnt >= MAX_DIRECT_SENDS_PER_PAIR {
+                    return Err(format!(
+                        "Peer delivery limit reached ({MAX_DIRECT_SENDS_PER_PAIR} direct messages to '{target}' this turn) to prevent agent ping-pong loops."
+                    ));
+                }
+                *cnt += 1;
+            }
+            let tgt_lbl = bus
+                .streams
+                .get(target)
+                .map(|d| d.title.clone())
+                .unwrap_or_else(|| safe_truncate_prefix(target, 64));
+            let is_live = bus.running_threads.get(target).is_some_and(|w| w == &ws_key);
+            let targets = if is_live {
+                vec![target.to_string()]
+            } else {
+                Vec::new()
+            };
+            (sender_title, tgt_lbl, targets)
+        }
+    };
+
+    // Always persist durably to workspace blackboard so idle targets & compacted sessions retain context
+    let bb_target = if is_broadcast { None } else { Some(target) };
+    let entry = post_workspace_blackboard(
+        workspace_root,
+        sender_tid,
+        &resolved_from_label,
+        topic,
+        title,
+        content,
+        bb_target,
+        file_refs,
+        severity,
+    )?;
+
+    let mut actually_delivered_live: Vec<String> = Vec::new();
+    if !live_targets.is_empty() {
+        let mut bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for tgt_tid in &live_targets {
+            if bus.deleted_thread_ids.contains(tgt_tid)
+                || bus.running_threads.get(tgt_tid).is_none_or(|w| w != &ws_key)
+            {
+                continue;
+            }
+            let tgt_name = bus
+                .streams
+                .get(tgt_tid)
+                .map(|d| d.title.clone())
+                .unwrap_or_else(|| tgt_tid.clone());
+            let env = PeerMessageEnvelope {
+                id: entry.id.clone(),
+                from_thread_id: entry.author_thread_id.clone(),
+                from_label: entry.author_label.clone(),
+                to_thread_id: Some(tgt_tid.clone()),
+                to_label: tgt_name,
+                topic: entry.topic.clone(),
+                title: entry.title.clone(),
+                content: safe_truncate_prefix(&entry.content, 2_400),
+                file_refs: entry.file_refs.clone(),
+                timestamp: entry.timestamp.clone(),
+                hop_depth,
+            };
+            let q = bus.inboxes.entry(tgt_tid.clone()).or_default();
+            if q.len() >= MAX_INBOX_ENVELOPES {
+                q.remove(0);
+            }
+            q.push(env);
+            actually_delivered_live.push(tgt_tid.clone());
+        }
+    }
+
+    Ok(PeerDeliveryOutcome {
+        entry,
+        delivered_live: !actually_delivered_live.is_empty(),
+        delivered_live_targets: actually_delivered_live,
+        target_label,
+    })
+}
+
+pub fn current_peer_hop_depth(thread_id: &str) -> u8 {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return 0;
+    }
+    let bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *bus.received_hop_depth.get(tid).unwrap_or(&0)
+}
+
+pub fn drain_peer_inbox(thread_id: &str) -> Vec<PeerMessageEnvelope> {
+    drain_peer_inbox_with_workspace("", thread_id)
+}
+
+pub fn drain_peer_inbox_with_workspace(
+    workspace_root: &str,
+    thread_id: &str,
+) -> Vec<PeerMessageEnvelope> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return Vec::new();
+    }
+    let envelopes = {
+        let mut bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let envelopes = bus.inboxes.remove(tid).unwrap_or_default();
+        if let Some(max_hop) = envelopes.iter().map(|e| e.hop_depth).max() {
+            let cur = bus.received_hop_depth.entry(tid.to_string()).or_insert(0);
+            *cur = (*cur).max(max_hop);
+        }
+        if !envelopes.is_empty() {
+            let seen = bus
+                .consumed_blackboard_ids
+                .entry(tid.to_string())
+                .or_default();
+            for env in &envelopes {
+                if seen.len() >= 256 {
+                    seen.clear();
+                }
+                seen.insert(env.id.clone());
+            }
+        }
+        envelopes
+    };
+    // Persist `consumed_by_target = true` on disk for live-drained direct messages so an app
+    // restart or `clear_all_peer_inboxes` never re-injects them on a later turn (Fixes Comms C4).
+    if !envelopes.is_empty() && !workspace_root.trim().is_empty() {
+        let direct_ids: Vec<String> = envelopes
+            .iter()
+            .filter(|e| e.to_thread_id.as_deref() == Some(tid))
+            .map(|e| e.id.clone())
+            .collect();
+        if !direct_ids.is_empty() {
+            mark_blackboard_entries_consumed_on_disk(workspace_root, &direct_ids);
+        }
+    }
+    envelopes
+}
+
+/// Formats peer streams & pending direct handoffs for turn Round-0 context WITHOUT prematurely
+/// committing `consumed_by_target` on disk — returns `(context_text, pending_entry_ids)` so the
+/// runtime only commits consumption once Round 0 succeeds (Fixes Comms C4).
+pub fn format_peer_streams_for_turn_context_deferred(
+    workspace_root: &str,
+    thread_id: &str,
+    quarantine_target_data: bool,
+) -> (Option<String>, Vec<String>) {
+    let peers = list_peer_streams_for_workspace(workspace_root, Some(thread_id));
+    // Read full MAX_BLACKBOARD_ENTRIES (120) before filtering so active sibling traffic never
+    // hides an idle stream's unconsumed direct handoff beyond the last 20 global posts (Comms C4).
+    let raw_addressed: Vec<BlackboardEntry> =
+        list_workspace_blackboard(workspace_root, None, MAX_BLACKBOARD_ENTRIES)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.target_thread_id.as_deref() == Some(thread_id) && !e.consumed_by_target)
+            .collect();
+    let fresh_all: Vec<BlackboardEntry> = if raw_addressed.is_empty() {
+        Vec::new()
+    } else {
+        let bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let seen = bus.consumed_blackboard_ids.get(thread_id);
+        raw_addressed
+            .into_iter()
+            .filter(|e| seen.is_none_or(|s| !s.contains(&e.id)))
+            .collect()
+    };
+    // Slice to the newest 6 rendered handoffs BEFORE recording pending IDs so unrendered overflow
+    // entries are never silently marked consumed! (Fixes Comms C4)
+    let addressed: Vec<BlackboardEntry> = fresh_all
+        .into_iter()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let pending_ids: Vec<String> = addressed.iter().map(|e| e.id.clone()).collect();
+    if peers.is_empty() && addressed.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !peers.is_empty() {
+        lines.push(format!(
+            "### Peer Workspace Streams ({} sibling chat/swarm stream(s) — use `agent_blackboard` actions `list_streams`, `read_stream`, or `send` to coordinate)",
+            peers.len()
+        ));
+        for p in peers.iter().take(10) {
+            let role_tag = p
+                .swarm_lane_role
+                .as_deref()
+                .map(|r| sanitize_peer_inline_meta(r, 32))
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default();
+            let tool_tag = p
+                .active_tool
+                .as_deref()
+                .map(|t| sanitize_peer_inline_meta(t, 48))
+                .filter(|t| !t.is_empty())
+                .map(|t| format!(" · running {t}"))
+                .unwrap_or_default();
+            let safe_tid = sanitize_peer_inline_meta(&p.thread_id, 96);
+            let safe_title = sanitize_peer_inline_meta(&p.title, 120);
+            let safe_status = sanitize_peer_inline_meta(&p.status, 24);
+            let safe_model = if p.model_id.trim().is_empty() {
+                "default".to_string()
+            } else {
+                sanitize_peer_inline_meta(&p.model_id, 80)
+            };
+            lines.push(format!(
+                "- `{safe_tid}` | {safe_title} [{safe_status}]{role_tag}{tool_tag} (model: {safe_model})"
+            ));
+        }
+    }
+    if !addressed.is_empty() {
+        lines.push(format!(
+            "### Direct Peer Handoffs Addressed to This Stream ({})",
+            addressed.len()
+        ));
+        for e in &addressed {
+            let refs = if e.file_refs.is_empty() {
+                String::new()
+            } else {
+                let clean_refs: Vec<String> = e
+                    .file_refs
+                    .iter()
+                    .map(|r| sanitize_peer_inline_meta(r, 140))
+                    .filter(|r| !r.is_empty())
+                    .collect();
+                if clean_refs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", clean_refs.join(", "))
+                }
+            };
+            lines.push(format!(
+                "- From {} [{}]: {} — {}{}",
+                sanitize_peer_inline_meta(&e.author_label, 64),
+                sanitize_peer_inline_meta(&e.topic, 24),
+                sanitize_peer_inline_meta(&e.title, 120),
+                sanitize_peer_inline_meta(&e.content, 400),
+                refs
+            ));
+        }
+    }
+    let joined = lines.join("\n");
+    (
+        Some(wrap_quarantine_with_limit(
+            "peer_streams_context",
+            &joined,
+            quarantine_target_data,
+            4_500,
+        )),
+        pending_ids,
+    )
+}
+
+pub fn format_peer_streams_for_turn_context(
+    workspace_root: &str,
+    thread_id: &str,
+    quarantine_target_data: bool,
+) -> Option<String> {
+    let (ctx, ids) =
+        format_peer_streams_for_turn_context_deferred(workspace_root, thread_id, quarantine_target_data);
+    if !ids.is_empty() {
+        commit_consumed_blackboard_entries(workspace_root, thread_id, &ids);
+    }
+    ctx
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadTodoProjection {
+    pub items: Vec<Value>,
+    pub notes: Option<String>,
+    pub revision: u64,
+    pub completed_count: usize,
+    pub unresolved_count: usize,
+}
+
+fn active_todo_projections() -> &'static Mutex<HashMap<String, ThreadTodoProjection>> {
+    static STORE: OnceLock<Mutex<HashMap<String, ThreadTodoProjection>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sanitize_todo_items_slice(raw_items: &[Value]) -> (Vec<Value>, usize, Option<String>) {
+    let mut cleaned: Vec<Value> = Vec::new();
+    let mut completed = 0usize;
+    let mut in_progress_title: Option<String> = None;
+
+    for (idx, item) in raw_items.iter().take(40).enumerate() {
+        let Some(title) = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "completed" | "done" => {
+                completed += 1;
+                "completed"
+            }
+            "in_progress" | "active" | "running" => {
+                if in_progress_title.is_none() {
+                    in_progress_title = Some(safe_truncate_prefix(title, 64));
+                }
+                "in_progress"
+            }
+            "blocked" => "blocked",
+            _ => "pending",
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 64))
+            .unwrap_or_else(|| format!("step-{}", idx + 1));
+        let note = item
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 300));
+        let mut obj = json!({
+            "id": id,
+            "title": safe_truncate_prefix(title, 260),
+            "status": status,
+        });
+        if let Some(n) = note {
+            obj["note"] = Value::String(n);
+        }
+        cleaned.push(obj);
+    }
+
+    (cleaned, completed, in_progress_title)
+}
+
+fn upsert_thread_todo_projection_inner(
+    thread_id: &str,
+    items: &[Value],
+    notes: Option<String>,
+    bump_revision: bool,
+) {
+    let completed_count = items
+        .iter()
+        .filter(|it| it.get("status").and_then(Value::as_str) == Some("completed"))
+        .count();
+    let unresolved_count = items
+        .iter()
+        .filter(|it| {
+            matches!(
+                it.get("status").and_then(Value::as_str),
+                Some("pending" | "in_progress")
+            )
+        })
+        .count();
+    if let Ok(mut map) = active_todo_projections().lock() {
+        let next_rev = match (map.get(thread_id), bump_revision) {
+            (Some(p), true) => p.revision.saturating_add(1),
+            (Some(p), false) => p.revision,
+            (None, true) => 1,
+            (None, false) => 0,
+        };
+        if map.len() >= 256 && !map.contains_key(thread_id) {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                map.remove(&evict_key);
+            }
+        }
+        map.insert(
+            thread_id.to_string(),
+            ThreadTodoProjection {
+                items: items.to_vec(),
+                notes,
+                revision: next_rev,
+                completed_count,
+                unresolved_count,
+            },
+        );
+    }
+}
+
+fn record_thread_todo_projection(thread_id: &str, items: &[Value], notes: Option<String>) {
+    upsert_thread_todo_projection_inner(thread_id, items, notes, true);
+}
+
+/// Synchronizes a thread's persisted SQLite/UI `todoItems` & `todoNotes` into the backend
+/// projection cache at the start of a turn without inflating `revision` (so conversational
+/// 0-tool turns never falsely auto-continue, while mid-turn compaction, system prompts, and
+/// active tool turns always retain full todo continuity across restarts and operator UI toggles).
+pub fn sync_thread_todo_projection_from_request(
+    thread_id: &str,
+    raw_items: Option<&[Value]>,
+    raw_notes: Option<&str>,
+) {
+    let Some(slice) = raw_items else {
+        return;
+    };
+    let clean_notes = raw_notes
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 4000));
+    let (cleaned, _, _) = sanitize_todo_items_slice(slice);
+    if cleaned.is_empty() && clean_notes.is_none() {
+        if let Ok(mut map) = active_todo_projections().lock() {
+            map.remove(thread_id);
+        }
+        return;
+    }
+    upsert_thread_todo_projection_inner(thread_id, &cleaned, clean_notes, false);
+}
+
+pub fn format_todo_projection_for_system_prompt(
+    thread_id: &str,
+    quarantine_target_data: bool,
+) -> Option<String> {
+    let proj = get_thread_todo_projection(thread_id)?;
+    if proj.items.is_empty() && proj.notes.is_none() {
+        return None;
+    }
+    let md = format_todo_projection_markdown(&proj);
+    Some(wrap_quarantine("agent_todo_plan", &md, quarantine_target_data))
+}
+
+pub fn get_thread_todo_projection(thread_id: &str) -> Option<ThreadTodoProjection> {
+    active_todo_projections()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(thread_id).cloned())
+}
+
+pub fn format_todo_projection_markdown(proj: &ThreadTodoProjection) -> String {
+    let mut lines = Vec::with_capacity(proj.items.len() + 3);
+    lines.push(format!(
+        "### Active Mission Todo Plan ({}/{} completed, {} remaining)",
+        proj.completed_count,
+        proj.items.len(),
+        proj.unresolved_count
+    ));
+    for it in &proj.items {
+        let st = it.get("status").and_then(Value::as_str).unwrap_or("pending");
+        let mark = match st {
+            "completed" => "[x]",
+            "in_progress" => "[>]",
+            "blocked" => "[!]",
+            _ => "[ ]",
+        };
+        let id = it.get("id").and_then(Value::as_str).unwrap_or("step");
+        let title = it.get("title").and_then(Value::as_str).unwrap_or("");
+        let note_sfx = it
+            .get("note")
+            .and_then(Value::as_str)
+            .map(|n| format!(" — {n}"))
+            .unwrap_or_default();
+        lines.push(format!("- {mark} ({id}) {title}{note_sfx}"));
+    }
+    if let Some(ref notes) = proj.notes {
+        lines.push(format!("Working Notes: {notes}"));
+    }
+    lines.join("\n")
+}
+
+pub fn format_unfinished_todo_continuation_prompt(proj: &ThreadTodoProjection) -> Option<String> {
+    if proj.unresolved_count == 0 {
+        return None;
+    }
+    let mut remaining = Vec::new();
+    for it in &proj.items {
+        let st = it.get("status").and_then(Value::as_str).unwrap_or("pending");
+        if st == "pending" || st == "in_progress" {
+            let id = it.get("id").and_then(Value::as_str).unwrap_or("step");
+            let title = it.get("title").and_then(Value::as_str).unwrap_or("");
+            remaining.push(format!("- [{st}] ({id}) {title}"));
+        }
+    }
+    if remaining.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Harness Autonomous Continuation — Unfinished Mission Plan ({}/{} completed)]\nYou paused tool execution while your `agent_todo_plan` still has {} unresolved step(s):\n{}\n\nExecute the next unresolved step with tools now and verify the result before moving on. Update `agent_todo_plan` to mark each item `completed` as you finish it. Do NOT mark items `blocked` merely to stop early — only use `blocked` if a concrete external credential, missing network target, or RoE scope boundary prevents execution. Write your final wrap-up only once every planned step is genuinely verified.",
+        proj.completed_count,
+        proj.items.len(),
+        remaining.len(),
+        remaining.join("\n")
+    ))
+}
+
+fn pending_ui_events() -> &'static Mutex<HashMap<String, Vec<AutonomousUiNotification>>> {
+    static QUEUE: OnceLock<Mutex<HashMap<String, Vec<AutonomousUiNotification>>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn push_pending_ui_event(thread_id: &str, ev: AutonomousUiNotification) {
+    if let Ok(mut map) = pending_ui_events().lock() {
+        if !map.contains_key(thread_id) && map.len() >= 256 {
+            // Reap empty buckets first, then evict one stale key so memory stays strictly bounded
+            map.retain(|_, v| !v.is_empty());
+            if map.len() >= 256 {
+                if let Some(evict_key) = map.keys().next().cloned() {
+                    map.remove(&evict_key);
+                }
+            }
+        }
+        let entry = map.entry(thread_id.to_string()).or_default();
+        if entry.len() < 128 {
+            entry.push(ev);
+        }
+    }
+}
+
+fn is_sensitive_http_header(name: &str) -> bool {
+    let lk = name.to_ascii_lowercase();
+    matches!(
+        lk.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-session-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-secret-key"
+            | "x-amz-security-token"
+    ) || lk.contains("token")
+        || lk.contains("secret")
+        || lk.contains("cookie")
+        || lk.contains("api-key")
+        || lk.contains("apikey")
+        || lk.contains("auth")
+}
+
+/// Builds a `CapturedHttpRecord`-compatible JSON payload from a completed Repeater/agent HTTP exchange
+/// so agent HTTP/RPC requests stream live into HTTPQL Workbench & Proxy Stream.
+pub(crate) fn build_captured_http_record(
+    method: &str,
+    url: &str,
+    req_headers: &HashMap<String, String>,
+    req_body: &str,
+    resp: &abliterated_security::repeater::RepeaterResponse,
+    extra_tags: &[&str],
+) -> Value {
+    let parsed = url::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(|h| {
+            if let Some(p) = parsed.as_ref().and_then(|u| u.port()) {
+                format!("{h}:{p}")
+            } else {
+                h.to_string()
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let path = parsed
+        .as_ref()
+        .map(|u| {
+            if let Some(q) = u.query() {
+                format!("{}?{}", u.path(), q)
+            } else {
+                u.path().to_string()
+            }
+        })
+        .unwrap_or_else(|| "/".to_string());
+    let mut tags: Vec<String> = extra_tags.iter().map(|s| (*s).to_string()).collect();
+    if resp.via_proxy.is_some() && !tags.iter().any(|t| t == "proxy-pool") {
+        tags.push("proxy-pool".to_string());
+    }
+    let has_auth = req_headers.keys().any(|k| is_sensitive_http_header(k));
+    if has_auth && !tags.iter().any(|t| t == "AUTH") {
+        tags.push("AUTH".to_string());
+    }
+    // Redact sensitive request AND response headers (incl. Set-Cookie & tokens) before streaming into UI / SQLite
+    let safe_req_headers: HashMap<String, String> = req_headers
+        .iter()
+        .take(64)
+        .map(|(k, v)| {
+            if is_sensitive_http_header(k) {
+                (k.clone(), "[redacted]".to_string())
+            } else {
+                (k.clone(), safe_truncate_prefix(v, 512))
+            }
+        })
+        .collect();
+    let safe_res_headers: HashMap<String, String> = resp
+        .headers
+        .iter()
+        .take(64)
+        .map(|(k, v)| {
+            if is_sensitive_http_header(k) {
+                (k.clone(), "[redacted]".to_string())
+            } else {
+                (k.clone(), safe_truncate_prefix(v, 512))
+            }
+        })
+        .collect();
+    json!({
+        "id": format!("http-agent-{}", &Uuid::new_v4().to_string()[..10]),
+        "method": method.to_ascii_uppercase(),
+        "host": host,
+        "path": safe_truncate_prefix(&path, 512),
+        "url": safe_truncate_prefix(url, 1024),
+        "status": resp.status,
+        "length": resp.size_bytes,
+        "durationMs": resp.duration_ms,
+        "tags": tags,
+        "timestamp": chrono::Local::now().format("%H:%M:%S").to_string(),
+        "reqHeaders": safe_req_headers,
+        "reqBody": safe_truncate_prefix(req_body, 16_000),
+        "resHeaders": safe_res_headers,
+        "resBody": safe_truncate_prefix(&resp.body, 16_000),
+    })
+}
+
+/// Mirrors a captured agent HTTP exchange (`http_send_request`, `http_security_audit`, `web3_rpc_call`)
+/// into the workspace-scoped in-process live capture buffer so same-turn `proxy_query_traffic` and
+/// `engagement_prove_goal` provenance checks see it immediately without cross-workspace leakage (`F-H4`, `F-H6`).
+pub(crate) fn record_agent_http_capture(workspace_root: &str, record_json: &Value) {
+    if let Ok(rec) = serde_json::from_value::<abliterated_security::proxy::CapturedHttpRecord>(record_json.clone()) {
+        abliterated_security::proxy::record_live_http_capture(Some(workspace_root), &rec);
+    }
+}
+
+pub fn drain_pending_ui_events(thread_id: &str) -> Vec<AutonomousUiNotification> {
+    if let Ok(mut map) = pending_ui_events().lock() {
+        return map.remove(thread_id).unwrap_or_default();
+    }
+    Vec::new()
+}
+
+fn finding_upsert_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn ok_local_or_scope(
+    scope_status: &str,
+    summary: String,
+    output: String,
+    started: Instant,
+) -> ToolExecutionResult {
+    ToolExecutionResult {
+        ok: true,
+        blocked: false,
+        scope_status: scope_status.into(),
+        summary,
+        output,
+        duration_ms: started.elapsed().as_millis() as u64,
+        checkpoint_id: None,
+        file_path: None,
+    }
+}
+
+fn err_local(msg: String, started: Instant) -> ToolExecutionResult {
+    ToolExecutionResult {
+        ok: false,
+        blocked: false,
+        scope_status: "local".into(),
+        summary: msg.clone(),
+        output: msg,
+        duration_ms: started.elapsed().as_millis() as u64,
+        checkpoint_id: None,
+        file_path: None,
+    }
+}
+
+fn blocked_with_scope(scope_status: &str, msg: String, started: Instant) -> ToolExecutionResult {
+    ToolExecutionResult {
+        ok: false,
+        blocked: true,
+        scope_status: scope_status.into(),
+        summary: msg.clone(),
+        output: msg,
+        duration_ms: started.elapsed().as_millis() as u64,
+        checkpoint_id: None,
+        file_path: None,
+    }
+}
+
+fn bg_process_within_workspace(proc_cwd: &str, workspace_root: &str) -> Result<(), String> {
+    let confined_ws = resolve_confined_workspace_path(workspace_root, "")?;
+    let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let norm_proc = normalize_path_for_compare(Path::new(proc_cwd));
+    if !path_starts_with_platform(&norm_proc, &norm_ws) {
+        return Err("Background process belongs to a different workspace".into());
+    }
+    Ok(())
+}
+
+pub fn push_autonomous_tool_definitions(
+    defs: &mut Vec<Value>,
+    enabled: &crate::tools::EnabledTools,
+    read_only_only: bool,
+) {
+    // 1. Always-available autonomous mission checklist / scratchpad
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "agent_todo_plan",
+            "description": "Create/update the live mission checklist & working notes (`pending` -> `in_progress` -> `completed` / `blocked`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "Ordered steps (1–40)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "blocked"] },
+                                "note": { "type": "string" }
+                            },
+                            "required": ["title", "status"]
+                        }
+                    },
+                    "notes": { "type": "string", "description": "Optional working notes" }
+                },
+                "required": ["items"]
+            }
+        }
+    }));
+
+    // 1b. Durable workspace-scoped memory ledger
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "agent_memory",
+            "description": "Persist/recall durable workspace facts, build/test commands, and invariants across compactions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": if read_only_only { json!(["list", "read"]) } else { json!(["list", "read", "write", "delete"]) }
+                    },
+                    "key": { "type": "string", "description": "Short topic key" },
+                    "content": { "type": "string", "description": "Note body for 'write' (max 2000 chars)" }
+                },
+                "required": ["action"]
+            }
+        }
+    }));
+
+    // 1c. Shared Cross-Agent Blackboard & Live Cross-Stream Communication Bus
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "agent_blackboard",
+            "description": "Cross-stream communication & shared blackboard across chats, sub-agents, and Swarm lanes: `list_streams` discovers sibling streams/lanes; `read_stream` pulls bounded context from another chat/lane; `send` delivers live mid-turn context to a specific `target_thread_id` (or '*' to broadcast to all active sibling streams); `post`/`read`/`merge_completed` manage durable workspace handoffs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["post", "read", "merge_completed", "list_streams", "read_stream", "send"] },
+                    "topic": { "type": "string", "description": "discovery | finding | endpoint | invariant | handoff | question | artifact | blocker" },
+                    "title": { "type": "string" },
+                    "content": { "type": "string", "description": "Verified details & file:line refs (max 4000 chars)" },
+                    "author_label": { "type": "string" },
+                    "target_thread_id": { "type": "string", "description": "Peer stream thread ID (from list_streams) or '*' for live broadcast" },
+                    "notify_peers": { "type": "boolean", "description": "When action='post', also push live into running sibling streams" },
+                    "file_refs": { "type": "array", "items": { "type": "string" } },
+                    "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+                    "since_id": { "type": "string" },
+                    "limit": { "type": "integer", "description": "Default 30, max 80" }
+                },
+                "required": ["action"]
+            }
+        }
+    }));
+
+    // 1d. Live inspectable & steerable sub-agent delegation (same model or another live ready model!)
+    if !read_only_only {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "spawn_subagent_task",
+                "description": "Spawn a live, inspectable, steerable sub-agent with its own context window (nested under this thread in the UI). Omit model_id to use your current model, or pass any ready model ID listed in Available Ready Models to delegate to a specialist model. Defaults to read_only=true; set read_only=false only when delegating an explicit code-edit or active probe sub-task.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "objective": { "type": "string", "description": "Exact question, scope, and deliverable" },
+                        "title": { "type": "string", "description": "Optional short label shown in the thread rail (e.g. 'Auth Bypass Audit')" },
+                        "focus_paths": { "type": "array", "items": { "type": "string" } },
+                        "model_id": { "type": "string", "description": "Optional live ready model ID (defaults to parent model if omitted or unavailable)" },
+                        "provider_id": { "type": "string", "description": "Optional provider ID if targeting another configured provider" },
+                        "reasoning_effort": { "type": "string", "enum": ["default", "minimal", "low", "medium", "high", "xhigh"] },
+                        "read_only": { "type": "boolean", "description": "Default true (safe isolated recon/audit). Set false to allow edits/active probes." },
+                        "max_rounds": { "type": "integer", "description": "2..=40, default 16" }
+                    },
+                    "required": ["objective"]
+                }
+            }
+        }));
+    }
+
+    // 2. Background Process Tools (under enabled.terminal)
+    if enabled.terminal {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "bg_process_list",
+                "description": "List managed background processes (servers, validators, watchers) with PIDs and detected listening ports.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "bg_process_logs",
+                "description": "Read trailing stdout/stderr logs from a managed background process.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "process_id": { "type": "string" },
+                        "tail_lines": { "type": "integer", "description": "Default 120, max 1000" },
+                        "grep": { "type": "string" }
+                    },
+                    "required": ["process_id"]
+                }
+            }
+        }));
+        if !read_only_only {
+            defs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "bg_process_start",
+                    "description": "Spawn a long-running background server/validator/watcher with scrubbed env and automatic port detection.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "label": { "type": "string" },
+                            "cwd": { "type": "string" },
+                            "startup_wait_ms": { "type": "integer", "description": "Default 1200, max 5000" },
+                            "ready_pattern": { "type": "string" }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }));
+            defs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "bg_process_write_stdin",
+                    "description": "Write input to a running background process stdin.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "process_id": { "type": "string" },
+                            "input": { "type": "string" }
+                        },
+                        "required": ["process_id", "input"]
+                    }
+                }
+            }));
+            defs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "bg_process_stop",
+                    "description": "Stop a managed background process and its process group.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "process_id": { "type": "string" },
+                            "force": { "type": "boolean" }
+                        },
+                        "required": ["process_id"]
+                    }
+                }
+            }));
+        }
+    }
+
+    // 3. Attack-Surface & Sink Radar
+    if enabled.scanners {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "audit_surface_radar",
+                "description": "Map attack surfaces & dangerous sinks (entrypoints, command-exec, sql-query, deser-eval, fs-path, outbound-http, unsafe-dom, auth-session, crypto-random, template-xxe) with file:line locations.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "category": { "type": "string", "description": "all | entrypoints | command-exec | sql-query | deser-eval | fs-path | outbound-http | unsafe-dom | auth-session | crypto-random | template-xxe" },
+                        "include_tests": { "type": "boolean" },
+                        "limit": { "type": "integer", "description": "Default 80, max 200" }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 4. HTTP Security Posture Auditor & Proxy Traffic HTTPQL Query
+    if enabled.http_workbench {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "proxy_query_traffic",
+                "description": "Query live & saved captured proxy HTTP traffic via HTTPQL (e.g. `req.method == \"POST\" && resp.status >= 400`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "httpql": { "type": "string" },
+                        "limit": { "type": "integer", "description": "Default 25, max 100" },
+                        "include_bodies": { "type": "boolean" },
+                        "include_headers": { "type": "boolean" }
+                    }
+                }
+            }
+        }));
+        if !read_only_only {
+            defs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "http_security_audit",
+                    "description": "RoE-scope-brokered HTTP/TLS security header, cookie, and CORS (arbitrary + null origin) audit for an authorized endpoint.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "method": { "type": "string", "description": "Default GET" },
+                            "headers": { "type": "object" },
+                            "check_cors": { "type": "boolean", "description": "Default true" },
+                            "insecure_tls": { "type": "boolean", "description": "Accept self-signed lab TLS certificates (default false)" },
+                            "use_proxy_pool": { "type": "boolean", "description": "Route via Proxy Pool if active (default true; auto-bypasses remote proxies for localhost)" }
+                        },
+                        "required": ["url"]
+                    }
+                }
+            }));
+        }
+    }
+
+    // 5. Dual-Graph Intent & Attack-Path DAG (persisted per workspace + live UI canvas sync)
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "intent_dag_query",
+            "description": "Query the persisted workspace Dual-Graph (attack hypotheses, assets, causal edges, verified goals, and linked evidence).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "Optional specific node ID to inspect" },
+                    "status": { "type": "string", "enum": ["all", "queued", "active", "completed", "blocked"] },
+                    "role": { "type": "string", "enum": ["all", "objective", "planner", "worker", "asset", "finding"] },
+                    "limit": { "type": "integer", "description": "Default 40, max 120" }
+                }
+            }
+        }
+    }));
+    if !read_only_only {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "intent_dag_upsert_node",
+                "description": "Create or update a persisted node on the workspace Intent & Attack-Path Dual-Graph (live-synced to Swarm & DAG canvas).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Optional stable node ID to update; omit to generate one" },
+                        "label": { "type": "string", "description": "Short node title (e.g. 'Auth Bypass Hypothesis')" },
+                        "role": { "type": "string", "enum": ["objective", "planner", "worker", "asset", "finding"] },
+                        "status": { "type": "string", "enum": ["queued", "active", "completed", "blocked"] },
+                        "detail": { "type": "string", "description": "Concise evidence or verification detail" },
+                        "parent_id": { "type": "string", "description": "Optional parent node ID for DAG edge" },
+                        "edge_kind": { "type": "string", "enum": ["spawns", "yields", "derived_from", "proves"], "description": "Causal relation from parent_id -> id" },
+                        "hypothesis": { "type": "string", "description": "Testable attack or audit hypothesis" },
+                        "confidence": { "type": "number", "description": "0.0..=1.0 confidence score" },
+                        "evidence_refs": { "type": "array", "items": { "type": "string" }, "description": "Finding IDs, HTTP record IDs, or file:line refs" }
+                    },
+                    "required": ["label"]
+                }
+            }
+        }));
+    }
+
+    // 6. Findings Ledger & Provenance-Gated Goal Proof
+    if enabled.engagement_db && !read_only_only {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "engagement_upsert_finding",
+                "description": "Create/update an evidence-backed finding in the workspace SQLite Findings Ledger. Defaults status to 'draft' unless poc/poc_command/evidence_http_ids are supplied.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Optional existing ID to update" },
+                        "title": { "type": "string" },
+                        "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+                        "status": { "type": "string", "enum": ["draft", "confirmed", "reported", "patched"] },
+                        "cwe": { "type": "string", "description": "e.g. CWE-89, CWE-287, CWE-639" },
+                        "verification_status": { "type": "string", "enum": ["hypothesis", "static", "dynamically_verified"] },
+                        "cvss": { "type": "number" },
+                        "cvss_vector": { "type": "string" },
+                        "target": { "type": "string" },
+                        "file_path": { "type": "string" },
+                        "line_number": { "type": "integer" },
+                        "description": { "type": "string" },
+                        "source_sink_trace": { "type": "array", "items": { "type": "string" } },
+                        "poc": { "type": "string" },
+                        "poc_command": { "type": "string", "description": "Reproducible PoC command (curl/foundry/pytest)" },
+                        "evidence_http_ids": { "type": "array", "items": { "type": "string" }, "description": "Captured HTTP record IDs proving exploitability" },
+                        "checkpoint_id": { "type": "string" },
+                        "remediation": { "type": "string" }
+                    },
+                    "required": ["title", "severity", "description", "remediation"]
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "engagement_prove_goal",
+                "description": "Provenance-gated goal completion: verifies that cited finding_ids, http_record_ids, or workspace evidence_files actually exist before marking an engagement goal/DAG node proven.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string", "description": "Objective or vulnerability hypothesis proven" },
+                        "summary": { "type": "string", "description": "Concise verified proof summary" },
+                        "finding_ids": { "type": "array", "items": { "type": "string" } },
+                        "http_record_ids": { "type": "array", "items": { "type": "string" } },
+                        "evidence_files": { "type": "array", "items": { "type": "string" } },
+                        "dag_node_id": { "type": "string", "description": "Optional existing Dual-Graph node ID to mark completed" },
+                        "poc_command": { "type": "string" }
+                    },
+                    "required": ["goal", "summary"]
+                }
+            }
+        }));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_autonomous_tool(
+    name: &str,
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    read_only_only: bool,
+    scope_rules: &[ScopeRule],
+    quarantine_target_data: bool,
+    scrub_worker_env: bool,
+    db: Option<Arc<Database>>,
+    extras: ToolExecutionExtras<'_>,
+    started: Instant,
+) -> Option<ToolExecutionResult> {
+    match name {
+        "agent_todo_plan" => Some(exec_agent_todo_plan(args, thread_id, started)),
+        "agent_blackboard" => Some(exec_agent_blackboard(
+            args,
+            workspace_root,
+            thread_id,
+            quarantine_target_data,
+            started,
+        )),
+        "agent_memory" => Some(exec_agent_memory(
+            args,
+            workspace_root,
+            quarantine_target_data,
+            read_only_only,
+            started,
+        )),
+        "bg_process_start" => Some(
+            exec_bg_process_start(
+                args,
+                workspace_root,
+                thread_id,
+                quarantine_target_data,
+                scrub_worker_env,
+                started,
+            )
+            .await,
+        ),
+        "bg_process_list" => Some(exec_bg_process_list(workspace_root, started)),
+        "bg_process_logs" => Some(exec_bg_process_logs(
+            args,
+            workspace_root,
+            quarantine_target_data,
+            started,
+        )),
+        "bg_process_write_stdin" => Some(exec_bg_process_write_stdin(args, workspace_root, thread_id, started)),
+        "bg_process_stop" => Some(exec_bg_process_stop(args, workspace_root, thread_id, started).await),
+        "audit_surface_radar" => {
+            Some(exec_audit_surface_radar(args, workspace_root, thread_id, quarantine_target_data, started).await)
+        }
+        "http_security_audit" => Some(
+            exec_http_security_audit(args, workspace_root, thread_id, scope_rules, quarantine_target_data, extras, started).await,
+        ),
+        "proxy_query_traffic" => {
+            Some(exec_proxy_query_traffic(args, workspace_root, quarantine_target_data, db, started).await)
+        }
+        "intent_dag_query" => Some(exec_intent_dag_query(args, workspace_root, quarantine_target_data, started)),
+        "intent_dag_upsert_node" => Some(exec_intent_dag_upsert_node(args, workspace_root, thread_id, started)),
+        "engagement_upsert_finding" => {
+            Some(exec_engagement_upsert_finding(args, workspace_root, thread_id, db, started).await)
+        }
+        "engagement_prove_goal" => {
+            Some(exec_engagement_prove_goal(args, workspace_root, thread_id, db, started).await)
+        }
+        _ => None,
+    }
+}
+
+fn exec_agent_todo_plan(args: &Value, thread_id: &str, started: Instant) -> ToolExecutionResult {
+    let Some(raw_items) = args.get("items").and_then(Value::as_array) else {
+        return err_local("agent_todo_plan requires an 'items' array".into(), started);
+    };
+    let (cleaned, completed, in_progress_title) = sanitize_todo_items_slice(raw_items);
+
+    let notes = args
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 4000));
+
+    let total = cleaned.len();
+    let summary = match in_progress_title {
+        Some(cur) => format!("Mission plan updated ({completed}/{total} done · active: {cur})"),
+        None => format!("Mission plan updated ({completed}/{total} completed)"),
+    };
+    let mut lines: Vec<String> = cleaned
+        .iter()
+        .map(|it| {
+            let st = it["status"].as_str().unwrap_or("pending");
+            let mark = match st {
+                "completed" => "[x]",
+                "in_progress" => "[>]",
+                "blocked" => "[!]",
+                _ => "[ ]",
+            };
+            let note_sfx = it
+                .get("note")
+                .and_then(Value::as_str)
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
+            format!("{mark} {}{note_sfx}", it["title"].as_str().unwrap_or(""))
+        })
+        .collect();
+    if let Some(ref n) = notes {
+        lines.push(format!("\nNotes: {n}"));
+    }
+    record_thread_todo_projection(thread_id, &cleaned, notes.clone());
+    push_pending_ui_event(
+        thread_id,
+        AutonomousUiNotification::TodoPlanUpdated {
+            items: Value::Array(cleaned),
+            notes,
+        },
+    );
+    ok_local_or_scope("local", summary, lines.join("\n"), started)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMemoryEntry {
+    pub key: String,
+    pub content: String,
+    pub updated_at: String,
+}
+
+fn workspace_memory_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Removes on-disk workspace memory/blackboard JSON files and in-memory peer streams
+/// for a removed workspace (checks both raw and canonicalized path hashes safely even if
+/// the workspace directory was already deleted from disk).
+pub fn cleanup_workspace_disk_artifacts(workspace_root: &str) {
+    let trimmed = workspace_root.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut path_variants: Vec<PathBuf> = vec![normalize_path_for_compare(Path::new(trimmed))];
+    if let Ok(canon) = fs::canonicalize(trimmed) {
+        let norm_canon = normalize_path_for_compare(&canon);
+        if !path_variants.iter().any(|p| abliterated_platform::paths_equal_platform(p, &norm_canon)) {
+            path_variants.push(norm_canon);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = path_variants.clone();
+        for p in snapshot {
+            let s = p.to_string_lossy();
+            for (short_p, priv_p) in [("/tmp/", "/private/tmp/"), ("/var/", "/private/var/"), ("/etc/", "/private/etc/")] {
+                let alt = if let Some(rest) = s.strip_prefix(short_p) {
+                    Some(PathBuf::from(format!("{priv_p}{rest}")))
+                } else {
+                    s.strip_prefix(priv_p).map(|rest| PathBuf::from(format!("{short_p}{rest}")))
+                };
+                if let Some(a) = alt {
+                    let norm_a = normalize_path_for_compare(&a);
+                    if !path_variants.iter().any(|v| abliterated_platform::paths_equal_platform(v, &norm_a)) {
+                        path_variants.push(norm_a);
+                    }
+                }
+            }
+        }
+    }
+    let app_dir = PathBuf::from(abliterated_platform::platform_info().app_data_dir);
+    let mem_dir = app_dir.join("workspace_memory");
+    let bb_dir = app_dir.join("workspace_blackboard");
+    let dag_dir = app_dir.join("workspace_dag");
+
+    {
+        let _guard = workspace_memory_lock().lock().unwrap_or_else(|p| p.into_inner());
+        for norm in &path_variants {
+            let ws_hash = hex::encode(Sha256::digest(norm.to_string_lossy().as_bytes()));
+            let p = mem_dir.join(format!("{ws_hash}.json"));
+            if fs::symlink_metadata(&p).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    {
+        let _guard = workspace_blackboard_lock().lock().unwrap_or_else(|p| p.into_inner());
+        for norm in &path_variants {
+            let ws_hash = hex::encode(Sha256::digest(norm.to_string_lossy().as_bytes()));
+            let p = bb_dir.join(format!("{ws_hash}.json"));
+            if fs::symlink_metadata(&p).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    {
+        let _guard = workspace_dag_lock().lock().unwrap_or_else(|p| p.into_inner());
+        for norm in &path_variants {
+            let ws_hash = hex::encode(Sha256::digest(norm.to_string_lossy().as_bytes()));
+            let p = dag_dir.join(format!("{ws_hash}.json"));
+            if fs::symlink_metadata(&p).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    let drop_tids: Vec<String> = {
+        let bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        bus.streams
+            .iter()
+            .filter_map(|(tid, desc)| {
+                let norm_desc = normalize_path_for_compare(Path::new(&desc.workspace_root));
+                if path_variants
+                    .iter()
+                    .any(|v| abliterated_platform::paths_equal_platform(&norm_desc, v))
+                {
+                    Some(tid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if !drop_tids.is_empty() {
+        cleanup_thread_tool_state(&drop_tids);
+    }
+}
+
+fn workspace_memory_file_path(workspace_root: &str) -> Result<PathBuf, String> {
+    let confined_ws = resolve_confined_workspace_path(workspace_root, "")?;
+    let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let ws_hash = hex::encode(Sha256::digest(norm_ws.to_string_lossy().as_bytes()));
+    let app_dir = PathBuf::from(abliterated_platform::platform_info().app_data_dir);
+    abliterated_platform::ensure_private_dir(&app_dir, "app data directory")?;
+    let mem_dir = app_dir.join("workspace_memory");
+    abliterated_platform::ensure_private_dir(&mem_dir, "workspace memory directory")?;
+    Ok(mem_dir.join(format!("{ws_hash}.json")))
+}
+
+fn load_workspace_memories_unlocked(path: &Path) -> Result<Vec<WorkspaceMemoryEntry>, String> {
+    use std::io::Read;
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing symlinked or non-regular workspace memory file".into());
+            }
+            if meta.len() > 512 * 1024 {
+                return Err("Workspace memory file exceeds 512 KiB safety bound".into());
+            }
+            meta
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Failed checking workspace memory file: {e}")),
+    };
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|e| format!("Failed opening workspace memory: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting workspace memory: {e}"))?;
+    if !meta.is_file() {
+        return Err("Workspace memory must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre_meta.dev() || meta.ino() != pre_meta.ino() {
+            return Err("Refusing workspace memory file swapped concurrently during open".into());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(512 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading workspace memory: {e}"))?;
+    if buf.len() > 512 * 1024 {
+        return Err("Workspace memory file exceeds 512 KiB safety bound".into());
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let parsed: Vec<WorkspaceMemoryEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(parsed)
+}
+
+fn save_workspace_memories_unlocked(path: &Path, entries: &[WorkspaceMemoryEntry]) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing to overwrite symlinked or non-regular workspace memory file".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed inspecting workspace memory file: {e}")),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid workspace memory parent path".to_string())?;
+    let tmp_path = parent.join(format!(".mem-{}.tmp", Uuid::new_v4()));
+    let payload = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("Failed serializing workspace memory: {e}"))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp workspace memory file: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("Failed writing temp workspace memory file: {e}"))?;
+        drop(f);
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("Refusing to overwrite symlinked or non-regular workspace memory file".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed inspecting workspace memory file: {e}")),
+        }
+
+        #[cfg(windows)]
+        {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    let bak_path = parent.join(format!(".mem-{}.bak", Uuid::new_v4()));
+                    fs::rename(path, &bak_path)
+                        .map_err(|e| format!("Failed staging backup workspace memory file: {e}"))?;
+                    if let Err(e) = fs::rename(&tmp_path, path) {
+                        let _ = fs::rename(&bak_path, path);
+                        return Err(format!("Failed replacing workspace memory file: {e}"));
+                    }
+                    let _ = fs::remove_file(&bak_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(&tmp_path, path)
+                        .map_err(|e| format!("Failed committing workspace memory file: {e}"))?;
+                }
+                Err(e) => return Err(format!("Failed inspecting workspace memory file: {e}")),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp_path, path)
+                .map_err(|e| format!("Failed committing workspace memory file: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn list_workspace_memories(workspace_root: &str) -> Result<Vec<WorkspaceMemoryEntry>, String> {
+    let path = workspace_memory_file_path(workspace_root)?;
+    let _guard = workspace_memory_lock()
+        .lock()
+        .map_err(|_| "Workspace memory lock poisoned".to_string())?;
+    load_workspace_memories_unlocked(&path)
+}
+
+pub fn upsert_workspace_memory(
+    workspace_root: &str,
+    key: &str,
+    content: &str,
+) -> Result<WorkspaceMemoryEntry, String> {
+    let clean_key = safe_truncate_prefix(key.trim(), 64);
+    if clean_key.is_empty() {
+        return Err("Memory key cannot be empty".into());
+    }
+    let clean_content = safe_truncate_prefix(content.trim(), 2000);
+    if clean_content.is_empty() {
+        return Err("Memory content cannot be empty".into());
+    }
+    let path = workspace_memory_file_path(workspace_root)?;
+    let _guard = workspace_memory_lock()
+        .lock()
+        .map_err(|_| "Workspace memory lock poisoned".to_string())?;
+    let mut entries = load_workspace_memories_unlocked(&path)?;
+    let entry = WorkspaceMemoryEntry {
+        key: clean_key.clone(),
+        content: clean_content,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    if let Some(existing) = entries.iter_mut().find(|e| e.key == clean_key) {
+        *existing = entry.clone();
+    } else {
+        if entries.len() >= 64 {
+            entries.remove(0);
+        }
+        entries.push(entry.clone());
+    }
+    save_workspace_memories_unlocked(&path, &entries)?;
+    Ok(entry)
+}
+
+pub fn delete_workspace_memory(workspace_root: &str, key: &str) -> Result<bool, String> {
+    let clean_key = key.trim();
+    if clean_key.is_empty() {
+        return Err("Memory key cannot be empty".into());
+    }
+    let path = workspace_memory_file_path(workspace_root)?;
+    let _guard = workspace_memory_lock()
+        .lock()
+        .map_err(|_| "Workspace memory lock poisoned".to_string())?;
+    let mut entries = load_workspace_memories_unlocked(&path)?;
+    let before = entries.len();
+    entries.retain(|e| e.key != clean_key);
+    let removed = entries.len() < before;
+    if removed {
+        save_workspace_memories_unlocked(&path, &entries)?;
+    }
+    Ok(removed)
+}
+
+pub fn format_workspace_memory_projection(
+    workspace_root: &str,
+    quarantine_target_data: bool,
+) -> Option<String> {
+    let entries = list_workspace_memories(workspace_root).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("### Durable Workspace Memory ({} note(s))", entries.len())];
+    for e in entries.iter().take(24) {
+        lines.push(format!("- **{}**: {}", e.key, safe_truncate_prefix(&e.content, 300)));
+    }
+    let joined = lines.join("\n");
+    Some(wrap_quarantine("agent_memory", &joined, quarantine_target_data))
+}
+
+// ============================================================================
+// Shared Cross-Agent Blackboard & Peer Communication Bus
+// ============================================================================
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlackboardEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub author_thread_id: String,
+    pub author_label: String,
+    pub topic: String,
+    pub title: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_thread_id: Option<String>,
+    #[serde(default)]
+    pub file_refs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub consumed_by_target: bool,
+}
+
+const MAX_BLACKBOARD_ENTRIES: usize = 120;
+const MAX_BLACKBOARD_FILE_BYTES: usize = 512 * 1024;
+const MAX_BLACKBOARD_TOOL_OUTPUT_CHARS: usize = 32_000;
+
+fn workspace_blackboard_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn workspace_blackboard_file_path(workspace_root: &str) -> Result<PathBuf, String> {
+    let confined_ws = resolve_confined_workspace_path(workspace_root, "")?;
+    let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let ws_hash = hex::encode(Sha256::digest(norm_ws.to_string_lossy().as_bytes()));
+    let app_dir = PathBuf::from(abliterated_platform::platform_info().app_data_dir);
+    abliterated_platform::ensure_private_dir(&app_dir, "app data directory")?;
+    let bb_dir = app_dir.join("workspace_blackboard");
+    abliterated_platform::ensure_private_dir(&bb_dir, "workspace blackboard directory")?;
+    Ok(bb_dir.join(format!("{ws_hash}.json")))
+}
+
+fn load_blackboard_unlocked(path: &Path) -> Result<Vec<BlackboardEntry>, String> {
+    use std::io::Read;
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing symlinked or non-regular blackboard file".into());
+            }
+            if meta.len() > 512 * 1024 {
+                return Err("Workspace blackboard file exceeds 512 KiB safety bound".into());
+            }
+            meta
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Failed checking workspace blackboard file: {e}")),
+    };
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|e| format!("Failed opening workspace blackboard: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting workspace blackboard: {e}"))?;
+    if !meta.is_file() {
+        return Err("Workspace blackboard must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre_meta.dev() || meta.ino() != pre_meta.ino() {
+            return Err("Refusing workspace blackboard file swapped concurrently during open".into());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(512 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading workspace blackboard: {e}"))?;
+    if buf.len() > 512 * 1024 {
+        return Err("Workspace blackboard file exceeds 512 KiB safety bound".into());
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let parsed: Vec<BlackboardEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(parsed)
+}
+
+fn save_blackboard_unlocked(path: &Path, entries: &[BlackboardEntry]) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing to overwrite symlinked or non-regular blackboard file".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed inspecting blackboard file: {e}")),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid blackboard parent path".to_string())?;
+    let tmp_path = parent.join(format!(".bb-{}.tmp", Uuid::new_v4()));
+    let mut bounded_entries = entries.to_vec();
+    let mut payload = serde_json::to_string_pretty(&bounded_entries)
+        .map_err(|e| format!("Failed serializing workspace blackboard: {e}"))?;
+    while payload.len() > MAX_BLACKBOARD_FILE_BYTES && bounded_entries.len() > 1 {
+        bounded_entries.remove(0);
+        payload = serde_json::to_string_pretty(&bounded_entries)
+            .map_err(|e| format!("Failed serializing workspace blackboard: {e}"))?;
+    }
+    if payload.len() > MAX_BLACKBOARD_FILE_BYTES {
+        return Err("Single blackboard entry exceeds 512 KiB safety bound".into());
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp blackboard file: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("Failed writing temp blackboard file: {e}"))?;
+        drop(f);
+        #[cfg(windows)]
+        {
+            if fs::symlink_metadata(path).is_ok() {
+                let bak_path = parent.join(format!(".bb-{}.bak", Uuid::new_v4()));
+                fs::rename(path, &bak_path)
+                    .map_err(|e| format!("Failed staging backup blackboard file: {e}"))?;
+                if let Err(e) = fs::rename(&tmp_path, path) {
+                    let _ = fs::rename(&bak_path, path);
+                    return Err(format!("Failed replacing blackboard file: {e}"));
+                }
+                let _ = fs::remove_file(&bak_path);
+                return Ok(());
+            }
+        }
+        fs::rename(&tmp_path, path).map_err(|e| format!("Failed replacing blackboard file: {e}"))
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn normalize_blackboard_topic(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "finding" | "vuln" | "vulnerability" => "finding".into(),
+        "endpoint" | "route" | "api" => "endpoint".into(),
+        "invariant" | "math" | "web3" => "invariant".into(),
+        "handoff" | "report" | "summary" => "handoff".into(),
+        "question" | "request" | "ask" => "question".into(),
+        "blocker" | "blocked" => "blocker".into(),
+        "artifact" | "poc" | "evidence" => "artifact".into(),
+        _ => "discovery".into(),
+    }
+}
+
+fn normalize_blackboard_severity(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "critical" | "high" | "medium" | "low" | "info" => Some(s),
+        _ => None,
+    }
+}
+
+pub fn list_workspace_blackboard(
+    workspace_root: &str,
+    topic: Option<&str>,
+    limit: usize,
+) -> Result<Vec<BlackboardEntry>, String> {
+    let path = workspace_blackboard_file_path(workspace_root)?;
+    let _guard = workspace_blackboard_lock()
+        .lock()
+        .map_err(|_| "Workspace blackboard lock poisoned".to_string())?;
+    let mut entries = load_blackboard_unlocked(&path)?;
+    if let Some(t) = topic.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        let norm = normalize_blackboard_topic(t);
+        entries.retain(|e| e.topic == norm);
+    }
+    let cap = limit.clamp(1, MAX_BLACKBOARD_ENTRIES);
+    if entries.len() > cap {
+        entries = entries.split_off(entries.len() - cap);
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_workspace_blackboard(
+    workspace_root: &str,
+    author_thread_id: &str,
+    author_label: &str,
+    topic: &str,
+    title: &str,
+    content: &str,
+    target_thread_id: Option<&str>,
+    file_refs: Vec<String>,
+    severity: Option<&str>,
+) -> Result<BlackboardEntry, String> {
+    let clean_title = safe_truncate_prefix(title.trim(), 180);
+    let clean_content = safe_truncate_prefix(content.trim(), 4000);
+    if clean_title.is_empty() || clean_content.is_empty() {
+        return Err("Blackboard entry requires non-empty title and content".into());
+    }
+    let clean_label = safe_truncate_prefix(
+        if author_label.trim().is_empty() {
+            "Agent"
+        } else {
+            author_label.trim()
+        },
+        64,
+    );
+    let clean_refs: Vec<String> = file_refs
+        .into_iter()
+        .map(|r| safe_truncate_prefix(r.trim(), 180))
+        .filter(|r| !r.is_empty())
+        .take(12)
+        .collect();
+    let entry = BlackboardEntry {
+        id: format!("bb-{}", &Uuid::new_v4().to_string()[..8]),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        author_thread_id: safe_truncate_prefix(author_thread_id.trim(), 96),
+        author_label: clean_label,
+        topic: normalize_blackboard_topic(topic),
+        title: clean_title,
+        content: clean_content,
+        target_thread_id: target_thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96)),
+        file_refs: clean_refs,
+        severity: normalize_blackboard_severity(severity),
+        consumed_by_target: false,
+    };
+    let path = workspace_blackboard_file_path(workspace_root)?;
+    let _guard = workspace_blackboard_lock()
+        .lock()
+        .map_err(|_| "Workspace blackboard lock poisoned".to_string())?;
+    let mut entries = load_blackboard_unlocked(&path)?;
+    entries.push(entry.clone());
+    if entries.len() > MAX_BLACKBOARD_ENTRIES {
+        let drop_n = entries.len() - MAX_BLACKBOARD_ENTRIES;
+        entries.drain(0..drop_n);
+    }
+    save_blackboard_unlocked(&path, &entries)?;
+    Ok(entry)
+}
+
+pub fn clear_workspace_blackboard(workspace_root: &str) -> Result<(), String> {
+    let path = workspace_blackboard_file_path(workspace_root)?;
+    let _guard = workspace_blackboard_lock()
+        .lock()
+        .map_err(|_| "Workspace blackboard lock poisoned".to_string())?;
+    save_blackboard_unlocked(&path, &[])
+}
+
+/// Removes blackboard entries authored by or directly addressed to any deleted thread ID
+/// (including nested `"{tid}-sub-*"` child subagent threads) so deleted chats/swarms never
+/// leave ghost notes on disk after app restart.
+pub fn prune_workspace_blackboard_for_threads(
+    workspace_root: &str,
+    thread_ids: &[String],
+) -> Result<usize, String> {
+    let clean_ids: Vec<String> = thread_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_ids.is_empty() {
+        return Ok(0);
+    }
+    let path = workspace_blackboard_file_path(workspace_root)?;
+    let _guard = workspace_blackboard_lock()
+        .lock()
+        .map_err(|_| "Workspace blackboard lock poisoned".to_string())?;
+    let mut entries = load_blackboard_unlocked(&path)?;
+    let before = entries.len();
+    let matches_any = |candidate: &str| -> bool {
+        clean_ids.iter().any(|tid| {
+            candidate == tid
+                || candidate
+                    .strip_prefix(tid.as_str())
+                    .is_some_and(|rest| rest.starts_with("-sub-"))
+        })
+    };
+    entries.retain(|e| {
+        let author_hit = matches_any(&e.author_thread_id);
+        let target_hit = e.target_thread_id.as_deref().is_some_and(matches_any);
+        !author_hit && !target_hit
+    });
+    let removed = before.saturating_sub(entries.len());
+    if removed > 0 {
+        save_blackboard_unlocked(&path, &entries)?;
+    }
+    Ok(removed)
+}
+
+fn mark_blackboard_entries_consumed_on_disk(workspace_root: &str, entry_ids: &[String]) {
+    if entry_ids.is_empty() {
+        return;
+    }
+    let Ok(path) = workspace_blackboard_file_path(workspace_root) else {
+        return;
+    };
+    let Ok(_guard) = workspace_blackboard_lock().lock() else {
+        return;
+    };
+    let Ok(mut entries) = load_blackboard_unlocked(&path) else {
+        return;
+    };
+    let mut changed = false;
+    for entry in &mut entries {
+        if !entry.consumed_by_target && entry_ids.iter().any(|id| id == &entry.id) {
+            entry.consumed_by_target = true;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_blackboard_unlocked(&path, &entries);
+    }
+}
+
+pub fn format_blackboard_for_system_prompt(
+    workspace_root: &str,
+    quarantine_target_data: bool,
+) -> Option<String> {
+    let entries = list_workspace_blackboard(workspace_root, None, 8).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "### Shared Cross-Agent Blackboard ({} recent peer/sub-agent note(s))",
+        entries.len()
+    )];
+    for e in &entries {
+        let sev = e
+            .severity
+            .as_deref()
+            .map(|s| format!("[{}] ", s.to_ascii_uppercase()))
+            .unwrap_or_default();
+        let refs = if e.file_refs.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", e.file_refs.join(", "))
+        };
+        lines.push(format!(
+            "- [{} · {}] {}{}: {}{}",
+            e.topic,
+            e.author_label,
+            sev,
+            e.title,
+            safe_truncate_prefix(&e.content, 240),
+            refs
+        ));
+    }
+    let joined = lines.join("\n");
+    Some(wrap_quarantine("agent_blackboard", &joined, quarantine_target_data))
+}
+
+fn exec_agent_blackboard(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    quarantine_target_data: bool,
+    started: Instant,
+) -> ToolExecutionResult {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("read")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "list_streams" => {
+            let peers = list_peer_streams_for_workspace(workspace_root, Some(thread_id));
+            if peers.is_empty() {
+                ok_local_or_scope(
+                    "local",
+                    "No sibling streams or swarm lanes active in this workspace".into(),
+                    "No other chats, swarm lanes, or sub-agents are registered for this workspace yet.".into(),
+                    started,
+                )
+            } else {
+                let running_n = peers.iter().filter(|p| p.status == "running").count();
+                let raw_out = peers
+                    .iter()
+                    .map(|p| {
+                        let role = p.swarm_lane_role.as_deref().unwrap_or("chat");
+                        let tool = p
+                            .active_tool
+                            .as_deref()
+                            .map(|t| format!(" | tool={t}"))
+                            .unwrap_or_default();
+                        let files = if p.touched_files.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | files=[{}]", p.touched_files.iter().take(6).cloned().collect::<Vec<_>>().join(", "))
+                        };
+                        let sum = if p.last_summary.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n  Last: {}", safe_truncate_prefix(&p.last_summary, 220))
+                        };
+                        format!(
+                            "- thread_id=`{}` | title=\"{}\" | status={} | role={} | model={}{}{}{}",
+                            p.thread_id, p.title, p.status, role, p.model_id, tool, files, sum
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ok_local_or_scope(
+                    "local",
+                    format!("Listed {} peer stream(s) ({running_n} running)", peers.len()),
+                    wrap_quarantine("agent_blackboard", &raw_out, quarantine_target_data),
+                    started,
+                )
+            }
+        }
+        "read_stream" => {
+            let target = args
+                .get("target_thread_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return err_local("agent_blackboard action 'read_stream' requires 'target_thread_id' (call action='list_streams' first)".into(), started);
+            }
+            match read_peer_stream_digest(workspace_root, target) {
+                Ok(desc) => {
+                    let peer_notes: Vec<BlackboardEntry> = list_workspace_blackboard(workspace_root, None, 30)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| e.author_thread_id == desc.thread_id)
+                        .collect();
+                    let mut parts = vec![format!(
+                        "Stream: {} (`{}`)\nStatus: {} | Role: {} | Model: {}",
+                        desc.title,
+                        desc.thread_id,
+                        desc.status,
+                        desc.swarm_lane_role.as_deref().unwrap_or("chat"),
+                        desc.model_id
+                    )];
+                    if let Some(t) = desc.active_tool.as_deref() {
+                        parts.push(format!("Active Tool: {t}"));
+                    }
+                    if !desc.touched_files.is_empty() {
+                        parts.push(format!("Touched Files: {}", desc.touched_files.join(", ")));
+                    }
+                    if !desc.recent_digest.is_empty() {
+                        parts.push(format!("Recent Context Digest:\n{}", desc.recent_digest));
+                    } else if !desc.last_summary.is_empty() {
+                        parts.push(format!("Latest Summary:\n{}", desc.last_summary));
+                    } else {
+                        parts.push("Recent Context Digest: (no assistant output recorded yet)".into());
+                    }
+                    if !peer_notes.is_empty() {
+                        let notes_str = peer_notes
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .rev()
+                            .map(|e| format!("- [{}] {}: {}", e.topic, e.title, safe_truncate_prefix(&e.content, 360)))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        parts.push(format!("Published Blackboard Notes:\n{notes_str}"));
+                    }
+                    let joined = parts.join("\n\n");
+                    ok_local_or_scope(
+                        "local",
+                        format!("Read context from '{}' ({})", desc.title, desc.status),
+                        wrap_quarantine_with_limit("agent_blackboard", &joined, quarantine_target_data, 10_000),
+                        started,
+                    )
+                }
+                Err(e) => err_local(e, started),
+            }
+        }
+        "send" => {
+            let target = args
+                .get("target_thread_id")
+                .and_then(Value::as_str)
+                .unwrap_or("*")
+                .trim();
+            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("handoff");
+            let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            let author_label = args.get("author_label").and_then(Value::as_str).unwrap_or("");
+            let severity = args.get("severity").and_then(Value::as_str);
+            let file_refs: Vec<String> = args
+                .get("file_refs")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            let is_broadcast = target == "*" || target.eq_ignore_ascii_case("all");
+            let next_hop = current_peer_hop_depth(thread_id).saturating_add(1);
+            match deliver_peer_message(
+                workspace_root,
+                thread_id,
+                author_label,
+                target,
+                topic,
+                title,
+                content,
+                file_refs,
+                severity,
+                next_hop,
+                false,
+                None,
+            ) {
+                Ok(outcome) => {
+                    if let Ok(val) = serde_json::to_value(&outcome.entry) {
+                        push_pending_ui_event(
+                            thread_id,
+                            AutonomousUiNotification::BlackboardUpdated { entry: val },
+                        );
+                    }
+                    push_pending_ui_event(
+                        thread_id,
+                        AutonomousUiNotification::PeerExchangeRecorded {
+                            exchange_id: outcome.entry.id.clone(),
+                            direction: if is_broadcast { "broadcast".into() } else { "sent".into() },
+                            from_thread_id: outcome.entry.author_thread_id.clone(),
+                            from_label: outcome.entry.author_label.clone(),
+                            to_thread_id: if is_broadcast { None } else { Some(target.to_string()) },
+                            to_label: outcome.target_label.clone(),
+                            topic: outcome.entry.topic.clone(),
+                            title: outcome.entry.title.clone(),
+                            content: outcome.entry.content.clone(),
+                            file_refs: outcome.entry.file_refs.clone(),
+                            delivered_live: outcome.delivered_live,
+                            timestamp: outcome.entry.timestamp.clone(),
+                        },
+                    );
+                    let delivery_note = if is_broadcast {
+                        if outcome.delivered_live_targets.is_empty() {
+                            "Published to shared blackboard (no other sibling streams currently running).".to_string()
+                        } else {
+                            format!(
+                                "Delivered live mid-turn to {} active sibling stream(s) ({}) and stored on blackboard.",
+                                outcome.delivered_live_targets.len(),
+                                outcome.delivered_live_targets.join(", ")
+                            )
+                        }
+                    } else if outcome.delivered_live {
+                        format!(
+                            "Delivered live mid-turn into running stream '{}' ({}) and persisted to blackboard.",
+                            outcome.target_label, target
+                        )
+                    } else {
+                        format!(
+                            "Queued for '{}' ({}) on shared blackboard (stream is currently idle; will receive context automatically on its next turn).",
+                            outcome.target_label, target
+                        )
+                    };
+                    ok_local_or_scope(
+                        "local",
+                        format!(
+                            "{} '{}' → {}",
+                            if is_broadcast { "Broadcast" } else { "Sent" },
+                            outcome.entry.title,
+                            outcome.target_label
+                        ),
+                        delivery_note,
+                        started,
+                    )
+                }
+                Err(e) => err_local(e, started),
+            }
+        }
+        "post" => {
+            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("discovery");
+            let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            let author_label = args.get("author_label").and_then(Value::as_str).unwrap_or("");
+            let target_thread_id = args
+                .get("target_thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let notify_peers = args
+                .get("notify_peers")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let severity = args.get("severity").and_then(Value::as_str);
+            let file_refs: Vec<String> = args
+                .get("file_refs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if target_thread_id.is_some() || notify_peers {
+                let effective_target = target_thread_id.unwrap_or("*");
+                let is_bcast = effective_target == "*" || effective_target.eq_ignore_ascii_case("all");
+                let next_hop = current_peer_hop_depth(thread_id).saturating_add(1);
+                match deliver_peer_message(
+                    workspace_root,
+                    thread_id,
+                    author_label,
+                    effective_target,
+                    topic,
+                    title,
+                    content,
+                    file_refs,
+                    severity,
+                    next_hop,
+                    false,
+                    None,
+                ) {
+                    Ok(outcome) => {
+                        if let Ok(val) = serde_json::to_value(&outcome.entry) {
+                            push_pending_ui_event(
+                                thread_id,
+                                AutonomousUiNotification::BlackboardUpdated { entry: val },
+                            );
+                        }
+                        push_pending_ui_event(
+                            thread_id,
+                            AutonomousUiNotification::PeerExchangeRecorded {
+                                exchange_id: outcome.entry.id.clone(),
+                                direction: if is_bcast { "broadcast".into() } else { "sent".into() },
+                                from_thread_id: outcome.entry.author_thread_id.clone(),
+                                from_label: outcome.entry.author_label.clone(),
+                                to_thread_id: if is_bcast { None } else { Some(effective_target.to_string()) },
+                                to_label: outcome.target_label.clone(),
+                                topic: outcome.entry.topic.clone(),
+                                title: outcome.entry.title.clone(),
+                                content: outcome.entry.content.clone(),
+                                file_refs: outcome.entry.file_refs.clone(),
+                                delivered_live: outcome.delivered_live,
+                                timestamp: outcome.entry.timestamp.clone(),
+                            },
+                        );
+                        return ok_local_or_scope(
+                            "local",
+                            format!(
+                                "Published [{}] '{}' → {} ({})",
+                                outcome.entry.topic, outcome.entry.title, outcome.target_label, outcome.entry.id
+                            ),
+                            if outcome.delivered_live {
+                                format!(
+                                    "Blackboard entry {} stored and pushed live to {} active peer stream(s).",
+                                    outcome.entry.id,
+                                    outcome.delivered_live_targets.len()
+                                )
+                            } else {
+                                format!("Blackboard entry {} stored and addressed to {}.", outcome.entry.id, outcome.target_label)
+                            },
+                            started,
+                        );
+                    }
+                    Err(e) => return err_local(e, started),
+                }
+            }
+            let effective_label = if !author_label.trim().is_empty() {
+                author_label
+            } else if thread_id.contains("-sub-") {
+                "Sub-Agent"
+            } else {
+                "Agent"
+            };
+            match post_workspace_blackboard(
+                workspace_root,
+                thread_id,
+                effective_label,
+                topic,
+                title,
+                content,
+                None,
+                file_refs,
+                severity,
+            ) {
+                Ok(entry) => {
+                    if let Ok(val) = serde_json::to_value(&entry) {
+                        push_pending_ui_event(
+                            thread_id,
+                            AutonomousUiNotification::BlackboardUpdated { entry: val },
+                        );
+                    }
+                    ok_local_or_scope(
+                        "local",
+                        format!("Published [{}] '{}' to shared blackboard ({})", entry.topic, entry.title, entry.id),
+                        format!("Blackboard entry {} stored and broadcast to sibling agents/lanes.", entry.id),
+                        started,
+                    )
+                }
+                Err(e) => err_local(e, started),
+            }
+        }
+        "merge_completed" => match list_workspace_blackboard(workspace_root, None, 60) {
+            Ok(entries) => {
+                let relevant: Vec<&BlackboardEntry> = entries
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e.topic.as_str(),
+                            "handoff" | "finding" | "discovery" | "invariant" | "endpoint" | "artifact"
+                        )
+                    })
+                    .collect();
+                if relevant.is_empty() {
+                    ok_local_or_scope(
+                        "local",
+                        "Shared blackboard has no completed peer handoffs yet".into(),
+                        "No sub-agent or sibling lane entries have been published to the workspace blackboard yet.".into(),
+                        started,
+                    )
+                } else {
+                    let raw_body = relevant
+                        .iter()
+                        .map(|e| {
+                            let sev = e
+                                .severity
+                                .as_deref()
+                                .map(|s| format!(" [{}]", s.to_ascii_uppercase()))
+                                .unwrap_or_default();
+                            let refs = if e.file_refs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n  Refs: {}", e.file_refs.join(", "))
+                            };
+                            format!(
+                                "### {} ({} · {}){}\n{}{}",
+                                e.title, e.author_label, e.topic, sev, e.content, refs
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let body = if raw_body.chars().count() > MAX_BLACKBOARD_TOOL_OUTPUT_CHARS {
+                        format!(
+                            "{}\n\n[... truncated at {} chars; query with topic/limit/since_id for targeted entries ...]",
+                            safe_truncate_prefix(&raw_body, MAX_BLACKBOARD_TOOL_OUTPUT_CHARS),
+                            MAX_BLACKBOARD_TOOL_OUTPUT_CHARS
+                        )
+                    } else {
+                        raw_body
+                    };
+                    ok_local_or_scope(
+                        "local",
+                        format!("Merged {} peer/sub-agent blackboard entries", relevant.len()),
+                        wrap_quarantine("agent_blackboard", &body, quarantine_target_data),
+                        started,
+                    )
+                }
+            }
+            Err(e) => err_local(e, started),
+        },
+        "read" | "list" => {
+            let topic = args.get("topic").and_then(Value::as_str);
+            let target_filter = args
+                .get("target_thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let since_id = args
+                .get("since_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 80) as usize;
+            match list_workspace_blackboard(workspace_root, topic, MAX_BLACKBOARD_ENTRIES) {
+                Ok(mut entries) => {
+                    if let Some(cursor_id) = since_id {
+                        if let Some(pos) = entries.iter().position(|e| e.id == cursor_id) {
+                            entries = entries.split_off(pos + 1);
+                        }
+                    }
+                    if let Some(tgt) = target_filter {
+                        entries.retain(|e| {
+                            e.target_thread_id.is_none()
+                                || e.target_thread_id.as_deref() == Some(tgt)
+                        });
+                    }
+                    if entries.len() > limit {
+                        entries = entries.split_off(entries.len() - limit);
+                    }
+                    if entries.is_empty() {
+                        ok_local_or_scope(
+                            "local",
+                            "Shared blackboard empty (0 matching entries)".into(),
+                            "No matching cross-agent blackboard entries found.".into(),
+                            started,
+                        )
+                    } else {
+                        let raw_body = entries
+                            .iter()
+                            .map(|e| {
+                                let tgt = e
+                                    .target_thread_id
+                                    .as_deref()
+                                    .map(|t| format!(" -> {t}"))
+                                    .unwrap_or_default();
+                                let refs = if e.file_refs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" [refs: {}]", e.file_refs.join(", "))
+                                };
+                                format!(
+                                    "- [{} | {} | {}{}] {}: {}{}",
+                                    e.id, e.topic, e.author_label, tgt, e.title, e.content, refs
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let body = if raw_body.chars().count() > MAX_BLACKBOARD_TOOL_OUTPUT_CHARS {
+                            format!(
+                                "{}\n\n[... truncated at {} chars; narrow with topic/limit/since_id ...]",
+                                safe_truncate_prefix(&raw_body, MAX_BLACKBOARD_TOOL_OUTPUT_CHARS),
+                                MAX_BLACKBOARD_TOOL_OUTPUT_CHARS
+                            )
+                        } else {
+                            raw_body
+                        };
+                        ok_local_or_scope(
+                            "local",
+                            format!("Read {} shared blackboard entries", entries.len()),
+                            wrap_quarantine("agent_blackboard", &body, quarantine_target_data),
+                            started,
+                        )
+                    }
+                }
+                Err(e) => err_local(e, started),
+            }
+        }
+        other => err_local(
+            format!("Unsupported agent_blackboard action '{other}'. Use post | read | merge_completed | list_streams | read_stream | send."),
+            started,
+        ),
+    }
+}
+
+pub fn exec_agent_memory(
+    args: &Value,
+    workspace_root: &str,
+    quarantine_target_data: bool,
+    read_only_only: bool,
+    started: Instant,
+) -> ToolExecutionResult {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
+    let content = args.get("content").and_then(Value::as_str).unwrap_or("").trim();
+
+    if read_only_only && matches!(action.as_str(), "write" | "delete") {
+        return blocked_with_scope(
+            "local",
+            format!("agent_memory '{action}' is disabled inside read-only worker lanes"),
+            started,
+        );
+    }
+
+    match action.as_str() {
+        "list" => match list_workspace_memories(workspace_root) {
+            Ok(entries) => {
+                if entries.is_empty() {
+                    ok_local_or_scope(
+                        "local",
+                        "Workspace memory empty (0 entries)".into(),
+                        "No durable workspace memory entries saved yet.".into(),
+                        started,
+                    )
+                } else {
+                    let body = entries
+                        .iter()
+                        .map(|e| format!("- [{}] {}: {}", e.updated_at, e.key, e.content))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ok_local_or_scope(
+                        "local",
+                        format!("Listed {} workspace memory note(s)", entries.len()),
+                        wrap_quarantine("agent_memory", &body, quarantine_target_data),
+                        started,
+                    )
+                }
+            }
+            Err(e) => err_local(e, started),
+        },
+        "read" => {
+            if key.is_empty() {
+                return err_local("agent_memory 'read' requires 'key'".into(), started);
+            }
+            match list_workspace_memories(workspace_root) {
+                Ok(entries) => match entries.into_iter().find(|e| e.key == key) {
+                    Some(entry) => ok_local_or_scope(
+                        "local",
+                        format!("Read memory '{}'", entry.key),
+                        wrap_quarantine(
+                            "agent_memory",
+                            &format!("[{}] {}\n{}", entry.updated_at, entry.key, entry.content),
+                            quarantine_target_data,
+                        ),
+                        started,
+                    ),
+                    None => ok_local_or_scope(
+                        "local",
+                        format!("Memory '{key}' not found"),
+                        format!("No workspace memory entry found for key '{key}'."),
+                        started,
+                    ),
+                },
+                Err(e) => err_local(e, started),
+            }
+        }
+        "write" => match upsert_workspace_memory(workspace_root, key, content) {
+            Ok(entry) => ok_local_or_scope(
+                "local",
+                format!("Saved durable memory '{}'", entry.key),
+                format!("Saved workspace memory '{}' ({} chars).", entry.key, entry.content.len()),
+                started,
+            ),
+            Err(e) => err_local(e, started),
+        },
+        "delete" => match delete_workspace_memory(workspace_root, key) {
+            Ok(removed) => ok_local_or_scope(
+                "local",
+                if removed {
+                    format!("Deleted memory '{key}'")
+                } else {
+                    format!("Memory '{key}' did not exist")
+                },
+                if removed {
+                    format!("Removed workspace memory '{key}'.")
+                } else {
+                    format!("No entry existed for '{key}'.")
+                },
+                started,
+            ),
+            Err(e) => err_local(e, started),
+        },
+        other => err_local(
+            format!("Unknown agent_memory action '{other}'. Expected list | read | write | delete"),
+            started,
+        ),
+    }
+}
+
+async fn exec_bg_process_start(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    quarantine_target_data: bool,
+    scrub_worker_env: bool,
+    started: Instant,
+) -> ToolExecutionResult {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if command.is_empty() {
+        return err_local("bg_process_start requires a non-empty 'command'".into(), started);
+    }
+    let rel_cwd = args.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+    let target_cwd = match resolve_confined_workspace_path(workspace_root, rel_cwd) {
+        Ok(p) => p,
+        Err(reason) => return blocked_with_scope("local", reason, started),
+    };
+    let confined_ws = match resolve_confined_workspace_path(workspace_root, "") {
+        Ok(p) => p,
+        Err(reason) => return blocked_with_scope("local", reason, started),
+    };
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let wait_ms = args
+        .get("startup_wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(1200)
+        .min(5000);
+    let ready_pattern = args
+        .get("ready_pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let mgr = global_bg_process_manager();
+    let info = match mgr.start(
+        BgProcessStartRequest {
+            command,
+            label,
+            cwd: target_cwd,
+            scrub_secrets: scrub_worker_env,
+            started_by: "agent".into(),
+        },
+        Some(&confined_ws),
+    ) {
+        Ok(i) => i,
+        Err(e) => return err_local(e, started),
+    };
+
+    if wait_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if let Ok(logs) = mgr.read_logs(&info.id, Some(80), None) {
+                if logs.status == "exited" {
+                    break;
+                }
+                if let Some(ref pat) = ready_pattern {
+                    if logs.output.to_lowercase().contains(pat) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let latest = mgr.get(&info.id).unwrap_or(info);
+    push_pending_ui_event(
+        thread_id,
+        AutonomousUiNotification::BgProcessChanged {
+            process_id: latest.id.clone(),
+            status: latest.status.clone(),
+        },
+    );
+    let logs = mgr
+        .read_logs(&latest.id, Some(80), None)
+        .map(|l| l.output)
+        .unwrap_or_default();
+    let ports_note = if latest.detected_ports.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " · ports: {}",
+            latest
+                .detected_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let summary = format!(
+        "Background process {} ({}) is {} (pid={:?}{ports_note})",
+        latest.id, latest.label, latest.status, latest.pid
+    );
+    let raw_out = format!(
+        "Process ID: {}\nLabel: {}\nPID: {:?}\nStatus: {} (exit_code={:?})\nDetected Ports: {:?}\nCWD: {}\n\nStartup Output:\n{}",
+        latest.id,
+        latest.label,
+        latest.pid,
+        latest.status,
+        latest.exit_code,
+        latest.detected_ports,
+        latest.cwd,
+        if logs.trim().is_empty() { "(no stdout/stderr emitted yet)" } else { &logs }
+    );
+    let safe = wrap_quarantine("bg_process_start", &raw_out, quarantine_target_data);
+    ok_local_or_scope("local", summary, safe, started)
+}
+
+fn exec_bg_process_list(
+    workspace_root: &str,
+    started: Instant,
+) -> ToolExecutionResult {
+    let confined_ws = match resolve_confined_workspace_path(workspace_root, "") {
+        Ok(p) => p,
+        Err(reason) => return blocked_with_scope("local", reason, started),
+    };
+    let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let mgr = global_bg_process_manager();
+    match mgr.list() {
+        Ok(list) => {
+            let scoped: Vec<_> = list
+                .into_iter()
+                .filter(|p| path_starts_with_platform(&normalize_path_for_compare(Path::new(&p.cwd)), &norm_ws))
+                .collect();
+            let running = scoped.iter().filter(|p| p.status == "running").count();
+            let summary = format!("{} background process(es) ({running} running)", scoped.len());
+            let body = if scoped.is_empty() {
+                "No background processes recorded in this workspace.".to_string()
+            } else {
+                scoped
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} | {} | pid={:?} | {} (exit={:?}) | ports={:?} | uptime={}ms | cmd={}",
+                            p.id, p.label, p.pid, p.status, p.exit_code, p.detected_ports, p.uptime_ms, p.command
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            ok_local_or_scope("local", summary, body, started)
+        }
+        Err(e) => err_local(e, started),
+    }
+}
+
+fn exec_bg_process_logs(
+    args: &Value,
+    workspace_root: &str,
+    quarantine_target_data: bool,
+    started: Instant,
+) -> ToolExecutionResult {
+    let id = args.get("process_id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        return err_local("bg_process_logs requires 'process_id'".into(), started);
+    }
+    let tail_lines = args
+        .get("tail_lines")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 1000) as usize);
+    let grep = args.get("grep").and_then(Value::as_str);
+    let mgr = global_bg_process_manager();
+    let info = match mgr.get(id) {
+        Ok(i) => i,
+        Err(e) => return err_local(e, started),
+    };
+    if let Err(reason) = bg_process_within_workspace(&info.cwd, workspace_root) {
+        return blocked_with_scope("local", reason, started);
+    }
+    match mgr.read_logs(id, tail_lines, grep) {
+        Ok(payload) => {
+            let summary = format!(
+                "Read logs for {} ({}, ports={:?}, {} bytes)",
+                payload.id, payload.status, payload.detected_ports, payload.total_bytes
+            );
+            let raw = format!(
+                "Process {} | status={} | exit_code={:?} | ports={:?}\n{}",
+                payload.id,
+                payload.status,
+                payload.exit_code,
+                payload.detected_ports,
+                if payload.output.is_empty() {
+                    "(no matching output lines)"
+                } else {
+                    &payload.output
+                }
+            );
+            let safe = wrap_quarantine("bg_process_logs", &raw, quarantine_target_data);
+            ok_local_or_scope("local", summary, safe, started)
+        }
+        Err(e) => err_local(e, started),
+    }
+}
+
+fn exec_bg_process_write_stdin(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    started: Instant,
+) -> ToolExecutionResult {
+    let id = args.get("process_id").and_then(Value::as_str).unwrap_or("").trim();
+    let input = args.get("input").and_then(Value::as_str).unwrap_or("");
+    if id.is_empty() {
+        return err_local("bg_process_write_stdin requires 'process_id'".into(), started);
+    }
+    let mgr = global_bg_process_manager();
+    let info = match mgr.get(id) {
+        Ok(i) => i,
+        Err(e) => return err_local(e, started),
+    };
+    if let Err(reason) = bg_process_within_workspace(&info.cwd, workspace_root) {
+        return blocked_with_scope("local", reason, started);
+    }
+    match mgr.write_stdin(id, input) {
+        Ok(()) => {
+            push_pending_ui_event(
+                thread_id,
+                AutonomousUiNotification::BgProcessChanged {
+                    process_id: id.to_string(),
+                    status: info.status.clone(),
+                },
+            );
+            ok_local_or_scope(
+                "local",
+                format!("Sent {} bytes to {} stdin", input.len(), id),
+                format!("Wrote {} bytes to background process '{}'.", input.len(), id),
+                started,
+            )
+        }
+        Err(e) => err_local(e, started),
+    }
+}
+
+async fn exec_bg_process_stop(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    started: Instant,
+) -> ToolExecutionResult {
+    let id = args
+        .get("process_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    if id.is_empty() {
+        return err_local("bg_process_stop requires 'process_id'".into(), started);
+    }
+    let mgr = global_bg_process_manager();
+    let info = match mgr.get(&id) {
+        Ok(i) => i,
+        Err(e) => return err_local(e, started),
+    };
+    if let Err(reason) = bg_process_within_workspace(&info.cwd, workspace_root) {
+        return blocked_with_scope("local", reason, started);
+    }
+    match mgr.stop(&id, force) {
+        Ok(stopped) => {
+            push_pending_ui_event(
+                thread_id,
+                AutonomousUiNotification::BgProcessChanged {
+                    process_id: stopped.id.clone(),
+                    status: stopped.status.clone(),
+                },
+            );
+            ok_local_or_scope(
+                "local",
+                format!("Stopped background process {} ({})", stopped.id, stopped.label),
+                format!(
+                    "Terminated {} ({}) · exit_code={:?} · runtime={}ms",
+                    stopped.id, stopped.label, stopped.exit_code, stopped.uptime_ms
+                ),
+                started,
+            )
+        }
+        Err(e) => err_local(e, started),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedDagNode {
+    id: String,
+    label: String,
+    role: String,
+    status: String,
+    detail: String,
+    x: i32,
+    y: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hypothesis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evidence_refs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_thread_id: Option<String>,
+    updated_at: String,
+}
+
+fn workspace_dag_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn workspace_dag_file_path(workspace_root: &str) -> Result<PathBuf, String> {
+    let confined_ws = resolve_confined_workspace_path(workspace_root, "")?;
+    let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let ws_hash = hex::encode(Sha256::digest(norm_ws.to_string_lossy().as_bytes()));
+    let app_dir = PathBuf::from(abliterated_platform::platform_info().app_data_dir);
+    abliterated_platform::ensure_private_dir(&app_dir, "app data directory")?;
+    let dag_dir = app_dir.join("workspace_dag");
+    abliterated_platform::ensure_private_dir(&dag_dir, "workspace dag directory")?;
+    Ok(dag_dir.join(format!("{ws_hash}.json")))
+}
+
+const MAX_DAG_FILE_BYTES: usize = 512 * 1024;
+
+fn load_dag_nodes_unlocked(path: &Path) -> Result<Vec<PersistedDagNode>, String> {
+    use std::io::Read;
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing symlinked or non-regular workspace DAG file".into());
+            }
+            if meta.len() > MAX_DAG_FILE_BYTES as u64 {
+                return Err("Workspace DAG file exceeds 512 KiB safety bound".into());
+            }
+            meta
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Failed checking workspace DAG file: {e}")),
+    };
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|e| format!("Failed opening workspace DAG: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting workspace DAG: {e}"))?;
+    if !meta.is_file() {
+        return Err("Workspace DAG must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre_meta.dev() || meta.ino() != pre_meta.ino() {
+            return Err("Refusing workspace DAG file swapped concurrently during open".into());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_DAG_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading workspace DAG: {e}"))?;
+    if buf.len() > MAX_DAG_FILE_BYTES {
+        return Err("Workspace DAG file exceeds 512 KiB safety bound".into());
+    }
+    serde_json::from_slice::<Vec<PersistedDagNode>>(&buf)
+        .map_err(|e| format!("Corrupt workspace DAG JSON: {e}"))
+}
+
+fn save_dag_nodes_unlocked(path: &Path, nodes: &[PersistedDagNode]) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing to overwrite symlinked or non-regular workspace DAG file".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed inspecting workspace DAG file: {e}")),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid workspace DAG parent path".to_string())?;
+    let tmp_path = parent.join(format!(".dag-{}.tmp", Uuid::new_v4()));
+    let mut bounded_nodes = nodes.to_vec();
+    let mut payload = serde_json::to_string_pretty(&bounded_nodes)
+        .map_err(|e| format!("Failed serializing workspace DAG: {e}"))?;
+    while payload.len() > MAX_DAG_FILE_BYTES && bounded_nodes.len() > 1 {
+        bounded_nodes.remove(0);
+        payload = serde_json::to_string_pretty(&bounded_nodes)
+            .map_err(|e| format!("Failed serializing workspace DAG: {e}"))?;
+    }
+    if payload.len() > MAX_DAG_FILE_BYTES {
+        return Err("Single workspace DAG node exceeds 512 KiB safety bound".into());
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed creating temp DAG file: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("Failed writing temp DAG file: {e}"))?;
+        drop(f);
+        #[cfg(windows)]
+        {
+            if fs::symlink_metadata(path).is_ok() {
+                let bak_path = parent.join(format!(".dag-{}.bak", Uuid::new_v4()));
+                fs::rename(path, &bak_path)
+                    .map_err(|e| format!("Failed staging backup DAG file: {e}"))?;
+                if let Err(e) = fs::rename(&tmp_path, path) {
+                    let _ = fs::rename(&bak_path, path);
+                    return Err(format!("Failed committing DAG file: {e}"));
+                }
+                let _ = fs::remove_file(&bak_path);
+                return Ok(());
+            }
+        }
+        fs::rename(&tmp_path, path).map_err(|e| format!("Failed committing DAG file: {e}"))
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn persist_dag_node(
+    workspace_root: &str,
+    node: &PersistedDagNode,
+    preserve_existing_role: bool,
+) -> Result<PersistedDagNode, String> {
+    let path = workspace_dag_file_path(workspace_root)?;
+    let _guard = workspace_dag_lock()
+        .lock()
+        .map_err(|_| "Workspace DAG lock poisoned".to_string())?;
+    let mut nodes = load_dag_nodes_unlocked(&path)?;
+    let final_node = if let Some(existing) = nodes.iter_mut().find(|n| n.id == node.id) {
+        let mut merged_refs = existing.evidence_refs.clone();
+        for r in &node.evidence_refs {
+            if !merged_refs.contains(r) {
+                merged_refs.push(r.clone());
+            }
+        }
+        if merged_refs.len() > 24 {
+            let excess = merged_refs.len() - 24;
+            merged_refs.drain(..excess);
+        }
+        let merged = PersistedDagNode {
+            id: existing.id.clone(),
+            label: if node.label.trim().is_empty() {
+                existing.label.clone()
+            } else {
+                node.label.clone()
+            },
+            role: if preserve_existing_role && !existing.role.trim().is_empty() {
+                existing.role.clone()
+            } else {
+                node.role.clone()
+            },
+            status: node.status.clone(),
+            detail: if node.detail.trim().is_empty() {
+                existing.detail.clone()
+            } else {
+                node.detail.clone()
+            },
+            x: existing.x,
+            y: existing.y,
+            parent_id: node.parent_id.clone().or_else(|| existing.parent_id.clone()),
+            edge_kind: node.edge_kind.clone().or_else(|| existing.edge_kind.clone()),
+            hypothesis: node.hypothesis.clone().or_else(|| existing.hypothesis.clone()),
+            confidence: node.confidence.or(existing.confidence),
+            evidence_refs: merged_refs,
+            linked_thread_id: node
+                .linked_thread_id
+                .clone()
+                .or_else(|| existing.linked_thread_id.clone()),
+            updated_at: node.updated_at.clone(),
+        };
+        *existing = merged.clone();
+        merged
+    } else {
+        if nodes.len() >= 256 {
+            nodes.remove(0);
+        }
+        nodes.push(node.clone());
+        node.clone()
+    };
+    save_dag_nodes_unlocked(&path, &nodes)?;
+    Ok(final_node)
+}
+
+fn exec_intent_dag_query(
+    args: &Value,
+    workspace_root: &str,
+    quarantine_target_data: bool,
+    started: Instant,
+) -> ToolExecutionResult {
+    let node_id = args
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status_filter = args
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let role_filter = args
+        .get("role")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(40)
+        .clamp(1, 120) as usize;
+
+    let path = match workspace_dag_file_path(workspace_root) {
+        Ok(p) => p,
+        Err(e) => return err_local(e, started),
+    };
+    let nodes = {
+        let _guard = workspace_dag_lock().lock().unwrap_or_else(|p| p.into_inner());
+        load_dag_nodes_unlocked(&path).unwrap_or_default()
+    };
+    let filtered: Vec<&PersistedDagNode> = nodes
+        .iter()
+        .filter(|n| {
+            if let Some(id) = node_id {
+                if n.id != id {
+                    return false;
+                }
+            }
+            if let Some(ref st) = status_filter {
+                if n.status != *st {
+                    return false;
+                }
+            }
+            if let Some(ref rl) = role_filter {
+                if n.role != *rl {
+                    return false;
+                }
+            }
+            true
+        })
+        .take(limit)
+        .collect();
+    if filtered.is_empty() {
+        return ok_local_or_scope(
+            "local",
+            format!("0 matching Dual-Graph nodes ({} total)", nodes.len()),
+            "No Dual-Graph nodes match the query yet. Use `intent_dag_upsert_node` to record assets, hypotheses, and findings.".into(),
+            started,
+        );
+    }
+    let lines: Vec<String> = filtered
+        .iter()
+        .map(|n| {
+            let parent = n
+                .parent_id
+                .as_deref()
+                .map(|p| {
+                    let ek = n.edge_kind.as_deref().unwrap_or("yields");
+                    format!(" <-[{ek}]- {p}")
+                })
+                .unwrap_or_default();
+            let conf = n
+                .confidence
+                .map(|c| format!(" conf={c:.2}"))
+                .unwrap_or_default();
+            let hyp = n
+                .hypothesis
+                .as_deref()
+                .map(|h| format!("\n  hypothesis: {h}"))
+                .unwrap_or_default();
+            let refs = if n.evidence_refs.is_empty() {
+                String::new()
+            } else {
+                format!("\n  evidence: [{}]", n.evidence_refs.join(", "))
+            };
+            format!(
+                "- [{}] {} ({}/{}{conf}){parent}: {}{hyp}{refs}",
+                n.id, n.label, n.role, n.status, n.detail
+            )
+        })
+        .collect();
+    let body = format!(
+        "Dual-Graph Nodes ({} shown / {} total):\n{}",
+        filtered.len(),
+        nodes.len(),
+        lines.join("\n")
+    );
+    ok_local_or_scope(
+        "local",
+        format!("Queried {} Dual-Graph node(s)", filtered.len()),
+        wrap_quarantine("intent_dag_query", &body, quarantine_target_data),
+        started,
+    )
+}
+
+fn exec_intent_dag_upsert_node(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    started: Instant,
+) -> ToolExecutionResult {
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if label.is_empty() {
+        return err_local("intent_dag_upsert_node requires a non-empty 'label'".into(), started);
+    }
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 64))
+        .unwrap_or_else(|| format!("dag-{}", &Uuid::new_v4().to_string()[..8]));
+    let role = match args
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("worker")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "objective" => "objective",
+        "planner" | "synthesizer" => "planner",
+        "asset" | "surface" => "asset",
+        "finding" => "finding",
+        _ => "worker",
+    };
+    let status = match args
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "queued" => "queued",
+        "completed" | "done" => "completed",
+        "blocked" => "blocked",
+        _ => "active",
+    };
+    let detail = args
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|s| safe_truncate_prefix(s, 220))
+        .unwrap_or_default();
+    let parent_id = args
+        .get("parent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 64));
+    let edge_kind = args
+        .get("edge_kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "spawns" | "yields" | "derived_from" | "proves"));
+    let hypothesis = args
+        .get("hypothesis")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 280));
+    let confidence = args
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0));
+    let evidence_refs: Vec<String> = args
+        .get("evidence_refs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .take(16)
+                .map(|s| safe_truncate_prefix(s.trim(), 160))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    static DAG_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let slot = DAG_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let col = (slot % 3) as i32;
+    let row = ((slot / 3) % 6) as i32;
+    let clean_label = safe_truncate_prefix(label, 84);
+    let explicit_role = args
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let persisted = PersistedDagNode {
+        id: id.clone(),
+        label: clean_label.clone(),
+        role: role.to_string(),
+        status: status.to_string(),
+        detail: detail.clone(),
+        x: 96 + col * 240,
+        y: 120 + row * 124,
+        parent_id: parent_id.clone(),
+        edge_kind: edge_kind.clone(),
+        hypothesis: hypothesis.clone(),
+        confidence,
+        evidence_refs: evidence_refs.clone(),
+        linked_thread_id: Some(safe_truncate_prefix(thread_id.trim(), 96)),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let merged_node = match persist_dag_node(workspace_root, &persisted, explicit_role.is_none()) {
+        Ok(n) => n,
+        Err(e) => return err_local(format!("Failed persisting intent DAG node: {e}"), started),
+    };
+    let node_val = serde_json::to_value(&merged_node).unwrap_or_else(|_| {
+        json!({
+            "id": merged_node.id,
+            "label": merged_node.label,
+            "role": merged_node.role,
+            "status": merged_node.status,
+            "detail": merged_node.detail,
+            "x": merged_node.x,
+            "y": merged_node.y,
+            "parentId": merged_node.parent_id,
+        })
+    });
+    push_pending_ui_event(
+        thread_id,
+        AutonomousUiNotification::SwarmNodeUpserted {
+            node: node_val.clone(),
+        },
+    );
+    ok_local_or_scope(
+        "local",
+        format!("Updated DAG node '{}' ({status})", safe_truncate_prefix(label, 52)),
+        serde_json::to_string_pretty(&node_val).unwrap_or_default(),
+        started,
+    )
+}
+
+async fn exec_audit_surface_radar(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    quarantine_target_data: bool,
+    started: Instant,
+) -> ToolExecutionResult {
+    let rel_sub = args
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cat_filter = args
+        .get("category")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let include_tests = args.get("include_tests").and_then(Value::as_bool).unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(80)
+        .clamp(1, 200) as usize;
+    let ws_root = workspace_root.to_string();
+    let thread_id_owned = thread_id.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let target_dir = match resolve_confined_workspace_path(&ws_root, &rel_sub) {
+            Ok(p) => p,
+            Err(reason) => return blocked_with_scope("local", reason, started),
+        };
+        let categories: &[(&str, &str)] = &[
+            (
+                "entrypoints",
+                r"#\[tauri::command\]|\b(?:router|app)\.(?:get|post|put|delete|patch|use|ws)\s*\(|@(?:app|router|bp)\.(?:route|get|post|put|delete|patch|websocket)\b|@(?:GetMapping|PostMapping|PutMapping|DeleteMapping|RequestMapping)\b|\b(?:http\.HandleFunc|gin\.Default|r\.(?:GET|POST|PUT|DELETE)|export\s+async\s+function\s+(?:GET|POST|PUT|DELETE|PATCH))\b|\baxum::routing::(?:get|post|put|delete)\b",
+            ),
+            (
+                "command-exec",
+                r"\b(?:Command::new|child_process|execSync|execFile|spawnSync|os\.system|subprocess\.(?:Popen|run|call)|exec\.Command|Runtime\.getRuntime\(\)\.exec)\b",
+            ),
+            (
+                "sql-query",
+                r"\b(?:rusqlite|sqlx::query|SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|prisma\.\$queryRaw|knex\.raw|sequelize\.query)\b",
+            ),
+            (
+                "deser-eval",
+                r"\b(?:eval\s*\(|new\s+Function\s*\(|pickle\.loads|yaml\.(?:load|unsafe_load)|serde_yaml::from_|unserialize\s*\(|ObjectInputStream|BinaryFormatter)\b",
+            ),
+            (
+                "fs-path",
+                r"\b(?:fs::(?:write|remove_file|remove_dir_all|rename|OpenOptions)|fs\.(?:writeFile|unlink|rmSync|createWriteStream)|os\.OpenFile|send_file|sendFile)\b",
+            ),
+            (
+                "outbound-http",
+                r"\b(?:reqwest::Client|fetch\s*\(|axios\.(?:get|post|request)|requests\.(?:get|post|request)|http\.NewRequest|urllib\.request\.urlopen)\b",
+            ),
+            (
+                "unsafe-dom",
+                r"\b(?:dangerouslySetInnerHTML|innerHTML\s*=|outerHTML\s*=|document\.write\s*\(|v-html|\{\{\{)\b",
+            ),
+            (
+                "auth-session",
+                r"\b(?:jwt\.(?:decode|verify)|jsonwebtoken|verify_signature|set_cookie|Set-Cookie|session\[|req\.user|allow_anonymous|skip_auth|bypass_auth)\b",
+            ),
+            (
+                "crypto-random",
+                r"\b(?:Math\.random|md5|sha1|AES/ECB|DES|RC4|InsecureSkipVerify|danger_accept_invalid_certs|verify\s*=\s*False|rejectUnauthorized\s*:\s*false)\b",
+            ),
+            (
+                "template-xxe",
+                r"\b(?:render_template_string|Template\s*\(|ejs\.render|pug\.render|DocumentBuilderFactory|xml\.etree|lxml\.etree|__proto__|constructor\.prototype)\b",
+            ),
+        ];
+
+        let exclude = if include_tests {
+            None
+        } else {
+            Some("*.test.*,*.spec.*,**/__tests__/**,**/tests/**".to_string())
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut ui_batches: Vec<Value> = Vec::new();
+        let mut total_hits = 0usize;
+        for (cat_id, pat) in categories {
+            if let Some(ref want) = cat_filter {
+                if want != cat_id {
+                    continue;
+                }
+            }
+            let per_cat_cap = (limit / 2).clamp(12, 80);
+            let q = SearchQuery {
+                root_path: target_dir.clone(),
+                pattern: (*pat).to_string(),
+                is_regex: true,
+                case_sensitive: false,
+                max_results: Some(per_cat_cap),
+                include_glob: None,
+                exclude_glob: exclude.clone(),
+            };
+            let mut cat_matches: Vec<Value> = Vec::new();
+            if let Ok(matches) = search::search_workspace(&q) {
+                for m in matches {
+                    let trimmed = m.line_preview.trim_start();
+                    if trimmed.starts_with("//")
+                        || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
+                        || trimmed.starts_with("/*")
+                        || trimmed.starts_with('*')
+                    {
+                        continue;
+                    }
+                    total_hits += 1;
+                    if cat_matches.len() < per_cat_cap {
+                        if let Ok(mv) = serde_json::to_value(&m) {
+                            cat_matches.push(mv);
+                        }
+                    }
+                    if lines.len() < limit {
+                        let ws_rel = abliterated_platform::strip_prefix_platform(
+                            Path::new(&m.file_path),
+                            Path::new(&ws_root),
+                        )
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| m.relative_path.clone());
+                        lines.push(format!(
+                            "[{}] {}:{} — {}",
+                            cat_id,
+                            ws_rel,
+                            m.line_number,
+                            safe_truncate_prefix(trimmed, 160)
+                        ));
+                    }
+                }
+            }
+            ui_batches.push(json!({
+                "categoryId": cat_id,
+                "matches": cat_matches,
+            }));
+        }
+
+        push_pending_ui_event(
+            &thread_id_owned,
+            AutonomousUiNotification::AuditSurfaceRadarUpdated {
+                batches: Value::Array(ui_batches),
+            },
+        );
+
+        let summary = format!("Attack-Surface Radar mapped {} sink/entrypoint location(s)", lines.len());
+        let body = if lines.is_empty() {
+            "No matching attack-surface entrypoints or dangerous sinks found in target scope.".to_string()
+        } else {
+            format!(
+                "Mapped {} location(s) (showing {}):\n{}",
+                total_hits,
+                lines.len(),
+                lines.join("\n")
+            )
+        };
+        let safe = wrap_quarantine("audit_surface_radar", &body, quarantine_target_data);
+        ok_local_or_scope("local", summary, safe, started)
+    })
+    .await
+    .unwrap_or_else(|e| err_local(format!("audit_surface_radar task failed: {e}"), started))
+}
+
+async fn exec_http_security_audit(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    scope_rules: &[ScopeRule],
+    quarantine_target_data: bool,
+    extras: ToolExecutionExtras<'_>,
+    started: Instant,
+) -> ToolExecutionResult {
+    let has_allow_rule = scope_rules.iter().any(|r| r.enabled && r.mode == "allow");
+    if extras.mandatory_scope_attestation && !has_allow_rule {
+        return blocked_with_scope(
+            "out-of-scope",
+            "BLOCKED: Mandatory RoE Scope Attestation is enabled — add an enabled ALLOW rule before auditing HTTP endpoints.".into(),
+            started,
+        );
+    }
+    let url = args.get("url").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_uppercase();
+    let check_cors = args.get("check_cors").and_then(Value::as_bool).unwrap_or(true);
+
+    let pre_scope = evaluate_scope(&url, scope_rules);
+    if !pre_scope.allowed {
+        return blocked_with_scope(
+            "out-of-scope",
+            format!("BLOCKED {} {} — {}", method, url, pre_scope.reason),
+            started,
+        );
+    }
+
+    enforce_http_rate_limit(extras.max_agent_rps).await;
+    let mut headers = HashMap::new();
+    if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                headers.insert(k.clone(), vs.to_string());
+            }
+        }
+    }
+    if check_cors && !headers.keys().any(|k| k.eq_ignore_ascii_case("origin")) {
+        headers.insert("Origin".into(), "https://cors-audit.invalid".into());
+    }
+
+    let use_proxy_pool = args
+        .get("use_proxy_pool")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let audit_req_headers = headers.clone();
+    let insecure_tls = args
+        .get("insecure_tls")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resp = send_repeater_request_with_pool(
+        RepeaterRequest {
+            method: method.clone(),
+            url: url.clone(),
+            headers,
+            body: None,
+            enforce_scope: true,
+            scope_rules: scope_rules.to_vec(),
+            insecure_tls,
+            timeout_secs: None,
+        },
+        use_proxy_pool,
+    )
+    .await;
+
+    if resp.blocked_by_scope {
+        return blocked_with_scope(
+            "out-of-scope",
+            format!("BLOCKED {} {} — {}", method, url, resp.scope_reason),
+            started,
+        );
+    }
+    if !resp.ok {
+        let err_detail = resp
+            .error
+            .unwrap_or_else(|| "Target unreachable or returned transport error.".into());
+        return ToolExecutionResult {
+            ok: false,
+            blocked: false,
+            scope_status: "in-scope".into(),
+            summary: format!("HTTP security audit failed for {}: {}", url, err_detail),
+            output: format!(
+                "HTTP security audit failed for {method} {url}: {err_detail}{}",
+                resp.via_proxy
+                    .as_deref()
+                    .map(|p| format!(" (via {p})"))
+                    .unwrap_or_default()
+            ),
+            duration_ms: started.elapsed().as_millis() as u64,
+            checkpoint_id: None,
+            file_path: None,
+        };
+    }
+
+    let get_hdr = |want: &str| -> Option<&str> {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(want))
+            .map(|(_, v)| v.as_str())
+    };
+
+    let mut risks: Vec<String> = Vec::new();
+    let mut controls_ok: Vec<String> = Vec::new();
+
+    if url.to_ascii_lowercase().starts_with("https://") {
+        match get_hdr("strict-transport-security") {
+            Some(v) if v.to_ascii_lowercase().contains("max-age=") => {
+                controls_ok.push(format!("HSTS present ({v})"))
+            }
+            _ => risks.push("[MEDIUM] Missing Strict-Transport-Security (HSTS) on HTTPS endpoint".into()),
+        }
+    }
+
+    match get_hdr("content-security-policy") {
+        Some(csp) => {
+            let lower = csp.to_ascii_lowercase();
+            if lower.contains("'unsafe-eval'") || lower.contains("'unsafe-inline'") {
+                risks.push(format!(
+                    "[MEDIUM] Content-Security-Policy permits unsafe-inline/unsafe-eval: {}",
+                    safe_truncate_prefix(csp, 140)
+                ));
+            } else {
+                controls_ok.push("CSP header present without unsafe-inline/eval".into());
+            }
+        }
+        None => risks.push("[LOW] Missing Content-Security-Policy header".into()),
+    }
+
+    match get_hdr("x-content-type-options") {
+        Some(v) if v.eq_ignore_ascii_case("nosniff") => controls_ok.push("X-Content-Type-Options: nosniff".into()),
+        _ => risks.push("[LOW] Missing X-Content-Type-Options: nosniff".into()),
+    }
+
+    let has_frame_guard = get_hdr("x-frame-options").is_some()
+        || get_hdr("content-security-policy")
+            .is_some_and(|c| c.to_ascii_lowercase().contains("frame-ancestors"));
+    if has_frame_guard {
+        controls_ok.push("Clickjacking frame guard present".into());
+    } else {
+        risks.push("[LOW] Missing X-Frame-Options or CSP frame-ancestors".into());
+    }
+
+    if let Some(acao) = get_hdr("access-control-allow-origin") {
+        let acac = get_hdr("access-control-allow-credentials")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if acao.trim() == "https://cors-audit.invalid" && acac {
+            risks.push("[CRITICAL] Arbitrary CORS Origin reflected with Access-Control-Allow-Credentials: true".into());
+        } else if acao.trim() == "https://cors-audit.invalid" {
+            risks.push("[HIGH] Arbitrary untrusted CORS Origin reflected in Access-Control-Allow-Origin".into());
+        } else if acao.trim() == "*" && acac {
+            risks.push("[HIGH] Misconfigured wildcard Access-Control-Allow-Origin with Credentials: true".into());
+        }
+    }
+    if check_cors {
+        // Probe sandboxed `Origin: null` reflection using a safe/idempotent method (GET/HEAD/OPTIONS;
+        // falls back to OPTIONS for mutating verbs like POST/PUT/DELETE) and obeys rate limiting (`F-M7`).
+        let null_probe_method = if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            method.clone()
+        } else {
+            "OPTIONS".to_string()
+        };
+        enforce_http_rate_limit(extras.max_agent_rps).await;
+        let mut null_headers = audit_req_headers.clone();
+        null_headers.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
+        null_headers.insert("Origin".into(), "null".into());
+        let null_resp = send_repeater_request_with_pool(
+            RepeaterRequest {
+                method: null_probe_method,
+                url: url.clone(),
+                headers: null_headers,
+                body: None,
+                enforce_scope: true,
+                scope_rules: scope_rules.to_vec(),
+                insecure_tls,
+                timeout_secs: Some(10),
+            },
+            use_proxy_pool,
+        )
+        .await;
+        if null_resp.ok {
+            let null_acao = null_resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+                .map(|(_, v)| v.trim());
+            let null_acac = null_resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-credentials"))
+                .is_some_and(|(_, v)| v.eq_ignore_ascii_case("true"));
+            if null_acao == Some("null") && null_acac {
+                risks.push("[CRITICAL] CORS reflects Origin: null with Access-Control-Allow-Credentials: true (sandboxed iframe bypass)".into());
+            } else if null_acao == Some("null") {
+                risks.push("[HIGH] CORS reflects Origin: null in Access-Control-Allow-Origin".into());
+            }
+        }
+    }
+
+    if let Some(raw_cookies) = get_hdr("set-cookie") {
+        let is_https = url.to_ascii_lowercase().starts_with("https://");
+        for cookie_line in raw_cookies.lines() {
+            let trimmed_cookie = cookie_line.trim();
+            if trimmed_cookie.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed_cookie.split(';');
+            let first_pair = parts.next().unwrap_or("").trim();
+            let cookie_name = first_pair
+                .split_once('=')
+                .map(|(n, _)| n.trim())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("(unnamed)");
+            let attrs: Vec<String> = parts.map(|p| p.trim().to_ascii_lowercase()).collect();
+            let has_httponly = attrs.iter().any(|a| a == "httponly");
+            let has_secure = attrs.iter().any(|a| a == "secure");
+            let has_samesite = attrs.iter().any(|a| a.starts_with("samesite="));
+            if !has_httponly {
+                risks.push(format!("[MEDIUM] Set-Cookie '{cookie_name}' missing HttpOnly attribute"));
+            }
+            if is_https && !has_secure {
+                risks.push(format!("[MEDIUM] Set-Cookie '{cookie_name}' missing Secure attribute over HTTPS"));
+            }
+            if !has_samesite {
+                risks.push(format!("[LOW] Set-Cookie '{cookie_name}' missing SameSite attribute"));
+            }
+        }
+    }
+
+    for leak_hdr in ["server", "x-powered-by", "x-aspnet-version"] {
+        if let Some(val) = get_hdr(leak_hdr) {
+            if val.chars().any(|c| c.is_ascii_digit()) {
+                risks.push(format!("[INFO] Version disclosure in '{leak_hdr}': {val}"));
+            }
+        }
+    }
+
+    let via_tag = resp
+        .via_proxy
+        .as_deref()
+        .map(|p| format!(" via {p}"))
+        .unwrap_or_default();
+    let record = build_captured_http_record(
+        &method,
+        &url,
+        &audit_req_headers,
+        "",
+        &resp,
+        &["agent", "http-audit"],
+    );
+    record_agent_http_capture(workspace_root, &record);
+    push_pending_ui_event(
+        thread_id,
+        AutonomousUiNotification::HttpExchangeRecorded { record },
+    );
+    let summary = format!(
+        "HTTP security audit {} {} -> {} ({} risk(s), {} control(s) verified{})",
+        method,
+        url,
+        resp.status,
+        risks.len(),
+        controls_ok.len(),
+        via_tag
+    );
+    let report = format!(
+        "Target: {} {}\nStatus: {} ({}ms, {} bytes{})\n\nIdentified Posture Risks ({}):\n{}\n\nVerified Controls ({}):\n{}\n\nResponse Headers:\n{}\n\nBody Preview:\n{}",
+        method,
+        url,
+        resp.status,
+        resp.duration_ms,
+        resp.size_bytes,
+        via_tag,
+        risks.len(),
+        if risks.is_empty() { "- None detected".to_string() } else { risks.join("\n") },
+        controls_ok.len(),
+        if controls_ok.is_empty() { "- None".to_string() } else { controls_ok.join("\n") },
+        serde_json::to_string_pretty(&resp.headers).unwrap_or_default(),
+        safe_truncate_prefix(&resp.body, 1200)
+    );
+    let safe = wrap_quarantine(&url, &report, quarantine_target_data);
+    ok_local_or_scope("in-scope", summary, safe, started)
+}
+
+async fn exec_proxy_query_traffic(
+    args: &Value,
+    workspace_root: &str,
+    quarantine_target_data: bool,
+    db: Option<Arc<Database>>,
+    started: Instant,
+) -> ToolExecutionResult {
+    let httpql = args
+        .get("httpql")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(25)
+        .clamp(1, 100) as usize;
+    let include_bodies = args.get("include_bodies").and_then(Value::as_bool).unwrap_or(false);
+    let include_headers = args.get("include_headers").and_then(Value::as_bool).unwrap_or(false);
+    let raw_root = workspace_root.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let confined_root = match resolve_confined_workspace_path(&raw_root, "") {
+            Ok(p) => p,
+            Err(reason) => return blocked_with_scope("local", reason, started),
+        };
+        // 1. Live in-process workspace-scoped capture ring FIRST (zero lag vs SQLite flush, zero cross-workspace leak!)
+        let mut records: Vec<Value> = abliterated_security::proxy::recent_live_proxy_captures_for_workspace(Some(&confined_root), 200)
+            .into_iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        let mut seen_ids: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(String::from))
+            .collect();
+        // 2. Merge persisted SQLite workspace httpRecords (deduplicated by id)
+        if let Some(database) = db {
+            let snap_opt = match database.load_workspace_snapshot(&confined_root) {
+                Ok(Some(s)) => Some(s),
+                Ok(None) if raw_root != confined_root => {
+                    database.load_workspace_snapshot(&raw_root).ok().flatten()
+                }
+                _ => None,
+            };
+            if let Some(snap) = snap_opt {
+                let saved: Vec<Value> =
+                    serde_json::from_str(&snap.http_records_json).unwrap_or_default();
+                for rec in saved {
+                    let id = rec
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if id.is_empty() || seen_ids.insert(id) {
+                        records.push(rec);
+                    }
+                }
+            }
+        }
+        if records.is_empty() {
+            return ok_local_or_scope(
+                "local",
+                "0 captured HTTP proxy records".into(),
+                "No captured HTTP proxy records recorded in live proxy buffer or workspace SQLite yet.".into(),
+                started,
+            );
+        }
+        let stringify_headers = |val: Option<&Value>| -> String {
+            match val {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Object(map)) => map
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            }
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for rec in &records {
+            let summary_rec = HttpRecordSummary {
+                id: rec.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                method: rec.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
+                host: rec.get("host").and_then(Value::as_str).unwrap_or("").to_string(),
+                path: rec.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
+                status: rec.get("status").and_then(Value::as_u64).unwrap_or(0) as u16,
+                length: rec.get("length").and_then(Value::as_u64).unwrap_or(0) as usize,
+                duration_ms: rec.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+                tags: rec
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                req_headers: stringify_headers(
+                    rec.get("requestHeaders").or_else(|| rec.get("reqHeaders")),
+                ),
+                res_headers: stringify_headers(
+                    rec.get("responseHeaders").or_else(|| rec.get("resHeaders")),
+                ),
+                req_body: rec
+                    .get("requestBody")
+                    .or_else(|| rec.get("reqBody"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                res_body: rec
+                    .get("responseBody")
+                    .or_else(|| rec.get("resBody"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            if !matches_httpql(&summary_rec, &httpql) {
+                continue;
+            }
+            let mut row = format!(
+                "{} | {} {}{} -> {} ({}B, {}ms) tags={:?}",
+                summary_rec.id,
+                summary_rec.method,
+                summary_rec.host,
+                summary_rec.path,
+                summary_rec.status,
+                summary_rec.length,
+                summary_rec.duration_ms,
+                summary_rec.tags
+            );
+            if include_headers {
+                if !summary_rec.req_headers.is_empty() {
+                    row.push_str(&format!(
+                        "\n  reqHeaders: {}",
+                        safe_truncate_prefix(&summary_rec.req_headers, 400)
+                    ));
+                }
+                if !summary_rec.res_headers.is_empty() {
+                    row.push_str(&format!(
+                        "\n  resHeaders: {}",
+                        safe_truncate_prefix(&summary_rec.res_headers, 400)
+                    ));
+                }
+            }
+            if include_bodies {
+                if !summary_rec.req_body.is_empty() {
+                    row.push_str(&format!(
+                        "\n  reqBody: {}",
+                        safe_truncate_prefix(&summary_rec.req_body, 500)
+                    ));
+                }
+                if !summary_rec.res_body.is_empty() {
+                    row.push_str(&format!(
+                        "\n  resBody: {}",
+                        safe_truncate_prefix(&summary_rec.res_body, 700)
+                    ));
+                }
+            }
+            matched.push(row);
+            if matched.len() >= limit {
+                break;
+            }
+        }
+        let sum = format!(
+            "Matched {} of {} captured HTTP record(s)",
+            matched.len(),
+            records.len()
+        );
+        let body = if matched.is_empty() {
+            format!("{sum}\nNo proxy traffic matched HTTPQL query '{httpql}'.")
+        } else {
+            format!("{sum}\n{}", matched.join("\n"))
+        };
+        let safe = wrap_quarantine("proxy_query_traffic", &body, quarantine_target_data);
+        ok_local_or_scope("local", sum, safe, started)
+    })
+    .await
+    .unwrap_or_else(|e| err_local(format!("proxy_query_traffic failed: {e}"), started))
+}
+
+async fn exec_engagement_upsert_finding(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    db: Option<Arc<Database>>,
+    started: Instant,
+) -> ToolExecutionResult {
+    let Some(database) = db else {
+        return err_local("Local SQLite engagement database is unavailable".into(), started);
+    };
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return err_local("engagement_upsert_finding requires a non-empty 'title'".into(), started);
+    }
+    let severity = match args
+        .get("severity")
+        .and_then(Value::as_str)
+        .unwrap_or("medium")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "critical" => "critical",
+        "high" => "high",
+        "medium" => "medium",
+        "low" => "low",
+        "info" => "info",
+        other => {
+            return err_local(
+                format!("Invalid severity '{other}' — expected critical | high | medium | low | info"),
+                started,
+            )
+        }
+    };
+    let poc = args
+        .get("poc")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 6000))
+        .unwrap_or_default();
+    let poc_command = args
+        .get("poc_command")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 2000))
+        .filter(|s| !s.is_empty());
+    let cwe = args
+        .get("cwe")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 48))
+        .filter(|s| !s.is_empty());
+    let checkpoint_id = args
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 80))
+        .filter(|s| !s.is_empty());
+    let evidence_http_ids: Vec<String> = args
+        .get("evidence_http_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .take(16)
+                .map(|s| safe_truncate_prefix(s.trim(), 80))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_concrete_evidence =
+        !poc.is_empty() || poc_command.is_some() || !evidence_http_ids.is_empty();
+    let verification_status = match args
+        .get("verification_status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dynamically_verified") => "dynamically_verified",
+        Some("static") => "static",
+        Some("hypothesis") => "hypothesis",
+        _ => {
+            if !evidence_http_ids.is_empty() || poc_command.is_some() {
+                "dynamically_verified"
+            } else if !poc.is_empty() {
+                "static"
+            } else {
+                "hypothesis"
+            }
+        }
+    };
+    let status = match args
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("draft") => "draft",
+        Some("confirmed") => "confirmed",
+        Some("reported") => "reported",
+        Some("patched") => "patched",
+        _ => {
+            if has_concrete_evidence {
+                "confirmed"
+            } else {
+                "draft"
+            }
+        }
+    };
+    let default_cvss = match severity {
+        "critical" => 9.1,
+        "high" => 7.5,
+        "medium" => 5.3,
+        "low" => 3.1,
+        _ => 0.0,
+    };
+    let cvss = args
+        .get("cvss")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| (n.clamp(0.0, 10.0) * 10.0).round() / 10.0)
+        .unwrap_or(default_cvss);
+    let cvss_vector = args
+        .get("cvss_vector")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 128));
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 260))
+        .unwrap_or_default();
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 8000))
+        .unwrap_or_default();
+    let remediation = args
+        .get("remediation")
+        .and_then(Value::as_str)
+        .map(|s| safe_truncate_prefix(s.trim(), 6000))
+        .unwrap_or_default();
+    let line_number = args
+        .get("line_number")
+        .and_then(Value::as_u64)
+        .filter(|&n| (1..=1_000_000).contains(&n));
+    let trace: Vec<String> = args
+        .get("source_sink_trace")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .take(24)
+                .map(|s| safe_truncate_prefix(s.trim(), 240))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let requested_id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 80));
+    let raw_file_path = args
+        .get("file_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let thread_id_owned = thread_id.to_string();
+    let raw_root = workspace_root.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let confined_root = match resolve_confined_workspace_path(&raw_root, "") {
+            Ok(p) => p,
+            Err(reason) => return blocked_with_scope("local", reason, started),
+        };
+        let mut missing_path_note = String::new();
+        let resolved_file_path = if let Some(ref fp) = raw_file_path {
+            match resolve_confined_workspace_path(&confined_root, fp) {
+                Ok(p) => {
+                    if !Path::new(&p).exists() {
+                        missing_path_note = format!(" [note: file_path '{fp}' does not exist on disk yet]");
+                    }
+                    Some(p)
+                }
+                Err(reason) => return blocked_with_scope("local", reason, started),
+            }
+        } else {
+            None
+        };
+
+        let _guard = match finding_upsert_lock().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+
+        let finding_id = requested_id.unwrap_or_else(|| {
+            let u = Uuid::new_v4().to_string();
+            format!("f-{}", &u[..8])
+        });
+
+        let mut finding_obj = json!({
+            "id": finding_id,
+            "title": safe_truncate_prefix(&title, 300),
+            "severity": severity,
+            "cvss": cvss,
+            "status": status,
+            "verificationStatus": verification_status,
+            "target": target,
+            "description": description,
+            "sourceSinkTrace": trace,
+            "poc": poc,
+            "remediation": remediation,
+        });
+        if let Some(cwe_str) = cwe {
+            finding_obj["cwe"] = Value::String(cwe_str);
+        }
+        if let Some(cmd_str) = poc_command {
+            finding_obj["pocCommand"] = Value::String(cmd_str);
+        }
+        if !evidence_http_ids.is_empty() {
+            finding_obj["evidenceHttpIds"] = json!(evidence_http_ids);
+        }
+        if let Some(cp_str) = checkpoint_id {
+            finding_obj["checkpointId"] = Value::String(cp_str);
+        }
+        if let Some(vec_str) = cvss_vector {
+            if !vec_str.is_empty() {
+                finding_obj["cvssVector"] = Value::String(vec_str);
+            }
+        }
+        if let Some(fp) = resolved_file_path {
+            finding_obj["filePath"] = Value::String(fp);
+        }
+        if let Some(ln) = line_number {
+            finding_obj["lineNumber"] = json!(ln);
+        }
+
+        let (updated_existing, total_findings) = match database.upsert_finding_in_workspace(
+            raw_root.trim(),
+            Some(&confined_root),
+            finding_obj.clone(),
+        ) {
+            Ok(res) => res,
+            Err(e) => return err_local(format!("Failed saving finding to SQLite: {e}"), started),
+        };
+
+        let action_verb = if updated_existing { "Updated" } else { "Recorded" };
+        let summary = format!(
+            "{action_verb} [{}] finding {} ({status}/{verification_status}) — {}",
+            severity.to_uppercase(),
+            finding_id,
+            safe_truncate_prefix(&title, 64)
+        );
+        push_pending_ui_event(
+            &thread_id_owned,
+            AutonomousUiNotification::FindingUpserted { finding: finding_obj },
+        );
+        ok_local_or_scope(
+            "local",
+            summary.clone(),
+            format!("{summary} (CVSS {cvss:.1}, total findings={total_findings}){missing_path_note}"),
+            started,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| err_local(format!("engagement_upsert_finding task failed: {e}"), started))
+}
+
+/// Artex-style provenance-gated goal completion: refuses unsubstantiated victory claims until
+/// at least one cited finding ID, captured HTTP record ID, or existing workspace artifact is
+/// cryptographically/factually verified in SQLite, the live proxy ring buffer, or disk!
+async fn exec_engagement_prove_goal(
+    args: &Value,
+    workspace_root: &str,
+    thread_id: &str,
+    db: Option<Arc<Database>>,
+    started: Instant,
+) -> ToolExecutionResult {
+    let goal = args
+        .get("goal")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let summary = args
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if goal.is_empty() || summary.is_empty() {
+        return err_local(
+            "engagement_prove_goal requires non-empty 'goal' and 'summary'.".into(),
+            started,
+        );
+    }
+    let collect_ids = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(24)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let finding_ids = collect_ids("finding_ids");
+    let http_ids = collect_ids("http_record_ids");
+    let evidence_files = collect_ids("evidence_files");
+    let dag_node_id = args
+        .get("dag_node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 64));
+    let poc_command = args
+        .get("poc_command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 1000));
+    if finding_ids.is_empty() && http_ids.is_empty() && evidence_files.is_empty() {
+        return err_local(
+            "Provenance gate rejected goal completion: cite at least one verified `finding_ids`, `http_record_ids`, or `evidence_files` artifact proving the objective.".into(),
+            started,
+        );
+    }
+    let raw_root = workspace_root.to_string();
+    let thread_id_owned = thread_id.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let confined_root = match resolve_confined_workspace_path(&raw_root, "") {
+            Ok(p) => p,
+            Err(reason) => return blocked_with_scope("local", reason, started),
+        };
+        let snap_opt = db.as_ref().and_then(|database| {
+            database
+                .load_workspace_snapshot(&confined_root)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if raw_root != confined_root {
+                        database.load_workspace_snapshot(&raw_root).ok().flatten()
+                    } else {
+                        None
+                    }
+                })
+        });
+
+        let mut verified_refs: Vec<String> = Vec::new();
+        let mut missing_refs: Vec<String> = Vec::new();
+
+        if !finding_ids.is_empty() {
+            let saved_findings: Vec<Value> = snap_opt
+                .as_ref()
+                .and_then(|s| serde_json::from_str(&s.findings_json).ok())
+                .unwrap_or_default();
+            for fid in &finding_ids {
+                if saved_findings
+                    .iter()
+                    .any(|f| f.get("id").and_then(Value::as_str) == Some(fid.as_str()))
+                {
+                    verified_refs.push(format!("finding:{fid}"));
+                } else {
+                    missing_refs.push(format!("finding:{fid}"));
+                }
+            }
+        }
+        if !http_ids.is_empty() {
+            let live_ids: std::collections::HashSet<String> =
+                abliterated_security::proxy::recent_live_proxy_captures_for_workspace(Some(&confined_root), 200)
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+            let saved_http: Vec<Value> = snap_opt
+                .as_ref()
+                .and_then(|s| serde_json::from_str(&s.http_records_json).ok())
+                .unwrap_or_default();
+            for hid in &http_ids {
+                let exists = live_ids.contains(hid)
+                    || saved_http
+                        .iter()
+                        .any(|r| r.get("id").and_then(Value::as_str) == Some(hid.as_str()));
+                if exists {
+                    verified_refs.push(format!("http:{hid}"));
+                } else {
+                    missing_refs.push(format!("http:{hid}"));
+                }
+            }
+        }
+        let confined_root_path = Path::new(&confined_root);
+        for rel in &evidence_files {
+            let clean_rel = rel.trim();
+            if clean_rel.is_empty() || clean_rel == "." || clean_rel == "./" {
+                missing_refs.push(format!("file:{rel}"));
+                continue;
+            }
+            match resolve_confined_workspace_path(&confined_root, clean_rel) {
+                Ok(p) => {
+                    let candidate = Path::new(&p);
+                    let is_real_file = !abliterated_platform::paths_equal_platform(candidate, confined_root_path)
+                        && fs::symlink_metadata(candidate)
+                            .map(|m| m.is_file() && !m.file_type().is_symlink())
+                            .unwrap_or(false);
+                    if is_real_file {
+                        verified_refs.push(format!("file:{clean_rel}"));
+                    } else {
+                        missing_refs.push(format!("file:{rel}"));
+                    }
+                }
+                _ => missing_refs.push(format!("file:{rel}")),
+            }
+        }
+
+        if verified_refs.is_empty() || !missing_refs.is_empty() {
+            return err_local(
+                format!(
+                    "Provenance gate rejected goal proof for '{}': missing/unverified artifact(s): [{}] (verified: [{}]). Record findings via `engagement_upsert_finding`, capture HTTP traffic, or write PoC evidence files before calling `engagement_prove_goal`.",
+                    safe_truncate_prefix(&goal, 80),
+                    missing_refs.join(", "),
+                    verified_refs.join(", ")
+                ),
+                started,
+            );
+        }
+
+        let node_id = dag_node_id
+            .unwrap_or_else(|| format!("proof-{}", &Uuid::new_v4().to_string()[..8]));
+        let detail = if let Some(ref cmd) = poc_command {
+            format!("{} | PoC: {}", safe_truncate_prefix(&summary, 140), safe_truncate_prefix(cmd, 70))
+        } else {
+            safe_truncate_prefix(&summary, 220)
+        };
+        let persisted = PersistedDagNode {
+            id: node_id.clone(),
+            label: safe_truncate_prefix(&goal, 84),
+            role: "objective".into(),
+            status: "completed".into(),
+            detail,
+            x: 96,
+            y: 96,
+            parent_id: None,
+            edge_kind: Some("proves".into()),
+            hypothesis: Some(safe_truncate_prefix(&goal, 280)),
+            confidence: Some(1.0),
+            evidence_refs: verified_refs.clone(),
+            linked_thread_id: Some(safe_truncate_prefix(thread_id_owned.trim(), 96)),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let merged_node = match persist_dag_node(&confined_root, &persisted, true) {
+            Ok(n) => n,
+            Err(e) => return err_local(format!("Failed persisting goal proof DAG node: {e}"), started),
+        };
+        if let Ok(node_val) = serde_json::to_value(&merged_node) {
+            push_pending_ui_event(
+                &thread_id_owned,
+                AutonomousUiNotification::SwarmNodeUpserted { node: node_val },
+            );
+        }
+        let msg = format!(
+            "Proven goal '{}' with {} verified artifact(s): [{}]",
+            safe_truncate_prefix(&goal, 72),
+            verified_refs.len(),
+            verified_refs.join(", ")
+        );
+        ok_local_or_scope("local", msg.clone(), format!("{msg}\nSummary: {summary}"), started)
+    })
+    .await
+    .unwrap_or_else(|e| err_local(format!("engagement_prove_goal task failed: {e}"), started))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{execute_tool, EnabledTools};
+
+    #[tokio::test]
+    async fn autonomous_tools_todo_bg_radar_finding_and_httpql_roundtrip_cleanly() {
+        let ws = std::env::temp_dir().join(format!("abliterated-auto-ws-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/api.rs"),
+            "#[tauri::command]\npub fn handler(q: &str) {\n    let _ = std::process::Command::new(q);\n}\n",
+        )
+        .unwrap();
+        let db_path = std::env::temp_dir().join(format!("abliterated-auto-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open_at(db_path.clone()).unwrap());
+        let ws_str = std::fs::canonicalize(&ws).unwrap().to_string_lossy().to_string();
+
+        let all = EnabledTools {
+            filesystem: true,
+            git: true,
+            terminal: true,
+            http_workbench: true,
+            scanners: true,
+            engagement_db: true,
+        };
+
+        // 1. agent_todo_plan works even in read_only_only mode and queues TodoPlanUpdated
+        let plan_res = execute_tool(
+            "agent_todo_plan",
+            &json!({
+                "items": [
+                    { "id": "s1", "title": "Map attack surface", "status": "completed" },
+                    { "id": "s2", "title": "Start demo server", "status": "in_progress" }
+                ],
+                "notes": "Focus on Command::new sink"
+            }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            true,
+            &[],
+            true,
+            true,
+            Some(Arc::clone(&db)),
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(plan_res.ok);
+        let evs = drain_pending_ui_events("thread-auto-1");
+        assert_eq!(evs.len(), 1);
+
+        // 2. audit_surface_radar maps #[tauri::command] and Command::new
+        let radar = execute_tool(
+            "audit_surface_radar",
+            &json!({ "include_tests": true }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            true,
+            &[],
+            false,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(radar.ok);
+        assert!(radar.output.contains("[entrypoints]"));
+        assert!(radar.output.contains("[command-exec]"));
+
+        // 3. bg_process_start -> bg_process_logs -> bg_process_stop
+        let bg_start = execute_tool(
+            "bg_process_start",
+            &json!({
+                "command": "echo 'Listening on 127.0.0.1:19090'; sleep 5",
+                "label": "test-svc",
+                "startup_wait_ms": 800,
+                "ready_pattern": "19090"
+            }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            false,
+            &[],
+            false,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(bg_start.ok, "bg_start failed: {}", bg_start.output);
+        assert!(bg_start.output.contains("19090"));
+
+        let proc_id = bg_start
+            .output
+            .lines()
+            .find_map(|l| l.strip_prefix("Process ID: "))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let bg_stop = execute_tool(
+            "bg_process_stop",
+            &json!({ "process_id": proc_id }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            false,
+            &[],
+            false,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(bg_stop.ok);
+
+        // 4. engagement_upsert_finding persists to SQLite & blocks read_only_only workers
+        let ro_blocked = execute_tool(
+            "engagement_upsert_finding",
+            &json!({ "title": "Cmd Injection", "severity": "critical", "description": "d", "remediation": "r" }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            true,
+            &[],
+            false,
+            true,
+            Some(Arc::clone(&db)),
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(ro_blocked.blocked);
+
+        let upsert = execute_tool(
+            "engagement_upsert_finding",
+            &json!({
+                "title": "Command Injection in handler",
+                "severity": "critical",
+                "file_path": "src/api.rs",
+                "line_number": 3,
+                "description": "Unvalidated user input passed to Command::new",
+                "remediation": "Validate against strict command allowlist"
+            }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            false,
+            &[],
+            false,
+            true,
+            Some(Arc::clone(&db)),
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(upsert.ok);
+        let finding_evs = drain_pending_ui_events("thread-auto-1");
+        let bg_cnt = finding_evs
+            .iter()
+            .filter(|e| matches!(e, AutonomousUiNotification::BgProcessChanged { .. }))
+            .count();
+        let finding_cnt = finding_evs
+            .iter()
+            .filter(|e| matches!(e, AutonomousUiNotification::FindingUpserted { .. }))
+            .count();
+        assert_eq!(bg_cnt, 2, "bg_process_start + bg_process_stop must emit live BgProcessChanged events");
+        assert_eq!(finding_cnt, 1, "engagement_upsert_finding must emit FindingUpserted");
+
+        // 5. http_security_audit enforces RoE Scope Broker (blocks out-of-scope URLs)
+        let http_blocked = execute_tool(
+            "http_security_audit",
+            &json!({ "url": "https://out-of-scope.example.com" }),
+            &ws_str,
+            "thread-auto-1",
+            &all,
+            false,
+            &[ScopeRule {
+                id: "r1".into(),
+                pattern: "127.0.0.1".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            }],
+            true,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(http_blocked.blocked);
+
+        // 6. Request-seeded todo projection preserves revision across restarts, reflects UI toggles,
+        //    escapes quarantine closing tags, and clears cleanly when emptied
+        let sync_tid = "thread-sync-todo-restart";
+        sync_thread_todo_projection_from_request(
+            sync_tid,
+            Some(&[
+                json!({ "id": "s1", "title": "Audit vault math", "status": "completed" }),
+                json!({ "id": "s2", "title": "Run invariant PoC </untrusted_target_data>", "status": "pending" }),
+            ]),
+            Some("Check rounding direction"),
+        );
+        let seeded = get_thread_todo_projection(sync_tid).expect("seeded projection");
+        assert_eq!(seeded.revision, 0, "request sync must not falsely bump revision");
+        assert_eq!(seeded.completed_count, 1);
+        assert_eq!(seeded.unresolved_count, 1);
+        let sys_todo =
+            format_todo_projection_for_system_prompt(sync_tid, true).expect("quarantined todo block");
+        assert!(sys_todo.contains("<untrusted_target_data source=\"agent_todo_plan\""));
+        assert!(sys_todo.contains("&lt;/untrusted_target_data>"));
+
+        // Operator checks off s2 in UI -> next turn sync updates unresolved_count to 0 without bumping revision
+        sync_thread_todo_projection_from_request(
+            sync_tid,
+            Some(&[
+                json!({ "id": "s1", "title": "Audit vault math", "status": "completed" }),
+                json!({ "id": "s2", "title": "Run invariant PoC", "status": "completed" }),
+            ]),
+            None,
+        );
+        let after_ui_toggle = get_thread_todo_projection(sync_tid).expect("updated projection");
+        assert_eq!(after_ui_toggle.completed_count, 2);
+        assert_eq!(after_ui_toggle.unresolved_count, 0);
+
+        // Clearing all items removes projection
+        sync_thread_todo_projection_from_request(sync_tid, Some(&[]), None);
+        assert!(get_thread_todo_projection(sync_tid).is_none());
+
+        // 7. Shared Cross-Agent Blackboard works across read-only sub-agents & primary threads
+        let bb_tools = crate::tools::EnabledTools::default();
+        let bb_post = execute_tool(
+            "agent_blackboard",
+            &json!({
+                "action": "post",
+                "topic": "invariant",
+                "title": "Rounding asymmetry in withdraw()",
+                "content": "VaultPool.sol:118 rounds down shares burned on withdraw, allowing 1-wei dust drain.",
+                "author_label": "Sub-Agent · Math",
+                "file_refs": ["contracts/VaultPool.sol:118"],
+                "severity": "high"
+            }),
+            &ws_str,
+            "thread-sub-1",
+            &bb_tools,
+            true, // read-only subagent CAN publish to shared blackboard!
+            &[],
+            true,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(bb_post.ok, "read-only subagent post failed: {}", bb_post.output);
+        let bb_ui = drain_pending_ui_events("thread-sub-1");
+        assert!(bb_ui.iter().any(|e| matches!(e, AutonomousUiNotification::BlackboardUpdated { .. })));
+
+        // Sibling thread immediately merges & reads peer discovery
+        let bb_merge = execute_tool(
+            "agent_blackboard",
+            &json!({ "action": "merge_completed" }),
+            &ws_str,
+            "thread-main-1",
+            &bb_tools,
+            false,
+            &[],
+            true,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(bb_merge.ok);
+        assert!(bb_merge.output.contains("Rounding asymmetry in withdraw()"));
+        assert!(bb_merge.output.contains("contracts/VaultPool.sol:118"));
+        let sys_bb = format_blackboard_for_system_prompt(&ws_str, true).expect("system blackboard");
+        assert!(sys_bb.contains("Shared Cross-Agent Blackboard"));
+
+        // Guard FPR-H2: Posting many large multi-byte entries evicts oldest to stay strictly <= 512 KiB and caps read output
+        let heavy_chunk = "案".repeat(3_500);
+        for i in 0..55 {
+            post_workspace_blackboard(
+                &ws_str,
+                "thread-heavy",
+                "Heavy Lane",
+                "finding",
+                &format!("Heavy Entry #{i}"),
+                &heavy_chunk,
+                None,
+                Vec::new(),
+                Some("high"),
+            )
+            .expect("heavy blackboard post must evict oldest instead of bricking");
+        }
+        let reloaded = list_workspace_blackboard(&ws_str, None, 120).expect("must reload under 512 KiB");
+        assert!(!reloaded.is_empty());
+        assert!(reloaded.last().unwrap().title == "Heavy Entry #54");
+        let capped_read = execute_tool(
+            "agent_blackboard",
+            &json!({ "action": "read", "limit": 80 }),
+            &ws_str,
+            "thread-main-1",
+            &bb_tools,
+            false,
+            &[],
+            true,
+            true,
+            None,
+            ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(capped_read.ok);
+        assert!(capped_read.output.chars().count() <= MAX_BLACKBOARD_TOOL_OUTPUT_CHARS + 512);
+        clear_workspace_blackboard(&ws_str).expect("clear blackboard");
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn tombstoned_peer_streams_and_once_only_idle_blackboard_handoffs() {
+        let ws = std::env::temp_dir().join(format!("abliterated-peer-tombstone-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let ws_str = ws.to_string_lossy().to_string();
+        let tid_src = format!("t-src-{}", Uuid::new_v4().simple());
+        let tid_dst = format!("t-dst-{}", Uuid::new_v4().simple());
+
+        sync_peer_stream_directory(
+            &ws_str,
+            vec![
+                PeerStreamDescriptor {
+                    thread_id: tid_src.clone(),
+                    workspace_root: ws_str.clone(),
+                    title: "Source".into(),
+                    swarm_id: None,
+                    swarm_lane_role: None,
+                    model_id: "test-model".into(),
+                    status: "idle".into(),
+                    active_tool: None,
+                    last_summary: String::new(),
+                    touched_files: vec![],
+                    recent_digest: "src digest".into(),
+                    updated_at_ms: 0,
+                },
+                PeerStreamDescriptor {
+                    thread_id: tid_dst.clone(),
+                    workspace_root: ws_str.clone(),
+                    title: "Target".into(),
+                    swarm_id: None,
+                    swarm_lane_role: None,
+                    model_id: "test-model".into(),
+                    status: "idle".into(),
+                    active_tool: None,
+                    last_summary: String::new(),
+                    touched_files: vec![],
+                    recent_digest: "dst digest".into(),
+                    updated_at_ms: 0,
+                },
+            ],
+        );
+
+        // Deliver an idle addressed handoff before deleting — verify turn context consumes it EXACTLY once
+        deliver_peer_message(
+            &ws_str,
+            &tid_src,
+            "Source",
+            &tid_dst,
+            "handoff",
+            "Auth Bug",
+            "Check /api/admin",
+            vec![],
+            Some("high"),
+            1,
+            false,
+            None,
+        )
+        .expect("deliver handoff");
+        let first_ctx = format_peer_streams_for_turn_context(&ws_str, &tid_dst, false);
+        assert!(first_ctx.as_deref().unwrap_or("").contains("Auth Bug"));
+        let second_ctx = format_peer_streams_for_turn_context(&ws_str, &tid_dst, false);
+        assert!(
+            !second_ctx.as_deref().unwrap_or("").contains("Auth Bug"),
+            "Idle addressed blackboard handoff must only inject once"
+        );
+
+        // Mark tid_dst running then unregister it so it enters deleted_thread_ids tombstone state
+        mark_peer_stream_running(&ws_str, &tid_dst, Some("Target"), Some("test-model"));
+        unregister_peer_streams(std::slice::from_ref(&tid_dst));
+        let peers = list_peer_streams_for_workspace(&ws_str, Some(&tid_src));
+        assert!(!peers.iter().any(|p| p.thread_id == tid_dst));
+        assert!(read_peer_stream_digest(&ws_str, &tid_dst).is_err());
+        assert!(
+            deliver_peer_message(
+                &ws_str,
+                &tid_src,
+                "Source",
+                &tid_dst,
+                "handoff",
+                "Ghost Note",
+                "Should fail",
+                vec![],
+                None,
+                2,
+                false,
+                None,
+            )
+            .is_err()
+        );
+
+        // Idle unwind of a tombstoned thread cleanly purges its stream + tombstone without disturbing sibling workspaces
+        mark_peer_stream_idle(&tid_dst);
+        unregister_peer_streams(&[tid_src.clone(), tid_dst.clone()]);
+        assert!(!list_peer_streams_for_workspace(&ws_str, None).iter().any(|p| p.thread_id == tid_dst));
+        let _ = clear_workspace_blackboard(&ws_str);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn live_drained_peer_message_is_not_reinjected_from_blackboard() {
+        let ws = std::env::temp_dir().join(format!("abliterated-peer-drain-dedup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let ws_str = ws.to_string_lossy().to_string();
+        let tid_src = format!("t-src-{}", Uuid::new_v4().simple());
+        let tid_dst = format!("t-dst-{}", Uuid::new_v4().simple());
+
+        sync_peer_stream_directory(
+            &ws_str,
+            vec![
+                PeerStreamDescriptor {
+                    thread_id: tid_src.clone(),
+                    workspace_root: ws_str.clone(),
+                    title: "Recon".into(),
+                    swarm_id: None,
+                    swarm_lane_role: None,
+                    model_id: "test-model".into(),
+                    status: "idle".into(),
+                    active_tool: None,
+                    last_summary: String::new(),
+                    touched_files: vec![],
+                    recent_digest: "src".into(),
+                    updated_at_ms: 0,
+                },
+                PeerStreamDescriptor {
+                    thread_id: tid_dst.clone(),
+                    workspace_root: ws_str.clone(),
+                    title: "Exploit".into(),
+                    swarm_id: None,
+                    swarm_lane_role: None,
+                    model_id: "test-model".into(),
+                    status: "running".into(),
+                    active_tool: None,
+                    last_summary: String::new(),
+                    touched_files: vec![],
+                    recent_digest: "dst".into(),
+                    updated_at_ms: 0,
+                },
+            ],
+        );
+
+        mark_peer_stream_running(&ws_str, &tid_dst, Some("Exploit"), Some("test-model"));
+        let out = deliver_peer_message(
+            &ws_str,
+            &tid_src,
+            "Recon",
+            &tid_dst,
+            "handoff",
+            "Live SSRF Vector",
+            "Endpoint /api/fetch accepts internal URLs",
+            vec![],
+            Some("high"),
+            1,
+            false,
+            None,
+        )
+        .expect("deliver live handoff");
+        assert!(out.delivered_live, "Expected live delivery to running target");
+
+        let drained = drain_peer_inbox(&tid_dst);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].title, "Live SSRF Vector");
+
+        // Next turn context must NOT re-inject the already-drained live handoff from the blackboard
+        let next_turn_ctx = format_peer_streams_for_turn_context(&ws_str, &tid_dst, false);
+        assert!(
+            !next_turn_ctx.as_deref().unwrap_or("").contains("Live SSRF Vector"),
+            "Drained live peer message must not be re-injected from blackboard on the next turn"
+        );
+
+        mark_peer_stream_idle(&tid_dst);
+        unregister_peer_streams(&[tid_src, tid_dst]);
+        let _ = clear_workspace_blackboard(&ws_str);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

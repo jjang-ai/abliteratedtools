@@ -1,0 +1,21 @@
+# Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+# Proprietary — All Rights Reserved. See LICENSE for terms.
+
+[package]
+name = "abliterated-ide"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abliterated-platform = { path = "../abliterated-platform" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+ignore.workspace = true
+regex.workspace = true
+portable-pty.workspace = true
+notify.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

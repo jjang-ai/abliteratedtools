@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+# Proprietary — All Rights Reserved. See LICENSE for terms.
+
+[package]
+name = "abliterated-db"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abliterated-platform = { path = "../abliterated-platform" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true

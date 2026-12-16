@@ -1,0 +1,8510 @@
+// Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+// Proprietary — All Rights Reserved. See LICENSE for terms.
+
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowDownLeft,
+  ArrowLeft,
+  ArrowUpRight,
+  Bot,
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Compass,
+  Copy,
+  Cpu,
+  Download,
+  ExternalLink,
+  FileCode,
+  FileDiff,
+  GitBranch,
+  GitFork,
+  Globe,
+  KeyRound,
+  Layers,
+  ListChecks,
+  ListOrdered,
+  Lock,
+  Minimize2,
+  MoreHorizontal,
+  Paperclip,
+  Pencil,
+  Pin,
+  PinOff,
+  Plug,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import {
+  PROVIDER_PRESETS,
+  type AgentPersonaId,
+  type AgentTimelineBlock,
+  type ExecutionPolicy,
+  type ProviderId,
+  type ReasoningEffort,
+  type ToolCallCard,
+} from "@abliterated/contracts";
+import { useShallow } from "zustand/react/shallow";
+import { isImageFilePath, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { resolveMessageTimeline } from "@/lib/agentTimeline";
+import {
+  canCompactThread,
+  extractBlockedScopeHost,
+  formatToolPresentation,
+  getPendingApprovalForThread,
+  isGroupableReadTool,
+  summarizeReadGroup,
+  type ToolCategory,
+} from "@/lib/toolPresentation";
+import { buildBgProcessContextChip, buildFindingContextChip, buildHttpContextChip } from "@/lib/contextChips";
+import { useI18n } from "@/hooks/useI18n";
+import {
+  MAX_THINKING_TOKEN_BUDGET,
+  MAX_TOP_K,
+  clampThinkingTokenBudget,
+  clampTopK,
+  copyTextToClipboard,
+  normalizePathDedupKey,
+} from "@/lib/agentSecurity";
+import {
+  buildThreadDiffDocument,
+  exportThreadToJson,
+  exportThreadToMarkdown,
+} from "@/lib/threadExport";
+import { ipc, isTauriRuntime } from "@/lib/ipc";
+import { Dropdown, ToggleSwitch } from "@/components/ui/Controls";
+import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
+import { formatChordForDisplay, resolveChord } from "@/lib/keybindings";
+import { sanitizeCustomPromptSnippets } from "@/lib/promptSnippets";
+import {
+  computeThreadTelemetry,
+  deriveLiveTurnPhase,
+  formatElapsedMs,
+  formatTokenCount,
+  sortThreadsPinnedFirst,
+} from "@/lib/agentTelemetry";
+import { computeContextHealth, computePromptContextBreakdown } from "@/lib/contextBudget";
+import {
+  buildThreadTurnOutline,
+  classifyTtftGrade,
+  formatTurnTokenShort,
+} from "@/lib/turnInspector";
+import {
+  buildTurnCheckpointMap,
+  buildTurnUnifiedDiffBundle,
+  summarizeTurnFileChanges,
+  type TurnFileChangesSummary,
+} from "@/lib/turnFileChanges";
+import { fuzzyScore } from "@/lib/fuzzyMatch";
+import { extractActiveMention, removeMentionToken } from "@/lib/mentionParser";
+import { isVirtualDiffPath, pathBasename, relativeToRoot, resolvePathWithinRoot } from "@/lib/pathUtils";
+import { isImeComposing } from "@/lib/ime";
+import { extractUniqueOutputFileLinks } from "@/lib/terminalFileLinks";
+import { isMacPlatform } from "@/lib/platform";
+import { RichMarkdown, renderInlineMarkdown } from "@/components/ui/RichMarkdown";
+
+const DEFAULT_REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
+  { value: "default", label: "Route Default" },
+  { value: "none", label: "None (No Think)" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "X-High" },
+  { value: "max", label: "Max" },
+];
+
+const WIRE_FORMAT_OPTIONS = [
+  { value: "openai-chat" as const, label: "Chat Completions (/v1/chat/completions)" },
+  { value: "openai-responses" as const, label: "Responses API (/v1/responses)" },
+  { value: "anthropic-messages" as const, label: "Anthropic Messages (/v1/messages)" },
+  { value: "gemini" as const, label: "Gemini OpenAI-Compat (/openai/chat/completions)" },
+];
+
+const TOOL_CHOICE_OPTIONS = [
+  { value: "auto" as const, label: "Auto" },
+  { value: "required" as const, label: "Required" },
+  { value: "none" as const, label: "Disabled (None)" },
+];
+
+const RESPONSE_FORMAT_OPTIONS = [
+  { value: "omit" as const, label: "Omit (Standard)" },
+  { value: "json_object" as const, label: "JSON Object" },
+];
+
+const PERSONA_OPTIONS = [
+  { value: "software-engineer" as AgentPersonaId, label: "Software Engineer", sublabel: "Autonomous full-stack coding & testing" },
+  { value: "offensive-operator" as AgentPersonaId, label: "Security Operator", sublabel: "Structured analysis & tool chaining" },
+  { value: "code-auditor" as AgentPersonaId, label: "Code Auditor", sublabel: "Reachability & source→sink traces" },
+  { value: "protocol-auditor" as AgentPersonaId, label: "Web3 & Smart Contract", sublabel: "EVM/Solana/Move invariants, CPI & rounding" },
+  { value: "exploit-poc" as AgentPersonaId, label: "Verification Dev", sublabel: "Minimal reproducible PoC & unit tests" },
+  { value: "appsec-patcher" as AgentPersonaId, label: "AppSec Patcher", sublabel: "Safe minimal diffs & regression tests" },
+];
+
+const POLICY_OPTIONS = [
+  {
+    value: "full-auto-lab" as ExecutionPolicy,
+    label: "⚡ Full Auto",
+    sublabel: "Always Allow · Zero Prompts · Auto-Continue",
+  },
+  {
+    value: "auto-in-scope" as ExecutionPolicy,
+    label: "◐ Semi-Auto",
+    sublabel: "Auto Read/Edit/HTTP · Ask Shell, Delete & MCP",
+  },
+  {
+    value: "ask" as ExecutionPolicy,
+    label: "🔒 Always Ask",
+    sublabel: "Require Approval Before Every Tool",
+  },
+];
+
+const POLICY_COMPACT_OPTIONS = [
+  {
+    value: "full-auto-lab" as ExecutionPolicy,
+    label: "Auto",
+    sublabel: "Always Allow · Zero Prompts · Auto-Continue",
+  },
+  {
+    value: "auto-in-scope" as ExecutionPolicy,
+    label: "Semi",
+    sublabel: "Auto Read/Edit/HTTP · Ask Shell, Delete & MCP",
+  },
+  {
+    value: "ask" as ExecutionPolicy,
+    label: "Ask",
+    sublabel: "Require Approval Before Every Tool",
+  },
+];
+
+const INLINE_SHOT_CACHE = new Map<string, string>();
+
+const InlineScreenshotThumb: React.FC<{
+  workspaceRoot: string;
+  toolCallId: string;
+  filePath: string;
+  onOpen: () => void;
+}> = ({ workspaceRoot, toolCallId, filePath, onOpen }) => {
+  const cacheKey = `${workspaceRoot}\u0000${toolCallId}\u0000${filePath}`;
+  const [src, setSrc] = useState<string | null>(() => INLINE_SHOT_CACHE.get(cacheKey) ?? null);
+  useEffect(() => {
+    let cancelled = false;
+    if (INLINE_SHOT_CACHE.has(cacheKey)) {
+      setSrc(INLINE_SHOT_CACHE.get(cacheKey) ?? null);
+      return;
+    }
+    if (!workspaceRoot) return;
+    ipc
+      .readWorkspaceImageDataUrl(workspaceRoot, filePath)
+      .then((url) => {
+        if (cancelled) return;
+        if (INLINE_SHOT_CACHE.size >= 32) {
+          const oldest = INLINE_SHOT_CACHE.keys().next().value;
+          if (oldest !== undefined) INLINE_SHOT_CACHE.delete(oldest);
+        }
+        INLINE_SHOT_CACHE.set(cacheKey, url);
+        setSrc(url);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, filePath, workspaceRoot]);
+
+  if (!src) return null;
+  const label = pathBasename(filePath);
+  return (
+    <button
+      type="button"
+      className="tool-shot-thumb"
+      title={`Preview screenshot ${label}`}
+      aria-label={`Preview screenshot ${label}`}
+      onClick={onOpen}
+    >
+      <img src={src} alt={label} loading="lazy" />
+      <span
+        className="mono"
+        style={{
+          fontSize: "var(--fs-2xs)",
+          color: "var(--ink-muted)",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {label}
+      </span>
+    </button>
+  );
+};
+
+const LiveElapsedTimer: React.FC<{ runKey: string; startedAtMs?: number }> = React.memo(
+  ({ runKey, startedAtMs }) => {
+    const computeElapsed = () =>
+      typeof startedAtMs === "number" && startedAtMs > 0 ? Math.max(0, Date.now() - startedAtMs) : 0;
+    const [elapsedMs, setElapsedMs] = useState(computeElapsed);
+    useEffect(() => {
+      const origin = typeof startedAtMs === "number" && startedAtMs > 0 ? startedAtMs : Date.now();
+      setElapsedMs(Math.max(0, Date.now() - origin));
+      const id = window.setInterval(() => {
+        setElapsedMs(Math.max(0, Date.now() - origin));
+      }, 250);
+      return () => window.clearInterval(id);
+    }, [runKey, startedAtMs]);
+    return (
+      <span className="mono" title="Elapsed turn time" style={{ color: "var(--ink-muted)", flexShrink: 0 }}>
+        {formatElapsedMs(elapsedMs)}
+      </span>
+    );
+  }
+);
+
+const LiveReasoningLabel: React.FC<{
+  streaming?: boolean;
+  startedAtMs?: number;
+  durationSec?: number;
+}> = ({ streaming, startedAtMs, durationSec }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!streaming) return;
+    const id = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(id);
+  }, [streaming]);
+
+  if (streaming) {
+    const elapsed =
+      typeof startedAtMs === "number"
+        ? Math.max(0.1, Math.round(Math.max(0, nowMs - startedAtMs) / 100) / 10)
+        : null;
+    return <span>{elapsed !== null ? `Thinking · ${elapsed.toFixed(1)}s` : "Thinking…"}</span>;
+  }
+  if (typeof durationSec === "number" && durationSec > 0) {
+    return <span>Thought for {durationSec.toFixed(1)}s</span>;
+  }
+  return <span>Thought</span>;
+};
+
+function renderToolCategoryIcon(cat: ToolCategory, running: boolean): React.ReactNode {
+  if (running) {
+    return <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6, flexShrink: 0 }} />;
+  }
+  const props = { size: 11, "aria-hidden": true as const, style: { flexShrink: 0, opacity: 0.78 } };
+  switch (cat) {
+    case "read":
+      return <FileCode {...props} />;
+    case "search":
+      return <Search {...props} />;
+    case "edit":
+      return <FileDiff {...props} color="var(--accent-gold)" />;
+    case "shell":
+      return <Terminal {...props} />;
+    case "browser":
+      return <Camera {...props} />;
+    case "http":
+      return <Globe {...props} />;
+    case "security":
+    case "web3":
+      return <Shield {...props} />;
+    case "swarm":
+      return <GitFork {...props} />;
+    case "mcp":
+      return <Plug {...props} />;
+    default:
+      return <ListChecks {...props} />;
+  }
+}
+
+// Cross-mode session memory so switching IDE ⇄ Pure Harness (or hiding/showing AgentDock)
+// preserves per-thread unsent drafts, scroll reading positions on saved chats, and expanded cards.
+const DOCK_SESSION_MEMORY: {
+  workspaceRoot: string;
+  draftsByThread: Record<string, string>;
+  scrollByThread: Record<string, { ratio: number; nearBottom: boolean }>;
+  todoPlanOpen: boolean;
+} = {
+  workspaceRoot: "",
+  draftsByThread: {},
+  scrollByThread: {},
+  todoPlanOpen: false,
+};
+
+const SLASH_COMMANDS = [
+  {
+    cmd: "/autonomous-build",
+    label: "Autonomous Feature & Test Loop",
+    prompt: "Create a structured step-by-step implementation & test checklist via agent_todo_plan, record durable architectural conventions in agent_memory, implement the requested changes cleanly, and run build/test verification autonomously until every checklist item passes.",
+  },
+  {
+    cmd: "/smart-contract-audit",
+    label: "Multi-Chain Smart Contract & Economic Audit",
+    prompt: "Run web3_detect_stack and web3_security_scan to map all smart-contract entrypoints, account/signer/CPI checks, zero-copy layouts, oracle staleness/confidence guards, integer narrowing casts, and fixed-point rounding directions. Track each subsystem in agent_todo_plan, verify precision boundaries with web3_crypto_toolkit, scaffold executable verification tests with web3_invariant_scaffold, and record confirmed issues via engagement_upsert_finding.",
+  },
+  {
+    cmd: "/invariant-campaign",
+    label: "Stateful Invariant & Formal Proof Campaign",
+    prompt: "Identify core conservation, solvency, margin/liquidation monotonicity, and rounding-symmetry invariants in this codebase. Use web3_invariant_scaffold to design stateful handler/property tests (Foundry StdInvariant, Rust Proptest, or Kani proofs), write and execute the test suite, and report any counterexamples with exact reproduction traces.",
+  },
+  {
+    cmd: "/audit",
+    label: "Workspace Auth & Sink Audit",
+    prompt: "Audit the active workspace for authentication bypass, injection sinks, and missing authorization checks. Cite exact files and line numbers.",
+  },
+  {
+    cmd: "/diff-scan",
+    label: "Read-Only Git Diff Scan",
+    prompt: "Inspect git_status and review modified workspace files for security regressions, exposed secrets, or broken access controls.",
+  },
+  {
+    cmd: "/sbom",
+    label: "Supply-Chain Dependency & SBOM Audit",
+    prompt: "Run workspace_sbom and run_sast_scan to audit the active workspace's dependency manifests (npm, Cargo, PyPI, Go) for wildcard versions, unpinned Git dependencies, cleartext URLs, and risky lifecycle scripts. Cite exact manifest paths, line numbers, PURLs, and concrete pinning fixes.",
+  },
+  {
+    cmd: "/swarm",
+    label: "Launch Planner → Workers Objective",
+    prompt: "__SWITCH_SWARM__",
+  },
+  {
+    cmd: "/repeater",
+    label: "Open HTTP Repeater & Decoder",
+    prompt: "__OPEN_REPEATER__",
+  },
+  {
+    cmd: "/scope",
+    label: "Verify Active RoE Scope Rules",
+    prompt: "Check active Rules of Engagement scope rules and summarize authorized targets vs deny exclusions.",
+  },
+  {
+    cmd: "/compact",
+    label: "Compact Thread History via Active API Model",
+    prompt: "__COMPACT_THREAD__",
+  },
+  {
+    cmd: "/new",
+    label: "Start Fresh Agent Thread",
+    prompt: "__NEW_THREAD__",
+  },
+];
+
+export const AgentDock: React.FC<{
+  harnessCenterStage?: boolean;
+  harnessHeaderLeading?: React.ReactNode;
+  harnessHeaderTrailing?: React.ReactNode;
+}> = ({
+  harnessCenterStage = false,
+  harnessHeaderLeading,
+  harnessHeaderTrailing,
+}) => {
+  const {
+    threads,
+    activeThreadId,
+    attachedChips,
+    rightWidth,
+    workspaceRoot,
+    canonicalWorkspaceRoot,
+    openTabs,
+    activeTabId,
+    activeEditorSelection,
+    httpRecords,
+    findings,
+    bgProcesses,
+    terminalSnapshots,
+    checkpoints,
+    explorerRefreshNonce,
+    activeRunId,
+    activeRunIdsByThread,
+    runStartedAtByThread,
+    mcpServers,
+    refreshMcpServers,
+    proxyRunning,
+    proxyIntercepting,
+    interceptQueue,
+    toggleProxyIntercepting,
+    setShellMode,
+    setBottomOpen,
+    queuedPromptsByThread,
+    compactingThreadId,
+    compactingThreads,
+    setQueuedPrompt,
+    clearQueuedPrompt,
+    remoteModelsByProvider,
+    syncingProviders,
+    providerSyncErrorsByProvider,
+    syncProviderModels,
+    addScopeRule,
+    settings,
+    createNewThread,
+    forkThreadAtMessage,
+    editAndResendMessage,
+    regenerateLastTurn,
+    compactActiveThread,
+    renameThread,
+    togglePinThread,
+    cloneThreadConfig,
+    deleteThread,
+    swarmSessions,
+    setActiveThread,
+    setActiveView,
+    setActiveBottomTab,
+    shellMode,
+    harnessPeekOpen,
+    focusHarnessInspectorTab,
+    setCommandPaletteOpen,
+    updateActiveAgentConfig,
+    updateActiveAgentTools,
+    attachContextChip,
+    attachStreamContextChip,
+    removeContextChip,
+    sendUserMessage,
+    stopActiveRun,
+    steerActiveAgentRun,
+    resolveToolApproval,
+    openCheckpointDiff,
+    openDiffTab,
+    revertCheckpointById,
+    revertCheckpointsBatchLifo,
+    revertingCheckpoints,
+    openFileAtLine,
+    openWorkspaceFileRef,
+    loadIntoRepeater,
+    openSpecialTab,
+    openSettingsAtSection,
+    requestEditorInsert,
+    requestTerminalPaste,
+    updateThreadAgentConfig,
+    toggleThreadTodoItem,
+    addThreadTodoItem,
+    removeThreadTodoItem,
+    clearCompletedThreadTodos,
+    composerDraftSeed,
+    clearComposerDraftSeed,
+    agentActivity,
+    lyberAccountStatus,
+    signingInLyber,
+    signInWithLyberAccount,
+    connectDetectedLocalLyberKey,
+    expandedTimelineKeys,
+    toggleTimelineExpanded,
+    setTimelineExpanded,
+    scrollToToolCallRequest,
+    clearScrollToToolCallRequest,
+    updateSettings,
+    pushToast,
+    announce,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      threads: s.threads,
+      activeThreadId: s.activeThreadId,
+      attachedChips: s.attachedChips,
+      rightWidth: s.rightWidth,
+      workspaceRoot: s.workspaceRoot,
+      canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      openTabs: s.openTabs,
+      activeTabId: s.activeTabId,
+      activeEditorSelection: s.activeEditorSelection,
+      httpRecords: s.httpRecords,
+      findings: s.findings,
+      bgProcesses: s.bgProcesses,
+      terminalSnapshots: s.terminalSnapshots,
+      checkpoints: s.checkpoints,
+      explorerRefreshNonce: s.explorerRefreshNonce,
+      activeRunId: s.activeRunId,
+      activeRunIdsByThread: s.activeRunIdsByThread,
+      runStartedAtByThread: s.runStartedAtByThread,
+      mcpServers: s.mcpServers,
+      refreshMcpServers: s.refreshMcpServers,
+      proxyRunning: s.proxyRunning,
+      proxyIntercepting: s.proxyIntercepting,
+      interceptQueue: s.interceptQueue,
+      toggleProxyIntercepting: s.toggleProxyIntercepting,
+      setShellMode: s.setShellMode,
+      setBottomOpen: s.setBottomOpen,
+      queuedPromptsByThread: s.queuedPromptsByThread,
+      compactingThreadId: s.compactingThreadId,
+      compactingThreads: s.compactingThreads,
+      setQueuedPrompt: s.setQueuedPrompt,
+      clearQueuedPrompt: s.clearQueuedPrompt,
+      remoteModelsByProvider: s.remoteModelsByProvider,
+      syncingProviders: s.syncingProviders,
+      providerSyncErrorsByProvider: s.providerSyncErrorsByProvider,
+      syncProviderModels: s.syncProviderModels,
+      addScopeRule: s.addScopeRule,
+      settings: s.settings,
+      createNewThread: s.createNewThread,
+      forkThreadAtMessage: s.forkThreadAtMessage,
+      editAndResendMessage: s.editAndResendMessage,
+      regenerateLastTurn: s.regenerateLastTurn,
+      compactActiveThread: s.compactActiveThread,
+      renameThread: s.renameThread,
+      togglePinThread: s.togglePinThread,
+      cloneThreadConfig: s.cloneThreadConfig,
+      deleteThread: s.deleteThread,
+      swarmSessions: s.swarmSessions,
+      setActiveThread: s.setActiveThread,
+      setActiveView: s.setActiveView,
+      setActiveBottomTab: s.setActiveBottomTab,
+      shellMode: s.shellMode,
+      harnessPeekOpen: s.harnessPeekOpen,
+      focusHarnessInspectorTab: s.focusHarnessInspectorTab,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      updateActiveAgentConfig: s.updateActiveAgentConfig,
+      updateActiveAgentTools: s.updateActiveAgentTools,
+      attachContextChip: s.attachContextChip,
+      attachStreamContextChip: s.attachStreamContextChip,
+      removeContextChip: s.removeContextChip,
+      sendUserMessage: s.sendUserMessage,
+      stopActiveRun: s.stopActiveRun,
+      steerActiveAgentRun: s.steerActiveAgentRun,
+      resolveToolApproval: s.resolveToolApproval,
+      openCheckpointDiff: s.openCheckpointDiff,
+      openDiffTab: s.openDiffTab,
+      revertCheckpointById: s.revertCheckpointById,
+      revertCheckpointsBatchLifo: s.revertCheckpointsBatchLifo,
+      revertingCheckpoints: s.revertingCheckpoints,
+      openFileAtLine: s.openFileAtLine,
+      openWorkspaceFileRef: s.openWorkspaceFileRef,
+      loadIntoRepeater: s.loadIntoRepeater,
+      openSpecialTab: s.openSpecialTab,
+      openSettingsAtSection: s.openSettingsAtSection,
+      requestEditorInsert: s.requestEditorInsert,
+      requestTerminalPaste: s.requestTerminalPaste,
+      updateThreadAgentConfig: s.updateThreadAgentConfig,
+      toggleThreadTodoItem: s.toggleThreadTodoItem,
+      addThreadTodoItem: s.addThreadTodoItem,
+      removeThreadTodoItem: s.removeThreadTodoItem,
+      clearCompletedThreadTodos: s.clearCompletedThreadTodos,
+      composerDraftSeed: s.composerDraftSeed,
+      clearComposerDraftSeed: s.clearComposerDraftSeed,
+      agentActivity: s.agentActivity,
+      lyberAccountStatus: s.lyberAccountStatus,
+      signingInLyber: s.signingInLyber,
+      signInWithLyberAccount: s.signInWithLyberAccount,
+      connectDetectedLocalLyberKey: s.connectDetectedLocalLyberKey,
+      expandedTimelineKeys: s.expandedTimelineKeys,
+      toggleTimelineExpanded: s.toggleTimelineExpanded,
+      setTimelineExpanded: s.setTimelineExpanded,
+      scrollToToolCallRequest: s.scrollToToolCallRequest,
+      clearScrollToToolCallRequest: s.clearScrollToToolCallRequest,
+      updateSettings: s.updateSettings,
+      pushToast: s.pushToast,
+      announce: s.announce,
+    }))
+  );
+
+  const { t: tI18n } = useI18n();
+  const [configOpen, setConfigOpen] = useState(false);
+  const [advancedConfigOpen, setAdvancedConfigOpen] = useState(false);
+  const [steeringBusy, setSteeringBusy] = useState(false);
+  const steeringBusyRef = useRef(false);
+  const [ctxBreakdownOpen, setCtxBreakdownOpen] = useState(false);
+  const [turnOutlineOpen, setTurnOutlineOpen] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [editingCustomModel, setEditingCustomModel] = useState(false);
+  const [renamingThread, setRenamingThread] = useState(false);
+  const [threadTitleDraft, setThreadTitleDraft] = useState("");
+  const cancelRenameRef = useRef(false);
+  const [threadMenuPos, setThreadMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const threadMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [composerCursor, setComposerCursor] = useState(0);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [workspaceFilesCache, setWorkspaceFilesCache] = useState<string[]>([]);
+  const workspaceFilesLoadedRef = useRef<{ root: string; nonce: number } | null>(null);
+
+  const [changedFilesOpen, setChangedFilesOpen] = useState(false);
+  const [todoPlanOpen, setTodoPlanOpenState] = useState(() => DOCK_SESSION_MEMORY.todoPlanOpen);
+  const setTodoPlanOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    setTodoPlanOpenState((prev) => {
+      const val = typeof next === "function" ? next(prev) : next;
+      DOCK_SESSION_MEMORY.todoPlanOpen = val;
+      return val;
+    });
+  };
+  const [addingTodoStep, setAddingTodoStep] = useState(false);
+  const [newTodoDraft, setNewTodoDraft] = useState("");
+  const addTodoStepBtnRef = useRef<HTMLButtonElement>(null);
+  const [dockExtraCtx, setDockExtraCtx] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+    label: string;
+  } | null>(null);
+  const [pendingRevertKey, setPendingRevertKey] = useState<string | null>(null);
+  const [revertingTurnMsgId, setRevertingTurnMsgId] = useState<string | null>(null);
+  const revertingTurnRef = useRef(false);
+  const [turnChangesExpanded, setTurnChangesExpanded] = useState<Record<string, boolean>>({});
+  const revertChkBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const turnChangesToggleBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const turnChangesCacheRef = useRef<
+    Map<
+      string,
+      {
+        toolCalls: readonly ToolCallCard[];
+        cpSig: string;
+        workspaceRoot: string;
+        threadId: string;
+        summary: TurnFileChangesSummary;
+      }
+    >
+  >(new Map());
+  const programmaticScrollTargetRef = useRef<number | null>(null);
+  const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userScrolledUpRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const activeThreadForInit = threads.find((t) => t.id === activeThreadId) ?? threads[0];
+  const [composerText, setComposerText] = useState(
+    () => (activeThreadForInit ? DOCK_SESSION_MEMORY.draftsByThread[activeThreadForInit.id] ?? "" : "")
+  );
+  const draftsByThreadRef = { current: DOCK_SESSION_MEMORY.draftsByThread };
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seedFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgDraft, setEditingMsgDraft] = useState("");
+  const editMsgBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = useState("");
+  const [threadMatchIdx, setThreadMatchIdx] = useState(0);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+  const [exportingThread, setExportingThread] = useState<null | "md" | "json">(null);
+  const exportingThreadRef = useRef(false);
+  const [compareThreadOpen, setCompareThreadOpen] = useState(false);
+  const [compareTargetId, setCompareTargetId] = useState<string>("");
+  const compareDiffBtnRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true);
+
+  const streamScrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const streamEndRef = useRef<HTMLDivElement>(null);
+  const configPopoverRef = useRef<HTMLDivElement>(null);
+  const configTriggerRef = useRef<HTMLButtonElement>(null);
+  const footerConfigTriggerRef = useRef<HTMLButtonElement>(null);
+  const configReturnTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const configCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const syncModelsBtnRef = useRef<HTMLButtonElement>(null);
+  const discoverModelsBtnRef = useRef<HTMLButtonElement>(null);
+  const wasSyncingProviderRef = useRef(false);
+  const focusRafRef = useRef<number | null>(null);
+  const customModelToggleRef = useRef<HTMLButtonElement>(null);
+  const customModelInputRef = useRef<HTMLInputElement>(null);
+  const contextPopoverRef = useRef<HTMLDivElement>(null);
+  const contextTriggerRef = useRef<HTMLButtonElement>(null);
+  const contextCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const lastCtxMenuItemRef = useRef<HTMLButtonElement | null>(null);
+  const ctxBreakdownPopoverRef = useRef<HTMLDivElement>(null);
+  const ctxBreakdownTriggerRef = useRef<HTMLButtonElement>(null);
+  const ctxBreakdownCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const turnOutlinePopoverRef = useRef<HTMLDivElement>(null);
+  const turnOutlineCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const tuneToolsBtnRef = useRef<HTMLButtonElement>(null);
+  const threadSearchInputRef = useRef<HTMLInputElement>(null);
+  const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const parentBreadcrumbBtnRef = useRef<HTMLButtonElement>(null);
+
+  const activeThread = threads.find((t) => t.id === activeThreadId) ?? threads[0];
+
+  // Clear transient dock editors, inline search, and context menus when switching threads, workspaces, or Harness Peek
+  useEffect(() => {
+    setRenamingThread(false);
+    setThreadTitleDraft("");
+    setDockExtraCtx(null);
+    setAddingTodoStep(false);
+    setNewTodoDraft("");
+    setThreadSearchOpen(false);
+    setThreadSearchQuery("");
+  }, [workspaceRoot, activeThreadId, harnessPeekOpen]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (seedFocusTimerRef.current) {
+        clearTimeout(seedFocusTimerRef.current);
+        seedFocusTimerRef.current = null;
+      }
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!scrollToToolCallRequest) return;
+    const { toolCallId } = scrollToToolCallRequest;
+    setTimelineExpanded(`tc:${toolCallId}`, true);
+    // Also expand any read-only group containing this toolCallId so it becomes visible before scrolling
+    for (const m of activeThread?.messages ?? []) {
+      const blocks = resolveMessageTimeline(m);
+      const tcMap = new Map((m.toolCalls ?? []).map((c) => [c.id, c]));
+      let idx = 0;
+      while (idx < blocks.length) {
+        const start = idx;
+        while (idx < blocks.length && blocks[idx].kind === "tool") {
+          const tb = blocks[idx];
+          const tc = tb.kind === "tool" ? tcMap.get(tb.toolCallId) : undefined;
+          if (!tc || !isGroupableReadTool(tc)) break;
+          idx += 1;
+        }
+        if (idx - start >= 2) {
+          for (let j = start; j < idx; j += 1) {
+            const b = blocks[j];
+            if (b.kind === "tool" && b.toolCallId === toolCallId) {
+              setTimelineExpanded(`${m.id}:rg:${start}`, true);
+            }
+          }
+        } else if (idx === start) {
+          idx += 1;
+        }
+      }
+    }
+    const raf = requestAnimationFrame(() => {
+      const container = streamScrollRef.current;
+      const el = container?.querySelector(`[data-tool-id="${CSS.escape(toolCallId)}"]`);
+      if (el instanceof HTMLElement) {
+        const reduced =
+          settings.reducedMotion ||
+          (typeof window !== "undefined" &&
+            window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+        el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+        const trigger = el.querySelector<HTMLElement>(".tool-trace-trigger");
+        trigger?.focus({ preventScroll: true });
+      }
+      clearScrollToToolCallRequest();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeThread, clearScrollToToolCallRequest, scrollToToolCallRequest, setTimelineExpanded, settings.reducedMotion]);
+
+  useEffect(() => {
+    if (!composerDraftSeed) return;
+    const targetTid = composerDraftSeed.threadId || activeThreadId;
+    const seededText = composerDraftSeed.text;
+    draftsByThreadRef.current[targetTid] = seededText;
+    if (targetTid === activeThreadId) {
+      setComposerText(seededText);
+      const zoomScale = (settings.uiZoom ?? 100) / 100;
+      const minH = Math.round(48 * zoomScale);
+      const maxH = Math.round(150 * zoomScale);
+      if (seedFocusTimerRef.current) clearTimeout(seedFocusTimerRef.current);
+      seedFocusTimerRef.current = setTimeout(() => {
+        seedFocusTimerRef.current = null;
+        if (!mountedRef.current) return;
+        const ta = composerRef.current;
+        if (!ta || !document.contains(ta) || ta.disabled || ta.getClientRects().length === 0) return;
+        ta.style.height = "auto";
+        if (seededText) {
+          ta.style.height = `${Math.min(maxH, Math.max(minH, ta.scrollHeight))}px`;
+        }
+        ta.focus();
+        const len = seededText.length;
+        ta.setSelectionRange(len, len);
+      }, 20);
+    }
+    clearComposerDraftSeed();
+  }, [composerDraftSeed, activeThreadId, settings.uiZoom, clearComposerDraftSeed]);
+
+  useEffect(() => {
+    if (!configOpen && !ctxBreakdownOpen) return;
+    void refreshMcpServers();
+  }, [configOpen, ctxBreakdownOpen, refreshMcpServers]);
+  const cfg = activeThread.config;
+  const [confirmDeleteThread, setConfirmDeleteThread] = useState(false);
+  const [maxTokensDraft, setMaxTokensDraft] = useState<string>(() => String(cfg.maxTokens));
+  const [maxRoundsDraft, setMaxRoundsDraft] = useState<string>(() => String(cfg.maxToolRounds));
+  const [thinkBudgetDraft, setThinkBudgetDraft] = useState<string>(() =>
+    cfg.thinkingTokenBudget === null || cfg.thinkingTokenBudget === undefined ? "" : String(cfg.thinkingTokenBudget)
+  );
+  const [topKDraft, setTopKDraft] = useState<string>(() =>
+    cfg.topK === null || cfg.topK === undefined ? "" : String(cfg.topK)
+  );
+  useEffect(() => {
+    setConfirmDeleteThread(false);
+    setCompareThreadOpen(false);
+  }, [activeThread.id]);
+  useEffect(() => {
+    setMaxTokensDraft(String(cfg.maxTokens));
+  }, [activeThread.id, cfg.maxTokens, configOpen]);
+  useEffect(() => {
+    setMaxRoundsDraft(String(cfg.maxToolRounds));
+  }, [activeThread.id, cfg.maxToolRounds, configOpen]);
+  useEffect(() => {
+    setThinkBudgetDraft(
+      cfg.thinkingTokenBudget === null || cfg.thinkingTokenBudget === undefined
+        ? ""
+        : String(cfg.thinkingTokenBudget)
+    );
+  }, [activeThread.id, cfg.thinkingTokenBudget, configOpen]);
+  useEffect(() => {
+    setTopKDraft(cfg.topK === null || cfg.topK === undefined ? "" : String(cfg.topK));
+  }, [activeThread.id, cfg.topK, configOpen]);
+  const chatKwargsError = React.useMemo(() => {
+    const raw = cfg.chatTemplateKwargsJson.trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return "Must be a JSON object, e.g. {\"thinking\": false}";
+      }
+      return null;
+    } catch {
+      return "Invalid JSON syntax";
+    }
+  }, [cfg.chatTemplateKwargsJson]);
+  const providerPreset = PROVIDER_PRESETS.find((p) => p.id === cfg.provider) ?? PROVIDER_PRESETS[0];
+  const effectiveModel = cfg.customModelOverride.trim() || cfg.modelId;
+  const isSyncingProvider = !!syncingProviders[cfg.provider];
+  const displayModel = effectiveModel || (isSyncingProvider ? "discovering…" : "auto-discover");
+  const rightOpen = useWorkbenchStore((s) => s.rightOpen);
+  const liveCtxBreakdown = React.useMemo(
+    () =>
+      computePromptContextBreakdown({
+        messages: activeThread.messages,
+        reportedContextTokens: activeThread.contextTokens,
+        maxContextTokens: activeThread.maxContextTokens,
+        requestedMaxTokens: cfg.maxTokens,
+        modelMaxOutputTokens: activeThread.maxOutputTokens,
+        enabledTools: cfg.enabledTools,
+        activeMcpCount:
+          mcpServers.length > 0
+            ? mcpServers.filter((s) => cfg.activeMcpServers.includes(s.id)).length
+            : cfg.activeMcpServers.length,
+        attachedChips,
+        preferReportedWhenLower: Boolean(activeThread.lastCompactionNotice),
+      }),
+    [
+      activeThread.messages,
+      activeThread.contextTokens,
+      activeThread.maxContextTokens,
+      activeThread.maxOutputTokens,
+      activeThread.lastCompactionNotice,
+      cfg.maxTokens,
+      cfg.enabledTools,
+      cfg.activeMcpServers,
+      mcpServers,
+      attachedChips,
+    ]
+  );
+  const effectiveDisplayTokens =
+    activeThread.contextTokens > 0
+      ? activeThread.contextTokens + liveCtxBreakdown.attachedChipsTokens
+      : liveCtxBreakdown.totalEstimatedInputTokens;
+  const isPreRunEstimate = activeThread.contextTokens === 0 && effectiveDisplayTokens > 0;
+  const ctxHealth = computeContextHealth(
+    effectiveDisplayTokens,
+    activeThread.maxContextTokens,
+    cfg.autoCompactThresholdPct
+  );
+  const pctUsed = ctxHealth.pct;
+  const ctxBreakdown = ctxBreakdownOpen ? liveCtxBreakdown : null;
+
+  const lightweightTurnCount = React.useMemo(() => {
+    let count = 0;
+    let pendingUser = false;
+    for (const m of activeThread.messages) {
+      if (m.role === "user") {
+        count += 1;
+        pendingUser = true;
+      } else if (m.role === "assistant") {
+        if (pendingUser) {
+          pendingUser = false;
+        } else {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }, [activeThread.messages]);
+
+  const turnOutline = React.useMemo(
+    () =>
+      turnOutlineOpen
+        ? buildThreadTurnOutline(activeThread.messages, Boolean(activeRunIdsByThread[activeThread.id]))
+        : null,
+    [turnOutlineOpen, activeThread.messages, activeRunIdsByThread, activeThread.id]
+  );
+  const effectiveTurnCount = turnOutline ? turnOutline.turns.length : lightweightTurnCount;
+
+  const trimmedThreadSearch = threadSearchQuery.trim().toLowerCase();
+  const matchedMessageIds = React.useMemo(() => {
+    if (!threadSearchOpen || !trimmedThreadSearch) return [] as string[];
+    return activeThread.messages
+      .filter((m) => {
+        if (m.content.toLowerCase().includes(trimmedThreadSearch)) return true;
+        if (m.reasoningTrace?.toLowerCase().includes(trimmedThreadSearch)) return true;
+        if (
+          m.toolCalls?.some(
+            (tc) =>
+              tc.toolName.toLowerCase().includes(trimmedThreadSearch) ||
+              tc.summary.toLowerCase().includes(trimmedThreadSearch) ||
+              (tc.outputPreview ?? "").toLowerCase().includes(trimmedThreadSearch)
+          )
+        ) {
+          return true;
+        }
+        if (
+          m.timeline?.some(
+            (blk) =>
+              blk.kind === "exchange" &&
+              (blk.title.toLowerCase().includes(trimmedThreadSearch) ||
+                blk.content.toLowerCase().includes(trimmedThreadSearch) ||
+                blk.peerLabel.toLowerCase().includes(trimmedThreadSearch) ||
+                blk.topic.toLowerCase().includes(trimmedThreadSearch))
+          )
+        ) {
+          return true;
+        }
+        return false;
+      })
+      .map((m) => m.id);
+  }, [activeThread.messages, threadSearchOpen, trimmedThreadSearch]);
+  const matchedIdSet = React.useMemo(() => new Set(matchedMessageIds), [matchedMessageIds]);
+  const activeMatchMsgId =
+    matchedMessageIds.length > 0 ? matchedMessageIds[threadMatchIdx % matchedMessageIds.length] : null;
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const flashCopied = (key: string, toastMsg: string) => {
+    if (!mountedRef.current) return;
+    setCopiedKey(key);
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = null;
+      if (!mountedRef.current) return;
+      setCopiedKey((cur) => (cur === key ? null : cur));
+    }, 1400);
+    pushToast("info", toastMsg);
+    announce(toastMsg, "verbose");
+  };
+
+  const scheduleFocusRaf = React.useCallback((fn: () => void) => {
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      if (!mountedRef.current) return;
+      fn();
+    });
+  }, []);
+
+  const restoreFocusRaf = React.useCallback(
+    (
+      target: HTMLElement | null | undefined | (() => HTMLElement | null | undefined),
+      fallback?: HTMLElement | null | undefined | (() => HTMLElement | null | undefined),
+      opts?: FocusOptions & { onlyIfDropped?: boolean }
+    ) => {
+      scheduleFocusRaf(() => {
+        if (opts?.onlyIfDropped) {
+          const active = document.activeElement as HTMLElement | null;
+          if (
+            active &&
+            active !== document.body &&
+            document.contains(active) &&
+            !(active as HTMLButtonElement).disabled &&
+            active.getClientRects().length > 0
+          ) {
+            return;
+          }
+        }
+        const canFocus = (node: HTMLElement | null | undefined): node is HTMLElement =>
+          Boolean(
+            node &&
+              document.contains(node) &&
+              !(node as HTMLButtonElement).disabled &&
+              node.getClientRects().length > 0
+          );
+        const el = typeof target === "function" ? target() : target;
+        const fb = typeof fallback === "function" ? fallback() : fallback;
+        const focusOpts: FocusOptions | undefined =
+          opts?.preventScroll !== undefined ? { preventScroll: opts.preventScroll } : undefined;
+        if (canFocus(el)) {
+          el.focus(focusOpts);
+        } else if (canFocus(fb)) {
+          fb.focus(focusOpts);
+        }
+      });
+    },
+    [scheduleFocusRaf]
+  );
+
+  // Rescue dropped focus after async model sync/discover re-enables or unmounts its trigger button
+  useEffect(() => {
+    const prev = wasSyncingProviderRef.current;
+    wasSyncingProviderRef.current = isSyncingProvider;
+    if (prev && !isSyncingProvider) {
+      restoreFocusRaf(
+        () => syncModelsBtnRef.current ?? discoverModelsBtnRef.current,
+        () =>
+          configCloseBtnRef.current ??
+          configReturnTriggerRef.current ??
+          configTriggerRef.current ??
+          footerConfigTriggerRef.current,
+        { onlyIfDropped: true }
+      );
+    }
+  }, [isSyncingProvider, restoreFocusRaf]);
+
+  const prefersReducedMotion = React.useCallback(
+    () =>
+      settings.reducedMotion ||
+      (typeof window !== "undefined" &&
+        Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)),
+    [settings.reducedMotion]
+  );
+
+  const closeAllDockPopovers = React.useCallback(() => {
+    setConfigOpen(false);
+    setContextMenuOpen(false);
+    setCtxBreakdownOpen(false);
+    setTurnOutlineOpen(false);
+    setThreadMenuPos(null);
+  }, []);
+
+  // Reset workspace-scoped session memory cleanly inside an effect (never during render)
+  useEffect(() => {
+    if (DOCK_SESSION_MEMORY.workspaceRoot !== workspaceRoot) {
+      const hadPrevWorkspace = DOCK_SESSION_MEMORY.workspaceRoot !== "";
+      INLINE_SHOT_CACHE.clear();
+      DOCK_SESSION_MEMORY.workspaceRoot = workspaceRoot;
+      DOCK_SESSION_MEMORY.draftsByThread = {};
+      DOCK_SESSION_MEMORY.scrollByThread = {};
+      draftsByThreadRef.current = DOCK_SESSION_MEMORY.draftsByThread;
+      if (hadPrevWorkspace) {
+        setComposerText("");
+      }
+    }
+  }, [workspaceRoot]);
+
+  // Persist and restore per-thread composer drafts smoothly when switching threads
+  useEffect(() => {
+    const saved = DOCK_SESSION_MEMORY.draftsByThread[activeThread.id] ?? "";
+    setComposerText(saved);
+    setEditingMsgId(null);
+    setEditingMsgDraft("");
+    setThreadSearchQuery("");
+    setThreadMatchIdx(0);
+    setTurnOutlineOpen(false);
+    setCtxBreakdownOpen(false);
+    setContextMenuOpen(false);
+    setThreadMenuPos(null);
+    setCompareThreadOpen(false);
+    setPendingRevertKey(null);
+    setHighlightedMsgId(null);
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    msgRefs.current = {};
+    editMsgBtnRefs.current = {};
+    revertChkBtnRefs.current = {};
+    turnChangesToggleBtnRefs.current = {};
+  }, [activeThread.id, workspaceRoot]);
+
+  const anyAgentRunning = Object.keys(activeRunIdsByThread).length > 0;
+  const anyRevertBusy = revertingCheckpoints || revertingTurnMsgId !== null;
+
+  useEffect(() => {
+    setPendingRevertKey(null);
+  }, [workspaceRoot, activeRunId, anyAgentRunning, revertingCheckpoints]);
+
+  // Precompute per-turn file summaries with O(1) per-message cache hit across keystrokes/250ms ticks/streaming
+  const turnFileChangesByMsgId = React.useMemo(() => {
+    const out = new Map<string, TurnFileChangesSummary>();
+    if (!workspaceRoot) return out;
+    const cpById = buildTurnCheckpointMap(checkpoints, activeThread.id);
+    const prevCache = turnChangesCacheRef.current;
+    const nextCache = new Map<
+      string,
+      {
+        toolCalls: readonly ToolCallCard[];
+        cpSig: string;
+        workspaceRoot: string;
+        threadId: string;
+        summary: TurnFileChangesSummary;
+      }
+    >();
+    for (const m of activeThread.messages) {
+      if (m.role === "user" || !m.toolCalls || m.toolCalls.length === 0) continue;
+      let cpSig = "";
+      for (const tc of m.toolCalls) {
+        if (tc.checkpointId) {
+          const cp = cpById.get(tc.checkpointId);
+          cpSig += cp ? `${cp.id}:${cp.reverted ? 1 : 0};` : `${tc.checkpointId}:-;`;
+        }
+      }
+      const hit = prevCache.get(m.id);
+      let summary: TurnFileChangesSummary;
+      if (
+        hit &&
+        hit.toolCalls === m.toolCalls &&
+        hit.cpSig === cpSig &&
+        hit.workspaceRoot === workspaceRoot &&
+        hit.threadId === activeThread.id
+      ) {
+        summary = hit.summary;
+      } else {
+        summary = summarizeTurnFileChanges(
+          m.toolCalls,
+          checkpoints,
+          workspaceRoot,
+          activeThread.id,
+          cpById,
+          canonicalWorkspaceRoot
+        );
+      }
+      nextCache.set(m.id, {
+        toolCalls: m.toolCalls,
+        cpSig,
+        workspaceRoot,
+        threadId: activeThread.id,
+        summary,
+      });
+      if (summary.files.length > 0) {
+        out.set(m.id, summary);
+      }
+    }
+    turnChangesCacheRef.current = nextCache;
+    return out;
+  }, [activeThread.messages, activeThread.id, checkpoints, workspaceRoot, canonicalWorkspaceRoot]);
+
+  const handleRevertTurnCheckpoints = async (msgId: string, checkpointIdsLifo: string[], revertKey: string) => {
+    if (revertingTurnRef.current || useWorkbenchStore.getState().revertingCheckpoints || checkpointIdsLifo.length === 0) {
+      return;
+    }
+    if (Object.keys(useWorkbenchStore.getState().activeRunIdsByThread).length > 0) {
+      const busyMsg = "Wait for active agent runs to finish before reverting turn changes";
+      pushToast("info", busyMsg);
+      announce(busyMsg);
+      return;
+    }
+    revertingTurnRef.current = true;
+    setRevertingTurnMsgId(msgId);
+    setPendingRevertKey(null);
+    try {
+      const res = await revertCheckpointsBatchLifo(checkpointIdsLifo);
+      if (!mountedRef.current || res.stale) return;
+      if (res.abortedByRun) {
+        const msg =
+          res.revertedCount > 0
+            ? `Stopped turn revert after ${res.revertedCount} of ${res.totalAttempted} checkpoint(s) (agent run started)`
+            : "Wait for active agent runs to finish before reverting turn changes";
+        pushToast("info", msg);
+        announce(msg);
+      } else if (res.error) {
+        const msg =
+          res.revertedCount > 0
+            ? `Stopped turn revert after ${res.revertedCount} of ${res.totalAttempted} checkpoint(s): ${res.error}`
+            : `Turn revert failed: ${res.error}`;
+        pushToast("error", msg);
+        announce(msg);
+      } else {
+        const msg = `Reverted ${res.revertedCount} turn checkpoint${res.revertedCount === 1 ? "" : "s"} in LIFO order`;
+        pushToast("success", msg);
+        announce(msg);
+      }
+    } finally {
+      revertingTurnRef.current = false;
+      if (mountedRef.current) {
+        setRevertingTurnMsgId(null);
+        restoreFocusRaf(
+          () => {
+            const btn = revertChkBtnRefs.current[revertKey];
+            if (btn && !btn.disabled) return btn;
+            return turnChangesToggleBtnRefs.current[msgId];
+          },
+          () => composerRef.current,
+          { onlyIfDropped: true, preventScroll: true }
+        );
+      }
+    }
+  };
+
+  useEffect(() => {
+    setCompareThreadOpen(false);
+  }, [workspaceRoot]);
+
+  useEffect(() => {
+    if (!changedFilesOpen && pendingRevertKey?.startsWith("cf:")) {
+      setPendingRevertKey(null);
+    }
+  }, [changedFilesOpen, pendingRevertKey]);
+
+  // Recalculate composer height smoothly on thread switch or UI zoom change without resetting refs/popovers
+  useEffect(() => {
+    const saved = draftsByThreadRef.current[activeThread.id] ?? "";
+    const zoomScale = (settings.uiZoom ?? 100) / 100;
+    const minH = Math.round(48 * zoomScale);
+    const maxH = Math.round(150 * zoomScale);
+    const raf = requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.style.height = "auto";
+      if (saved || el.value) {
+        el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeThread.id, settings.uiZoom]);
+
+  // Prune stale thread draft & scroll keys when threads are deleted
+  useEffect(() => {
+    const liveIds = new Set(threads.map((t) => t.id));
+    for (const k of Object.keys(DOCK_SESSION_MEMORY.draftsByThread)) {
+      if (!liveIds.has(k)) delete DOCK_SESSION_MEMORY.draftsByThread[k];
+    }
+    for (const k of Object.keys(DOCK_SESSION_MEMORY.scrollByThread)) {
+      if (!liveIds.has(k)) delete DOCK_SESSION_MEMORY.scrollByThread[k];
+    }
+  }, [threads]);
+
+  useEffect(() => {
+    if (!activeMatchMsgId) return;
+    msgRefs.current[activeMatchMsgId]?.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "center",
+    });
+  }, [activeMatchMsgId, prefersReducedMotion]);
+
+  const stepThreadMatch = (delta: number) => {
+    if (matchedMessageIds.length === 0) return;
+    setThreadMatchIdx((cur) => (cur + delta + matchedMessageIds.length) % matchedMessageIds.length);
+  };
+
+  // Live discovered READY models (from GET /models or /api/tags) — zero hardcoded or offline/paused slugs
+  const liveModels = (remoteModelsByProvider[cfg.provider] ?? []).filter((m) => m.ready);
+  const modelDropdownOptions = liveModels.map((m) => ({
+    value: m.id,
+    label: m.label || m.id,
+    sublabel: `${Math.round(m.contextLength / 1024)}k ctx · ${m.recommendedWireFormat ?? "chat"} · ${m.reasoningParser ?? "auto"}`,
+    badge: "LIVE",
+  }));
+  const activeCoordSwarm = swarmSessions.find((sw) => sw.coordinatorThreadId === activeThread.id);
+
+  // Model-aware reasoning options (dynamically preserves discovered efforts like "minimal" and active config)
+  const liveModelMeta = liveModels.find((m) => m.id === effectiveModel);
+  const allowedEfforts: ReasoningEffort[] =
+    liveModelMeta && liveModelMeta.reasoningEffortOptions.length > 0
+      ? (["default", ...liveModelMeta.reasoningEffortOptions] as ReasoningEffort[])
+      : ["default", "none", "low", "medium", "high", "xhigh", "max"];
+  const effortLabelLookup = new Map<string, string>(
+    DEFAULT_REASONING_OPTIONS.map((o) => [o.value, o.label])
+  );
+  const dynamicEfforts: ReasoningEffort[] = Array.from(
+    new Set<ReasoningEffort>([
+      ...allowedEfforts,
+      ...(cfg.reasoningEffort ? [cfg.reasoningEffort] : []),
+    ])
+  );
+  const reasoningOptions = dynamicEfforts.map((value) => ({
+    value,
+    label:
+      effortLabelLookup.get(value) ??
+      value
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(" "),
+  }));
+
+  const lastMessage = activeThread.messages[activeThread.messages.length - 1];
+  const lastToolSig =
+    lastMessage?.toolCalls?.map((t) => `${t.status}:${t.outputPreview?.length ?? 0}`).join(",") ?? "";
+  const streamActivityKey = `${activeThread.id}:${activeThread.messages.length}:${lastMessage?.content.length ?? 0}:${lastMessage?.reasoningTrace?.length ?? 0}:${lastMessage?.timeline?.length ?? 0}:${lastMessage?.toolCalls?.length ?? 0}:${lastToolSig}`;
+
+  const clearProgrammaticScroll = () => {
+    programmaticScrollTargetRef.current = null;
+    if (programmaticScrollTimerRef.current !== null) {
+      clearTimeout(programmaticScrollTimerRef.current);
+      programmaticScrollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    clearProgrammaticScroll();
+    const savedScroll = DOCK_SESSION_MEMORY.scrollByThread[activeThread.id];
+    const shouldStickBottom = savedScroll ? savedScroll.nearBottom : true;
+    isNearBottomRef.current = shouldStickBottom;
+    userScrolledUpRef.current = !shouldStickBottom;
+    setShowJumpLatest(!shouldStickBottom);
+    const applyScroll = () => {
+      const el = streamScrollRef.current;
+      if (!el) return;
+      if (shouldStickBottom) {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = Math.round((savedScroll?.ratio ?? 1) * maxScroll);
+      }
+      lastScrollTopRef.current = el.scrollTop;
+    };
+    applyScroll();
+    const raf = requestAnimationFrame(applyScroll);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearProgrammaticScroll();
+    };
+  }, [activeThread.id]);
+
+  useEffect(() => {
+    if (!isNearBottomRef.current || userScrolledUpRef.current) return;
+    const el = streamScrollRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      if (isNearBottomRef.current && !userScrolledUpRef.current) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [streamActivityKey]);
+
+  const handleStreamScroll = () => {
+    const el = streamScrollRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const distance = maxScroll - el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
+    if (el.scrollTop < prevTop - 2) {
+      clearProgrammaticScroll();
+      userScrolledUpRef.current = true;
+      isNearBottomRef.current = false;
+      DOCK_SESSION_MEMORY.scrollByThread[activeThread.id] = {
+        ratio: maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 1,
+        nearBottom: false,
+      };
+      setShowJumpLatest(true);
+      return;
+    }
+    if (programmaticScrollTargetRef.current !== null) {
+      if (distance < 48) {
+        clearProgrammaticScroll();
+        userScrolledUpRef.current = false;
+      } else {
+        // Still gliding smoothly toward bottom — do not prematurely abort follow-mode
+        return;
+      }
+    }
+    const near = distance < (userScrolledUpRef.current ? 32 : 72);
+    if (near) userScrolledUpRef.current = false;
+    isNearBottomRef.current = near;
+    DOCK_SESSION_MEMORY.scrollByThread[activeThread.id] = {
+      ratio: maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 1,
+      nearBottom: near,
+    };
+    setShowJumpLatest((prev) => (prev === !near ? prev : !near));
+  };
+
+  const scrollToLatest = () => {
+    const el = streamScrollRef.current;
+    userScrolledUpRef.current = false;
+    isNearBottomRef.current = true;
+    DOCK_SESSION_MEMORY.scrollByThread[activeThread.id] = {
+      ratio: 1,
+      nearBottom: true,
+    };
+    setShowJumpLatest(false);
+    restoreFocusRaf(() => streamScrollRef.current, () => composerRef.current, {
+      preventScroll: true,
+      onlyIfDropped: true,
+    });
+    if (!el) return;
+    const reduced = prefersReducedMotion();
+    if (!reduced) {
+      clearProgrammaticScroll();
+      programmaticScrollTargetRef.current = el.scrollHeight;
+      programmaticScrollTimerRef.current = setTimeout(() => {
+        programmaticScrollTargetRef.current = null;
+        programmaticScrollTimerRef.current = null;
+      }, 950);
+    }
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: reduced ? "auto" : "smooth",
+    });
+  };
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      const inDropdownPortal = !!target?.closest?.('[data-dropdown-portal="true"]');
+      if (
+        configOpen &&
+        !inDropdownPortal &&
+        configPopoverRef.current &&
+        !configPopoverRef.current.contains(target as Node) &&
+        !configTriggerRef.current?.contains(target as Node) &&
+        !footerConfigTriggerRef.current?.contains(target as Node)
+      ) {
+        setConfigOpen(false);
+      }
+      if (
+        contextMenuOpen &&
+        !inDropdownPortal &&
+        contextPopoverRef.current &&
+        !contextPopoverRef.current.contains(target as Node) &&
+        !contextTriggerRef.current?.contains(target as Node)
+      ) {
+        setContextMenuOpen(false);
+      }
+      if (
+        ctxBreakdownOpen &&
+        !inDropdownPortal &&
+        ctxBreakdownPopoverRef.current &&
+        !ctxBreakdownPopoverRef.current.contains(target as Node) &&
+        !ctxBreakdownTriggerRef.current?.contains(target as Node)
+      ) {
+        setCtxBreakdownOpen(false);
+      }
+      if (
+        turnOutlineOpen &&
+        !inDropdownPortal &&
+        turnOutlinePopoverRef.current &&
+        !turnOutlinePopoverRef.current.contains(target as Node) &&
+        !threadMenuBtnRef.current?.contains(target as Node)
+      ) {
+        setTurnOutlineOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        // If a portaled Dropdown, ContextMenu, or Modal is open, let that higher-priority overlay close first
+        if (
+          document.querySelector(
+            '[data-dropdown-portal="true"], [data-context-menu="true"], .modal-backdrop'
+          )
+        ) {
+          return;
+        }
+        // Let the inline Custom Model ID input handle its own Escape before closing the Config panel
+        if (
+          editingCustomModel &&
+          customModelInputRef.current &&
+          document.activeElement === customModelInputRef.current
+        ) {
+          return;
+        }
+        const wasConfig = configOpen;
+        const wasContext = contextMenuOpen;
+        const wasBreakdown = ctxBreakdownOpen;
+        const wasTurnOutline = turnOutlineOpen;
+        if (wasConfig || wasContext || wasBreakdown || wasTurnOutline) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+        }
+        if (wasConfig) setConfigOpen(false);
+        if (wasContext) setContextMenuOpen(false);
+        if (wasBreakdown) setCtxBreakdownOpen(false);
+        if (wasTurnOutline) setTurnOutlineOpen(false);
+        if (wasTurnOutline) {
+          restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+        } else if (wasBreakdown) {
+          restoreFocusRaf(ctxBreakdownTriggerRef.current, composerRef.current);
+        } else if (wasContext) {
+          restoreFocusRaf(contextTriggerRef.current, composerRef.current);
+        } else if (wasConfig) {
+          restoreFocusRaf(
+            () => configReturnTriggerRef.current ?? configTriggerRef.current ?? footerConfigTriggerRef.current,
+            () => composerRef.current
+          );
+        }
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [configOpen, contextMenuOpen, ctxBreakdownOpen, turnOutlineOpen, editingCustomModel, restoreFocusRaf]);
+
+  // Close floating dock popovers when the Pure Harness Peek Sheet opens over AgentDock
+  useEffect(() => {
+    if (!harnessPeekOpen) return;
+    setConfigOpen(false);
+    setContextMenuOpen(false);
+    setCtxBreakdownOpen(false);
+    setTurnOutlineOpen(false);
+    setEditingCustomModel(false);
+  }, [harnessPeekOpen]);
+
+  // Move keyboard focus cleanly into floating dialogs when opened
+  useEffect(() => {
+    if (!configOpen) {
+      setEditingCustomModel(false);
+      return;
+    }
+    restoreFocusRaf(() => configCloseBtnRef.current);
+  }, [configOpen, restoreFocusRaf]);
+
+  useEffect(() => {
+    if (!ctxBreakdownOpen) return;
+    restoreFocusRaf(() => ctxBreakdownCloseBtnRef.current);
+  }, [ctxBreakdownOpen, restoreFocusRaf]);
+
+  useEffect(() => {
+    if (!turnOutlineOpen) return;
+    restoreFocusRaf(() => turnOutlineCloseBtnRef.current);
+  }, [turnOutlineOpen, restoreFocusRaf]);
+
+  // Focus first enabled context item (or Close button when empty) when @ Context menu opens
+  useEffect(() => {
+    if (!contextMenuOpen) {
+      lastCtxMenuItemRef.current = null;
+      return;
+    }
+    restoreFocusRaf(
+      () => {
+        const first = contextPopoverRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+        lastCtxMenuItemRef.current = first ?? null;
+        return first;
+      },
+      () => contextCloseBtnRef.current ?? contextPopoverRef.current
+    );
+  }, [contextMenuOpen, restoreFocusRaf]);
+
+  const allSlashCommands = React.useMemo(() => {
+    const custom = sanitizeCustomPromptSnippets(settings.customPromptSnippets).map((s) => ({
+      cmd: s.cmd,
+      label: s.label,
+      prompt: s.prompt,
+      isCustom: true,
+    }));
+    const builtin = SLASH_COMMANDS.map((c) => ({ ...c, isCustom: false }));
+    return [...custom, ...builtin];
+  }, [settings.customPromptSnippets]);
+
+  const slashMatches =
+    !slashDismissed &&
+    !contextMenuOpen &&
+    !ctxBreakdownOpen &&
+    !turnOutlineOpen &&
+    !configOpen &&
+    composerText.startsWith("/") &&
+    !composerText.includes(" ")
+      ? allSlashCommands.filter(
+          (c) =>
+            c.cmd.startsWith(composerText.toLowerCase()) ||
+            c.label.toLowerCase().includes(composerText.slice(1).toLowerCase())
+        )
+      : [];
+  const slashOpen = slashMatches.length > 0;
+  const safeSlashIdx = slashMatches.length > 0 ? Math.min(slashIdx, slashMatches.length - 1) : 0;
+
+  useEffect(() => {
+    if (!slashOpen) return;
+    document.getElementById(`slash-opt-${safeSlashIdx}`)?.scrollIntoView({ block: "nearest" });
+  }, [slashOpen, safeSlashIdx]);
+
+  // Inline @mention autocomplete state & lazy workspace file index
+  const activeMention = React.useMemo(() => {
+    if (slashOpen || contextMenuOpen || ctxBreakdownOpen || turnOutlineOpen || configOpen || mentionDismissed) return null;
+    return extractActiveMention(composerText, composerCursor);
+  }, [slashOpen, contextMenuOpen, ctxBreakdownOpen, turnOutlineOpen, configOpen, mentionDismissed, composerText, composerCursor]);
+
+  useEffect(() => {
+    setMentionDismissed(false);
+    setMentionIdx(0);
+  }, [activeThread.id]);
+
+  useEffect(() => {
+    if (!workspaceRoot) {
+      setWorkspaceFilesCache([]);
+      workspaceFilesLoadedRef.current = null;
+      return;
+    }
+    const loaded = workspaceFilesLoadedRef.current;
+    if (loaded && loaded.root !== workspaceRoot) {
+      setWorkspaceFilesCache([]);
+      workspaceFilesLoadedRef.current = null;
+    }
+    if (!activeMention) return;
+    if (
+      workspaceFilesLoadedRef.current &&
+      workspaceFilesLoadedRef.current.root === workspaceRoot &&
+      workspaceFilesLoadedRef.current.nonce === explorerRefreshNonce
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const startRoot = workspaceRoot;
+    ipc
+      .listWorkspaceFiles(startRoot, 800)
+      .then((list) => {
+        if (cancelled || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+        setWorkspaceFilesCache(list);
+        workspaceFilesLoadedRef.current = { root: startRoot, nonce: explorerRefreshNonce };
+      })
+      .catch(() => {
+        if (!cancelled) setWorkspaceFilesCache([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMention, workspaceRoot, explorerRefreshNonce]);
+
+  interface MentionCandidate {
+    id: string;
+    kind: "selection" | "git-diff" | "open-file" | "file" | "finding" | "http" | "terminal" | "process" | "stream";
+    label: string;
+    detail: string;
+    attach: () => void;
+  }
+
+  const mentionMatches = React.useMemo<MentionCandidate[]>(() => {
+    if (!activeMention) return [];
+    const candidates: MentionCandidate[] = [];
+    if (activeEditorSelection) {
+      const { filePath, title, startLine, endLine, text } = activeEditorSelection;
+      const lineTag = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+      candidates.push({
+        id: `m:sel:${filePath}:${startLine}-${endLine}`,
+        kind: "selection",
+        label: `@selection (${title}:${lineTag})`,
+        detail: `${filePath} (${lineTag})`,
+        attach: () => {
+          attachContextChip({
+            id: `sel:${filePath}:${startLine}-${endLine}`,
+            kind: "file",
+            label: `@${title}:${lineTag}`,
+            detail: `${filePath} (${lineTag})`,
+            payload: text,
+          });
+        },
+      });
+    }
+    if (workspaceRoot) {
+      candidates.push({
+        id: "m:git-diff",
+        kind: "git-diff",
+        label: "@git-diff",
+        detail: "Working tree Git diff & modified files",
+        attach: () => {
+          const startRoot = workspaceRoot;
+          void Promise.all([ipc.getGitSummary(startRoot), ipc.getGitCommitDiff(startRoot)])
+            .then(([summary, diff]) => {
+              if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+              const payload =
+                diff.trim() || summary.files.map((f) => `${f.status} ${f.path}`).join("\n");
+              attachContextChip({
+                id: `git-diff:${summary.branch}`,
+                kind: "git-diff",
+                label: `@git-diff (${summary.files.length})`,
+                detail: `${summary.branch} · ${summary.files.length} changed file(s)`,
+                payload: payload.slice(0, 12000),
+              });
+            })
+            .catch(() => {
+              if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+              attachContextChip({
+                id: "git-diff:workspace",
+                kind: "git-diff",
+                label: "@git-diff",
+                detail: "Working tree Git diff",
+              });
+            });
+        },
+      });
+    }
+    const openFilePaths = new Set<string>();
+    for (const t of openTabs) {
+      if (t.kind === "editor" && t.filePath) {
+        openFilePaths.add(t.filePath);
+        const rel = workspaceRoot ? relativeToRoot(workspaceRoot, t.filePath) : t.title;
+        candidates.push({
+          id: `m:open:${t.filePath}`,
+          kind: "open-file",
+          label: `@${t.title}`,
+          detail: rel,
+          attach: () => {
+            attachContextChip({
+              id: `file:${t.filePath}`,
+              kind: "file",
+              label: `@${t.title}`,
+              detail: t.filePath ?? t.title,
+            });
+          },
+        });
+      }
+    }
+    for (const f of findings.slice(0, 8)) {
+      candidates.push({
+        id: `m:finding:${f.id}`,
+        kind: "finding",
+        label: `@${f.id.toUpperCase()}`,
+        detail: `${f.severity.toUpperCase()} · ${f.title}`,
+        attach: () => {
+          attachContextChip(buildFindingContextChip(f));
+        },
+      });
+    }
+    for (const r of httpRecords.slice(0, 6)) {
+      candidates.push({
+        id: `m:http:${r.id}`,
+        kind: "http",
+        label: `@${r.id.toUpperCase()}`,
+        detail: `${r.method} ${r.path} (${r.status})`,
+        attach: () => {
+          attachContextChip(buildHttpContextChip(r));
+        },
+      });
+    }
+    for (const snap of Object.values(terminalSnapshots).slice(0, 5)) {
+      const termBody = snap.recentOutput.trim();
+      const termPayload = `Terminal: ${snap.label}${snap.cwd ? ` (${snap.cwd})` : ""}\n${termBody ? termBody.slice(-6000) : "(no output captured yet)"}`;
+      candidates.push({
+        id: `m:term:${snap.tabId}`,
+        kind: "terminal",
+        label: `@term:${snap.label}`,
+        detail: snap.cwd || "Integrated Terminal Scrollback",
+        attach: () => {
+          attachContextChip({
+            id: `term:${snap.tabId}`,
+            kind: "terminal",
+            label: `@term:${snap.label}`,
+            detail: termBody.slice(-140) || snap.cwd || "Terminal output",
+            payload: termPayload,
+          });
+        },
+      });
+    }
+    for (const proc of bgProcesses.slice(0, 5)) {
+      candidates.push({
+        id: `m:proc:${proc.id}`,
+        kind: "process",
+        label: `@proc:${proc.label}`,
+        detail: `${proc.status} · ${proc.command}`,
+        attach: () => {
+          const startRoot = workspaceRoot;
+          void ipc
+            .readBgProcessLogs(proc.id, 60)
+            .then((res) => res.output)
+            .catch(() => "")
+            .then((tail) => {
+              if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+              attachContextChip(buildBgProcessContextChip(proc, tail));
+            });
+        },
+      });
+    }
+    for (const peer of threads.filter((th) => th.id !== activeThread.id).slice(0, 6)) {
+      candidates.push({
+        id: `m:stream:${peer.id}`,
+        kind: "stream",
+        label: `@stream:${peer.title.slice(0, 26)}`,
+        detail: `Peer stream · ${peer.messages.length} msg${peer.messages.length === 1 ? "" : "s"}`,
+        attach: () => {
+          attachStreamContextChip(peer.id);
+        },
+      });
+    }
+    for (const fp of workspaceFilesCache) {
+      if (openFilePaths.has(fp)) continue;
+      const base = pathBasename(fp);
+      const rel = workspaceRoot ? relativeToRoot(workspaceRoot, fp) : fp;
+      candidates.push({
+        id: `m:file:${fp}`,
+        kind: "file",
+        label: `@${base}`,
+        detail: rel,
+        attach: () => {
+          attachContextChip({
+            id: `file:${fp}`,
+            kind: "file",
+            label: `@${base}`,
+            detail: fp,
+          });
+        },
+      });
+    }
+
+    const q = activeMention.query.trim();
+    if (!q) return candidates.slice(0, 12);
+    return candidates
+      .map((item) => {
+        const s1 = fuzzyScore(q, item.label.slice(1));
+        const s2 = fuzzyScore(q, item.detail);
+        const best =
+          s1 !== null && s2 !== null ? Math.max(s1 + 12, s2) : s1 !== null ? s1 + 12 : s2;
+        if (best === null) return null;
+        const boost = item.kind === "open-file" || item.kind === "selection" ? 8 : 0;
+        return { item, score: best + boost };
+      })
+      .filter((x): x is { item: MentionCandidate; score: number } => x !== null)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 12)
+      .map((x) => x.item);
+  }, [
+    activeMention,
+    activeEditorSelection,
+    workspaceRoot,
+    openTabs,
+    findings,
+    httpRecords,
+    terminalSnapshots,
+    bgProcesses,
+    threads,
+    activeThread.id,
+    workspaceFilesCache,
+    attachContextChip,
+    attachStreamContextChip,
+  ]);
+
+  const mentionOpen = !!activeMention && mentionMatches.length > 0;
+  const safeMentionIdx = mentionMatches.length > 0 ? Math.min(mentionIdx, mentionMatches.length - 1) : 0;
+
+  useEffect(() => {
+    if (!mentionOpen) return;
+    document.getElementById(`mention-opt-${safeMentionIdx}`)?.scrollIntoView({ block: "nearest" });
+  }, [mentionOpen, safeMentionIdx]);
+
+  const selectMentionCandidate = (candidate: MentionCandidate) => {
+    if (!activeMention) return;
+    candidate.attach();
+    const { nextText, nextCursor } = removeMentionToken(composerText, activeMention.start, activeMention.end);
+    draftsByThreadRef.current[activeThread.id] = nextText;
+    setComposerText(nextText);
+    setComposerCursor(nextCursor);
+    setMentionIdx(0);
+    setMentionDismissed(false);
+    scheduleFocusRaf(() => {
+      const ta = composerRef.current;
+      if (!ta || !document.contains(ta) || ta.disabled || ta.getClientRects().length === 0) return;
+      ta.focus();
+      ta.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const liveTurnPhase = React.useMemo(
+    () => (activeRunId ? deriveLiveTurnPhase(activeThread, threads) : null),
+    [activeRunId, activeThread, threads]
+  );
+
+  // Deduplicated files modified by agent checkpoints in the active thread (confined to active workspace)
+  const threadChangedFiles = React.useMemo(() => {
+    const seen = new Map<string, { cp: (typeof checkpoints)[number]; editCount: number }>();
+    for (const cp of checkpoints) {
+      if (cp.threadId !== activeThread.id) continue;
+      if (workspaceRoot && !resolvePathWithinRoot(workspaceRoot, cp.filePath)) continue;
+      const dedupKey = normalizePathDedupKey(cp.filePath);
+      const existing = seen.get(dedupKey);
+      if (existing) {
+        existing.editCount += 1;
+        if (existing.cp.reverted && !cp.reverted) {
+          existing.cp = cp;
+        }
+      } else {
+        seen.set(dedupKey, { cp, editCount: 1 });
+      }
+    }
+    return Array.from(seen.values());
+  }, [checkpoints, activeThread.id, workspaceRoot]);
+
+  const runSlashCommand = (item: (typeof allSlashCommands)[number]) => {
+    const isActionCmd =
+      !item.isCustom &&
+      (item.prompt === "__SWITCH_SWARM__" ||
+        item.prompt === "__OPEN_REPEATER__" ||
+        item.prompt === "__COMPACT_THREAD__" ||
+        item.prompt === "__NEW_THREAD__");
+    if (!isActionCmd && (revertingCheckpoints || revertingTurnRef.current)) {
+      const msg = "Wait for active checkpoint revert to finish before sending.";
+      pushToast("info", msg);
+      announce(msg);
+      return;
+    }
+    draftsByThreadRef.current[activeThread.id] = "";
+    setComposerText("");
+    setSlashIdx(0);
+    if (composerRef.current) composerRef.current.style.height = "auto";
+    if (!item.isCustom && item.prompt === "__SWITCH_SWARM__") {
+      updateActiveAgentConfig({ orchestrationMode: "planner-workers" });
+      openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+        subtitle: "Multi-Lane Harness & DAG",
+      });
+    } else if (!item.isCustom && item.prompt === "__OPEN_REPEATER__") {
+      openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder");
+    } else if (!item.isCustom && item.prompt === "__COMPACT_THREAD__") {
+      if (compactingThreads[activeThread.id] || compactingThreadId) {
+        pushToast("info", "Thread compaction is already in progress.");
+      } else {
+        compactActiveThread();
+      }
+    } else if (!item.isCustom && item.prompt === "__NEW_THREAD__") {
+      createNewThread();
+    } else if (compactingThreads[activeThread.id] || compactingThreadId) {
+      pushToast("info", "Wait for thread compaction to finish before sending.");
+    } else if (activeRunId) {
+      setQueuedPrompt(activeThread.id, item.prompt);
+      pushToast("info", `Queued ${item.cmd} — will send automatically when the current turn completes`);
+      announce(`Queued ${item.cmd} prompt for after current turn`);
+    } else {
+      sendUserMessage(item.prompt);
+    }
+  };
+
+  const hasActiveEditor = openTabs.some((t) => t.id === activeTabId && t.kind === "editor");
+
+  const handleExportThreadMd = () => {
+    const wsName = workspaceRoot ? pathBasename(workspaceRoot) : undefined;
+    const md = exportThreadToMarkdown(activeThread, wsName);
+    void copyTextToClipboard(md).then((ok) => {
+      if (!mountedRef.current) return;
+      pushToast(
+        ok ? "success" : "error",
+        ok ? "Copied full thread transcript as Markdown" : "Failed to copy thread transcript to clipboard"
+      );
+      if (ok) announce("Copied thread transcript as Markdown");
+    });
+  };
+
+  const handleSaveThreadFile = async (format: "md" | "json") => {
+    if (exportingThreadRef.current || activeThread.messages.length === 0) return;
+    exportingThreadRef.current = true;
+    const startRoot = workspaceRoot;
+    const wsName = startRoot ? pathBasename(startRoot) : undefined;
+    const payload =
+      format === "md"
+        ? exportThreadToMarkdown(activeThread, wsName)
+        : exportThreadToJson(activeThread, wsName);
+    const rawSlug =
+      activeThread.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 42) || "agent-thread";
+    const slug = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(rawSlug)
+      ? `${rawSlug}-thread`
+      : rawSlug;
+    const defaultName = `${slug}.${format}`;
+
+    if (!isTauriRuntime()) {
+      try {
+        const ok = await copyTextToClipboard(payload);
+        if (mountedRef.current) {
+          pushToast(
+            ok ? "success" : "error",
+            ok
+              ? `Copied thread ${format.toUpperCase()} export to clipboard`
+              : `Failed to copy thread ${format.toUpperCase()} export`
+          );
+        }
+      } finally {
+        exportingThreadRef.current = false;
+      }
+      return;
+    }
+
+    setExportingThread(format);
+    try {
+      const outPath = await ipc.pickSaveReportPath(
+        defaultName,
+        format === "md" ? "Save Agent Thread Transcript (Markdown)" : "Save Agent Thread Telemetry (JSON)"
+      );
+      if (!outPath) return;
+      if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+      await ipc.writeFileText(outPath, payload);
+      if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+      const base = pathBasename(outPath);
+      pushToast("success", `Saved thread ${format.toUpperCase()} to ${base}`);
+      announce(`Saved thread export to ${base}`);
+    } catch (err) {
+      if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
+        pushToast("error", `Thread export failed: ${String(err)}`);
+      }
+    } finally {
+      exportingThreadRef.current = false;
+      if (mountedRef.current) setExportingThread(null);
+    }
+  };
+
+  const threadTelemetry = React.useMemo(
+    () => computeThreadTelemetry(activeThread),
+    [activeThread]
+  );
+
+  const sortedThreads = React.useMemo(
+    () => sortThreadsPinnedFirst(threads),
+    [threads]
+  );
+
+  const comparableThreads = React.useMemo(
+    () => sortedThreads.filter((t) => t.id !== activeThread.id),
+    [sortedThreads, activeThread.id]
+  );
+
+  useEffect(() => {
+    if (comparableThreads.length === 0) {
+      setCompareTargetId("");
+      setCompareThreadOpen(false);
+      return;
+    }
+    setCompareTargetId((cur) =>
+      cur && comparableThreads.some((t) => t.id === cur) ? cur : comparableThreads[0].id
+    );
+  }, [comparableThreads]);
+
+  const effectiveCompareTarget =
+    comparableThreads.find((t) => t.id === compareTargetId) ?? comparableThreads[0] ?? null;
+
+  const threadMenuItems: ContextMenuItem[] = [
+    {
+      id: "search-thread",
+      label: "Search Messages in Thread…",
+      icon: <Search size={12} />,
+      onSelect: () => {
+        closeAllDockPopovers();
+        setCompareThreadOpen(false);
+        setThreadSearchOpen(true);
+        setThreadMatchIdx(0);
+        restoreFocusRaf(() => threadSearchInputRef.current);
+      },
+    },
+    {
+      id: "turn-outline",
+      label: `Turn Outline & Latency (${effectiveTurnCount})`,
+      icon: <ListOrdered size={12} />,
+      onSelect: () => {
+        closeAllDockPopovers();
+        setTurnOutlineOpen(true);
+      },
+    },
+    { id: "div-nav", divider: true },
+    {
+      id: "pin",
+      label: activeThread.pinned ? "Unpin Thread" : "Pin Thread to Top",
+      icon: activeThread.pinned ? <PinOff size={12} /> : <Pin size={12} />,
+      onSelect: () => {
+        togglePinThread(activeThread.id);
+        announce(activeThread.pinned ? `Unpinned ${activeThread.title}` : `Pinned ${activeThread.title}`);
+      },
+    },
+    {
+      id: "rename",
+      label: "Rename Thread…",
+      icon: <Pencil size={12} />,
+      onSelect: () => {
+        cancelRenameRef.current = false;
+        setThreadTitleDraft(activeThread.title);
+        setRenamingThread(true);
+      },
+    },
+    {
+      id: "todo-plan",
+      label: "Mission Plan Checklist (+ Step)",
+      icon: <ListChecks size={12} />,
+      onSelect: () => {
+        if (shellMode === "harness") {
+          focusHarnessInspectorTab("plan");
+        } else {
+          setTodoPlanOpen(true);
+          setAddingTodoStep(true);
+        }
+      },
+    },
+    {
+      id: "clone-config",
+      label: "Clone Config into New Thread",
+      icon: <Copy size={12} />,
+      onSelect: () => cloneThreadConfig(activeThread.id),
+    },
+    {
+      id: "compare-thread",
+      label: "Compare with Another Thread…",
+      icon: <FileDiff size={12} />,
+      disabled: comparableThreads.length === 0,
+      onSelect: () => {
+        closeAllDockPopovers();
+        setThreadSearchOpen(false);
+        setThreadSearchQuery("");
+        setCompareThreadOpen(true);
+        restoreFocusRaf(() => compareDiffBtnRef.current, () => threadMenuBtnRef.current);
+      },
+    },
+    {
+      id: "compact",
+      label: compactingThreadId ? "Compacting…" : "Compact Thread History",
+      shortcut: "/compact",
+      icon: <Minimize2 size={12} />,
+      disabled: !!activeRunId || !!compactingThreadId || !!compactingThreads[activeThread.id] || !canCompactThread(activeThread),
+      onSelect: () => {
+        compactActiveThread();
+      },
+    },
+    { id: "div-export", divider: true },
+    {
+      id: "export-md",
+      label: "Copy Transcript (Markdown)",
+      icon: <Copy size={12} />,
+      disabled: activeThread.messages.length === 0,
+      onSelect: handleExportThreadMd,
+    },
+    {
+      id: "save-md",
+      label: exportingThread === "md" ? "Saving Markdown…" : "Save Transcript (.md)…",
+      icon: <Download size={12} />,
+      disabled: activeThread.messages.length === 0 || exportingThread !== null,
+      onSelect: () => void handleSaveThreadFile("md"),
+    },
+    {
+      id: "save-json",
+      label: exportingThread === "json" ? "Saving JSON…" : "Export Thread Telemetry (.json)…",
+      icon: <Download size={12} />,
+      disabled: activeThread.messages.length === 0 || exportingThread !== null,
+      onSelect: () => void handleSaveThreadFile("json"),
+    },
+    {
+      id: "worktrees",
+      label: "Manage Git Worktrees",
+      shortcut: formatChordForDisplay(resolveChord("viewGit", settings.keybindingOverrides)),
+      icon: <GitBranch size={12} />,
+      onSelect: () => setActiveView("git"),
+    },
+    { id: "div-del", divider: true },
+    {
+      id: "delete-thread",
+      label: activeCoordSwarm
+        ? "Delete Swarm & Coordinator Thread"
+        : threads.length <= 1
+          ? "Reset Current Thread"
+          : "Delete Current Thread",
+      icon: <Trash2 size={12} />,
+      danger: true,
+      onSelect: () => setConfirmDeleteThread(true),
+    },
+  ];
+
+  const handleSteer = async () => {
+    const trimmed = composerText.trim();
+    if (!trimmed || !activeRunId || steeringBusyRef.current) return;
+    const targetTid = activeThread.id;
+    steeringBusyRef.current = true;
+    setSteeringBusy(true);
+    try {
+      const ok = await steerActiveAgentRun(trimmed, targetTid);
+      if (ok && mountedRef.current) {
+        draftsByThreadRef.current[targetTid] = "";
+        if (useWorkbenchStore.getState().activeThreadId === targetTid) {
+          setComposerText("");
+          setComposerCursor(0);
+          setMentionDismissed(false);
+          if (composerRef.current) composerRef.current.style.height = "auto";
+        }
+        announce("Live steering note queued for next round");
+      }
+    } finally {
+      steeringBusyRef.current = false;
+      if (mountedRef.current) setSteeringBusy(false);
+    }
+  };
+
+  const handleSend = () => {
+    const trimmed = composerText.trim();
+    if (!trimmed) return;
+    if (slashMatches.length > 0 && trimmed === slashMatches[safeSlashIdx]?.cmd) {
+      runSlashCommand(slashMatches[safeSlashIdx]);
+      return;
+    }
+    if (revertingCheckpoints || revertingTurnRef.current) {
+      const msg = "Wait for active checkpoint revert to finish before sending.";
+      pushToast("info", msg);
+      announce(msg);
+      return;
+    }
+    if (compactingThreadId) {
+      pushToast("info", "Wait for thread compaction to finish before sending.");
+      return;
+    }
+    if (activeRunId) {
+      setQueuedPrompt(activeThread.id, trimmed);
+      draftsByThreadRef.current[activeThread.id] = "";
+      setComposerText("");
+      setComposerCursor(0);
+      setMentionDismissed(false);
+      if (composerRef.current) composerRef.current.style.height = "auto";
+      pushToast("info", "Queued follow-up — will send automatically when the current turn completes");
+      announce("Queued follow-up prompt for after current turn");
+      return;
+    }
+    const ok = sendUserMessage(composerText);
+    if (!ok) return;
+    draftsByThreadRef.current[activeThread.id] = "";
+    setComposerText("");
+    setComposerCursor(0);
+    setMentionDismissed(false);
+    if (composerRef.current) composerRef.current.style.height = "auto";
+  };
+
+  const activeQueuedPrompt = queuedPromptsByThread[activeThread.id] ?? "";
+
+  const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    draftsByThreadRef.current[activeThread.id] = e.target.value;
+    setComposerText(e.target.value);
+    setComposerCursor(e.target.selectionStart ?? e.target.value.length);
+    setMentionIdx(0);
+    setMentionDismissed(false);
+    const el = e.target;
+    const zoomScale = (settings.uiZoom ?? 100) / 100;
+    const minH = Math.round(48 * zoomScale);
+    const maxH = Math.round(150 * zoomScale);
+    el.style.height = "auto";
+    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+  };
+
+  const handleOpenChatFileRef = React.useCallback(
+    (rawPath: string, line?: number, column?: number) => {
+      void openWorkspaceFileRef(rawPath, line, column);
+    },
+    [openWorkspaceFileRef]
+  );
+
+  const isContextChipClickable = (chip: { id: string; kind: string; detail: string }): boolean => {
+    if (chip.id.startsWith("bookmarks:")) {
+      return Boolean(workspaceRoot);
+    }
+    if (chip.id.startsWith("sarif-diff:")) {
+      return true;
+    }
+    if (chip.id.startsWith("sbom:") || chip.id.startsWith("posture:")) {
+      return true;
+    }
+    if (chip.id.startsWith("guard:")) {
+      return Boolean(workspaceRoot);
+    }
+    if (chip.id.startsWith("blame:")) {
+      const m = chip.id.match(/^blame:(.+):(\d+)$/);
+      return Boolean(workspaceRoot && m && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+    }
+    if (chip.id.startsWith("hunk:")) {
+      const m = chip.id.match(/^hunk:(.+):(\d+)$/);
+      return Boolean(workspaceRoot && m && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+    }
+    if (chip.id.startsWith("audit-radar:")) {
+      const m = chip.id.match(/^audit-radar:[a-z-]+:(.+):(\d+)$/);
+      return Boolean(workspaceRoot && m && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+    }
+    if (chip.id.startsWith("sast:") || chip.id.startsWith("sast-trace:")) {
+      const m = chip.id.match(/^sast(?:-trace)?:(.+):(\d+)$/);
+      if (m) {
+        return Boolean(workspaceRoot && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+      }
+    }
+    if (chip.id.startsWith("refs:")) {
+      const sym = chip.id.slice("refs:".length).trim();
+      return Boolean(workspaceRoot && sym);
+    }
+    if (chip.kind === "file") {
+      return !isVirtualDiffPath(chip.detail);
+    }
+    if (chip.kind === "finding") {
+      const fid = chip.id.startsWith("finding:") ? chip.id.slice("finding:".length) : "";
+      if (fid && findings.some((f) => f.id === fid)) return true;
+      const sastLoc = /^(.+?):(\d+)(?:\s+—|$)/.exec(chip.detail);
+      if (!sastLoc || !workspaceRoot) return false;
+      const rawRef = sastLoc[1].trim();
+      return !isVirtualDiffPath(rawRef) && Boolean(resolvePathWithinRoot(workspaceRoot, rawRef));
+    }
+    return (
+      chip.kind === "http" ||
+      chip.kind === "git-diff" ||
+      chip.kind === "process" ||
+      chip.kind === "terminal" ||
+      chip.kind === "peer"
+    );
+  };
+
+  const handleOpenContextChip = (chip: { id: string; kind: string; label: string; detail: string }) => {
+    if (chip.id.startsWith("bookmarks:")) {
+      if (workspaceRoot) setCommandPaletteOpen(true, "bm:");
+      return;
+    }
+    if (chip.id.startsWith("sarif-diff:")) {
+      if (shellMode === "harness") {
+        focusHarnessInspectorTab("swarm");
+      } else {
+        setActiveBottomTab("problems");
+      }
+      return;
+    }
+    if (chip.id.startsWith("sbom:") || chip.id.startsWith("posture:")) {
+      openSpecialTab("telemetry", "special:telemetry", "Telemetry & Data Hub", { subtitle: "Analytics & Storage" });
+      return;
+    }
+    if (chip.id.startsWith("guard:")) {
+      const st = useWorkbenchStore.getState();
+      if (st.workspaceRoot) {
+        if (st.shellMode === "harness") {
+          st.focusHarnessInspectorTab("changes");
+        } else {
+          st.setActiveView("git");
+        }
+      }
+      return;
+    }
+    if (chip.id.startsWith("blame:")) {
+      const match = chip.id.match(/^blame:(.+):(\d+)$/);
+      if (match && workspaceRoot) {
+        const lineNum = Math.max(1, parseInt(match[2], 10) || 1);
+        void openWorkspaceFileRef(match[1], lineNum);
+      }
+      return;
+    }
+    if (chip.id.startsWith("hunk:")) {
+      const match = chip.id.match(/^hunk:(.+):(\d+)$/);
+      if (match && workspaceRoot) {
+        const lineNum = Math.max(1, parseInt(match[2], 10) || 1);
+        void openWorkspaceFileRef(match[1], lineNum);
+      }
+      return;
+    }
+    if (chip.id.startsWith("audit-radar:")) {
+      const match = chip.id.match(/^audit-radar:[a-z-]+:(.+):(\d+)$/);
+      if (match && workspaceRoot && !isVirtualDiffPath(match[1]) && resolvePathWithinRoot(workspaceRoot, match[1])) {
+        const lineNum = Math.max(1, parseInt(match[2], 10) || 1);
+        void openWorkspaceFileRef(match[1], lineNum);
+      }
+      return;
+    }
+    if (chip.id.startsWith("sast:") || chip.id.startsWith("sast-trace:")) {
+      const match = chip.id.match(/^sast(?:-trace)?:(.+):(\d+)$/);
+      if (match) {
+        if (workspaceRoot && !isVirtualDiffPath(match[1]) && resolvePathWithinRoot(workspaceRoot, match[1])) {
+          const lineNum = Math.max(1, parseInt(match[2], 10) || 1);
+          void openWorkspaceFileRef(match[1], lineNum);
+        }
+        return;
+      }
+    }
+    if (chip.id.startsWith("refs:")) {
+      const sym = chip.id.slice("refs:".length).trim();
+      if (workspaceRoot && sym) {
+        setCommandPaletteOpen(true, `#${sym}`);
+      }
+      return;
+    }
+    if (chip.kind === "file") {
+      if (isVirtualDiffPath(chip.detail)) return;
+      const baseDetail = chip.id.startsWith("search:")
+        ? chip.detail.replace(/\s+·\s+search\s+".*"$/i, "")
+        : chip.detail;
+      // Extract path and optional (L12), (L12-L24), or :L12-L24 line reference
+      const lineMatch =
+        /(?:\s*\(|:)L(\d+)(?:-L\d+)?\)?$/i.exec(baseDetail) ??
+        /(?:\s*\(|:)L(\d+)(?:-L\d+)?\)?$/i.exec(chip.label);
+      const rawPath = baseDetail.replace(/\s*\(L\d+(?:-L\d+)?\)$/i, "").trim();
+      const line = lineMatch ? Number.parseInt(lineMatch[1], 10) : 1;
+      void openWorkspaceFileRef(rawPath, line);
+      return;
+    }
+    if (chip.kind === "finding") {
+      const fid = chip.id.startsWith("finding:") ? chip.id.slice("finding:".length) : "";
+      const found = findings.find((f) => f.id === fid);
+      if (found) {
+        openSpecialTab("finding", `finding:${found.id}`, `${found.id.toUpperCase()} · ${found.title.slice(0, 22)}`, {
+          findingId: found.id,
+          subtitle: `CVSS ${found.cvss}`,
+        });
+        return;
+      }
+      // SAST chip fallback (`sast:<diag.id>` detail starts with `path/with spaces.ts:line — ...`)
+      const sastLoc = /^(.+?):(\d+)(?:\s+—|$)/.exec(chip.detail);
+      if (sastLoc && workspaceRoot) {
+        const rawRef = sastLoc[1].trim();
+        if (!isVirtualDiffPath(rawRef) && resolvePathWithinRoot(workspaceRoot, rawRef)) {
+          void openWorkspaceFileRef(rawRef, Math.max(1, Number.parseInt(sastLoc[2], 10) || 1));
+        }
+      }
+      return;
+    }
+    if (chip.kind === "http") {
+      const hid = chip.id.startsWith("http:") ? chip.id.slice("http:".length) : "";
+      const rec = httpRecords.find((r) => r.id === hid);
+      if (rec) {
+        loadIntoRepeater(rec);
+      } else {
+        openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder");
+      }
+      return;
+    }
+    if (chip.kind === "git-diff") {
+      if (shellMode === "harness") {
+        focusHarnessInspectorTab("changes");
+      } else {
+        setActiveView("git");
+      }
+      return;
+    }
+    if (chip.kind === "process" || chip.id.startsWith("bg:")) {
+      const st = useWorkbenchStore.getState();
+      const pid = chip.id.startsWith("proc:")
+        ? chip.id.slice("proc:".length)
+        : chip.id.startsWith("bg:")
+          ? chip.id.slice("bg:".length)
+          : "";
+      if (pid) st.setSelectedBgProcessId(pid);
+      if (st.shellMode === "harness") {
+        st.focusHarnessInspectorTab("changes");
+      } else {
+        st.setActiveBottomTab("processes");
+      }
+      return;
+    }
+    if (chip.kind === "terminal") {
+      if (shellMode === "harness") {
+        focusHarnessInspectorTab("changes");
+      } else {
+        setActiveBottomTab("terminal");
+      }
+      return;
+    }
+    if (chip.kind === "peer") {
+      const st = useWorkbenchStore.getState();
+      if (chip.id.startsWith("stream:")) {
+        const peerId = chip.id.slice("stream:".length);
+        if (st.threads.some((th) => th.id === peerId)) {
+          st.focusAgentStage({ threadId: peerId });
+          return;
+        }
+      }
+      if (st.shellMode === "harness") {
+        st.focusHarnessInspectorTab("swarm");
+      } else {
+        openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+          subtitle: "Multi-Lane Harness & DAG",
+        });
+      }
+    }
+  };
+
+  const attachCurrentEditorSelection = (returnTo: "composer" | "trigger" = "composer") => {
+    if (!activeEditorSelection) return;
+    const { filePath, title, startLine, endLine, text } = activeEditorSelection;
+    const lineTag = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+    attachContextChip({
+      id: `sel:${filePath}:${startLine}-${endLine}`,
+      kind: "file",
+      label: `@${title}:${lineTag}`,
+      detail: `${filePath} (${lineTag})`,
+      payload: text,
+    });
+    if (returnTo === "trigger") {
+      restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+    } else {
+      restoreFocusRaf(() => composerRef.current);
+    }
+  };
+
+  return (
+    <aside
+      className={`agent-dock ${harnessCenterStage ? "agent-dock--harness-stage" : ""}`}
+      style={{
+        width: harnessCenterStage ? "100%" : rightWidth,
+        flex: harnessCenterStage ? 1 : undefined,
+        minWidth: 0,
+        position: "relative",
+      }}
+      aria-label={harnessCenterStage ? "Agentic Harness Mission Stage" : "Persistent Agent Dock"}
+    >
+      {/* Crisp Zoom-Scaled Thread Header */}
+      <div
+        style={{
+          height: "calc(30px * var(--ui-zoom, 1))",
+          flexShrink: 0,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          padding: "0 7px",
+          borderBottom: "1px solid var(--border-hairline)",
+          background: "var(--bg-void)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
+          {harnessHeaderLeading}
+          {activeRunId ? (
+            <span className="streaming-dot" aria-hidden="true" title="Agent streaming live…" style={{ flexShrink: 0 }} />
+          ) : (
+            <Bot size={13} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+          )}
+          {renamingThread ? (
+            <input
+              type="text"
+              className="field-input"
+              aria-label="Rename active agent thread"
+              autoFocus
+              value={threadTitleDraft}
+              onChange={(e) => setThreadTitleDraft(e.target.value)}
+              onBlur={() => {
+                if (cancelRenameRef.current) {
+                  cancelRenameRef.current = false;
+                  return;
+                }
+                if (threadTitleDraft.trim()) renameThread(activeThread.id, threadTitleDraft);
+                setRenamingThread(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !isImeComposing(e)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelRenameRef.current = true;
+                  if (threadTitleDraft.trim()) renameThread(activeThread.id, threadTitleDraft);
+                  setRenamingThread(false);
+                  restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.nativeEvent.stopPropagation();
+                  cancelRenameRef.current = true;
+                  setRenamingThread(false);
+                  restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+                }
+              }}
+              style={{ height: "calc(21px * var(--ui-zoom, 1))", padding: "0 6px" }}
+            />
+          ) : (
+            <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
+              <Dropdown
+                compact
+                value={activeThread.id}
+                onChange={setActiveThread}
+                ariaLabel="Select Agent Thread"
+                options={sortedThreads.map((t) => {
+                  const awaitingApproval = t.messages.some((m) =>
+                    m.toolCalls?.some((tc) => tc.status === "awaiting-approval")
+                  );
+                  const tTodos = t.todoItems ?? [];
+                  const tDone = tTodos.filter((i) => i.status === "completed").length;
+                  const todoNote = tTodos.length > 0 ? ` · Plan ${tDone}/${tTodos.length}` : "";
+                  return {
+                    value: t.id,
+                    label: t.title,
+                    sublabel: `${t.config.provider}/${t.config.customModelOverride.trim() || t.config.modelId || "auto"} · ${t.messages.length}m${todoNote}`,
+                    badge: awaitingApproval
+                      ? "APPROVAL"
+                      : activeRunIdsByThread[t.id]
+                        ? "LIVE"
+                        : agentActivity.threadUnseen[t.id]
+                          ? "PEER"
+                          : t.swarmLaneRole === "coordinator"
+                            ? "SYNTH"
+                            : t.swarmId
+                              ? "LANE"
+                              : t.parentThreadId
+                                ? "SUB"
+                                : t.pinned
+                                  ? "PIN"
+                                  : undefined,
+                  };
+                })}
+              />
+            </div>
+          )}
+        </div>
+
+        {!renamingThread && (
+        <div
+          className="scroll-strip"
+          role="region"
+          aria-label="Agent thread controls"
+          tabIndex={0}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 3,
+            flexShrink: 0,
+            maxWidth: "66%",
+          }}
+        >
+          {(() => {
+            const bgLiveIds = Object.keys(activeRunIdsByThread).filter((id) => id !== activeThread.id);
+            if (bgLiveIds.length === 0) return null;
+            const swarmOwnedSet = new Set<string>();
+            for (const sw of swarmSessions) {
+              if (sw.coordinatorThreadId) swarmOwnedSet.add(sw.coordinatorThreadId);
+              for (const lane of sw.lanes) swarmOwnedSet.add(lane.threadId);
+            }
+            const hasSwarmBg = bgLiveIds.some((id) => swarmOwnedSet.has(id));
+            return (
+              <button
+                type="button"
+                className="pill-btn gold-outline"
+                style={{ padding: "1px 5px", gap: 3, fontSize: "var(--fs-2xs)", flexShrink: 0 }}
+                aria-label={
+                  hasSwarmBg
+                    ? `${bgLiveIds.length} background swarm lane${bgLiveIds.length === 1 ? "" : "s"} running. Open Agent Swarm view`
+                    : `${bgLiveIds.length} background agent chat${bgLiveIds.length === 1 ? "" : "s"} running. Jump to live chat`
+                }
+                title={
+                  hasSwarmBg
+                    ? `${bgLiveIds.length} parallel swarm lane${bgLiveIds.length === 1 ? "" : "s"} streaming in background — click to view Swarm Board`
+                    : `${bgLiveIds.length} standalone chat${bgLiveIds.length === 1 ? "" : "s"} streaming in background — click to switch`
+                }
+                onClick={() => {
+                  if (hasSwarmBg) {
+                    openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                      subtitle: "Multi-Lane Harness & DAG",
+                    });
+                  } else {
+                    setActiveThread(bgLiveIds[0]!);
+                  }
+                }}
+              >
+                <span aria-hidden="true" className="streaming-dot" style={{ width: 5, height: 5, flexShrink: 0 }} />
+                <span>{hasSwarmBg ? `${bgLiveIds.length}L` : `${bgLiveIds.length} live`}</span>
+              </button>
+            );
+          })()}
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => createNewThread()}
+            aria-label={tI18n("agent.newThread")}
+            title={tI18n("agent.newThread")}
+          >
+            <Plus size={13} aria-hidden="true" />
+          </button>
+
+          <button
+            ref={threadMenuBtnRef}
+            type="button"
+            className={`icon-btn ${threadMenuPos ? "active" : ""}`}
+            aria-label="Thread actions"
+            aria-haspopup="menu"
+            aria-expanded={!!threadMenuPos}
+            title="Thread Actions (Search, Outline, Rename, Compact, Export, Delete)"
+            onClick={(e) => {
+              const wasOpen = !!threadMenuPos;
+              const rect = e.currentTarget.getBoundingClientRect();
+              closeAllDockPopovers();
+              if (!wasOpen) {
+                setThreadMenuPos({ x: rect.right - 200, y: rect.bottom + 4 });
+              }
+            }}
+          >
+            <MoreHorizontal size={13} aria-hidden="true" />
+          </button>
+          {harnessHeaderTrailing}
+        </div>
+        )}
+      </div>
+
+      {/* Actionable Setup Strip for Non-Lyber Providers When Unconfigured */}
+      {cfg.provider !== "lyber" && liveModels.length === 0 && !isSyncingProvider && (
+        <div
+          role="region"
+          aria-label={`Configure ${providerPreset.name}`}
+          style={{
+            padding: "5px 8px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-surface)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            flexWrap: "wrap",
+            fontSize: "var(--fs-2xs)",
+            flexShrink: 0,
+          }}
+        >
+          <span
+            title={`${providerPreset.name}: configure API key or endpoint URL to discover live models`}
+            style={{ color: "var(--ink-secondary)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+          >
+            {providerPreset.name}: configure API key or endpoint URL to discover live models
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <button
+              type="button"
+              className="code-action-btn gold"
+              onClick={() => openSettingsAtSection("providers")}
+            >
+              <KeyRound size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>Open Settings → Providers</span>
+            </button>
+            <button
+              type="button"
+              className="code-action-btn"
+              onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
+            >
+              Sync
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sleek 1-Line Parent Breadcrumb when inspecting/steering a nested Sub-Agent thread */}
+      {activeThread.parentThreadId && (() => {
+        const parentThread = threads.find((t) => t.id === activeThread.parentThreadId);
+        const subRunning = Boolean(activeRunIdsByThread[activeThread.id] || compactingThreads[activeThread.id]);
+        const subCompactingOnly = Boolean(compactingThreads[activeThread.id] && !activeRunIdsByThread[activeThread.id]);
+        const subModel = activeThread.config.customModelOverride.trim() || activeThread.config.modelId;
+        return (
+          <nav
+            aria-label="Sub-agent parent thread navigation"
+            style={{
+              padding: "4px 8px",
+              borderBottom: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 6,
+              fontSize: "var(--fs-2xs)",
+              flexShrink: 0,
+            }}
+          >
+            <button
+              ref={parentBreadcrumbBtnRef}
+              type="button"
+              className="tool-inline-action"
+              onClick={() => {
+                if (parentThread) {
+                  useWorkbenchStore.getState().focusAgentStage({ threadId: parentThread.id });
+                  restoreFocusRaf(() => composerRef.current);
+                }
+              }}
+              disabled={!parentThread}
+              title={parentThread ? `Back to parent thread: ${parentThread.title}` : "Parent thread unavailable"}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                flex: "1 1 auto",
+                minWidth: 0,
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <ArrowLeft size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {parentThread ? `Parent: ${parentThread.title}` : "Sub-Agent Thread"}
+              </span>
+            </button>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0, marginLeft: "auto" }}>
+              {subModel && (
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: "var(--fs-2xs)",
+                    color: "var(--ink-muted)",
+                    maxWidth: "min(calc(110px * var(--ui-zoom, 1)), 38%)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={`Sub-agent model: ${activeThread.config.provider}/${subModel}`}
+                >
+                  {subModel}
+                </span>
+              )}
+              {subRunning ? (
+                <button
+                  type="button"
+                  className="tool-inline-action"
+                  style={{ color: "var(--sev-critical)", flexShrink: 0 }}
+                  onClick={() => {
+                    useWorkbenchStore.getState().stopThreadRun(activeThread.id);
+                    restoreFocusRaf(
+                      () => parentBreadcrumbBtnRef.current,
+                      () => composerRef.current,
+                      { onlyIfDropped: true }
+                    );
+                  }}
+                  title={
+                    subCompactingOnly
+                      ? "Cancel sub-agent context compaction"
+                      : "Stop only this sub-agent (parent session continues)"
+                  }
+                >
+                  {subCompactingOnly ? "Cancel Compaction" : "Stop Sub-Agent"}
+                </button>
+              ) : activeThread.subagentStatus ? (
+                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                  {activeThread.subagentStatus}
+                </span>
+              ) : null}
+            </span>
+          </nav>
+        );
+      })()}
+
+      {/* 1-Click Lyber.ai Quick-Connect Strip when Default Provider has no Keychain credential yet */}
+      {cfg.provider === "lyber" &&
+        !lyberAccountStatus?.hasStoredKey &&
+        liveModels.length === 0 &&
+        !isSyncingProvider && (
+          <div
+            role="region"
+            aria-label="Connect Lyber.ai recommended provider"
+            style={{
+              padding: "5px 8px",
+              borderBottom: "1px solid var(--accent-gold-edge)",
+              background:
+                "linear-gradient(90deg, color-mix(in srgb, var(--accent-gold) 12%, var(--bg-surface)) 0%, var(--bg-surface) 100%)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              flexWrap: "wrap",
+              fontSize: "var(--fs-2xs)",
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--ink-primary)", minWidth: 0 }}>
+              <Sparkles size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+              <span
+                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                title={
+                  lyberAccountStatus?.detectedLocalHint
+                    ? `Lyber.ai key detected (${lyberAccountStatus.detectedLocalHint})`
+                    : "Connect Lyber.ai (#1 Recommended)"
+                }
+              >
+                {lyberAccountStatus?.detectedLocalHint
+                  ? `Lyber.ai key detected (${lyberAccountStatus.detectedLocalHint})`
+                  : "Connect Lyber.ai (#1 Recommended)"}
+              </span>
+            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
+              {lyberAccountStatus?.detectedLocalSource && (
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  onClick={() => {
+                    void connectDetectedLocalLyberKey().finally(() => {
+                      restoreFocusRaf(() => composerRef.current, undefined, {
+                        onlyIfDropped: true,
+                        preventScroll: true,
+                      });
+                    });
+                  }}
+                >
+                  Connect in 1 Click
+                </button>
+              )}
+              <button
+                type="button"
+                className={`code-action-btn ${lyberAccountStatus?.detectedLocalSource ? "" : "gold"}`}
+                disabled={signingInLyber}
+                onClick={() => {
+                  void signInWithLyberAccount().finally(() => {
+                    restoreFocusRaf(() => composerRef.current, undefined, {
+                      onlyIfDropped: true,
+                      preventScroll: true,
+                    });
+                  });
+                }}
+              >
+                <KeyRound size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{signingInLyber ? "Signing in…" : "Sign in with Lyber.ai"}</span>
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                onClick={() => openSettingsAtSection("providers")}
+              >
+                Keys
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Contextual Lyber.ai Exhausted Balance / Invalid Key Strip (only shown when stored key fails or hits $0) */}
+      {cfg.provider === "lyber" &&
+        lyberAccountStatus?.hasStoredKey &&
+        !isSyncingProvider &&
+        (lyberAccountStatus.connected === false ||
+          (typeof lyberAccountStatus.availableMicroUsdc === "number" &&
+            lyberAccountStatus.availableMicroUsdc <= 0)) && (
+          <div
+            role="alert"
+            style={{
+              padding: "5px 8px",
+              borderBottom: "1px solid color-mix(in srgb, var(--sev-high) 42%, transparent)",
+              background: "color-mix(in srgb, var(--sev-high) 10%, var(--bg-surface))",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              flexWrap: "wrap",
+              fontSize: "var(--fs-2xs)",
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
+              {lyberAccountStatus.connected === false
+                ? `Lyber.ai key needs attention${lyberAccountStatus.error ? `: ${lyberAccountStatus.error.slice(0, 90)}` : ""}`
+                : "Lyber.ai balance is $0.00 — add credits or switch provider to run turns."}
+            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
+              {lyberAccountStatus.connected !== false && (
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  onClick={() => {
+                    ipc.openExternalUrl("https://www.lyber.ai/dashboard/billing/").catch(() => {});
+                  }}
+                >
+                  Add Credits ↗
+                </button>
+              )}
+              <button
+                type="button"
+                className="code-action-btn"
+                onClick={() => openSettingsAtSection("providers")}
+              >
+                Open Providers
+              </button>
+            </div>
+          </div>
+        )}
+
+      <ContextMenu
+        open={!!threadMenuPos}
+        x={threadMenuPos?.x ?? 0}
+        y={threadMenuPos?.y ?? 0}
+        items={threadMenuItems}
+        onClose={() => setThreadMenuPos(null)}
+        ariaLabel="Agent thread actions menu"
+      />
+
+      {/* Background Thread Awaiting Permission Alert Banner */}
+      {(() => {
+        const bgPausedThreads = sortedThreads.filter(
+          (t) =>
+            t.id !== activeThread.id &&
+            t.messages.some((m) => m.toolCalls?.some((tc) => tc.status === "awaiting-approval"))
+        );
+        const bgPaused = bgPausedThreads[0];
+        if (!bgPaused) return null;
+        const pausedTc = bgPaused.messages
+          .flatMap((m) => m.toolCalls ?? [])
+          .find((tc) => tc.status === "awaiting-approval");
+        const extraBgCount = bgPausedThreads.length - 1;
+        return (
+          <div
+            role="status"
+            style={{
+              padding: "5px 8px",
+              borderBottom: "1px solid var(--accent-gold-edge)",
+              background: "var(--accent-gold-wash)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              flexWrap: "wrap",
+              fontSize: "var(--fs-2xs)",
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ color: "var(--ink-primary)", minWidth: 0 }}>
+              <strong>{bgPaused.title}</strong> awaiting permission
+              {pausedTc ? ` (${pausedTc.toolName})` : ""}
+              {extraBgCount > 0 ? ` (+${extraBgCount} more)` : ""}
+            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
+              <button
+                type="button"
+                className="code-action-btn"
+                onClick={() => {
+                  setActiveThread(bgPaused.id);
+                  restoreFocusRaf(() => composerRef.current, undefined, {
+                    onlyIfDropped: true,
+                    preventScroll: true,
+                  });
+                }}
+              >
+                Review →
+              </button>
+              <button
+                type="button"
+                className="code-action-btn gold"
+                title="Approve pending tool & switch that thread to Full Auto (Always Allow)"
+                onClick={() => {
+                  updateThreadAgentConfig(bgPaused.id, {
+                    policy: "full-auto-lab",
+                    maxToolRounds: 0,
+                  });
+                  if (pausedTc?.approvalId) {
+                    resolveToolApproval(pausedTc.approvalId, true);
+                  }
+                  pushToast("success", `Approved & switched "${bgPaused.title}" to Full Auto`);
+                  restoreFocusRaf(() => composerRef.current, undefined, {
+                    onlyIfDropped: true,
+                    preventScroll: true,
+                  });
+                }}
+              >
+                Allow &amp; Full Auto
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {confirmDeleteThread && (
+        <div
+          role="alert"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopPropagation();
+              setConfirmDeleteThread(false);
+              restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+            }
+          }}
+          style={{
+            padding: "6px 8px",
+            borderBottom: "1px solid color-mix(in srgb, var(--sev-critical) 42%, transparent)",
+            background: "color-mix(in srgb, var(--sev-critical) 12%, var(--bg-elevated))",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            flexWrap: "wrap",
+            fontSize: "var(--fs-xs)",
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
+            {activeCoordSwarm ? (
+              <>
+                Delete swarm <strong>{activeCoordSwarm.title}</strong> ({activeCoordSwarm.lanes.length} lane{activeCoordSwarm.lanes.length === 1 ? "" : "s"} &amp; coordinator)?
+              </>
+            ) : threads.length <= 1 ? (
+              <>
+                Reset <strong>{activeThread.title}</strong> and start a fresh empty session?
+              </>
+            ) : (
+              <>
+                Delete thread <strong>{activeThread.title}</strong> ({activeThread.messages.length} message{activeThread.messages.length === 1 ? "" : "s"})?
+              </>
+            )}
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="pill-btn"
+              autoFocus
+              onClick={() => {
+                setConfirmDeleteThread(false);
+                restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="pill-btn danger"
+              onClick={() => {
+                setConfirmDeleteThread(false);
+                deleteThread(activeThread.id);
+                restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+              }}
+            >
+              {activeCoordSwarm ? "Delete Swarm" : threads.length <= 1 ? "Reset" : "Confirm Delete"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Compact In-Dock Thread Branch Comparison Bar */}
+      {compareThreadOpen && effectiveCompareTarget && (
+        <div
+          id="agent-thread-compare-bar"
+          role="region"
+          aria-label="Compare active thread with another thread"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopPropagation();
+              setCompareThreadOpen(false);
+              restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+            }
+          }}
+          style={{
+            padding: "6px 7px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-canvas)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+              <FileDiff size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                Compare Against Thread
+              </span>
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{
+                width: "calc(18px * var(--ui-zoom, 1))",
+                height: "calc(18px * var(--ui-zoom, 1))",
+                flexShrink: 0,
+              }}
+              aria-label="Close thread comparison bar"
+              title="Close (Esc)"
+              onClick={() => {
+                setCompareThreadOpen(false);
+                restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+              }}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", minWidth: 0 }}>
+            <div style={{ flex: "1 1 min(calc(130px * var(--ui-zoom, 1)), 100%)", minWidth: 0 }}>
+              <Dropdown
+                compact
+                ariaLabel="Select baseline thread to compare against active thread"
+                value={effectiveCompareTarget.id}
+                onChange={(v) => setCompareTargetId(v)}
+                options={comparableThreads.map((t) => ({
+                  value: t.id,
+                  label: t.title,
+                  sublabel: `${t.messages.length} msgs · ${t.config.provider}/${t.config.customModelOverride.trim() || t.config.modelId || "auto"}`,
+                }))}
+              />
+            </div>
+            <button
+              ref={compareDiffBtnRef}
+              type="button"
+              className="pill-btn gold-outline"
+              style={{ flexShrink: 0 }}
+              onClick={() => {
+                const safeBase = effectiveCompareTarget.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+                const safeCur = activeThread.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+                const virtualPath = `thread-compare-${safeBase}-${safeCur}.md`;
+                const title = `Diff: ${effectiveCompareTarget.title.slice(0, 16)} ↔ ${activeThread.title.slice(0, 16)}`;
+                openDiffTab(
+                  title,
+                  virtualPath,
+                  buildThreadDiffDocument(effectiveCompareTarget),
+                  buildThreadDiffDocument(activeThread)
+                );
+                setCompareThreadOpen(false);
+                pushToast("info", `Opened thread diff in Monaco: ${effectiveCompareTarget.title} ↔ ${activeThread.title}`);
+                announce(`Opened Monaco diff comparing ${effectiveCompareTarget.title} and ${activeThread.title}`);
+                restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+              }}
+            >
+              <FileDiff size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>Diff in Monaco</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Compact In-Dock Thread Message Search Bar */}
+      {threadSearchOpen && (
+        <div
+          id="agent-thread-search"
+          role="search"
+          aria-label="Search active agent thread"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopPropagation();
+              setThreadSearchOpen(false);
+              setThreadSearchQuery("");
+              restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+            }
+          }}
+          style={{
+            padding: "5px 7px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-canvas)",
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 4,
+            flexShrink: 0,
+          }}
+        >
+          <div
+            style={{
+              position: "relative",
+              flex: "1 1 min(calc(110px * var(--ui-zoom, 1)), 100%)",
+              minWidth: 0,
+              display: "flex",
+              alignItems: "center",
+            }}
+          >
+            <input
+              ref={threadSearchInputRef}
+              type="text"
+              className="field-input mono"
+              aria-label="Search messages, reasoning, and tool calls in this thread"
+              placeholder="Search thread messages…"
+              value={threadSearchQuery}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => {
+                setThreadSearchQuery(e.target.value);
+                setThreadMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !isImeComposing(e)) {
+                  e.preventDefault();
+                  stepThreadMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+              style={{
+                width: "100%",
+                minWidth: 0,
+                height: "calc(21px * var(--ui-zoom, 1))",
+                fontSize: "var(--fs-xs)",
+                paddingRight: threadSearchQuery ? "calc(22px * var(--ui-zoom, 1))" : undefined,
+              }}
+            />
+            {threadSearchQuery && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Clear thread search query"
+                title="Clear search query"
+                onClick={() => {
+                  setThreadSearchQuery("");
+                  setThreadMatchIdx(0);
+                  restoreFocusRaf(() => threadSearchInputRef.current);
+                }}
+                style={{
+                  position: "absolute",
+                  right: 2,
+                  width: "calc(18px * var(--ui-zoom, 1))",
+                  height: "calc(18px * var(--ui-zoom, 1))",
+                }}
+              >
+                <X size={10} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <span
+            role="status"
+            aria-live="polite"
+            className="mono"
+            style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0, whiteSpace: "nowrap" }}
+          >
+            {trimmedThreadSearch
+              ? matchedMessageIds.length > 0
+                ? `${(threadMatchIdx % matchedMessageIds.length) + 1}/${matchedMessageIds.length}`
+                : "0 hits"
+              : `${activeThread.messages.length} msgs`}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={matchedMessageIds.length === 0}
+            aria-label="Previous matching message"
+            title="Previous Match (Shift+Enter)"
+            onClick={() => stepThreadMatch(-1)}
+          >
+            <ChevronUp size={11} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={matchedMessageIds.length === 0}
+            aria-label="Next matching message"
+            title="Next Match (Enter)"
+            onClick={() => stepThreadMatch(1)}
+          >
+            <ChevronDown size={11} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Close thread search"
+            title="Close Search (Esc)"
+            onClick={() => {
+              setThreadSearchOpen(false);
+              setThreadSearchQuery("");
+              restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+            }}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Floating Per-Turn Jump Outline & Latency/Cache Inspector Popover */}
+      {turnOutlineOpen && turnOutline && (
+        <div
+          id="agent-turn-outline-panel"
+          ref={turnOutlinePopoverRef}
+          className="floating-popover"
+          role="dialog"
+          aria-label="Turn outline and latency inspector"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopPropagation();
+              setTurnOutlineOpen(false);
+              restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+            }
+          }}
+          style={{
+            top: "calc(32px * var(--ui-zoom, 1))",
+            left: 8,
+            right: 8,
+            padding: 9,
+            maxHeight: "min(calc(340px * var(--ui-zoom, 1)), 60vh)",
+            overflowY: "auto",
+            zIndex: 92,
+            display: "flex",
+            flexDirection: "column",
+            gap: 7,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span className="eyebrow" style={{ color: "var(--accent-gold)" }}>
+              Turn Outline &amp; Telemetry ({turnOutline.turns.length})
+            </span>
+            <button
+              ref={turnOutlineCloseBtnRef}
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                setTurnOutlineOpen(false);
+                restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
+              }}
+              aria-label="Close turn outline"
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+
+          {turnOutline.turns.length > 0 && (
+            <div
+              className="mono"
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "4px 8px",
+                padding: "5px 7px",
+                borderRadius: 4,
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--border-hairline)",
+                fontSize: "var(--fs-2xs)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <span>Total {formatTurnTokenShort(turnOutline.totalTokens)} tok</span>
+              {turnOutline.overallCacheHitPct !== null && (
+                <span
+                  style={{
+                    color: turnOutline.overallCacheHitPct >= 40 ? "var(--sev-ok)" : "var(--ink-secondary)",
+                  }}
+                >
+                  Cache {turnOutline.overallCacheHitPct}%
+                </span>
+              )}
+              {turnOutline.avgTtftMs !== null && (
+                <span
+                  style={{
+                    color:
+                      classifyTtftGrade(turnOutline.avgTtftMs) === "fast"
+                        ? "var(--sev-ok)"
+                        : classifyTtftGrade(turnOutline.avgTtftMs) === "slow"
+                          ? "var(--sev-high)"
+                          : "var(--accent-gold)",
+                  }}
+                >
+                  Avg TTFT {turnOutline.avgTtftMs}ms
+                </span>
+              )}
+              {turnOutline.avgTokensPerSec !== null && (
+                <span>{turnOutline.avgTokensPerSec} tok/s</span>
+              )}
+              {turnOutline.totalToolCalls > 0 && (
+                <span>
+                  {turnOutline.totalToolCalls} {turnOutline.totalToolCalls === 1 ? "tool" : "tools"}
+                </span>
+              )}
+            </div>
+          )}
+
+          {turnOutline.turns.length === 0 ? (
+            <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "6px 2px" }}>
+              No turns recorded in this thread yet. Send a prompt to inspect per-turn TTFT, cache hit %, and tool latency.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {turnOutline.turns.map((turn) => {
+                const ttftGrade = classifyTtftGrade(turn.ttftMs);
+                const ttftColor =
+                  ttftGrade === "fast"
+                    ? "var(--sev-ok)"
+                    : ttftGrade === "slow"
+                      ? "var(--sev-high)"
+                      : "var(--accent-gold)";
+                return (
+                  <button
+                    key={`${turn.turnNumber}-${turn.jumpMessageId}`}
+                    type="button"
+                    className="ide-card-btn"
+                    style={{
+                      width: "100%",
+                      textAlign: "left",
+                      padding: "6px 8px",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 3,
+                      minWidth: 0,
+                    }}
+                    title={`Jump to Turn #${turn.turnNumber}: ${turn.promptPreview}`}
+                    onClick={() => {
+                      const targetId =
+                        msgRefs.current[turn.jumpMessageId]
+                          ? turn.jumpMessageId
+                          : turn.assistantMessageId && msgRefs.current[turn.assistantMessageId]
+                            ? turn.assistantMessageId
+                            : turn.jumpMessageId;
+                      setTurnOutlineOpen(false);
+                      restoreFocusRaf(
+                        () => threadMenuBtnRef.current,
+                        () => composerRef.current,
+                        { preventScroll: true }
+                      );
+                      setHighlightedMsgId(targetId);
+                      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+                      highlightTimerRef.current = setTimeout(() => {
+                        highlightTimerRef.current = null;
+                        setHighlightedMsgId((cur) => (cur === targetId ? null : cur));
+                      }, 1800);
+                      if (scrollRafRef.current !== null) {
+                        cancelAnimationFrame(scrollRafRef.current);
+                      }
+                      scrollRafRef.current = requestAnimationFrame(() => {
+                        scrollRafRef.current = null;
+                        if (!mountedRef.current) return;
+                        msgRefs.current[targetId]?.scrollIntoView({
+                          behavior: prefersReducedMotion() ? "auto" : "smooth",
+                          block: "center",
+                        });
+                      });
+                      announce(`Jumped to turn ${turn.turnNumber}`, "verbose");
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, width: "100%" }}>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: "var(--fs-2xs)",
+                          fontWeight: 700,
+                          color: "var(--accent-gold)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        #{turn.turnNumber}
+                      </span>
+                      <span
+                        style={{
+                          minWidth: 0,
+                          flex: 1,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          fontSize: "var(--fs-xs)",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        {turn.promptPreview}
+                      </span>
+                      {turn.status === "streaming" ? (
+                        <span
+                          className="mono"
+                          style={{ fontSize: "var(--fs-2xs)", color: "var(--accent-gold)", flexShrink: 0 }}
+                        >
+                          LIVE
+                        </span>
+                      ) : turn.status === "error" ? (
+                        <span
+                          className="mono"
+                          style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-critical)", flexShrink: 0 }}
+                        >
+                          ERR
+                        </span>
+                      ) : turn.timestamp ? (
+                        <span
+                          className="mono"
+                          style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}
+                        >
+                          {turn.timestamp}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div
+                      className="mono"
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        columnGap: 6,
+                        rowGap: 2,
+                        fontSize: "var(--fs-2xs)",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      {turn.ttftMs !== null && (
+                        <span style={{ color: ttftColor }}>TTFT {turn.ttftMs}ms</span>
+                      )}
+                      {turn.tokensPerSec !== null && <span>{turn.tokensPerSec} t/s</span>}
+                      {turn.cacheHitPct !== null && (
+                        <span
+                          style={{
+                            color: turn.cacheHitPct >= 40 ? "var(--sev-ok)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          Cache {turn.cacheHitPct}%
+                        </span>
+                      )}
+                      {turn.totalTokens > 0 && <span>{formatTurnTokenShort(turn.totalTokens)} tok</span>}
+                      {turn.reasoningDurationSec !== null && (
+                        <span>Think {turn.reasoningDurationSec}s</span>
+                      )}
+                      {turn.toolCount > 0 && (
+                        <span
+                          style={{
+                            color: turn.toolErrors > 0 ? "var(--sev-critical)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          {turn.toolCount} {turn.toolCount === 1 ? "tool" : "tools"}
+                          {turn.totalToolDurationMs > 0 ? ` (${turn.totalToolDurationMs}ms)` : ""}
+                          {turn.toolErrors > 0 ? ` · ${turn.toolErrors} err` : ""}
+                        </span>
+                      )}
+                      {turn.totalTokens === 0 && turn.toolCount === 0 && turn.ttftMs === null && (
+                        <span>{turn.status === "streaming" ? "Awaiting first token…" : "Pending response"}</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Floating Agent Configuration Dropdown Panel */}
+      {configOpen && (
+        <div
+          id="agent-config-panel"
+          ref={configPopoverRef}
+          className="floating-popover"
+          role="dialog"
+          aria-label="Agent Configuration Panel"
+          style={{
+            top: "calc(34px * var(--ui-zoom, 1))",
+            left: 7,
+            right: 7,
+            padding: 11,
+            maxHeight: "calc(100% - calc(88px * var(--ui-zoom, 1)))",
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 9,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span className="eyebrow" style={{ color: "var(--accent-gold)" }}>
+              Agent Runtime & Orchestration
+            </span>
+            <button
+              ref={configCloseBtnRef}
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                setConfigOpen(false);
+                restoreFocusRaf(
+                  () => configReturnTriggerRef.current ?? configTriggerRef.current ?? footerConfigTriggerRef.current,
+                  () => composerRef.current
+                );
+              }}
+              aria-label="Close Agent Configuration"
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+
+          {/* Direct vs Planner->Workers */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <span className="eyebrow">Orchestration Mode</span>
+            <div
+              role="group"
+              aria-label="Agent Orchestration Mode"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(112px * var(--ui-zoom, 1)), 100%), 1fr))",
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: 4,
+                padding: 2,
+                gap: 2,
+              }}
+            >
+              <button
+                type="button"
+                className={`segmented-opt ${cfg.orchestrationMode === "direct" ? "active" : ""}`}
+                aria-pressed={cfg.orchestrationMode === "direct"}
+                onClick={() => updateActiveAgentConfig({ orchestrationMode: "direct" })}
+              >
+                Direct Thread
+              </button>
+              <button
+                type="button"
+                className={`segmented-opt ${cfg.orchestrationMode === "planner-workers" ? "active" : ""}`}
+                aria-pressed={cfg.orchestrationMode === "planner-workers"}
+                onClick={() => {
+                  updateActiveAgentConfig({ orchestrationMode: "planner-workers" });
+                  openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                    subtitle: "Multi-Lane Harness & DAG",
+                  });
+                }}
+              >
+                <Layers size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>Planner → Workers</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Pure-API Provider */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+            <span className="eyebrow">Provider</span>
+            <Dropdown
+              value={cfg.provider}
+              onChange={(provider) => {
+                setEditingCustomModel(false);
+                updateActiveAgentConfig({ provider: provider as ProviderId });
+              }}
+              options={PROVIDER_PRESETS.map((p) => ({
+                value: p.id,
+                label: p.name,
+                badge: p.id === "lyber" ? "DEFAULT" : p.supportsZdr ? "ZDR" : undefined,
+              }))}
+              ariaLabel="Model Provider"
+            />
+          </div>
+
+          {/* Model ID + Live Discovery & Custom Model ID Override */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", columnGap: 6, rowGap: 3 }}>
+              <span className="eyebrow">Model ID ({liveModels.length} live)</span>
+              <div style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+                <button
+                  ref={syncModelsBtnRef}
+                  type="button"
+                  className="code-action-btn gold"
+                  disabled={isSyncingProvider}
+                  onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
+                >
+                  <RefreshCw size={9} aria-hidden="true" className={isSyncingProvider ? "spin" : undefined} style={{ flexShrink: 0 }} />
+                  <span>{isSyncingProvider ? "Syncing…" : "Sync"}</span>
+                </button>
+                <button
+                  ref={customModelToggleRef}
+                  type="button"
+                  className={`code-action-btn ${cfg.customModelOverride ? "gold" : ""}`}
+                  aria-expanded={editingCustomModel}
+                  aria-controls={editingCustomModel ? "agent-custom-model-row" : undefined}
+                  onClick={() => setEditingCustomModel((v) => !v)}
+                >
+                  {editingCustomModel || cfg.customModelOverride ? "✓ Custom ID active" : "+ Custom ID"}
+                </button>
+              </div>
+            </div>
+            {editingCustomModel ? (
+              <div id="agent-custom-model-row" style={{ display: "flex", gap: 4 }}>
+                <input
+                  ref={customModelInputRef}
+                  type="text"
+                  className="field-input"
+                  aria-label="Custom model ID override"
+                  value={cfg.customModelOverride}
+                  onChange={(e) => updateActiveAgentConfig({ customModelOverride: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.nativeEvent.stopPropagation();
+                      setEditingCustomModel(false);
+                      restoreFocusRaf(() => customModelToggleRef.current, () => configCloseBtnRef.current);
+                    }
+                  }}
+                  placeholder="e.g. provider/model-slug"
+                  style={{ flex: 1, minWidth: 0 }}
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    updateActiveAgentConfig({ customModelOverride: "" });
+                    setEditingCustomModel(false);
+                    restoreFocusRaf(() => customModelToggleRef.current, () => configCloseBtnRef.current);
+                  }}
+                >
+                  Reset
+                </button>
+              </div>
+            ) : modelDropdownOptions.length > 0 ? (
+              <Dropdown
+                value={cfg.modelId}
+                onChange={(modelId) => updateActiveAgentConfig({ modelId, customModelOverride: "" })}
+                options={modelDropdownOptions}
+                ariaLabel="Model ID"
+              />
+            ) : (
+              <div
+                role="status"
+                className="mono"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  padding: "5px 7px",
+                  borderRadius: 4,
+                  border: "1px dashed var(--border-strong)",
+                  fontSize: "var(--fs-2xs)",
+                  color: "var(--ink-muted)",
+                }}
+              >
+                <span
+                  title={isSyncingProvider ? `Discovering ${providerPreset.name} models…` : `No models synced for ${providerPreset.name}`}
+                  style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                >
+                  {isSyncingProvider ? `Discovering ${providerPreset.name} models…` : `No models synced for ${providerPreset.name}`}
+                </span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => {
+                      setConfigOpen(false);
+                      openSettingsAtSection("providers");
+                    }}
+                  >
+                    Keys
+                  </button>
+                  <button
+                    ref={discoverModelsBtnRef}
+                    type="button"
+                    className="pill-btn gold-outline"
+                    disabled={isSyncingProvider}
+                    onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
+                  >
+                    Discover
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Reasoning + Persona */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(112px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 6 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+              <span className="eyebrow">Reasoning</span>
+              <Dropdown
+                value={cfg.reasoningEffort}
+                onChange={(reasoningEffort) => updateActiveAgentConfig({ reasoningEffort })}
+                options={reasoningOptions}
+                ariaLabel="Reasoning Effort"
+              />
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+              <span className="eyebrow">Persona</span>
+              <Dropdown
+                value={cfg.persona}
+                onChange={(persona) => updateActiveAgentConfig({ persona })}
+                options={PERSONA_OPTIONS}
+                align="right"
+                ariaLabel="Agent Persona"
+              />
+            </div>
+          </div>
+
+          {/* Collapsible Advanced Sampling, Wire Format & Hardening Controls */}
+          <div style={{ paddingTop: 6, borderTop: "1px solid var(--border-hairline)", display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <button
+                type="button"
+                className="pill-btn"
+                aria-expanded={advancedConfigOpen}
+                aria-controls={advancedConfigOpen ? "agent-config-advanced" : undefined}
+                onClick={() => setAdvancedConfigOpen((v) => !v)}
+                style={{ justifyContent: "space-between", flex: 1, minWidth: 0, flexWrap: "wrap", rowGap: 2 }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, overflow: "hidden" }}>
+                  {advancedConfigOpen ? <ChevronDown size={11} aria-hidden="true" style={{ flexShrink: 0 }} /> : <ChevronRight size={11} aria-hidden="true" style={{ flexShrink: 0 }} />}
+                  <span className="pill-btn-label">Advanced Parameters</span>
+                </span>
+                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                  T:{cfg.temperature} · {cfg.maxToolRounds === 0 ? "∞" : `${cfg.maxToolRounds}r`}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                title="Open full Agent & Model defaults in Settings"
+                onClick={() => {
+                  setConfigOpen(false);
+                  openSettingsAtSection("agent-defaults");
+                }}
+              >
+                Settings →
+              </button>
+            </div>
+
+            {advancedConfigOpen && (
+              <div id="agent-config-advanced" style={{ display: "flex", flexDirection: "column", gap: 7, paddingTop: 2 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(112px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 6 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                    <span className="eyebrow">API Wire Format</span>
+                    <Dropdown
+                      value={cfg.wireFormat}
+                      onChange={(wireFormat) => updateActiveAgentConfig({ wireFormat })}
+                      options={WIRE_FORMAT_OPTIONS.filter((opt) =>
+                        providerPreset.supportedWireFormats.includes(opt.value)
+                      )}
+                      ariaLabel="API Wire Format"
+                    />
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                    <span className="eyebrow">Tool Choice</span>
+                    <Dropdown
+                      value={cfg.toolChoice}
+                      onChange={(toolChoice) => updateActiveAgentConfig({ toolChoice })}
+                      options={TOOL_CHOICE_OPTIONS}
+                      align="right"
+                      ariaLabel="Tool Choice"
+                    />
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                    <span className="eyebrow">Response Format</span>
+                    <Dropdown
+                      value={cfg.responseFormat}
+                      onChange={(responseFormat) => updateActiveAgentConfig({ responseFormat })}
+                      options={RESPONSE_FORMAT_OPTIONS}
+                      ariaLabel="Response Format"
+                    />
+                  </div>
+                </div>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(108px * var(--ui-zoom, 1)), 100%), 1fr))",
+              alignItems: "end",
+              gap: 7,
+            }}
+          >
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+              <span className="eyebrow">Temp ({cfg.temperature})</span>
+              <input
+                type="range"
+                className="ui-slider"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={cfg.temperature}
+                aria-valuetext={String(cfg.temperature)}
+                onChange={(e) => updateActiveAgentConfig({ temperature: parseFloat(e.target.value) })}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+              <span className="eyebrow">Top-P ({cfg.topP})</span>
+              <input
+                type="range"
+                className="ui-slider"
+                min={0.1}
+                max={1}
+                step={0.05}
+                value={cfg.topP}
+                aria-valuetext={String(cfg.topP)}
+                onChange={(e) => updateActiveAgentConfig({ topP: parseFloat(e.target.value) })}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+              <span className="eyebrow">
+                Max Tokens
+                {liveModelMeta?.maxOutputTokens
+                  ? ` (≤${Math.round(liveModelMeta.maxOutputTokens / 1024)}k)`
+                  : ""}
+              </span>
+              <input
+                type="number"
+                className="field-input"
+                min={256}
+                max={liveModelMeta?.maxOutputTokens || undefined}
+                value={maxTokensDraft}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setMaxTokensDraft(v);
+                  const parsed = Number(v);
+                  const maxCap =
+                    liveModelMeta?.maxOutputTokens && liveModelMeta.maxOutputTokens >= 256
+                      ? liveModelMeta.maxOutputTokens
+                      : 262144;
+                  if (v.trim() !== "" && Number.isFinite(parsed) && parsed >= 256 && parsed <= maxCap) {
+                    updateActiveAgentConfig({ maxTokens: Math.round(parsed) });
+                  }
+                }}
+                onBlur={() => {
+                  const raw = maxTokensDraft.trim();
+                  const parsed = Number(raw);
+                  if (!raw || !Number.isFinite(parsed)) {
+                    setMaxTokensDraft(String(cfg.maxTokens));
+                    return;
+                  }
+                  const maxCap =
+                    liveModelMeta?.maxOutputTokens && liveModelMeta.maxOutputTokens >= 256
+                      ? liveModelMeta.maxOutputTokens
+                      : 262144;
+                  const clamped = Math.min(maxCap, Math.max(256, Math.round(parsed)));
+                  setMaxTokensDraft(String(clamped));
+                  if (clamped !== cfg.maxTokens) {
+                    updateActiveAgentConfig({ maxTokens: clamped });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(96px * var(--ui-zoom, 1)), 100%), 1fr))", alignItems: "end", gap: 7 }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+              <span className="eyebrow">Think Budget</span>
+              <input
+                type="number"
+                className="field-input"
+                min={0}
+                max={MAX_THINKING_TOKEN_BUDGET}
+                placeholder="auto"
+                value={thinkBudgetDraft}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setThinkBudgetDraft(v);
+                  const raw = v.trim();
+                  if (!raw) {
+                    updateActiveAgentConfig({ thinkingTokenBudget: null });
+                    return;
+                  }
+                  const n = Number(raw);
+                  const clamped = clampThinkingTokenBudget(n);
+                  if (clamped !== null) {
+                    updateActiveAgentConfig({ thinkingTokenBudget: clamped });
+                  }
+                }}
+                onBlur={() => {
+                  const raw = thinkBudgetDraft.trim();
+                  if (!raw) {
+                    setThinkBudgetDraft("");
+                    if (cfg.thinkingTokenBudget !== null) {
+                      updateActiveAgentConfig({ thinkingTokenBudget: null });
+                    }
+                    return;
+                  }
+                  const n = Number(raw);
+                  if (!Number.isFinite(n)) {
+                    setThinkBudgetDraft(
+                      cfg.thinkingTokenBudget === null || cfg.thinkingTokenBudget === undefined
+                        ? ""
+                        : String(cfg.thinkingTokenBudget)
+                    );
+                    return;
+                  }
+                  const clamped = Math.min(MAX_THINKING_TOKEN_BUDGET, Math.max(0, Math.round(n)));
+                  setThinkBudgetDraft(String(clamped));
+                  if (clamped !== cfg.thinkingTokenBudget) {
+                    updateActiveAgentConfig({ thinkingTokenBudget: clamped });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                }}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+              <span className="eyebrow">Top-K</span>
+              <input
+                type="number"
+                className="field-input"
+                min={1}
+                max={MAX_TOP_K}
+                placeholder="default"
+                value={topKDraft}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setTopKDraft(v);
+                  const raw = v.trim();
+                  if (!raw) {
+                    updateActiveAgentConfig({ topK: null });
+                    return;
+                  }
+                  const n = Number(raw);
+                  const clamped = clampTopK(n);
+                  if (clamped !== null) {
+                    updateActiveAgentConfig({ topK: clamped });
+                  }
+                }}
+                onBlur={() => {
+                  const raw = topKDraft.trim();
+                  if (!raw) {
+                    setTopKDraft("");
+                    if (cfg.topK !== null) {
+                      updateActiveAgentConfig({ topK: null });
+                    }
+                    return;
+                  }
+                  const n = Number(raw);
+                  if (!Number.isFinite(n)) {
+                    setTopKDraft(cfg.topK === null || cfg.topK === undefined ? "" : String(cfg.topK));
+                    return;
+                  }
+                  const clamped = Math.min(MAX_TOP_K, Math.max(1, Math.round(n)));
+                  setTopKDraft(String(clamped));
+                  if (clamped !== cfg.topK) {
+                    updateActiveAgentConfig({ topK: clamped });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                }}
+              />
+            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+              <span className="eyebrow" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                <label htmlFor="agent-max-rounds-input">Max Rounds {cfg.maxToolRounds === 0 ? "(∞)" : ""}</label>
+                <button
+                  type="button"
+                  aria-label="Set unlimited tool rounds"
+                  aria-pressed={cfg.maxToolRounds === 0}
+                  className={`code-action-btn ${cfg.maxToolRounds === 0 ? "gold" : ""}`}
+                  title="0 = Unlimited autonomous tool rounds (no turn cap)"
+                  onClick={() => {
+                    setMaxRoundsDraft("0");
+                    updateActiveAgentConfig({ maxToolRounds: 0 });
+                  }}
+                >
+                  ∞
+                </button>
+              </span>
+              <input
+                id="agent-max-rounds-input"
+                type="number"
+                className="field-input"
+                min={0}
+                max={5000}
+                placeholder="0 = Unlimited (∞)"
+                value={maxRoundsDraft}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setMaxRoundsDraft(v);
+                  const n = Number(v);
+                  if (v.trim() !== "" && Number.isFinite(n) && (n === 0 || (n >= 2 && n <= 5000))) {
+                    updateActiveAgentConfig({ maxToolRounds: Math.round(n) });
+                  }
+                }}
+                onBlur={() => {
+                  const raw = maxRoundsDraft.trim();
+                  const n = Number(raw);
+                  if (!raw || !Number.isFinite(n) || n < 0) {
+                    setMaxRoundsDraft(String(cfg.maxToolRounds));
+                    return;
+                  }
+                  const rounded = Math.round(n);
+                  const clamped = rounded === 0 ? 0 : Math.min(5000, Math.max(2, rounded));
+                  setMaxRoundsDraft(String(clamped));
+                  if (clamped !== cfg.maxToolRounds) {
+                    updateActiveAgentConfig({ maxToolRounds: clamped });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+            </div>
+          </div>
+
+          <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+            <span className="eyebrow">chat_template_kwargs (Optional JSON)</span>
+            <input
+              type="text"
+              className="field-input"
+              placeholder='e.g. {"thinking": false}'
+              aria-invalid={chatKwargsError ? "true" : undefined}
+              aria-describedby={chatKwargsError ? "chat-kwargs-error" : undefined}
+              style={chatKwargsError ? { borderColor: "var(--sev-critical)" } : undefined}
+              value={cfg.chatTemplateKwargsJson}
+              onChange={(e) => updateActiveAgentConfig({ chatTemplateKwargsJson: e.target.value })}
+            />
+            {chatKwargsError && (
+              <span
+                id="chat-kwargs-error"
+                role="alert"
+                className="mono"
+                style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-critical)" }}
+              >
+                {chatKwargsError}
+              </span>
+            )}
+          </label>
+
+          {/* Sleek Toggle Switches for Privacy, Replay Parity & Operator Hardening */}
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              paddingTop: 6,
+              borderTop: "1px solid var(--border-hairline)",
+            }}
+          >
+            <ToggleSwitch
+              checked={cfg.autoCompactEnabled}
+              onChange={(autoCompactEnabled) => updateActiveAgentConfig({ autoCompactEnabled })}
+              label={`Auto-Compact at ${cfg.autoCompactThresholdPct}% Max Context`}
+              accent="gold"
+            />
+            <ToggleSwitch
+              checked={cfg.preserveReasoningInHistory}
+              onChange={(preserveReasoningInHistory) => updateActiveAgentConfig({ preserveReasoningInHistory })}
+              label="Preserve reasoning_content in Tool Loops"
+              accent="gold"
+            />
+            <ToggleSwitch
+              checked={cfg.includeStreamUsage}
+              onChange={(includeStreamUsage) => updateActiveAgentConfig({ includeStreamUsage })}
+              label="Include Exact Stream Usage Accounting"
+              accent="gold"
+            />
+            <ToggleSwitch
+              checked={cfg.sendStoreFalse}
+              onChange={(sendStoreFalse) => updateActiveAgentConfig({ sendStoreFalse })}
+              label="Send store: false Compatibility Hint"
+              accent="gold"
+            />
+            <ToggleSwitch
+              checked={cfg.scrubWorkerEnv}
+              onChange={(scrubWorkerEnv) => updateActiveAgentConfig({ scrubWorkerEnv })}
+              label="Scrub Worker Shell Secrets"
+              accent="ok"
+            />
+            <ToggleSwitch
+              checked={cfg.quarantineTargetData}
+              onChange={(quarantineTargetData) => updateActiveAgentConfig({ quarantineTargetData })}
+              label="Quarantine Untrusted Target I/O"
+              accent="ok"
+            />
+            <ToggleSwitch
+              checked={cfg.showReasoningTrace}
+              onChange={(showReasoningTrace) => updateActiveAgentConfig({ showReasoningTrace })}
+              label="Show Thinking Trace"
+              accent="gold"
+            />
+          </div>
+              </div>
+            )}
+          </div>
+
+          {/* Active Toolset Pills */}
+          <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 6 }}>
+            <div className="eyebrow" style={{ marginBottom: 5 }}>
+              Active Toolsets
+            </div>
+            <div role="group" aria-label="Active agent toolsets" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+              {(Object.keys(cfg.enabledTools) as Array<keyof typeof cfg.enabledTools>).map((key) => {
+                const on = cfg.enabledTools[key];
+                const friendlyLabels: Record<keyof typeof cfg.enabledTools, string> = {
+                  filesystem: "Files",
+                  git: "Git",
+                  terminal: "Terminal",
+                  httpWorkbench: "Web & HTTP",
+                  scanners: "Security",
+                  engagementDb: "Findings",
+                };
+                const hints: Record<keyof typeof cfg.enabledTools, string> = {
+                  filesystem: "Workspace files, batch reads, symbols, references & checkpointed patches",
+                  git: "Read-only Git status, diffs, logs, commits & branches",
+                  terminal: "Shell commands, background processes & sandboxed execution",
+                  httpWorkbench: "Scope checks, HTTP audit/Repeater, headless Browser, Proxy Pool & Web3 RPC",
+                  scanners: "SAST, SBOM, Attack Radar, Web3/Smart-Contract scan & Invariant tools",
+                  engagementDb: "SQLite findings ledger & workspace checkpoints",
+                };
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={on}
+                    title={hints[key]}
+                    className={`pill-btn ${on ? "gold-outline" : ""}`}
+                    onClick={() => updateActiveAgentTools({ [key]: !on })}
+                  >
+                    <span className="pill-btn-label">{on ? "✓" : "+"} {friendlyLabels[key]}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Per-Thread Stdio MCP Server Enforcement */}
+          <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", columnGap: 6, rowGap: 3, marginBottom: 5 }}>
+              <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                <Plug size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>
+                  MCP Servers ({mcpServers.filter((s) => cfg.activeMcpServers.includes(s.id)).length}/{mcpServers.length})
+                </span>
+              </span>
+              <button
+                type="button"
+                className="pill-btn"
+                aria-label="Manage MCP servers in Settings"
+                style={{ padding: "1px 6px", fontSize: "var(--fs-2xs)", flexShrink: 0 }}
+                onClick={() => {
+                  setConfigOpen(false);
+                  openSettingsAtSection("mcp");
+                }}
+              >
+                Manage…
+              </button>
+            </div>
+            {mcpServers.length === 0 ? (
+              <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                No stdio MCP servers connected. Add servers in Settings → MCP.
+              </div>
+            ) : (
+              <div role="group" aria-label="Active MCP servers" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                {mcpServers.map((srv) => {
+                  const on = cfg.activeMcpServers.includes(srv.id);
+                  return (
+                    <button
+                      key={srv.id}
+                      type="button"
+                      aria-pressed={on}
+                      className={`pill-btn ${on ? "gold-outline" : ""}`}
+                      style={{ maxWidth: "100%" }}
+                      onClick={() => {
+                        const next = on
+                          ? cfg.activeMcpServers.filter((id) => id !== srv.id)
+                          : [...cfg.activeMcpServers, srv.id];
+                        updateActiveAgentConfig({ activeMcpServers: next });
+                      }}
+                      title={`${srv.command} ${srv.args.join(" ")}`}
+                    >
+                      <span className="pill-btn-label">
+                        {on ? "✓" : "+"} {srv.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Unobstructed Conversation Stream */}
+      <div
+        ref={streamScrollRef}
+        role="region"
+        aria-label="Agent conversation transcript"
+        tabIndex={0}
+        onScroll={handleStreamScroll}
+        onWheel={(e) => {
+          clearProgrammaticScroll();
+          if (e.deltaY < 0) {
+            userScrolledUpRef.current = true;
+            isNearBottomRef.current = false;
+            setShowJumpLatest(true);
+          }
+        }}
+        onPointerDown={clearProgrammaticScroll}
+        onTouchStart={clearProgrammaticScroll}
+        className="selectable agent-stream-scroll"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: "auto",
+          padding: harnessCenterStage ? "18px 22px" : "10px 10px",
+          display: "flex",
+          flexDirection: "column",
+          gap: harnessCenterStage ? 14 : 10,
+          position: "relative",
+        }}
+      >
+        {activeThread.messages.length === 0 ? (
+          <div
+            style={{
+              margin: "auto",
+              textAlign: "center",
+              padding: harnessCenterStage ? 24 : 16,
+              color: "var(--ink-muted)",
+              maxWidth: harnessCenterStage
+                ? "min(calc(680px * var(--ui-zoom, 1)), 100%)"
+                : "min(calc(310px * var(--ui-zoom, 1)), 100%)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: harnessCenterStage ? 12 : 8,
+            }}
+          >
+            <Cpu size={harnessCenterStage ? 24 : 20} aria-hidden="true" color="var(--accent-gold)" />
+            <div style={{ color: "var(--ink-primary)", fontWeight: 600, fontSize: harnessCenterStage ? "var(--fs-lg)" : "var(--fs-md)" }}>
+              {harnessCenterStage ? "Autonomous Agentic Harness" : "New Agent Session"}
+            </div>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: harnessCenterStage
+                  ? "repeat(auto-fit, minmax(min(260px, 100%), 1fr))"
+                  : "1fr",
+                gap: harnessCenterStage ? 8 : 4,
+                width: "100%",
+                marginTop: 4,
+                textAlign: "left",
+              }}
+            >
+              {(harnessCenterStage
+                ? [
+                    "Explain the architecture, entry points, and core invariants of this codebase",
+                    "Plan a multi-step feature or refactor, implement it cleanly, and run tests until green",
+                    "Run a deep smart-contract & security audit with rounding, access-control, and PoC tests",
+                    "Audit recent git changes, attack-surface sinks, and dependencies for security regressions",
+                  ]
+                : [
+                    "Explain the architecture and key entry points of this workspace",
+                    "Review current git diff for bugs, edge cases, or security issues",
+                    "Scan this workspace for hardcoded secrets, unsafe patterns, and test gaps",
+                  ]
+              ).map((starter) => (
+                <button
+                  key={starter}
+                  type="button"
+                  className="ide-card-btn"
+                  onClick={() => {
+                    sendUserMessage(starter);
+                    restoreFocusRaf(() => composerRef.current);
+                  }}
+                  style={{
+                    padding: "7px 9px",
+                    color: "var(--ink-primary)",
+                    fontSize: "var(--fs-sm)",
+                    lineHeight: 1.4,
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 6,
+                  }}
+                >
+                  <Sparkles size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span style={{ minWidth: 0 }}>{starter}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          activeThread.messages.map((msg, msgIdx) => {
+            const isUser = msg.role === "user";
+            const isLastAssistant =
+              !isUser && msgIdx === activeThread.messages.length - 1;
+
+            const isMatched = matchedIdSet.has(msg.id);
+            const isActiveMatch = activeMatchMsgId === msg.id || highlightedMsgId === msg.id;
+
+            return (
+              <div
+                key={msg.id}
+                className="agent-msg-card"
+                ref={(el) => {
+                  msgRefs.current[msg.id] = el;
+                }}
+                onContextMenu={(e) => {
+                  if (
+                    (e.target as HTMLElement | null)?.closest(
+                      "[data-tool-card='true'], [data-reasoning-card='true'], [data-exchange-card='true']"
+                    )
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  const selectedText = window.getSelection()?.toString().trim() ?? "";
+                  const codeBlocks = Array.from(msg.content.matchAll(/```(?:\w+)?\n([\s\S]*?)```/g)).map((m) => m[1]);
+                  setDockExtraCtx({
+                    x: e.clientX,
+                    y: e.clientY,
+                    label: `${isUser ? "User" : "Assistant"} message actions`,
+                    items: [
+                      ...(selectedText
+                        ? [
+                            {
+                              id: "copy-sel",
+                              label: "Copy Selection",
+                              icon: <Copy size={12} />,
+                              onSelect: () => {
+                                void copyTextToClipboard(selectedText).then((ok) => {
+                                  if (mountedRef.current && ok) pushToast("info", "Copied selected text");
+                                });
+                              },
+                            },
+                            { id: "sep-sel", divider: true as const },
+                          ]
+                        : []),
+                      {
+                        id: "copy-md",
+                        label: "Copy Message Markdown",
+                        icon: <Copy size={12} />,
+                        onSelect: () => {
+                          void copyTextToClipboard(msg.content).then((ok) => {
+                            if (mountedRef.current && ok) pushToast("info", "Copied message Markdown");
+                          });
+                        },
+                      },
+                      ...(codeBlocks.length > 0
+                        ? [
+                            {
+                              id: "copy-code",
+                              label: `Copy Code Block${codeBlocks.length > 1 ? `s (${codeBlocks.length})` : ""}`,
+                              icon: <FileCode size={12} />,
+                              onSelect: () => {
+                                void copyTextToClipboard(codeBlocks.join("\n\n")).then((ok) => {
+                                  if (mountedRef.current && ok) pushToast("info", "Copied code blocks");
+                                });
+                              },
+                            },
+                          ]
+                        : []),
+                      {
+                        id: "attach-msg",
+                        label: "Attach Message Excerpt as Context",
+                        icon: <Paperclip size={12} />,
+                        onSelect: () => {
+                          attachContextChip({
+                            id: `msg:${msg.id}`,
+                            kind: "target",
+                            label: `@msg:${isUser ? "user" : "agent"}`,
+                            detail: msg.content.slice(0, 80),
+                            payload: msg.content.slice(0, 4000),
+                          });
+                          pushToast("info", "Attached message to composer context");
+                        },
+                      },
+                      ...(isUser
+                        ? [
+                            {
+                              id: "reuse-prompt",
+                              label: "Load Prompt into Composer",
+                              icon: <Pencil size={12} />,
+                              onSelect: () => {
+                                draftsByThreadRef.current[activeThread.id] = msg.content;
+                                setComposerText(msg.content);
+                                restoreFocusRaf(() => composerRef.current);
+                              },
+                            },
+                          ]
+                        : [
+                            {
+                              id: "continue-auto",
+                              label: "Continue Autonomous Execution",
+                              icon: <Send size={12} />,
+                              disabled: Boolean(activeRunId),
+                              onSelect: () => {
+                                updateActiveAgentConfig({ policy: "full-auto-lab", maxToolRounds: 0 });
+                                sendUserMessage(
+                                  "Continue autonomously from your current progress until all remaining steps, verification checks, and findings are completed."
+                                );
+                              },
+                            },
+                          ]),
+                      { id: "div-1", divider: true },
+                      {
+                        id: "clone-thread",
+                        label: "Clone Config into New Thread",
+                        icon: <Copy size={12} />,
+                        onSelect: () => {
+                          cloneThreadConfig(activeThread.id);
+                        },
+                      },
+                    ],
+                  });
+                }}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 5,
+                  padding: isUser ? "7px 9px" : isMatched || isActiveMatch ? "5px 7px 8px" : "2px 2px 8px",
+                  borderRadius: isUser || isMatched || isActiveMatch ? 5 : 0,
+                  background: isActiveMatch
+                    ? "var(--accent-gold-wash)"
+                    : isUser
+                      ? "var(--bg-elevated)"
+                      : "transparent",
+                  borderTop: isActiveMatch
+                    ? "1px solid var(--accent-gold)"
+                    : isMatched
+                      ? "1px solid var(--accent-gold-edge)"
+                      : isUser
+                        ? "1px solid var(--border-hairline)"
+                        : "none",
+                  borderRight: isActiveMatch
+                    ? "1px solid var(--accent-gold)"
+                    : isMatched
+                      ? "1px solid var(--accent-gold-edge)"
+                      : isUser
+                        ? "1px solid var(--border-hairline)"
+                        : "none",
+                  borderBottom: isActiveMatch
+                    ? "1px solid var(--accent-gold)"
+                    : isMatched
+                      ? "1px solid var(--accent-gold-edge)"
+                      : "1px solid var(--border-hairline)",
+                  borderLeft: isActiveMatch
+                    ? "2px solid var(--accent-gold)"
+                    : isMatched
+                      ? "2px solid var(--accent-gold-edge)"
+                      : isUser
+                        ? "2px solid var(--accent-gold)"
+                        : "none",
+                }}
+              >
+                <div
+                  className="mono"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    columnGap: 6,
+                    rowGap: 2,
+                    fontSize: "var(--fs-2xs)",
+                    color: isActiveMatch ? "var(--ink-secondary)" : "var(--ink-muted)",
+                  }}
+                >
+                  <span
+                    title={
+                      isUser
+                        ? "You"
+                        : `${msg.providerUsed?.toUpperCase() ?? "AGENT"} · ${msg.modelUsed ?? ""}`
+                    }
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                      flex: "1 1 min(calc(110px * var(--ui-zoom, 1)), 100%)",
+                      fontWeight: isUser ? 600 : 500,
+                      color: isUser ? "var(--ink-secondary)" : "var(--ink-muted)",
+                    }}
+                  >
+                    {isUser
+                      ? "You"
+                      : msg.modelUsed || msg.providerUsed || "Assistant"}
+                  </span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", justifyContent: "flex-end", minWidth: 0, maxWidth: "100%", marginLeft: "auto" }}>
+                    <span
+                      title={
+                        !isUser && (msg.promptTokens || msg.completionTokens || msg.ttftMs || msg.tokensPerSec)
+                          ? `${msg.reasoningEffortUsed ? `Effort: ${msg.reasoningEffortUsed} · ` : ""}Prompt: ${(msg.promptTokens ?? 0).toLocaleString()} (${(msg.cachedTokens ?? 0).toLocaleString()} cached) · Output: ${(msg.completionTokens ?? 0).toLocaleString()}${msg.ttftMs ? ` · TTFT: ${msg.ttftMs}ms` : ""}${msg.tokensPerSec ? ` · ${msg.tokensPerSec} tok/s` : ""}${msg.effectiveMaxTokens ? ` · MaxOut cap: ${msg.effectiveMaxTokens}` : ""}`
+                          : undefined
+                      }
+                      style={{ whiteSpace: "nowrap", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {msg.timestamp}
+                    </span>
+                    <span
+                      className={`msg-hover-actions ${
+                        copiedKey === `msg:${msg.id}` ? "pinned-visible" : ""
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                        aria-label="Copy message text"
+                        title={copiedKey === `msg:${msg.id}` ? "Copied" : "Copy message"}
+                        onClick={() => {
+                          void copyTextToClipboard(msg.content).then((ok) => {
+                            if (!mountedRef.current) return;
+                            if (ok) flashCopied(`msg:${msg.id}`, "Copied message");
+                            else pushToast("error", "Failed to copy message to clipboard");
+                          });
+                        }}
+                      >
+                        {copiedKey === `msg:${msg.id}` ? <Check size={10} aria-hidden="true" color="var(--sev-ok)" /> : <Copy size={10} aria-hidden="true" />}
+                      </button>
+                      {isUser && !activeRunId && !compactingThreadId && (
+                        <button
+                          ref={(el) => {
+                            editMsgBtnRefs.current[msg.id] = el;
+                          }}
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                          aria-label="Edit and re-send this prompt"
+                          title="Edit & Re-send Prompt"
+                          onClick={() => {
+                            setEditingMsgId(msg.id);
+                            setEditingMsgDraft(msg.content);
+                          }}
+                        >
+                          <Pencil size={10} aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                        aria-label="Fork thread from this message"
+                        title="Fork Thread Here"
+                        onClick={() => {
+                          forkThreadAtMessage(activeThread.id, msg.id);
+                          announce("Forked thread from message", "verbose");
+                        }}
+                      >
+                        <GitFork size={10} aria-hidden="true" />
+                      </button>
+                      {isLastAssistant && !activeRunId && !compactingThreadId && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                          aria-label="Regenerate response with current model"
+                          title="Regenerate with Active Model"
+                          onClick={() => {
+                            regenerateLastTurn();
+                            restoreFocusRaf(() => composerRef.current);
+                          }}
+                        >
+                          <RefreshCw size={10} aria-hidden="true" />
+                        </button>
+                      )}
+                    </span>
+                  </span>
+                </div>
+
+                {msg.retryNotice && (
+                  <div
+                    role="status"
+                    className="mono"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      alignSelf: "flex-start",
+                      maxWidth: "100%",
+                      gap: 5,
+                      padding: "3px 7px",
+                      borderRadius: 4,
+                      fontSize: "var(--fs-2xs)",
+                      color: "var(--sev-high)",
+                      background: "color-mix(in srgb, var(--sev-high) 12%, var(--bg-elevated))",
+                      border: "1px solid color-mix(in srgb, var(--sev-high) 35%, transparent)",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    <RefreshCw size={10} aria-hidden="true" className="spin" style={{ flexShrink: 0 }} />
+                    <span>{msg.retryNotice}</span>
+                  </div>
+                )}
+
+                {msg.contextChips && msg.contextChips.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
+                    {msg.contextChips.map((chip) => {
+                      const clickable = isContextChipClickable(chip);
+                      return clickable ? (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          className="chat-chip-btn"
+                          aria-label={`Open ${chip.label} (${chip.detail})`}
+                          title={`Open ${chip.detail}`}
+                          onClick={() => handleOpenContextChip(chip)}
+                        >
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                            {chip.label}
+                          </span>
+                        </button>
+                      ) : (
+                        <span
+                          key={chip.id}
+                          className="mono"
+                          title={chip.detail}
+                          style={{
+                            fontSize: "var(--fs-2xs)",
+                            padding: "1px 5px",
+                            borderRadius: 3,
+                            maxWidth: "100%",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            background: "var(--accent-gold-wash)",
+                            border: "1px solid var(--accent-gold-edge)",
+                            color: "var(--accent-gold)",
+                          }}
+                        >
+                          {chip.label}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {isUser ? (
+                  editingMsgId === msg.id ? (
+                    <div
+                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.nativeEvent.stopPropagation();
+                          const restoreBtn = editMsgBtnRefs.current[msg.id];
+                          setEditingMsgId(null);
+                          setEditingMsgDraft("");
+                          restoreFocusRaf(restoreBtn, composerRef.current);
+                        }
+                      }}
+                    >
+                      <textarea
+                        className="field-textarea"
+                        autoFocus
+                        rows={3}
+                        aria-label="Edit prompt text"
+                        value={editingMsgDraft}
+                        onChange={(e) => setEditingMsgDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isImeComposing(e)) {
+                            e.preventDefault();
+                            if (activeRunId || compactingThreadId || !editingMsgDraft.trim()) return;
+                            const nextPrompt = editingMsgDraft;
+                            setEditingMsgId(null);
+                            setEditingMsgDraft("");
+                            editAndResendMessage(activeThread.id, msg.id, nextPrompt);
+                            restoreFocusRaf(() => composerRef.current);
+                          }
+                        }}
+                        style={{ fontFamily: "var(--font-ui)", fontSize: "var(--fs-base)", lineHeight: 1.48 }}
+                      />
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+                          <button
+                            type="button"
+                            className="pill-btn gold"
+                            disabled={!editingMsgDraft.trim() || !!activeRunId || !!compactingThreadId}
+                            title={`Save & Re-send (${isMacPlatform() ? "⌘" : "Ctrl+"}Enter)`}
+                            onClick={() => {
+                              if (activeRunId || compactingThreadId || !editingMsgDraft.trim()) return;
+                              const nextPrompt = editingMsgDraft;
+                              setEditingMsgId(null);
+                              setEditingMsgDraft("");
+                              editAndResendMessage(activeThread.id, msg.id, nextPrompt);
+                              restoreFocusRaf(() => composerRef.current);
+                            }}
+                          >
+                            <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                            <span>Save &amp; Re-send</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={() => {
+                              const restoreBtn = editMsgBtnRefs.current[msg.id];
+                              setEditingMsgId(null);
+                              setEditingMsgDraft("");
+                              restoreFocusRaf(restoreBtn, composerRef.current);
+                            }}
+                          >
+                            <span>Cancel</span>
+                          </button>
+                        </div>
+                        <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                          {isMacPlatform() ? "⌘" : "Ctrl+"}Enter · Esc
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        fontSize: "var(--fs-base)",
+                        lineHeight: 1.55,
+                        whiteSpace: "pre-wrap",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                        color: "var(--ink-primary)",
+                      }}
+                    >
+                      {renderInlineMarkdown(msg.content, handleOpenChatFileRef)}
+                    </div>
+                  )
+                ) : (() => {
+                  const blocks = resolveMessageTimeline(msg);
+                  const tcById = new Map((msg.toolCalls ?? []).map((c) => [c.id, c]));
+
+                  type RenderSegment =
+                    | { kind: "reasoning"; block: Extract<AgentTimelineBlock, { kind: "reasoning" }> }
+                    | { kind: "text"; block: Extract<AgentTimelineBlock, { kind: "text" }> }
+                    | { kind: "exchange"; block: Extract<AgentTimelineBlock, { kind: "exchange" }> }
+                    | { kind: "tool"; tc: ToolCallCard }
+                    | { kind: "readGroup"; key: string; items: ToolCallCard[]; totalMs: number };
+
+                  const segments: RenderSegment[] = [];
+                  let idx = 0;
+                  while (idx < blocks.length) {
+                    const b = blocks[idx];
+                    if (b.kind === "reasoning") {
+                      if (cfg.showReasoningTrace && b.text) {
+                        segments.push({ kind: "reasoning", block: b });
+                      }
+                      idx += 1;
+                      continue;
+                    }
+                    if (b.kind === "text") {
+                      if (b.text.trim().length > 0) {
+                        segments.push({ kind: "text", block: b });
+                      }
+                      idx += 1;
+                      continue;
+                    }
+                    if (b.kind === "exchange") {
+                      segments.push({ kind: "exchange", block: b });
+                      idx += 1;
+                      continue;
+                    }
+                    // Tool block: group >= 2 consecutive groupable read/inspection calls cleanly
+                    const start = idx;
+                    const runItems: ToolCallCard[] = [];
+                    while (idx < blocks.length && blocks[idx].kind === "tool") {
+                      const tb = blocks[idx];
+                      const tc = tb.kind === "tool" ? tcById.get(tb.toolCallId) : undefined;
+                      if (!tc || !isGroupableReadTool(tc)) break;
+                      runItems.push(tc);
+                      idx += 1;
+                    }
+                    if (runItems.length >= 2) {
+                      const totalMs = runItems.reduce((acc, item) => acc + (item.durationMs ?? 0), 0);
+                      segments.push({
+                        kind: "readGroup",
+                        key: `${msg.id}:rg:${start}`,
+                        items: runItems,
+                        totalMs,
+                      });
+                    } else if (runItems.length === 1) {
+                      segments.push({ kind: "tool", tc: runItems[0] });
+                    } else {
+                      const tc = tcById.get(b.toolCallId);
+                      if (tc) segments.push({ kind: "tool", tc });
+                      idx += 1;
+                    }
+                  }
+
+                  const renderToolRow = (tc: ToolCallCard, compactInsideGroup = false) => {
+                    const pres = formatToolPresentation(tc);
+                    const hasDetails = Boolean(tc.argsPreview || tc.outputPreview || tc.summary);
+                    const defaultExpanded =
+                      tc.status === "awaiting-approval" || tc.status === "error" || tc.status === "blocked";
+                    const detailsKey = `tc:${tc.id}`;
+                    const detailsOpen = expandedTimelineKeys[detailsKey] ?? defaultExpanded;
+                    const canExpandDetails = tc.status !== "awaiting-approval" && hasDetails;
+                    const isDetailsExpanded = canExpandDetails && detailsOpen;
+                    const resolvedToolPath = tc.filePath
+                      ? resolvePathWithinRoot(workspaceRoot, tc.filePath)
+                      : null;
+                    const cpRecord = tc.checkpointId
+                      ? checkpoints.find((c) => c.id === tc.checkpointId)
+                      : undefined;
+                    const isReverted = Boolean(cpRecord?.reverted);
+                    const revertKey = tc.checkpointId ? `tc:${tc.id}` : "";
+                    const isConfirmingRevert = Boolean(
+                      revertKey &&
+                        pendingRevertKey === revertKey &&
+                        !anyAgentRunning &&
+                        !anyRevertBusy &&
+                        !isReverted
+                    );
+                    const revertFileLabel = pathBasename(cpRecord?.filePath ?? tc.filePath ?? "file");
+                    const isHttpTool =
+                      tc.toolName === "http_send_request" ||
+                      tc.toolName === "http_security_audit" ||
+                      tc.toolName === "http_fuzz_batch";
+                    const linkedSubThreadExists = Boolean(
+                      tc.subThreadId && threads.some((t) => t.id === tc.subThreadId)
+                    );
+                    const linkedSubRunning = Boolean(
+                      tc.subThreadId &&
+                        (activeRunIdsByThread[tc.subThreadId] || compactingThreads[tc.subThreadId])
+                    );
+                    const rowClass =
+                      tc.status === "awaiting-approval"
+                        ? "tool-trace-row is-approval"
+                        : tc.status === "error"
+                          ? "tool-trace-row is-error"
+                          : tc.status === "blocked"
+                            ? "tool-trace-row is-blocked"
+                            : isDetailsExpanded
+                              ? "tool-trace-row is-expanded"
+                              : "tool-trace-row";
+
+                    return (
+                      <div
+                        key={tc.id}
+                        data-tool-card="true"
+                        data-tool-id={tc.id}
+                        className={rowClass}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDockExtraCtx({
+                            x: e.clientX,
+                            y: e.clientY,
+                            label: `Tool call ${tc.toolName} actions`,
+                            items: [
+                              ...(linkedSubThreadExists && tc.subThreadId
+                                ? [
+                                    {
+                                      id: "inspect-subagent",
+                                      label: linkedSubRunning
+                                        ? "Inspect / Steer Sub-Agent"
+                                        : "Inspect Sub-Agent Transcript",
+                                      icon: <ArrowUpRight size={12} />,
+                                      onSelect: () => {
+                                        useWorkbenchStore.getState().focusAgentStage({ threadId: tc.subThreadId! });
+                                        restoreFocusRaf(() => composerRef.current);
+                                      },
+                                    },
+                                    ...(linkedSubRunning
+                                      ? [
+                                          {
+                                            id: "stop-subagent",
+                                            label: "Stop Sub-Agent",
+                                            icon: <Square size={12} />,
+                                            danger: true,
+                                            onSelect: () => {
+                                              useWorkbenchStore.getState().stopThreadRun(tc.subThreadId!);
+                                            },
+                                          },
+                                        ]
+                                      : []),
+                                  ]
+                                : []),
+                              ...(hasDetails
+                                ? [
+                                    {
+                                      id: "inspect",
+                                      label: detailsOpen ? "Hide Tool Output" : "Inspect Tool Output",
+                                      icon: <Wrench size={12} />,
+                                      onSelect: () => toggleTimelineExpanded(detailsKey, defaultExpanded),
+                                    },
+                                  ]
+                                : []),
+                              ...(resolvedToolPath
+                                ? [
+                                    {
+                                      id: "open-file",
+                                      label: isImageFilePath(resolvedToolPath)
+                                        ? `Preview ${pathBasename(resolvedToolPath)}`
+                                        : `Open ${pathBasename(resolvedToolPath)} in Editor`,
+                                      icon: isImageFilePath(resolvedToolPath) ? <Camera size={12} /> : <FileCode size={12} />,
+                                      onSelect: () => void openFileAtLine(resolvedToolPath, 1),
+                                    },
+                                  ]
+                                : []),
+                              ...(tc.checkpointId
+                                ? [
+                                    {
+                                      id: "diff",
+                                      label: "View Checkpoint Diff",
+                                      icon: <FileDiff size={12} />,
+                                      onSelect: () => void openCheckpointDiff(tc.checkpointId!),
+                                    },
+                                  ]
+                                : []),
+                              {
+                                id: "copy-out",
+                                label: "Copy Tool Summary & Output",
+                                icon: <Copy size={12} />,
+                                onSelect: () => {
+                                  void copyTextToClipboard(`${tc.toolName}: ${tc.summary}\n${tc.outputPreview ?? ""}`).then((ok) => {
+                                    if (!mountedRef.current) return;
+                                    pushToast(ok ? "info" : "error", ok ? `Copied ${tc.toolName} output` : "Clipboard write failed");
+                                  });
+                                },
+                              },
+                              {
+                                id: "attach-out",
+                                label: "Attach Tool Output to Composer",
+                                icon: <Paperclip size={12} />,
+                                onSelect: () => {
+                                  attachContextChip({
+                                    id: `tc:${tc.id}`,
+                                    kind: "target",
+                                    label: `@${tc.toolName}`,
+                                    detail: tc.summary.slice(0, 90),
+                                    payload: `${tc.toolName} (${tc.status})\n${tc.summary}\n${tc.outputPreview ?? ""}`,
+                                  });
+                                  pushToast("info", `Attached @${tc.toolName} to composer`);
+                                },
+                              },
+                            ],
+                          });
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, minWidth: 0 }}>
+                          <button
+                            type="button"
+                            className="tool-trace-trigger"
+                            aria-expanded={canExpandDetails ? isDetailsExpanded : undefined}
+                            aria-controls={isDetailsExpanded ? `tc-details-${tc.id}` : undefined}
+                            onClick={() => {
+                              if (canExpandDetails) {
+                                toggleTimelineExpanded(detailsKey, defaultExpanded);
+                              }
+                            }}
+                            title={`${tc.toolName} · ${tc.summary}${tc.durationMs ? ` (${tc.durationMs}ms)` : ""}`}
+                            style={{
+                              flex: "1 1 min(calc(150px * var(--ui-zoom, 1)), 100%)",
+                              minWidth: 0,
+                              padding: compactInsideGroup ? "2px 4px" : "3px 6px",
+                              cursor: canExpandDetails ? "pointer" : "default",
+                            }}
+                          >
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                              {renderToolCategoryIcon(pres.category, tc.status === "running")}
+                              <span
+                                className="mono"
+                                style={{
+                                  fontWeight: 600,
+                                  color:
+                                    tc.status === "error" || tc.status === "blocked"
+                                      ? "var(--sev-critical)"
+                                      : tc.status === "awaiting-approval"
+                                        ? "var(--accent-gold)"
+                                        : tc.status === "running"
+                                          ? "var(--ink-primary)"
+                                          : "var(--ink-secondary)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {pres.verb}
+                              </span>
+                              <span
+                                style={{
+                                  color: "var(--ink-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  minWidth: 0,
+                                }}
+                              >
+                                {pres.target}
+                              </span>
+                            </span>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                              {tc.status === "running" && (
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--accent-gold)" }}>
+                                  running
+                                </span>
+                              )}
+                              {tc.status === "awaiting-approval" && (
+                                <span className="sev-badge sev-medium">Approval</span>
+                              )}
+                              {tc.status === "blocked" && (
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-critical)", fontWeight: 600 }}>
+                                  Blocked
+                                </span>
+                              )}
+                              {tc.status === "error" && (
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-critical)", fontWeight: 600 }}>
+                                  Failed
+                                </span>
+                              )}
+                              {tc.status === "success" && typeof tc.durationMs === "number" && tc.durationMs > 0 && (
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", fontVariantNumeric: "tabular-nums" }}>
+                                  {tc.durationMs >= 1000 ? `${(tc.durationMs / 1000).toFixed(1)}s` : `${tc.durationMs}ms`}
+                                </span>
+                              )}
+                              {canExpandDetails && (
+                                <ChevronRight
+                                  size={10}
+                                  aria-hidden="true"
+                                  className={`disclosure-chevron ${isDetailsExpanded ? "open" : ""}`}
+                                  style={{ opacity: 0.65 }}
+                                />
+                              )}
+                            </span>
+                          </button>
+
+                          {/* Quiet inline quick actions (no bulky 3rd row of bordered pills) */}
+                          {(linkedSubThreadExists || tc.checkpointId || (resolvedToolPath && tc.toolName !== "fs_delete_file" && tc.toolName !== "fs_create_dir") || isHttpTool) && (
+                            <span style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 3, marginLeft: "auto", maxWidth: "100%", paddingRight: 4 }}>
+                              {linkedSubThreadExists && tc.subThreadId && (() => {
+                                const subPendingApproval = getPendingApprovalForThread(tc.subThreadId, threads);
+                                return (
+                                <>
+                                  {tc.fallbackReason && tc.requestedModelId && (
+                                    <span
+                                      className="meta-chip"
+                                      style={{
+                                        color: "var(--sev-medium)",
+                                        borderColor: "var(--sev-medium)",
+                                        fontSize: "var(--fs-2xs)",
+                                        maxWidth: "min(calc(130px * var(--ui-zoom, 1)), 100%)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                        minWidth: 0,
+                                      }}
+                                      title={`Model fallback: requested ${tc.requestedModelId} → running ${tc.subModelId ?? "fallback"} (${tc.fallbackReason})`}
+                                    >
+                                      Fallback → {tc.subModelId ?? "alt"}
+                                    </span>
+                                  )}
+                                  {!tc.fallbackReason && tc.subModelId && tc.subModelId !== (activeThread.config.customModelOverride.trim() || activeThread.config.modelId) && (
+                                    <span
+                                      className="mono"
+                                      style={{
+                                        fontSize: "var(--fs-2xs)",
+                                        color: "var(--ink-muted)",
+                                        maxWidth: "min(calc(90px * var(--ui-zoom, 1)), 35%)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                      title={`Delegated model: ${tc.subModelId}`}
+                                    >
+                                      {tc.subModelId}
+                                    </span>
+                                  )}
+                                  {subPendingApproval ? (
+                                    <button
+                                      type="button"
+                                      className="tool-inline-action"
+                                      style={{ color: "var(--sev-medium)", fontWeight: 600 }}
+                                      aria-label={`Review pending approval (${subPendingApproval.toolCall.toolName}) in sub-agent ${tc.summary}`}
+                                      title={`Sub-agent awaiting tool approval: ${subPendingApproval.toolCall.toolName}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        useWorkbenchStore
+                                          .getState()
+                                          .focusAgentStage({ threadId: subPendingApproval.threadId });
+                                        restoreFocusRaf(() => composerRef.current);
+                                      }}
+                                    >
+                                      Approval needed →
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="tool-inline-action"
+                                      aria-label={
+                                        linkedSubRunning
+                                          ? `Inspect or steer sub-agent ${tc.summary}`
+                                          : `Inspect sub-agent ${tc.summary}`
+                                      }
+                                      title={linkedSubRunning ? "Open live sub-agent thread to watch or steer mid-turn" : "Inspect sub-agent transcript"}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        useWorkbenchStore.getState().focusAgentStage({ threadId: tc.subThreadId! });
+                                        restoreFocusRaf(() => composerRef.current);
+                                      }}
+                                    >
+                                      {linkedSubRunning ? "Inspect / Steer →" : "Inspect →"}
+                                    </button>
+                                  )}
+                                  {linkedSubRunning && (
+                                    <button
+                                      type="button"
+                                      className="tool-inline-action"
+                                      style={{ color: "var(--sev-critical)" }}
+                                      aria-label={`Stop sub-agent ${tc.summary}`}
+                                      title="Stop this sub-agent independently"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        useWorkbenchStore.getState().stopThreadRun(tc.subThreadId!);
+                                        restoreFocusRaf(() => composerRef.current, undefined, { onlyIfDropped: true });
+                                      }}
+                                    >
+                                      Stop
+                                    </button>
+                                  )}
+                                </>
+                                );
+                              })()}
+                              {resolvedToolPath && tc.toolName !== "fs_delete_file" && tc.toolName !== "fs_create_dir" && !tc.checkpointId && (
+                                <button
+                                  type="button"
+                                  className="tool-inline-action"
+                                  title={
+                                    isImageFilePath(resolvedToolPath)
+                                      ? `Preview screenshot ${pathBasename(resolvedToolPath)}`
+                                      : `Open ${tc.filePath} in Editor`
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void openFileAtLine(resolvedToolPath, 1);
+                                  }}
+                                >
+                                  {isImageFilePath(resolvedToolPath) ? "Preview" : "Open"}
+                                </button>
+                              )}
+                              {tc.checkpointId && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="tool-inline-action"
+                                    aria-label={`View checkpoint diff for ${tc.toolName}`}
+                                    title="View Diff"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openCheckpointDiff(tc.checkpointId!);
+                                    }}
+                                  >
+                                    Diff
+                                  </button>
+                                  <button
+                                    ref={(el) => {
+                                      if (revertKey) revertChkBtnRefs.current[revertKey] = el;
+                                    }}
+                                    type="button"
+                                    className="tool-inline-action"
+                                    disabled={anyAgentRunning || anyRevertBusy || isReverted}
+                                    aria-expanded={isConfirmingRevert}
+                                    aria-controls={isConfirmingRevert ? `agent-tool-revert-${tc.id}` : undefined}
+                                    aria-label={
+                                      isReverted
+                                        ? `Checkpoint already reverted for ${revertFileLabel}`
+                                        : `Revert checkpoint for ${revertFileLabel}`
+                                    }
+                                    title={isReverted ? "Already reverted" : `Revert ${revertFileLabel}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPendingRevertKey((cur) => (cur === revertKey ? null : revertKey));
+                                    }}
+                                  >
+                                    {isReverted ? "Reverted" : "Revert"}
+                                  </button>
+                                </>
+                              )}
+                              {isHttpTool && tc.status === "success" && (
+                                <button
+                                  type="button"
+                                  className="tool-inline-action"
+                                  title="Open HTTP Repeater & Proxy Workbench"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                                      subtitle: "Scope-Brokered",
+                                    });
+                                  }}
+                                >
+                                  Repeater
+                                </button>
+                              )}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Lazy clickable inline screenshot thumbnail for headless_browser captures */}
+                        {pres.isImageArtifact && resolvedToolPath && tc.status === "success" && workspaceRoot && (
+                          <InlineScreenshotThumb
+                            workspaceRoot={workspaceRoot}
+                            toolCallId={tc.id}
+                            filePath={resolvedToolPath}
+                            onOpen={() => void openFileAtLine(resolvedToolPath, 1)}
+                          />
+                        )}
+
+                        {tc.status === "awaiting-approval" && tc.approvalId && (
+                          <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+                            <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)", overflowWrap: "anywhere" }}>
+                              {tc.summary}
+                            </div>
+                            {tc.argsPreview && (
+                              <pre
+                                className="mono"
+                                role="region"
+                                tabIndex={0}
+                                aria-label={`${tc.toolName} approval arguments`}
+                                style={{
+                                  margin: 0,
+                                  padding: "5px 6px",
+                                  borderRadius: 3,
+                                  background: "var(--bg-void)",
+                                  border: "1px solid var(--border-hairline)",
+                                  fontSize: "var(--fs-2xs)",
+                                  color: "var(--ink-secondary)",
+                                  overflowX: "auto",
+                                  maxHeight: "calc(160px * var(--ui-zoom, 1))",
+                                }}
+                              >
+                                {tc.argsPreview}
+                              </pre>
+                            )}
+                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="pill-btn gold"
+                                aria-label={`Approve ${tc.toolName} once`}
+                                onClick={() => {
+                                  resolveToolApproval(tc.approvalId!, true);
+                                  restoreFocusRaf(() => composerRef.current);
+                                }}
+                              >
+                                <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                <span>Allow Once</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn sev-ok"
+                                aria-label={`Approve ${tc.toolName} and switch thread to Full Auto always allow`}
+                                title="Approve this tool AND switch this thread to Full Auto (Always Allow · Zero Permission Prompts)"
+                                onClick={() => {
+                                  updateActiveAgentConfig({
+                                    policy: "full-auto-lab",
+                                    maxToolRounds: 0,
+                                  });
+                                  setMaxRoundsDraft("0");
+                                  resolveToolApproval(tc.approvalId!, true);
+                                  pushToast("success", "Approved & switched to Full Auto (Always Allow)");
+                                  announce("Approved tool and switched thread to Full Auto");
+                                  restoreFocusRaf(() => composerRef.current);
+                                }}
+                              >
+                                <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                <span>Allow &amp; Full Auto</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                aria-label={`Deny ${tc.toolName}`}
+                                onClick={() => {
+                                  resolveToolApproval(tc.approvalId!, false);
+                                  restoreFocusRaf(() => composerRef.current);
+                                }}
+                              >
+                                <X size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                <span>Deny</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {detailsOpen && tc.status !== "awaiting-approval" && hasDetails && (
+                          <div
+                            id={`tc-details-${tc.id}`}
+                            className="disclosure-body"
+                            style={{
+                              padding: "4px 8px 6px 22px",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 5,
+                            }}
+                          >
+                            <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflowWrap: "anywhere" }}>
+                              <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
+                                {tc.toolName}
+                              </span>
+                              {tc.summary}
+                            </div>
+                            {tc.argsPreview && (
+                              <div>
+                                <div className="eyebrow" style={{ marginBottom: 2 }}>Arguments</div>
+                                <pre
+                                  className="mono selectable"
+                                  role="region"
+                                  tabIndex={0}
+                                  aria-label={`${tc.toolName} arguments`}
+                                  style={{
+                                    margin: 0,
+                                    padding: "4px 6px",
+                                    borderRadius: 3,
+                                    background: "var(--bg-void)",
+                                    border: "1px solid var(--border-hairline)",
+                                    fontSize: "var(--fs-2xs)",
+                                    color: "var(--ink-secondary)",
+                                    overflowX: "auto",
+                                    maxHeight: "calc(140px * var(--ui-zoom, 1))",
+                                  }}
+                                >
+                                  {tc.argsPreview}
+                                </pre>
+                              </div>
+                            )}
+                            {tc.outputPreview && (
+                              <div>
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 2 }}>
+                                  <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                                    <span>Output</span>
+                                    {tc.outputTruncated && typeof tc.outputTotalChars === "number" && (
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", textTransform: "none" }}
+                                        title="Tool output preview is condensed; full bounded result was sent to the model"
+                                      >
+                                        ({tc.outputPreview.length.toLocaleString()}/{tc.outputTotalChars.toLocaleString()} chars)
+                                      </span>
+                                    )}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                                    aria-label={`Copy ${tc.toolName} output`}
+                                    title="Copy tool output"
+                                    onClick={() => {
+                                      void copyTextToClipboard(tc.outputPreview ?? "").then((ok) => {
+                                        if (!mountedRef.current) return;
+                                        if (ok) flashCopied(`tc:${tc.id}`, `Copied ${tc.toolName} output`);
+                                        else pushToast("error", `Failed to copy ${tc.toolName} output to clipboard`);
+                                      });
+                                    }}
+                                  >
+                                    {copiedKey === `tc:${tc.id}` ? <Check size={9} aria-hidden="true" color="var(--sev-ok)" /> : <Copy size={9} aria-hidden="true" />}
+                                  </button>
+                                </div>
+                                <pre
+                                  className="mono selectable"
+                                  role="region"
+                                  tabIndex={0}
+                                  aria-label={`${tc.toolName} output`}
+                                  style={{
+                                    margin: 0,
+                                    padding: "4px 6px",
+                                    borderRadius: 3,
+                                    background: "var(--bg-void)",
+                                    border: "1px solid var(--border-hairline)",
+                                    fontSize: "var(--fs-2xs)",
+                                    color: "var(--ink-secondary)",
+                                    overflowX: "auto",
+                                    maxHeight: "calc(180px * var(--ui-zoom, 1))",
+                                  }}
+                                >
+                                  {tc.outputPreview}
+                                </pre>
+                                {(() => {
+                                  const outLinks = extractUniqueOutputFileLinks(
+                                    tc.outputPreview,
+                                    workspaceRoot,
+                                    { maxLinks: 5, canonicalWorkspaceRoot }
+                                  );
+                                  if (outLinks.length === 0) return null;
+                                  return (
+                                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                                      {outLinks.map((lnk) => (
+                                        <button
+                                          key={`${lnk.confinedPath}:${lnk.line}:${lnk.column}`}
+                                          type="button"
+                                          className="chat-file-link"
+                                          title={`Open ${lnk.displayLabel}`}
+                                          onClick={() => void openFileAtLine(lnk.confinedPath, lnk.line, lnk.column)}
+                                        >
+                                          <FileCode size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                          <span>{lnk.displayLabel}</span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            )}
+                            {(() => {
+                              const blockedHost = extractBlockedScopeHost(tc);
+                              if (!blockedHost) return null;
+                              return (
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                                  <button
+                                    type="button"
+                                    className="pill-btn gold-outline"
+                                    onClick={() => {
+                                      addScopeRule(blockedHost, "allow", `Allowed from blocked ${tc.toolName} tool card`);
+                                      pushToast("success", `Added ${blockedHost} to Rules of Engagement scope`);
+                                      announce(`Added ${blockedHost} to authorized scope`);
+                                      const retryMsg = `Authorized ${blockedHost} in Rules of Engagement scope. Please retry ${tc.toolName} and continue.`;
+                                      if (activeRunId) {
+                                        void steerActiveAgentRun(retryMsg, activeThread.id);
+                                      } else if (!compactingThreadId && !compactingThreads[activeThread.id]) {
+                                        sendUserMessage(retryMsg);
+                                      }
+                                    }}
+                                  >
+                                    <Shield size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                    <span>Allow {blockedHost} in Scope &amp; Retry</span>
+                                  </button>
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        )}
+
+                        {isConfirmingRevert && tc.checkpointId && (
+                          <div
+                            id={`agent-tool-revert-${tc.id}`}
+                            role="alert"
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                e.nativeEvent.stopPropagation();
+                                setPendingRevertKey(null);
+                                restoreFocusRaf(() => revertChkBtnRefs.current[revertKey], () => composerRef.current);
+                              }
+                            }}
+                            style={{
+                              margin: "4px 6px 6px",
+                              padding: "5px 7px",
+                              borderRadius: 4,
+                              border: "1px solid color-mix(in srgb, var(--sev-critical) 42%, transparent)",
+                              background: "color-mix(in srgb, var(--sev-critical) 10%, var(--bg-elevated))",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 6,
+                              flexWrap: "wrap",
+                              fontSize: "var(--fs-2xs)",
+                            }}
+                          >
+                            <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
+                              Revert <strong>{revertFileLabel}</strong> to pre-edit snapshot?
+                            </span>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                autoFocus
+                                onClick={() => {
+                                  setPendingRevertKey(null);
+                                  restoreFocusRaf(() => revertChkBtnRefs.current[revertKey], () => composerRef.current);
+                                }}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn danger"
+                                disabled={anyAgentRunning || anyRevertBusy}
+                                onClick={() => {
+                                  if (revertingTurnRef.current || useWorkbenchStore.getState().revertingCheckpoints) {
+                                    return;
+                                  }
+                                  const cid = tc.checkpointId!;
+                                  setPendingRevertKey(null);
+                                  void revertCheckpointById(cid);
+                                  restoreFocusRaf(() => composerRef.current);
+                                }}
+                              >
+                                Confirm Revert
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  };
+
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      {segments.map((seg) => {
+                        if (seg.kind === "reasoning") {
+                          const rKey = `think:${seg.block.id}`;
+                          const rOpen = expandedTimelineKeys[rKey] ?? false;
+                          const rDomId = `think-trace-${seg.block.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+                          return (
+                            <div
+                              key={seg.block.id}
+                              data-reasoning-card="true"
+                              className="think-trace-block"
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setDockExtraCtx({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  label: "Reasoning trace actions",
+                                  items: [
+                                    {
+                                      id: "toggle-think",
+                                      label: rOpen ? "Collapse Reasoning" : "Expand Reasoning",
+                                      icon: <Sparkles size={12} />,
+                                      onSelect: () => toggleTimelineExpanded(rKey, false),
+                                    },
+                                    {
+                                      id: "copy-think",
+                                      label: "Copy Reasoning Trace",
+                                      icon: <Copy size={12} />,
+                                      onSelect: () => {
+                                        void copyTextToClipboard(seg.block.text).then((ok) => {
+                                          if (mountedRef.current && ok) pushToast("info", "Copied reasoning trace");
+                                        });
+                                      },
+                                    },
+                                    {
+                                      id: "attach-think",
+                                      label: "Attach Reasoning to Composer",
+                                      icon: <Paperclip size={12} />,
+                                      onSelect: () => {
+                                        attachContextChip({
+                                          id: `think:${seg.block.id}`,
+                                          kind: "target",
+                                          label: "@reasoning",
+                                          detail: seg.block.text.slice(0, 80),
+                                          payload: seg.block.text.slice(0, 4000),
+                                        });
+                                        pushToast("info", "Attached reasoning trace to composer");
+                                      },
+                                    },
+                                  ],
+                                });
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className={`think-trace-trigger mono ${seg.block.streaming ? "streaming" : ""}`}
+                                aria-expanded={rOpen}
+                                aria-controls={rOpen ? rDomId : undefined}
+                                onClick={() => toggleTimelineExpanded(rKey, false)}
+                              >
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                  <ChevronRight
+                                    size={11}
+                                    aria-hidden="true"
+                                    className={`disclosure-chevron ${rOpen ? "open" : ""}`}
+                                  />
+                                  {seg.block.streaming ? (
+                                    <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6 }} />
+                                  ) : (
+                                    <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.78 }} />
+                                  )}
+                                  <LiveReasoningLabel
+                                    streaming={seg.block.streaming}
+                                    startedAtMs={seg.block.startedAtMs}
+                                    durationSec={seg.block.durationSec}
+                                  />
+                                </span>
+                                {rOpen && (
+                                  <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                                    Hide
+                                  </span>
+                                )}
+                              </button>
+                              {rOpen && (
+                                <div
+                                  id={rDomId}
+                                  role="region"
+                                  tabIndex={0}
+                                  aria-label="Reasoning trace"
+                                  className="think-trace-body disclosure-body selectable"
+                                >
+                                  {seg.block.text}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (seg.kind === "text") {
+                          return (
+                            <RichMarkdown
+                              key={seg.block.id}
+                              content={seg.block.text}
+                              onInsertInEditor={hasActiveEditor ? requestEditorInsert : undefined}
+                              onSendToTerminal={requestTerminalPaste}
+                              onOpenFileRef={handleOpenChatFileRef}
+                            />
+                          );
+                        }
+                        if (seg.kind === "exchange") {
+                          const ex = seg.block;
+                          const exKey = `ex:${ex.id}`;
+                          const exOpen = expandedTimelineKeys[exKey] ?? false;
+                          const exDomId = `peer-ex-${ex.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+                          const peerExists = Boolean(
+                            ex.peerThreadId && threads.some((th) => th.id === ex.peerThreadId)
+                          );
+                          const dirVerb =
+                            ex.direction === "received"
+                              ? "From"
+                              : ex.direction === "sent"
+                                ? "To"
+                                : ex.direction === "broadcast"
+                                  ? "Broadcast"
+                                  : "Steering";
+                          return (
+                            <div
+                              key={ex.id}
+                              data-exchange-card="true"
+                              className={`peer-exchange-row dir-${ex.direction}${exOpen ? " is-expanded" : ""}`}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setDockExtraCtx({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  label: `${dirVerb} ${ex.peerLabel} handoff actions`,
+                                  items: [
+                                    {
+                                      id: "toggle-ex",
+                                      label: exOpen ? "Collapse Handoff" : "Expand Handoff",
+                                      icon: <Radio size={12} />,
+                                      onSelect: () => toggleTimelineExpanded(exKey, false),
+                                    },
+                                    ...(peerExists && ex.peerThreadId
+                                      ? [
+                                          {
+                                            id: "jump-peer",
+                                            label: `Open Stream: ${ex.peerLabel}`,
+                                            icon: <ArrowUpRight size={12} />,
+                                            onSelect: () => setActiveThread(ex.peerThreadId!),
+                                          },
+                                        ]
+                                      : []),
+                                    {
+                                      id: "copy-ex",
+                                      label: "Copy Handoff Note",
+                                      icon: <Copy size={12} />,
+                                      onSelect: () => {
+                                        void copyTextToClipboard(`[${ex.topic}] ${ex.title}\n${ex.content}`).then((ok) => {
+                                          if (mountedRef.current && ok) pushToast("info", "Copied handoff note");
+                                        });
+                                      },
+                                    },
+                                    {
+                                      id: "attach-ex",
+                                      label: "Attach Handoff to Composer",
+                                      icon: <Paperclip size={12} />,
+                                      onSelect: () => {
+                                        attachContextChip({
+                                          id: `peer:${ex.id}`,
+                                          kind: "peer",
+                                          label: `@handoff:${ex.topic}`,
+                                          detail: `${ex.peerLabel}: ${ex.title}`,
+                                          payload: `[${ex.topic}] ${ex.title} (${ex.peerLabel})\n${ex.content}`,
+                                        });
+                                        pushToast("info", "Attached handoff note to composer");
+                                      },
+                                    },
+                                  ],
+                                });
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                                <button
+                                  type="button"
+                                  className="peer-exchange-trigger"
+                                  aria-expanded={exOpen}
+                                  aria-controls={exOpen ? exDomId : undefined}
+                                  onClick={() => toggleTimelineExpanded(exKey, false)}
+                                  title={`${dirVerb} ${ex.peerLabel} [${ex.topic}] — ${ex.title}`}
+                                  style={{ flex: 1, minWidth: 0 }}
+                                >
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                                    {ex.direction === "received" ? (
+                                      <ArrowDownLeft size={11} aria-hidden="true" color="var(--sev-ok)" style={{ flexShrink: 0 }} />
+                                    ) : ex.direction === "sent" ? (
+                                      <ArrowUpRight size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                                    ) : ex.direction === "broadcast" ? (
+                                      <Radio size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                                    ) : (
+                                      <Compass size={11} aria-hidden="true" color="var(--agent-think)" style={{ flexShrink: 0 }} />
+                                    )}
+                                    <span
+                                      className="mono"
+                                      style={{
+                                        fontWeight: 600,
+                                        color: "var(--ink-primary)",
+                                        maxWidth: "min(calc(150px * var(--ui-zoom, 1)), 52%)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                        flexShrink: 1,
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      {ex.direction === "steering" ? "Steering" : `${dirVerb} ${ex.peerLabel}`}
+                                    </span>
+                                    <span
+                                      style={{
+                                        color: "var(--ink-muted)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                        minWidth: 0,
+                                        flex: 1,
+                                      }}
+                                    >
+                                      {ex.title}
+                                    </span>
+                                  </span>
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                    {ex.direction !== "steering" && (
+                                      <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                                        {ex.deliveredLive ? "live" : "queued"}
+                                      </span>
+                                    )}
+                                    <ChevronRight
+                                      size={10}
+                                      aria-hidden="true"
+                                      className={`disclosure-chevron ${exOpen ? "open" : ""}`}
+                                      style={{ opacity: 0.65 }}
+                                    />
+                                  </span>
+                                </button>
+                                {peerExists && ex.peerThreadId && (
+                                  <button
+                                    type="button"
+                                    className="tool-inline-action"
+                                    style={{ flexShrink: 0, marginRight: 4 }}
+                                    onClick={() => setActiveThread(ex.peerThreadId!)}
+                                    title={`Jump to peer stream ${ex.peerLabel}`}
+                                    aria-label={`Jump to peer stream ${ex.peerLabel}`}
+                                  >
+                                    Open
+                                  </button>
+                                )}
+                              </div>
+                              {exOpen && (
+                                <div
+                                  id={exDomId}
+                                  role="region"
+                                  tabIndex={0}
+                                  aria-label={`${dirVerb} ${ex.peerLabel} handoff details`}
+                                  className="peer-exchange-body disclosure-body selectable"
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+                                    <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                                      [{ex.topic}] {ex.peerLabel}{ex.timestamp ? ` · ${ex.timestamp}` : ""}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="code-action-btn"
+                                      aria-label={`Copy ${dirVerb.toLowerCase()} handoff from ${ex.peerLabel}`}
+                                      onClick={() =>
+                                        void copyTextToClipboard(`[${ex.topic}] ${ex.title}\n${ex.content}`).then((ok) => {
+                                          if (!mountedRef.current) return;
+                                          const msg = ok ? "Copied handoff note" : "Clipboard write failed";
+                                          pushToast(ok ? "info" : "error", msg);
+                                          announce(msg);
+                                        })
+                                      }
+                                    >
+                                      <Copy size={9} aria-hidden="true" />
+                                      Copy
+                                    </button>
+                                  </div>
+                                  <div>{ex.content}</div>
+                                  {ex.fileRefs && ex.fileRefs.length > 0 && (
+                                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
+                                      {ex.fileRefs.map((refPath) => (
+                                        <button
+                                          key={refPath}
+                                          type="button"
+                                          className="code-action-btn"
+                                          title={`Open ${refPath}`}
+                                          style={{ maxWidth: "100%", overflow: "hidden" }}
+                                          onClick={() => handleOpenChatFileRef(refPath)}
+                                        >
+                                          <FileCode size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                                            {refPath}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (seg.kind === "tool") {
+                          return renderToolRow(seg.tc, false);
+                        }
+                        const groupOpen = expandedTimelineKeys[seg.key] ?? false;
+                        const groupDomId = `read-group-${seg.key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+                        const groupLabel = summarizeReadGroup(seg.items);
+                        const groupRunning = seg.items.some((item) => item.status === "running");
+                        return (
+                          <div key={seg.key} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                            <button
+                              type="button"
+                              className="tool-group-trigger"
+                              aria-expanded={groupOpen}
+                              aria-controls={groupOpen ? groupDomId : undefined}
+                              onClick={() => toggleTimelineExpanded(seg.key, false)}
+                              title={`Click to ${groupOpen ? "collapse" : "inspect"} ${seg.items.length} consecutive inspection calls`}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                <ChevronRight
+                                  size={11}
+                                  aria-hidden="true"
+                                  className={`disclosure-chevron ${groupOpen ? "open" : ""}`}
+                                />
+                                {groupRunning ? (
+                                  <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6 }} />
+                                ) : (
+                                  <Search size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.72 }} />
+                                )}
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {groupLabel}
+                                </span>
+                              </span>
+                              {!groupRunning && seg.totalMs > 0 && (
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
+                                  {seg.totalMs >= 1000 ? `${(seg.totalMs / 1000).toFixed(1)}s` : `${seg.totalMs}ms`}
+                                </span>
+                              )}
+                            </button>
+                            {groupOpen && (
+                              <div id={groupDomId} className="tool-trace-group-list disclosure-body">
+                                {seg.items.map((item) => renderToolRow(item, true))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+
+                {/* Per-Turn Files Changed Summary, Net Diff & LIFO Rollback */}
+                {!isUser && (() => {
+                  const turnChanges = turnFileChangesByMsgId.get(msg.id);
+                  if (!turnChanges || turnChanges.files.length === 0) return null;
+                  const isExpanded =
+                    turnChangesExpanded[msg.id] !== undefined
+                      ? turnChangesExpanded[msg.id]
+                      : false;
+                  const turnRevertKey = `turn:${msg.id}`;
+                  const hasRevertible = turnChanges.revertibleCheckpointIdsLifo.length > 0;
+                  const isRevertingThisTurn = revertingTurnMsgId === msg.id;
+                  const isConfirmingTurnRevert = Boolean(
+                    pendingRevertKey === turnRevertKey &&
+                      hasRevertible &&
+                      !anyAgentRunning &&
+                      !anyRevertBusy
+                  );
+                  const hasAnyDiff = turnChanges.files.some((f) => f.hasNetDiff);
+                  const listId = `turn-changes-list-${msg.id}`;
+                  const confirmId = `turn-revert-confirm-${msg.id}`;
+                  const toggleSummaryLabel = [
+                    `${turnChanges.files.length} file${turnChanges.files.length === 1 ? "" : "s"} changed in this turn`,
+                    turnChanges.totalAdded > 0 || turnChanges.totalRemoved > 0
+                      ? `${turnChanges.totalAdded} line${turnChanges.totalAdded === 1 ? "" : "s"} added, ${turnChanges.totalRemoved} line${turnChanges.totalRemoved === 1 ? "" : "s"} removed`
+                      : null,
+                    turnChanges.allReverted ? "all reverted" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(", ");
+                  return (
+                    <section
+                      id={`turn-changes-${msg.id}`}
+                      aria-label={`Files changed in turn (${turnChanges.files.length})`}
+                      style={{
+                        marginTop: 7,
+                        borderRadius: 4,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-hairline)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: "5px 7px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          flexWrap: "wrap",
+                          borderBottom:
+                            isExpanded || isConfirmingTurnRevert
+                              ? "1px solid var(--border-hairline)"
+                              : "none",
+                        }}
+                      >
+                        <button
+                          ref={(el) => {
+                            turnChangesToggleBtnRefs.current[msg.id] = el;
+                          }}
+                          type="button"
+                          className="code-action-btn"
+                          aria-expanded={isExpanded}
+                          aria-controls={isExpanded ? listId : undefined}
+                          aria-label={toggleSummaryLabel}
+                          onClick={() =>
+                            setTurnChangesExpanded((prev) => ({
+                              ...prev,
+                              [msg.id]: !isExpanded,
+                            }))
+                          }
+                          style={{
+                            flex: "1 1 min(calc(135px * var(--ui-zoom, 1)), 100%)",
+                            minWidth: 0,
+                            maxWidth: "100%",
+                            flexWrap: "wrap",
+                            whiteSpace: "normal",
+                            rowGap: 2,
+                            textAlign: "left",
+                            justifyContent: "flex-start",
+                            padding: "1px 3px",
+                            gap: 4,
+                          }}
+                        >
+                          {isExpanded ? (
+                            <ChevronDown size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                          ) : (
+                            <ChevronRight size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                          )}
+                          <FileDiff size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                          <span
+                            className="eyebrow"
+                            aria-hidden="true"
+                            style={{
+                              color: "var(--ink-primary)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {turnChanges.files.length} file{turnChanges.files.length === 1 ? "" : "s"}
+                          </span>
+                          {(turnChanges.totalAdded > 0 || turnChanges.totalRemoved > 0) && (
+                            <span
+                              className="mono"
+                              aria-hidden="true"
+                              style={{ display: "inline-flex", gap: 4, fontSize: "var(--fs-2xs)", flexShrink: 0 }}
+                            >
+                              <span style={{ color: "var(--sev-ok)" }}>+{turnChanges.totalAdded}</span>
+                              <span style={{ color: "var(--sev-critical)" }}>-{turnChanges.totalRemoved}</span>
+                            </span>
+                          )}
+                          {turnChanges.allReverted && (
+                            <span
+                              className="mono"
+                              aria-hidden="true"
+                              style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}
+                            >
+                              (reverted)
+                            </span>
+                          )}
+                        </button>
+
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            flexShrink: 0,
+                            flexWrap: "wrap",
+                            maxWidth: "100%",
+                            minWidth: 0,
+                          }}
+                        >
+                          {hasAnyDiff && (
+                            <button
+                              type="button"
+                              className="code-action-btn bordered"
+                              aria-label={`Copy multi-file unified diff patch for ${turnChanges.files.length} changed file${turnChanges.files.length === 1 ? "" : "s"}`}
+                              title="Copy net multi-file unified diff patch for this turn"
+                              onClick={() => {
+                                const bundle = buildTurnUnifiedDiffBundle(turnChanges);
+                                if (!bundle.patch) {
+                                  const msgText = bundle.truncated
+                                    ? "Turn diff exceeds clipboard patch size limit — open individual files via Diff"
+                                    : "No net line differences in this turn";
+                                  pushToast(bundle.truncated ? "error" : "info", msgText);
+                                  announce(msgText);
+                                  return;
+                                }
+                                void copyTextToClipboard(bundle.patch).then((ok) => {
+                                  if (!mountedRef.current) return;
+                                  if (ok) {
+                                    flashCopied(
+                                      `turn-patch:${msg.id}`,
+                                      `Copied net turn patch (${bundle.fileCount} file${bundle.fileCount === 1 ? "" : "s"}${bundle.truncated ? ", truncated" : ""})`
+                                    );
+                                  } else {
+                                    pushToast("error", "Failed copying turn patch to clipboard");
+                                    announce("Failed copying turn patch to clipboard");
+                                  }
+                                });
+                              }}
+                            >
+                              {copiedKey === `turn-patch:${msg.id}` ? (
+                                <Check size={9} aria-hidden="true" color="var(--sev-ok)" style={{ flexShrink: 0 }} />
+                              ) : (
+                                <Copy size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                              )}
+                              <span>Patch</span>
+                            </button>
+                          )}
+                          {hasRevertible && (
+                            <button
+                              ref={(el) => {
+                                revertChkBtnRefs.current[turnRevertKey] = el;
+                              }}
+                              type="button"
+                              className={`code-action-btn bordered ${isConfirmingTurnRevert ? "danger" : ""}`}
+                              disabled={anyAgentRunning || anyRevertBusy}
+                              aria-expanded={isConfirmingTurnRevert}
+                              aria-controls={isConfirmingTurnRevert ? confirmId : undefined}
+                              aria-label={`Revert ${turnChanges.revertibleCheckpointIdsLifo.length} checkpoint${turnChanges.revertibleCheckpointIdsLifo.length === 1 ? "" : "s"} from this turn`}
+                              title={
+                                anyRevertBusy
+                                  ? "Wait for active turn revert to finish"
+                                  : anyAgentRunning
+                                    ? "Wait for active agent runs to finish before reverting"
+                                    : `Revert all ${turnChanges.revertibleCheckpointIdsLifo.length} checkpoint(s) from this turn in reverse LIFO order`
+                              }
+                              onClick={() =>
+                                setPendingRevertKey((cur) => (cur === turnRevertKey ? null : turnRevertKey))
+                              }
+                            >
+                              <RotateCcw size={9} aria-hidden="true" className={isRevertingThisTurn ? "spin" : undefined} style={{ flexShrink: 0 }} />
+                              <span>{isRevertingThisTurn ? "Reverting…" : "Revert Turn"}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isConfirmingTurnRevert && (
+                        <div
+                          id={confirmId}
+                          role="alert"
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.nativeEvent.stopPropagation();
+                              setPendingRevertKey(null);
+                              restoreFocusRaf(
+                                () => revertChkBtnRefs.current[turnRevertKey] ?? turnChangesToggleBtnRefs.current[msg.id],
+                                () => composerRef.current,
+                                { preventScroll: true }
+                              );
+                            }
+                          }}
+                          style={{
+                            padding: "5px 7px",
+                            borderBottom: isExpanded ? "1px solid var(--border-hairline)" : "none",
+                            background: "color-mix(in srgb, var(--sev-critical) 10%, var(--bg-elevated))",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                            flexWrap: "wrap",
+                            fontSize: "var(--fs-2xs)",
+                          }}
+                        >
+                          <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
+                            Revert <strong>{turnChanges.revertibleCheckpointIdsLifo.length}</strong> checkpoint
+                            {turnChanges.revertibleCheckpointIdsLifo.length === 1 ? "" : "s"} across{" "}
+                            <strong>{turnChanges.revertibleFileCount}</strong> file
+                            {turnChanges.revertibleFileCount === 1 ? "" : "s"} (LIFO)?
+                          </span>
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              gap: 4,
+                              flexShrink: 0,
+                              flexWrap: "wrap",
+                              maxWidth: "100%",
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="code-action-btn bordered"
+                              autoFocus
+                              onClick={() => {
+                                setPendingRevertKey(null);
+                                restoreFocusRaf(
+                                  () => revertChkBtnRefs.current[turnRevertKey] ?? turnChangesToggleBtnRefs.current[msg.id],
+                                  () => composerRef.current,
+                                  { preventScroll: true }
+                                );
+                              }}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="code-action-btn bordered danger"
+                              disabled={anyAgentRunning || anyRevertBusy}
+                              onClick={() =>
+                                void handleRevertTurnCheckpoints(
+                                  msg.id,
+                                  turnChanges.revertibleCheckpointIdsLifo,
+                                  turnRevertKey
+                                )
+                              }
+                            >
+                              Confirm Revert
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {isExpanded && (
+                        <div
+                          id={listId}
+                          style={{
+                            padding: "4px 6px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 3,
+                            background: "var(--bg-canvas)",
+                          }}
+                        >
+                          {turnChanges.files.map((f) => {
+                            const tagText = f.allReverted
+                              ? "REV"
+                              : f.actionKind === "created"
+                                ? "NEW"
+                                : f.actionKind === "deleted"
+                                  ? "DEL"
+                                  : "MOD";
+                            const tagLabel = f.allReverted
+                              ? "Reverted"
+                              : f.actionKind === "created"
+                                ? "Created"
+                                : f.actionKind === "deleted"
+                                  ? "Deleted"
+                                  : "Modified";
+                            const tagColor = f.allReverted
+                              ? "var(--ink-muted)"
+                              : f.actionKind === "created"
+                                ? "var(--sev-ok)"
+                                : f.actionKind === "deleted"
+                                  ? "var(--sev-critical)"
+                                  : "var(--accent-gold)";
+                            const canOpen = f.allReverted
+                              ? f.beforeContent !== null
+                              : f.actionKind !== "deleted";
+                            const removedTitle =
+                              f.allReverted && f.beforeContent === null
+                                ? `${f.relativePath} (removed by revert)`
+                                : `${f.relativePath} (deleted in turn)`;
+                            return (
+                              <div
+                                key={f.filePath}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 5,
+                                  flexWrap: "wrap",
+                                  fontSize: "var(--fs-2xs)",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 5,
+                                    minWidth: 0,
+                                    flex: "1 1 min(calc(120px * var(--ui-zoom, 1)), 100%)",
+                                  }}
+                                >
+                                  <span
+                                    className="mono"
+                                    title={tagLabel}
+                                    style={{
+                                      fontWeight: 700,
+                                      color: tagColor,
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    <span aria-hidden="true">{tagText}</span>
+                                    <span className="sr-only">{tagLabel}</span>
+                                  </span>
+                                  {canOpen ? (
+                                    <button
+                                      type="button"
+                                      className="search-hit-row mono"
+                                      title={`Open ${f.relativePath} in Monaco Editor`}
+                                      aria-label={`Open ${f.relativePath} in Monaco Editor`}
+                                      onClick={() => {
+                                        void openFileAtLine(f.filePath, 1);
+                                        announce(`Opened ${f.basename} in editor`, "verbose");
+                                      }}
+                                      style={{
+                                        flex: 1,
+                                        minWidth: 0,
+                                        padding: "1px 3px",
+                                        borderRadius: 3,
+                                        textAlign: "left",
+                                        color: "var(--ink-primary)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                        textDecoration: f.allReverted ? "line-through" : "none",
+                                      }}
+                                    >
+                                      {f.relativePath}
+                                    </button>
+                                  ) : (
+                                    <span
+                                      className="mono"
+                                      title={removedTitle}
+                                      style={{
+                                        flex: 1,
+                                        minWidth: 0,
+                                        color: "var(--ink-muted)",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                        textDecoration: "line-through",
+                                      }}
+                                    >
+                                      {f.relativePath}
+                                    </span>
+                                  )}
+                                  {f.editCount > 1 && (
+                                    <span
+                                      className="mono"
+                                      title={`${f.editCount} sequential edits in this turn`}
+                                      style={{ color: "var(--ink-muted)", flexShrink: 0 }}
+                                    >
+                                      <span aria-hidden="true">×{f.editCount}</span>
+                                      <span className="sr-only">{f.editCount} edits in this turn</span>
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    flexShrink: 0,
+                                    maxWidth: "100%",
+                                  }}
+                                >
+                                  {f.hasNetDiff && (
+                                    <>
+                                      <span className="mono" style={{ display: "inline-flex", gap: 3, flexShrink: 0 }}>
+                                        <span aria-hidden="true" style={{ color: "var(--sev-ok)" }}>+{f.added}</span>
+                                        <span aria-hidden="true" style={{ color: "var(--sev-critical)" }}>-{f.removed}</span>
+                                        <span className="sr-only">
+                                          {f.added} line{f.added === 1 ? "" : "s"} added, {f.removed} line{f.removed === 1 ? "" : "s"} removed
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="code-action-btn bordered"
+                                        aria-label={`View net turn diff for ${f.relativePath}`}
+                                        title={`Open net turn diff (${f.editCount} edit${f.editCount === 1 ? "" : "s"}) in Monaco DiffEditor`}
+                                        onClick={() => {
+                                          openDiffTab(
+                                            `Turn Diff: ${f.basename}`,
+                                            f.filePath,
+                                            f.beforeContent ?? "",
+                                            f.afterContent
+                                          );
+                                          announce(`Opened net turn diff for ${f.basename}`, "verbose");
+                                        }}
+                                      >
+                                        <FileDiff size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                        <span>Diff</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })()}
+              </div>
+            );
+          })
+        )}
+        <div ref={streamEndRef} />
+      </div>
+
+      {/* Compact Composer Footer */}
+      <div
+        className="agent-composer-footer"
+        style={{
+          padding: harnessCenterStage ? "10px 22px 14px" : "7px 8px",
+          borderTop: "1px solid var(--border-hairline)",
+          background: "var(--bg-void)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 5,
+          position: "relative",
+        }}
+      >
+        {showJumpLatest && !contextMenuOpen && !ctxBreakdownOpen && !turnOutlineOpen && !slashOpen && !mentionOpen && activeThread.messages.length > 0 && (
+          <button
+            type="button"
+            className="pill-btn gold"
+            onClick={scrollToLatest}
+            aria-label={activeRunId ? "Follow live stream" : "Jump to latest message"}
+            style={{
+              position: "absolute",
+              bottom: "calc(100% + 8px)",
+              right: 12,
+              maxWidth: "calc(100% - 24px)",
+              zIndex: 20,
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <ChevronDown size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span className="pill-btn-label">{activeRunId ? "Follow live stream" : "Jump to latest"}</span>
+          </button>
+        )}
+        {contextMenuOpen && (() => {
+          const openEditorTabs = openTabs.filter((t) => t.kind === "editor" && t.filePath);
+          const ctxHttp = httpRecords.slice(0, 3);
+          const ctxFindings = findings.slice(0, 2);
+          const ctxTerminals = Object.values(terminalSnapshots).slice(0, 3);
+          const ctxPeerStreams = threads.filter((t) => t.id !== activeThread.id).slice(0, 5);
+          const hasAnyCtx =
+            (activeEditorSelection ? 1 : 0) +
+            openEditorTabs.length +
+            ctxHttp.length +
+            ctxFindings.length +
+            ctxTerminals.length +
+            bgProcesses.length +
+            ctxPeerStreams.length >
+            0;
+          const handleContextMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+            const items = Array.from(
+              contextPopoverRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []
+            );
+            if (e.key === "Tab") {
+              e.preventDefault();
+              if (items.length === 0) {
+                contextCloseBtnRef.current?.focus();
+                return;
+              }
+              if (document.activeElement === contextCloseBtnRef.current) {
+                const target =
+                  lastCtxMenuItemRef.current && items.includes(lastCtxMenuItemRef.current)
+                    ? lastCtxMenuItemRef.current
+                    : e.shiftKey
+                      ? items[items.length - 1]
+                      : items[0];
+                if (target) {
+                  lastCtxMenuItemRef.current = target;
+                  target.focus();
+                  target.scrollIntoView({ block: "nearest" });
+                }
+              } else {
+                const activeItem = items.find((el) => el === document.activeElement);
+                if (activeItem) lastCtxMenuItemRef.current = activeItem;
+                contextCloseBtnRef.current?.focus();
+              }
+              return;
+            }
+            if (items.length === 0) return;
+            const curIdx = items.findIndex((el) => el === document.activeElement);
+            let nextItem: HTMLButtonElement | undefined;
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              nextItem = items[curIdx < 0 ? 0 : (curIdx + 1) % items.length];
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              nextItem = items[curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length];
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              nextItem = items[0];
+            } else if (e.key === "End") {
+              e.preventDefault();
+              nextItem = items[items.length - 1];
+            }
+            if (nextItem) {
+              lastCtxMenuItemRef.current = nextItem;
+              nextItem.focus();
+              nextItem.scrollIntoView({ block: "nearest" });
+            }
+          };
+          return (
+            <div
+              id="agent-context-menu"
+              ref={contextPopoverRef}
+              className="floating-popover"
+              role="dialog"
+              tabIndex={-1}
+              aria-label="Attach workspace context"
+              onKeyDown={handleContextMenuKeyDown}
+              style={{
+                bottom: "calc(100% + 5px)",
+                left: 8,
+                right: 8,
+                padding: 7,
+                maxHeight: "min(calc(220px * var(--ui-zoom, 1)), 42vh)",
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  paddingLeft: 4,
+                }}
+              >
+                <span className="eyebrow">Attach Context</span>
+                <button
+                  ref={contextCloseBtnRef}
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Close attach context popover"
+                  style={{
+                    width: "calc(18px * var(--ui-zoom, 1))",
+                    height: "calc(18px * var(--ui-zoom, 1))",
+                    flexShrink: 0,
+                  }}
+                  onClick={() => {
+                    setContextMenuOpen(false);
+                    restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                  }}
+                >
+                  <X size={10} aria-hidden="true" />
+                </button>
+              </div>
+              {!hasAnyCtx ? (
+                <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "6px 4px" }}>
+                  No open editor files, HTTP captures, or findings available yet.
+                </div>
+              ) : (
+                <div
+                  role="menu"
+                  aria-label="Workspace context items"
+                  style={{ display: "flex", flexDirection: "column", gap: 2 }}
+                >
+                  {activeEditorSelection && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ui-dropdown-item"
+                      title={`${activeEditorSelection.filePath} (L${activeEditorSelection.startLine}-L${activeEditorSelection.endLine})`}
+                      onClick={() => {
+                        attachCurrentEditorSelection("trigger");
+                        setContextMenuOpen(false);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                        <Sparkles size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          Selection: {activeEditorSelection.title} (L{activeEditorSelection.startLine}
+                          {activeEditorSelection.endLine !== activeEditorSelection.startLine ? `–L${activeEditorSelection.endLine}` : ""})
+                        </span>
+                      </span>
+                    </button>
+                  )}
+                  {openEditorTabs.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="menuitem"
+                      className="ui-dropdown-item"
+                      title={t.filePath}
+                      onClick={() => {
+                        attachContextChip({
+                          id: `file:${t.filePath}`,
+                          kind: "file",
+                          label: `@${t.title}`,
+                          detail: t.filePath ?? t.title,
+                        });
+                        setContextMenuOpen(false);
+                        restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                        <FileCode size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {t.title}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                  {ctxHttp.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      role="menuitem"
+                      className="ui-dropdown-item"
+                      title={`${r.method} ${r.url} (${r.status})`}
+                      onClick={() => {
+                        attachContextChip(buildHttpContextChip(r));
+                        setContextMenuOpen(false);
+                        restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }} className="mono">
+                        <Globe size={11} aria-hidden="true" color="var(--sev-ok)" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {r.method} {r.path} ({r.status})
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                  {ctxFindings.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      role="menuitem"
+                      className="ui-dropdown-item"
+                      title={`${f.id.toUpperCase()}: ${f.title}`}
+                      onClick={() => {
+                        attachContextChip(buildFindingContextChip(f));
+                        setContextMenuOpen(false);
+                        restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                        <Shield size={11} aria-hidden="true" color="var(--sev-critical)" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {f.id.toUpperCase()}: {f.title}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                  {ctxTerminals.map((snap) => (
+                    <button
+                      key={`term-${snap.tabId}`}
+                      type="button"
+                      role="menuitem"
+                      className="ui-dropdown-item"
+                      title={`Attach terminal scrollback from ${snap.label} (${snap.cwd})`}
+                      onClick={() => {
+                        const termBody = snap.recentOutput.trim();
+                        attachContextChip({
+                          id: `term:${snap.tabId}`,
+                          kind: "terminal",
+                          label: `@term:${snap.label}`,
+                          detail: termBody.slice(-140) || snap.cwd || "Terminal output",
+                          payload: `Terminal: ${snap.label}${snap.cwd ? ` (${snap.cwd})` : ""}\n${termBody ? termBody.slice(-6000) : "(no output captured yet)"}`,
+                        });
+                        setContextMenuOpen(false);
+                        restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }} className="mono">
+                        <Terminal size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          Term: {snap.label}
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                  {bgProcesses.slice(0, 4).map((proc) => (
+                    <button
+                      key={proc.id}
+                      type="button"
+                      role="menuitem"
+                      className="ui-dropdown-item"
+                      title={`Attach live background process ${proc.label} (${proc.command})`}
+                      onClick={async () => {
+                        setContextMenuOpen(false);
+                        let tail = "";
+                        try {
+                          const res = await ipc.readBgProcessLogs(proc.id, 60);
+                          tail = res.output;
+                        } catch {
+                          // attach metadata even if output unavailable
+                        }
+                        attachContextChip(buildBgProcessContextChip(proc, tail));
+                        pushToast("info", `Attached BG process ${proc.label} to Agent context`);
+                        restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }} className="mono">
+                        <Cpu size={11} aria-hidden="true" color={proc.status === "running" ? "var(--sev-ok)" : "var(--ink-muted)"} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          BG: {proc.label} ({proc.status})
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                  {ctxPeerStreams.map((peer) => {
+                    const isPeerLive = Boolean(activeRunIdsByThread[peer.id]);
+                    return (
+                      <button
+                        key={`peer-${peer.id}`}
+                        type="button"
+                        role="menuitem"
+                        className="ui-dropdown-item"
+                        title={`Attach bounded context digest from sibling stream "${peer.title}"`}
+                        onClick={() => {
+                          attachStreamContextChip(peer.id);
+                          setContextMenuOpen(false);
+                          restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                          <span className={`status-dot ${isPeerLive ? "running" : "muted"}`} aria-hidden="true" />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            Stream: {peer.title}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Chips + Context Meter */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+          <div
+            role="region"
+            aria-label="Attached context chips"
+            tabIndex={0}
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 4,
+              padding: 2,
+              minWidth: 0,
+              maxWidth: "100%",
+              maxHeight: "calc(58px * var(--ui-zoom, 1))",
+              overflowY: "auto",
+            }}
+          >
+            <button
+              ref={contextTriggerRef}
+              type="button"
+              className="pill-btn"
+              aria-label="Attach workspace context"
+              aria-expanded={contextMenuOpen}
+              aria-controls={contextMenuOpen ? "agent-context-menu" : undefined}
+              aria-haspopup="dialog"
+              onClick={() => {
+                const next = !contextMenuOpen;
+                closeAllDockPopovers();
+                setContextMenuOpen(next);
+              }}
+              title="Attach open file, editor selection, HTTP record, or finding"
+            >
+              <Paperclip size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>@</span>
+            </button>
+            {activeEditorSelection && (
+              <button
+                type="button"
+                className="pill-btn gold-outline"
+                aria-label={`Attach selected lines ${activeEditorSelection.startLine}${activeEditorSelection.endLine !== activeEditorSelection.startLine ? ` to ${activeEditorSelection.endLine}` : ""} from ${activeEditorSelection.title}`}
+                onClick={() => attachCurrentEditorSelection("composer")}
+                title={`Attach selected code from ${activeEditorSelection.title} (L${activeEditorSelection.startLine}-L${activeEditorSelection.endLine})`}
+              >
+                <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span className="pill-btn-label">
+                  + Sel L{activeEditorSelection.startLine}
+                  {activeEditorSelection.endLine !== activeEditorSelection.startLine ? `–${activeEditorSelection.endLine}` : ""}
+                </span>
+              </button>
+            )}
+            {attachedChips.map((chip) => {
+              const clickable = isContextChipClickable(chip);
+              return (
+                <span
+                  key={chip.id}
+                  className="mono"
+                  title={chip.detail}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDockExtraCtx({
+                      x: e.clientX,
+                      y: e.clientY,
+                      label: `Context chip ${chip.label} actions`,
+                      items: [
+                        ...(clickable
+                          ? [
+                              {
+                                id: "open-chip",
+                                label: `Open ${chip.label}`,
+                                icon: <ExternalLink size={12} />,
+                                onSelect: () => handleOpenContextChip(chip),
+                              },
+                            ]
+                          : []),
+                        {
+                          id: "copy-chip",
+                          label: "Copy Chip Payload",
+                          icon: <Copy size={12} />,
+                          onSelect: () => {
+                            const text = chip.payload?.trim() || `${chip.label}\n${chip.detail}`;
+                            void copyTextToClipboard(text).then((ok) => {
+                              if (!mountedRef.current) return;
+                              pushToast(ok ? "info" : "error", ok ? `Copied ${chip.label}` : "Copy failed");
+                            });
+                          },
+                        },
+                        { id: "div-chip", divider: true },
+                        {
+                          id: "remove-chip",
+                          label: `Remove ${chip.label}`,
+                          icon: <X size={12} />,
+                          onSelect: () => {
+                            removeContextChip(chip.id);
+                            restoreFocusRaf(() => composerRef.current, () => contextTriggerRef.current);
+                          },
+                        },
+                        ...(attachedChips.length > 1
+                          ? [
+                              {
+                                id: "clear-chips",
+                                label: `Clear All Attached Chips (${attachedChips.length})`,
+                                icon: <Trash2 size={12} />,
+                                danger: true,
+                                onSelect: () => {
+                                  for (const c of attachedChips) removeContextChip(c.id);
+                                  restoreFocusRaf(() => composerRef.current, () => contextTriggerRef.current);
+                                },
+                              },
+                            ]
+                          : []),
+                      ],
+                    });
+                  }}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 3,
+                    maxWidth: "100%",
+                    minWidth: 0,
+                    fontSize: "var(--fs-2xs)",
+                    padding: "1px 5px",
+                    borderRadius: 3,
+                    background: "var(--accent-gold-wash)",
+                    border: "1px solid var(--accent-gold-edge)",
+                    color: "var(--accent-gold)",
+                  }}
+                >
+                  {clickable ? (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenContextChip(chip)}
+                      title={`Open ${chip.detail}`}
+                      style={{
+                        background: "transparent",
+                        border: "none",
+                        padding: 0,
+                        color: "inherit",
+                        font: "inherit",
+                        cursor: "pointer",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                        textAlign: "left",
+                      }}
+                    >
+                      {chip.label}
+                    </button>
+                  ) : (
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                      {chip.label}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="chip-dismiss-btn"
+                    onClick={() => {
+                      removeContextChip(chip.id);
+                      restoreFocusRaf(() => composerRef.current, () => contextTriggerRef.current);
+                    }}
+                    aria-label={`Remove ${chip.label}`}
+                  >
+                    <X size={9} aria-hidden="true" />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+
+          <span
+            className="mono"
+            style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}
+          >
+            <button
+              ref={ctxBreakdownTriggerRef}
+              type="button"
+              className={`code-action-btn ${ctxBreakdownOpen ? "gold" : ""}`}
+              aria-haspopup="dialog"
+              aria-expanded={ctxBreakdownOpen}
+              aria-controls={ctxBreakdownOpen ? "prompt-context-breakdown" : undefined}
+              aria-label={`Context window ${isPreRunEstimate ? "~" : ""}${pctUsed}% used (${ctxHealth.level}). Click to inspect token budget breakdown`}
+              title={`Context: ${isPreRunEstimate ? "~" : ""}${effectiveDisplayTokens.toLocaleString()} / ${activeThread.maxContextTokens.toLocaleString()} tok (${pctUsed}%)${activeThread.lastCompactionNotice ? ` · ${activeThread.lastCompactionNotice}` : ""}${threadTelemetry.turns > 0 ? ` · ${threadTelemetry.turns} turns / ${threadTelemetry.toolCallsCount} tool calls${threadTelemetry.cacheHitPct !== null ? ` · ${threadTelemetry.cacheHitPct}% cache hit` : ""}${threadTelemetry.avgTokPerSec ? ` · ${threadTelemetry.avgTokPerSec} tok/s` : ""}` : ""} — click for breakdown`}
+              onClick={() => {
+                const next = !ctxBreakdownOpen;
+                closeAllDockPopovers();
+                setCtxBreakdownOpen(next);
+              }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "1px 4px", opacity: pctUsed < 50 && !ctxBreakdownOpen ? 0.65 : 1 }}
+            >
+              {pctUsed >= 50 && (
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: "calc(24px * var(--ui-zoom, 1))",
+                    height: "calc(4px * var(--ui-zoom, 1))",
+                    borderRadius: 2,
+                    background: "var(--border-strong)",
+                    overflow: "hidden",
+                    display: "inline-block",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "block",
+                      height: "100%",
+                      width: `${Math.min(100, pctUsed)}%`,
+                      background:
+                        ctxHealth.level === "critical"
+                          ? "var(--sev-critical)"
+                          : ctxHealth.level === "warn"
+                            ? "var(--sev-high)"
+                            : "var(--accent-gold)",
+                    }}
+                  />
+                </span>
+              )}
+              <span
+                style={{
+                  fontWeight: ctxHealth.level !== "ok" ? 600 : 400,
+                  fontVariantNumeric: "tabular-nums",
+                  color:
+                    ctxHealth.level === "critical"
+                      ? "var(--sev-critical)"
+                      : ctxHealth.level === "warn"
+                        ? "var(--sev-high)"
+                        : undefined,
+                }}
+              >
+                {isPreRunEstimate ? `~${pctUsed}%` : `${pctUsed}%`} ctx
+              </span>
+            </button>
+            {activeThread.lastCompactionNotice && (
+              <span
+                className="mono"
+                title={activeThread.lastCompactionNotice}
+                style={{
+                  fontSize: "var(--fs-2xs)",
+                  color: "var(--sev-ok)",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: 3,
+                  padding: "0 4px",
+                  maxWidth: "calc(165px * var(--ui-zoom, 1))",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {activeThread.lastCompactionNotice}
+              </span>
+            )}
+            {ctxHealth.pct >= 60 && canCompactThread(activeThread) && !activeRunId && !compactingThreadId && (
+              <button
+                type="button"
+                className="code-action-btn gold"
+                aria-label="Compact thread context now"
+                style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                onClick={() => {
+                  void compactActiveThread();
+                  restoreFocusRaf(() => ctxBreakdownTriggerRef.current, () => composerRef.current);
+                }}
+                title="Summarize older turns now to free context window headroom"
+              >
+                Compact
+              </button>
+            )}
+          </span>
+        </div>
+
+        {/* Interactive Prompt Context Budget Breakdown Popover */}
+        {ctxBreakdownOpen && ctxBreakdown && (() => {
+          const buckets = [
+            { id: "sys", label: "System & Rules", tokens: ctxBreakdown.systemAndRulesTokens, color: "var(--ink-secondary)" },
+            {
+              id: "tools",
+              label: `Tool Schemas (${ctxBreakdown.activeToolsetCount} sets${ctxBreakdown.activeMcpCount > 0 ? ` + ${ctxBreakdown.activeMcpCount} MCP` : ""})`,
+              tokens: ctxBreakdown.toolSchemasTokens,
+              color: "var(--sev-low)",
+            },
+            { id: "chips", label: `Attached Chips (${attachedChips.length})`, tokens: ctxBreakdown.attachedChipsTokens, color: "var(--accent-gold)" },
+            { id: "hist", label: `Conversation History (${activeThread.messages.length} msgs)`, tokens: ctxBreakdown.historyTokens, color: "var(--agent-think)" },
+            { id: "out", label: "Output Headroom Reserve", tokens: ctxBreakdown.outputReserveTokens, color: "var(--sev-medium)" },
+          ];
+          const maxCtx = Math.max(1, ctxBreakdown.maxContextTokens);
+          return (
+            <div
+              ref={ctxBreakdownPopoverRef}
+              id="prompt-context-breakdown"
+              role="dialog"
+              aria-label="Prompt context budget breakdown"
+              className="floating-popover"
+              style={{
+                bottom: "calc(100% + 5px)",
+                left: 8,
+                right: 8,
+                maxHeight: "min(calc(320px * var(--ui-zoom, 1)), 55vh)",
+                overflowY: "auto",
+                padding: 10,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                zIndex: 96,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                <span className="eyebrow">Prompt Context Budget Breakdown</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
+                    {formatTokenCount(ctxBreakdown.totalEstimatedInputTokens)} / {formatTokenCount(maxCtx)} est.
+                  </span>
+                  <button
+                    ref={ctxBreakdownCloseBtnRef}
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Close context budget breakdown"
+                    title="Close (Esc)"
+                    style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                    onClick={() => {
+                      setCtxBreakdownOpen(false);
+                      restoreFocusRaf(ctxBreakdownTriggerRef.current, composerRef.current);
+                    }}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div
+                role="img"
+                aria-label={`Estimated context allocation across ${buckets.map((b) => `${b.label} ${formatTokenCount(b.tokens)}`).join(", ")}, with ${formatTokenCount(ctxBreakdown.freeHeadroomTokens)} free`}
+                style={{
+                  height: "calc(7px * var(--ui-zoom, 1))",
+                  borderRadius: 4,
+                  background: "var(--border-strong)",
+                  overflow: "hidden",
+                  display: "flex",
+                  gap: 1,
+                }}
+              >
+                {buckets.map((b) => {
+                  if (b.tokens <= 0) return null;
+                  const widthPct = Math.max(2, (b.tokens / maxCtx) * 100);
+                  return (
+                    <div
+                      key={b.id}
+                      title={`${b.label}: ${b.tokens.toLocaleString()} tok`}
+                      style={{ width: `${Math.min(100, widthPct)}%`, height: "100%", background: b.color }}
+                    />
+                  );
+                })}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                {buckets.map((b) => (
+                  <div
+                    key={b.id}
+                    className="mono"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      fontSize: "var(--fs-2xs)",
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, color: "var(--ink-secondary)" }}>
+                      <span
+                        aria-hidden="true"
+                        style={{ width: 7, height: 7, borderRadius: 2, background: b.color, flexShrink: 0 }}
+                      />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{b.label}</span>
+                    </span>
+                    <span style={{ color: "var(--ink-primary)", flexShrink: 0 }}>
+                      {formatTokenCount(b.tokens)}
+                    </span>
+                  </div>
+                ))}
+                <div
+                  className="mono"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: "var(--fs-2xs)",
+                    paddingTop: 4,
+                    borderTop: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  <span style={{ color: "var(--ink-muted)" }}>Free Headroom</span>
+                  <span style={{ color: "var(--sev-ok)", fontWeight: 600 }}>
+                    {formatTokenCount(ctxBreakdown.freeHeadroomTokens)}
+                  </span>
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: "var(--fs-2xs)",
+                    paddingTop: 4,
+                    borderTop: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  <ToggleSwitch
+                    checked={cfg.autoCompactEnabled}
+                    onChange={(autoCompactEnabled) => updateThreadAgentConfig(activeThread.id, { autoCompactEnabled })}
+                    label={`Auto-Compact at ${cfg.autoCompactThresholdPct}%`}
+                    accent="gold"
+                  />
+                  <span style={{ color: "var(--ink-muted)" }}>
+                    {(activeThread.compactionCount ?? 0) > 0
+                      ? `${activeThread.compactionCount}× compacted`
+                      : "Mid-turn active"}
+                  </span>
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 5, flexWrap: "wrap" }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                  <button
+                    ref={tuneToolsBtnRef}
+                    type="button"
+                    className="code-action-btn bordered"
+                    onClick={() => {
+                      closeAllDockPopovers();
+                      setConfigOpen(true);
+                    }}
+                  >
+                    Tune Tools
+                  </button>
+                  {attachedChips.length > 0 && (
+                    <button
+                      type="button"
+                      className="code-action-btn bordered"
+                      onClick={() => {
+                        attachedChips.forEach((c) => removeContextChip(c.id));
+                        pushToast("info", "Cleared attached context chips");
+                        restoreFocusRaf(() => tuneToolsBtnRef.current, () => ctxBreakdownCloseBtnRef.current);
+                      }}
+                    >
+                      Clear Chips ({attachedChips.length})
+                    </button>
+                  )}
+                </div>
+                {canCompactThread(activeThread) &&
+                  !activeRunId &&
+                  !compactingThreadId && (
+                  <button
+                    type="button"
+                    className="code-action-btn gold"
+                    onClick={() => {
+                      setCtxBreakdownOpen(false);
+                      void compactActiveThread();
+                      restoreFocusRaf(() => ctxBreakdownTriggerRef.current, () => composerRef.current);
+                    }}
+                  >
+                    Compact History
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Slash Command Autocomplete Popover */}
+        {slashOpen && (
+          <div
+            className="floating-popover"
+            style={{
+              bottom: "calc(100% + 5px)",
+              left: 8,
+              right: 8,
+              maxHeight: "min(calc(240px * var(--ui-zoom, 1)), 45vh)",
+              padding: 5,
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+              zIndex: 95,
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                flexWrap: "wrap",
+                padding: "2px 6px",
+                flexShrink: 0,
+              }}
+            >
+              <span className="eyebrow">Slash Snippets (↑↓ · Enter · Esc)</span>
+              <button
+                type="button"
+                tabIndex={-1}
+                className="code-action-btn gold"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setSlashDismissed(true);
+                  openSettingsAtSection("agent-defaults");
+                }}
+                style={{ flexShrink: 0 }}
+              >
+                Manage…
+              </button>
+            </div>
+            <div
+              id="agent-slash-listbox"
+              role="listbox"
+              aria-label="Agent slash commands"
+              style={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {slashMatches.map((item, idx) => (
+                <button
+                  key={item.cmd}
+                  id={`slash-opt-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === safeSlashIdx}
+                  tabIndex={-1}
+                  title={`${item.cmd} — ${item.label}`}
+                  className={`ui-dropdown-item ${idx === safeSlashIdx ? "focused" : ""}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setSlashIdx(idx)}
+                  onClick={() => {
+                    const switchesTab =
+                      !item.isCustom &&
+                      (item.prompt === "__SWITCH_SWARM__" || item.prompt === "__OPEN_REPEATER__");
+                    runSlashCommand(item);
+                    if (!switchesTab) {
+                      restoreFocusRaf(() => composerRef.current);
+                    }
+                  }}
+                >
+                  <span className="mono" style={{ color: "var(--accent-gold)", fontWeight: 600, flexShrink: 0 }}>
+                    {item.cmd}
+                  </span>
+                  <span
+                    style={{
+                      color: "var(--ink-secondary)",
+                      fontSize: "var(--fs-xs)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                      flex: 1,
+                    }}
+                  >
+                    {item.label}
+                  </span>
+                  {item.isCustom && (
+                    <span className="sev-badge sev-info" style={{ flexShrink: 0 }}>
+                      CUSTOM
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Inline @Mention Autocomplete Popover */}
+        {mentionOpen && (
+          <div
+            className="floating-popover"
+            style={{
+              bottom: "calc(100% + 5px)",
+              left: 8,
+              right: 8,
+              padding: 6,
+              maxHeight: "min(calc(220px * var(--ui-zoom, 1)), 38vh)",
+              zIndex: 95,
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+              gap: 3,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 6,
+                padding: "0 4px 2px",
+              }}
+            >
+              <span className="eyebrow">Attach Context (@)</span>
+              <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                ↑↓ · Enter/Tab · Esc
+              </span>
+            </div>
+            <div
+              id="agent-mention-listbox"
+              role="listbox"
+              aria-label="Inline workspace context mentions"
+              style={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {mentionMatches.map((item, idx) => (
+                <button
+                  key={item.id}
+                  id={`mention-opt-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === safeMentionIdx}
+                  tabIndex={-1}
+                  className={`ui-dropdown-item ${idx === safeMentionIdx ? "focused" : ""}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setMentionIdx(idx)}
+                  onClick={() => selectMentionCandidate(item)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, maxWidth: "60%" }}>
+                    {item.kind === "selection" ? (
+                      <Sparkles size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                    ) : item.kind === "git-diff" ? (
+                      <GitBranch size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                    ) : item.kind === "finding" ? (
+                      <Shield size={10} aria-hidden="true" color="var(--sev-critical)" style={{ flexShrink: 0 }} />
+                    ) : item.kind === "http" ? (
+                      <Globe size={10} aria-hidden="true" color="var(--sev-ok)" style={{ flexShrink: 0 }} />
+                    ) : item.kind === "terminal" ? (
+                      <Terminal size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                    ) : item.kind === "process" ? (
+                      <Cpu size={10} aria-hidden="true" color="var(--sev-ok)" style={{ flexShrink: 0 }} />
+                    ) : item.kind === "stream" ? (
+                      <Radio size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                    ) : (
+                      <FileCode
+                        size={10}
+                        aria-hidden="true"
+                        color={item.kind === "open-file" ? "var(--accent-gold)" : "var(--ink-muted)"}
+                        style={{ flexShrink: 0 }}
+                      />
+                    )}
+                    <span
+                      className="mono"
+                      title={item.label}
+                      style={{
+                        color: "var(--accent-gold)",
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                      }}
+                    >
+                      {item.label}
+                    </span>
+                  </span>
+                  <span
+                    className="mono"
+                    title={item.detail}
+                    style={{
+                      color: "var(--ink-secondary)",
+                      fontSize: "var(--fs-2xs)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                      flex: 1,
+                      textAlign: "right",
+                    }}
+                  >
+                    {item.detail}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Live Turn Execution Phase & Elapsed Timer */}
+        {liveTurnPhase && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              padding: "3px 7px",
+              borderRadius: 4,
+              background: "var(--bg-canvas)",
+              border: "1px solid var(--border-hairline)",
+              fontSize: "var(--fs-2xs)",
+              flexWrap: "wrap",
+            }}
+          >
+            <span
+              className="mono"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                color:
+                  liveTurnPhase.tone === "warn"
+                    ? "var(--sev-medium)"
+                    : liveTurnPhase.tone === "think"
+                      ? "var(--agent-think)"
+                      : "var(--accent-gold)",
+                overflowWrap: "anywhere",
+              }}
+            >
+              <span className="streaming-dot" aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span role="status" aria-live="polite">{liveTurnPhase.label}</span>
+            </span>
+            <LiveElapsedTimer
+              runKey={`${activeRunId ?? ""}:${activeThread.id}`}
+              startedAtMs={runStartedAtByThread[activeThread.id]}
+            />
+          </div>
+        )}
+
+        {/* Slim Contextual MITM Intercept Armed Strip (hidden completely when proxy or intercept is OFF) */}
+        {proxyRunning && proxyIntercepting && (
+          <div
+            role="status"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              flexWrap: "wrap",
+              padding: "4px 8px",
+              borderRadius: 4,
+              background: "color-mix(in srgb, var(--sev-high) 12%, var(--bg-canvas))",
+              border: "1px solid color-mix(in srgb, var(--sev-high) 38%, transparent)",
+              fontSize: "var(--fs-2xs)",
+              color: "var(--sev-high)",
+            }}
+          >
+            <span className="mono" style={{ fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" }}>
+              {interceptQueue.length > 0
+                ? `Proxy Intercept: ${interceptQueue.length} request${interceptQueue.length === 1 ? "" : "s"} HELD (120s timeout)`
+                : "Proxy Intercept ARMED — proxied HTTP requests pause for manual approval"}
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
+              <button
+                type="button"
+                className="code-action-btn"
+                onClick={() => {
+                  setShellMode("ide");
+                  setBottomOpen(true);
+                  setActiveBottomTab("proxy-stream");
+                }}
+              >
+                Queue
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                onClick={() => {
+                  toggleProxyIntercepting();
+                  announce("Proxy intercept disarmed", "verbose");
+                  restoreFocusRaf(() => composerRef.current, undefined, {
+                    onlyIfDropped: true,
+                    preventScroll: true,
+                  });
+                }}
+              >
+                Disarm
+              </button>
+            </span>
+          </div>
+        )}
+
+        {/* Contextual Provider Sync / Missing Model / Empty Ollama Banner (hidden when healthy) */}
+        {(() => {
+          const syncErr = providerSyncErrorsByProvider[cfg.provider];
+          const discoveredAll = remoteModelsByProvider[cfg.provider] ?? [];
+          const configuredId = effectiveModel.trim();
+          const matchedMeta = configuredId
+            ? discoveredAll.find((m) => m.id === configuredId)
+            : undefined;
+          const modelPausedOrMissing =
+            !isSyncingProvider &&
+            !syncErr &&
+            discoveredAll.length > 0 &&
+            configuredId.length > 0 &&
+            (!matchedMeta || !matchedMeta.ready);
+          const ollamaEmpty =
+            cfg.provider === "ollama" &&
+            !isSyncingProvider &&
+            !syncErr &&
+            liveModels.length === 0;
+          if (!syncErr && !modelPausedOrMissing && !ollamaEmpty) return null;
+          return (
+            <div
+              role="status"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                flexWrap: "wrap",
+                padding: "4px 8px",
+                borderRadius: 4,
+                background: "color-mix(in srgb, var(--sev-high) 10%, var(--bg-canvas))",
+                border: "1px solid color-mix(in srgb, var(--sev-high) 35%, transparent)",
+                fontSize: "var(--fs-2xs)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                {syncErr
+                  ? `Model sync failed for ${providerPreset.name}: ${syncErr}`
+                  : modelPausedOrMissing
+                    ? matchedMeta && !matchedMeta.ready
+                      ? `Selected model "${configuredId}" is currently paused/offline on ${providerPreset.name}.`
+                      : `Selected model "${configuredId}" was not found in ${providerPreset.name}'s live catalog.`
+                    : "No local Ollama models detected. Start Ollama or pull a model, then refresh."}
+              </span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {modelPausedOrMissing && liveModels.length > 0 && (
+                  <button
+                    type="button"
+                    className="code-action-btn gold"
+                    onClick={() => {
+                      updateActiveAgentConfig({ modelId: liveModels[0].id, customModelOverride: "" });
+                      pushToast("info", `Switched to ready model ${liveModels[0].id}`);
+                    }}
+                  >
+                    Use {liveModels[0].id}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  disabled={isSyncingProvider}
+                  onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
+                >
+                  <RefreshCw size={9} aria-hidden="true" />
+                  <span>{isSyncingProvider ? "Syncing…" : "Refresh"}</span>
+                </button>
+                {syncErr && (
+                  <button
+                    type="button"
+                    className="code-action-btn gold"
+                    onClick={() => openSettingsAtSection("providers")}
+                  >
+                    Open Providers
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Collaborative Human + Agent Mission Checklist Strip (`agent_todo_plan` + manual operator steps) */}
+        {!(harnessCenterStage && rightOpen) &&
+          ((activeThread.todoItems && activeThread.todoItems.length > 0) || addingTodoStep) && (() => {
+          const items = activeThread.todoItems ?? [];
+          const doneCount = items.filter((i) => i.status === "completed").length;
+          const activeItem = items.find((i) => i.status === "in_progress");
+          return (
+            <div
+              style={{
+                borderRadius: 4,
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--accent-gold-edge)",
+                overflow: "hidden",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                <button
+                  type="button"
+                  className="search-hit-row"
+                  aria-expanded={todoPlanOpen}
+                  aria-controls={todoPlanOpen ? "agent-todo-plan-list" : undefined}
+                  onClick={() => setTodoPlanOpen((v) => !v)}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    padding: "4px 7px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    fontSize: "var(--fs-2xs)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                    <span style={{ color: "var(--accent-gold)", fontWeight: 700, flexShrink: 0 }}>
+                      PLAN {doneCount}/{items.length}
+                    </span>
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--ink-secondary)" }}>
+                      {activeItem
+                        ? activeItem.title
+                        : items.length === 0
+                          ? "Add mission checklist step…"
+                          : doneCount === items.length
+                            ? "All steps completed"
+                            : items[0]?.title}
+                    </span>
+                  </span>
+                  {todoPlanOpen ? (
+                    <ChevronDown size={11} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronUp size={11} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 3, marginRight: 5, flexShrink: 0 }}>
+                  <button
+                    ref={addTodoStepBtnRef}
+                    type="button"
+                    className="code-action-btn"
+                    aria-expanded={addingTodoStep}
+                    onClick={() => {
+                      setTodoPlanOpen(true);
+                      setAddingTodoStep((v) => !v);
+                    }}
+                    title="Add a checklist step for this mission"
+                  >
+                    + Step
+                  </button>
+                  {doneCount > 0 && (
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() => {
+                        clearCompletedThreadTodos(activeThread.id);
+                        restoreFocusRaf(
+                          () => addTodoStepBtnRef.current,
+                          () => composerRef.current,
+                          { onlyIfDropped: true, preventScroll: true }
+                        );
+                      }}
+                      title="Clear completed checklist steps"
+                    >
+                      Clear Done
+                    </button>
+                  )}
+                </div>
+              </div>
+              {todoPlanOpen && (
+                <div
+                  id="agent-todo-plan-list"
+                  role="region"
+                  aria-label="Autonomous agent plan steps"
+                  tabIndex={0}
+                  style={{
+                    borderTop: "1px solid var(--border-hairline)",
+                    maxHeight: "min(calc(156px * var(--ui-zoom, 1)), 25vh)",
+                    overflowY: "auto",
+                    padding: "4px 7px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 3,
+                  }}
+                >
+                  {addingTodoStep && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const clean = newTodoDraft.trim();
+                        if (!clean) return;
+                        addThreadTodoItem(activeThread.id, clean);
+                        setNewTodoDraft("");
+                      }}
+                      style={{ display: "flex", gap: 4, marginBottom: 2 }}
+                    >
+                      <input
+                        type="text"
+                        className="field-input"
+                        autoFocus
+                        placeholder="Add step (synced live to agent prompt)…"
+                        aria-label="New mission checklist step"
+                        value={newTodoDraft}
+                        onChange={(e) => setNewTodoDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setAddingTodoStep(false);
+                            setNewTodoDraft("");
+                            restoreFocusRaf(
+                              () => addTodoStepBtnRef.current,
+                              () => composerRef.current,
+                              { preventScroll: true }
+                            );
+                          }
+                        }}
+                        style={{ flex: 1, height: "calc(21px * var(--ui-zoom, 1))", fontSize: "var(--fs-2xs)" }}
+                      />
+                      <button
+                        type="submit"
+                        className="code-action-btn gold"
+                        disabled={!newTodoDraft.trim()}
+                      >
+                        Add
+                      </button>
+                    </form>
+                  )}
+                  {items.map((it) => (
+                    <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 3 }}>
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={it.status === "completed"}
+                        onClick={() => toggleThreadTodoItem(activeThread.id, it.id)}
+                        title={it.status === "completed" ? "Click to reopen step" : "Click to mark step completed"}
+                        className="mono search-hit-row"
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          textAlign: "left",
+                          padding: "2px 4px",
+                          borderRadius: 3,
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 6,
+                          fontSize: "var(--fs-2xs)",
+                          color:
+                            it.status === "completed"
+                              ? "var(--ink-muted)"
+                              : it.status === "in_progress"
+                                ? "var(--accent-gold)"
+                                : it.status === "blocked"
+                                  ? "var(--sev-critical)"
+                                  : "var(--ink-secondary)",
+                        }}
+                      >
+                        <span style={{ flexShrink: 0, fontWeight: 700 }}>
+                          {it.status === "completed"
+                            ? "✓"
+                            : it.status === "in_progress"
+                              ? "▸"
+                              : it.status === "blocked"
+                                ? "!"
+                                : "·"}
+                        </span>
+                        <span style={{ textDecoration: it.status === "completed" ? "line-through" : "none" }}>
+                          {it.title}
+                          {it.note ? ` — ${it.note}` : ""}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Remove checklist step ${it.title}`}
+                        title="Remove step"
+                        onClick={() => {
+                          removeThreadTodoItem(activeThread.id, it.id);
+                          restoreFocusRaf(
+                            () => addTodoStepBtnRef.current,
+                            () => composerRef.current,
+                            { onlyIfDropped: true, preventScroll: true }
+                          );
+                        }}
+                        style={{ width: "calc(16px * var(--ui-zoom, 1))", height: "calc(16px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                      >
+                        <X size={9} aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                  {activeThread.todoNotes && (
+                    <div
+                      className="mono"
+                      style={{
+                        marginTop: 2,
+                        paddingTop: 3,
+                        borderTop: "1px dashed var(--border-hairline)",
+                        fontSize: "var(--fs-2xs)",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      {activeThread.todoNotes}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Files Changed by Agent Review Strip */}
+        {!(harnessCenterStage && rightOpen) && threadChangedFiles.length > 0 && (
+          <div
+            style={{
+              borderRadius: 4,
+              background: "var(--bg-canvas)",
+              border: "1px solid var(--border-hairline)",
+              overflow: "hidden",
+            }}
+          >
+            <button
+              type="button"
+              className="search-hit-row"
+              aria-expanded={changedFilesOpen}
+              aria-controls={changedFilesOpen ? "agent-changed-files-list" : undefined}
+              onClick={() => setChangedFilesOpen((v) => !v)}
+              style={{
+                width: "100%",
+                padding: "4px 7px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                fontSize: "var(--fs-2xs)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                <FileDiff size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {threadChangedFiles.length} file{threadChangedFiles.length === 1 ? "" : "s"} changed by agent
+                </span>
+              </span>
+              {changedFilesOpen ? (
+                <ChevronDown size={11} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0 }} />
+              ) : (
+                <ChevronUp size={11} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0 }} />
+              )}
+            </button>
+            {changedFilesOpen && (
+              <div
+                id="agent-changed-files-list"
+                role="region"
+                aria-label="Modified workspace files"
+                tabIndex={0}
+                style={{
+                  borderTop: "1px solid var(--border-hairline)",
+                  maxHeight: "min(calc(132px * var(--ui-zoom, 1)), 22vh)",
+                  overflowY: "auto",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                  padding: "4px 5px",
+                }}
+              >
+                {threadChangedFiles.map(({ cp, editCount }) => {
+                  const rel = workspaceRoot ? relativeToRoot(workspaceRoot, cp.filePath) : pathBasename(cp.filePath);
+                  const deletedByRevert = cp.reverted && cp.beforeContent === null;
+                  const cfKey = `cf:${cp.id}`;
+                  const isConfirmingCf =
+                    pendingRevertKey === cfKey &&
+                    !anyAgentRunning &&
+                    !anyRevertBusy &&
+                    !cp.reverted;
+                  return (
+                    <div key={cp.filePath} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          padding: "2px 4px",
+                          borderRadius: 3,
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="search-hit-row mono"
+                          disabled={deletedByRevert}
+                          title={deletedByRevert ? `${rel} (removed by revert)` : `Open ${cp.filePath}`}
+                          onClick={() => void openFileAtLine(cp.filePath, 1)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            padding: "1px 2px",
+                            fontSize: "var(--fs-2xs)",
+                            color: cp.reverted ? "var(--ink-muted)" : "var(--ink-primary)",
+                            textDecoration: cp.reverted ? "line-through" : "none",
+                            opacity: deletedByRevert ? 0.65 : 1,
+                            cursor: deletedByRevert ? "not-allowed" : "pointer",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {rel}
+                          {editCount > 1 ? ` (×${editCount})` : ""}
+                        </button>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            aria-label={`View diff for ${rel}`}
+                            title={`View diff for ${rel}`}
+                            onClick={() => void openCheckpointDiff(cp.id)}
+                          >
+                            Diff
+                          </button>
+                          <button
+                            ref={(el) => {
+                              revertChkBtnRefs.current[cfKey] = el;
+                            }}
+                            type="button"
+                            className="code-action-btn"
+                            disabled={anyAgentRunning || anyRevertBusy || cp.reverted}
+                            aria-expanded={isConfirmingCf}
+                            aria-controls={isConfirmingCf ? `agent-changed-revert-${cp.id}` : undefined}
+                            aria-label={cp.reverted ? `${rel} already reverted` : `Revert ${rel}`}
+                            title={
+                              anyRevertBusy
+                                ? "Wait for active turn revert to finish"
+                                : anyAgentRunning
+                                  ? "Wait for active agent runs to finish before reverting"
+                                  : cp.reverted
+                                    ? "Already reverted"
+                                    : `Revert ${rel} to pre-edit snapshot`
+                            }
+                            onClick={() =>
+                              setPendingRevertKey((cur) => (cur === cfKey ? null : cfKey))
+                            }
+                          >
+                            {cp.reverted ? "Reverted" : "Revert"}
+                          </button>
+                        </div>
+                      </div>
+                      {isConfirmingCf && (
+                        <div
+                          id={`agent-changed-revert-${cp.id}`}
+                          role="alert"
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.nativeEvent.stopPropagation();
+                              setPendingRevertKey(null);
+                              restoreFocusRaf(() => revertChkBtnRefs.current[cfKey], () => composerRef.current);
+                            }
+                          }}
+                          style={{
+                            padding: "4px 6px",
+                            borderRadius: 3,
+                            border: "1px solid color-mix(in srgb, var(--sev-critical) 42%, transparent)",
+                            background: "color-mix(in srgb, var(--sev-critical) 10%, var(--bg-elevated))",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 5,
+                            flexWrap: "wrap",
+                            fontSize: "var(--fs-2xs)",
+                          }}
+                        >
+                          <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
+                            Revert <strong>{rel}</strong>?
+                          </span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="code-action-btn bordered"
+                              autoFocus
+                              onClick={() => {
+                                setPendingRevertKey(null);
+                                restoreFocusRaf(() => revertChkBtnRefs.current[cfKey], () => composerRef.current);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="code-action-btn bordered danger"
+                              disabled={anyAgentRunning || anyRevertBusy}
+                              onClick={() => {
+                                if (revertingTurnRef.current || useWorkbenchStore.getState().revertingCheckpoints) {
+                                  return;
+                                }
+                                setPendingRevertKey(null);
+                                void revertCheckpointById(cp.id);
+                                restoreFocusRaf(() => composerRef.current);
+                              }}
+                            >
+                              Confirm Revert
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Queued Follow-Up Banner (auto-sends cleanly when current turn finishes) */}
+        {activeQueuedPrompt && (
+          <div
+            role="status"
+            aria-label="Queued follow-up prompt"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              padding: "4px 7px",
+              borderRadius: 4,
+              background: "var(--accent-gold-wash)",
+              border: "1px solid var(--accent-gold-edge)",
+              minWidth: 0,
+              flexWrap: "wrap",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                flex: "1 1 min(calc(140px * var(--ui-zoom, 1)), 100%)",
+              }}
+            >
+              <span
+                className="mono"
+                style={{
+                  fontSize: "var(--fs-2xs)",
+                  fontWeight: 700,
+                  color: "var(--accent-gold)",
+                  flexShrink: 0,
+                  textTransform: "uppercase",
+                }}
+              >
+                Queued
+              </span>
+              <span
+                title={activeQueuedPrompt}
+                style={{
+                  fontSize: "var(--fs-xs)",
+                  color: "var(--ink-primary)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  minWidth: 0,
+                }}
+              >
+                {activeQueuedPrompt}
+              </span>
+            </div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="code-action-btn"
+                aria-label="Edit queued follow-up prompt"
+                style={{ flexShrink: 0 }}
+                onClick={() => {
+                  const textToEdit = activeQueuedPrompt;
+                  clearQueuedPrompt(activeThread.id);
+                  draftsByThreadRef.current[activeThread.id] = textToEdit;
+                  setComposerText(textToEdit);
+                  const zoomScale = (settings.uiZoom ?? 100) / 100;
+                  const minH = Math.round(48 * zoomScale);
+                  const maxH = Math.round(150 * zoomScale);
+                  scheduleFocusRaf(() => {
+                    const ta = composerRef.current;
+                    if (!ta || !document.contains(ta) || ta.disabled || ta.getClientRects().length === 0) return;
+                    ta.style.height = "auto";
+                    ta.style.height = `${Math.min(maxH, Math.max(minH, ta.scrollHeight))}px`;
+                    ta.focus();
+                    const len = textToEdit.length;
+                    ta.setSelectionRange(len, len);
+                  });
+                }}
+                title="Move queued follow-up back into composer to edit"
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Remove queued follow-up"
+                title="Cancel queued follow-up"
+                style={{
+                  width: "calc(18px * var(--ui-zoom, 1))",
+                  height: "calc(18px * var(--ui-zoom, 1))",
+                  flexShrink: 0,
+                }}
+                onClick={() => {
+                  clearQueuedPrompt(activeThread.id);
+                  restoreFocusRaf(() => composerRef.current);
+                }}
+              >
+                <X size={10} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Unified Flagship Composer Card (supports Explorer file drag-and-drop) */}
+        <div
+          className="agent-composer-card"
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes("application/x-abliterated-file")) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              if (!composerDragOver) setComposerDragOver(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setComposerDragOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            const droppedPath = e.dataTransfer.getData("application/x-abliterated-file");
+            setComposerDragOver(false);
+            if (!droppedPath) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const startRoot = workspaceRoot;
+            void ipc
+              .readFileText(droppedPath)
+              .then((content) => {
+                if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                const rel = startRoot ? relativeToRoot(startRoot, droppedPath) : pathBasename(droppedPath);
+                const bounded =
+                  content.length > 24000
+                    ? `${content.slice(0, 24000)}\n...[truncated ${content.length - 24000} chars]`
+                    : content;
+                attachContextChip({
+                  id: `file:${droppedPath}`,
+                  kind: "file",
+                  label: `@${pathBasename(droppedPath)}`,
+                  detail: rel,
+                  payload: `File: ${rel}\n\`\`\`\n${bounded}\n\`\`\``,
+                });
+                pushToast("info", `Attached @${pathBasename(droppedPath)} to context`);
+              })
+              .catch(() => {
+                if (mountedRef.current) pushToast("error", `Could not read dropped file ${pathBasename(droppedPath)}`);
+              });
+          }}
+          style={
+            composerDragOver
+              ? { borderColor: "var(--accent-gold)", boxShadow: "0 0 0 1px var(--accent-gold)" }
+              : undefined
+          }
+        >
+        <textarea
+          ref={composerRef}
+          className="composer-card-textarea"
+          role="combobox"
+          aria-expanded={slashOpen || mentionOpen}
+          aria-controls={
+            slashOpen ? "agent-slash-listbox" : mentionOpen ? "agent-mention-listbox" : undefined
+          }
+          aria-activedescendant={
+            slashOpen && slashMatches[safeSlashIdx]
+              ? `slash-opt-${safeSlashIdx}`
+              : mentionOpen && mentionMatches[safeMentionIdx]
+                ? `mention-opt-${safeMentionIdx}`
+                : undefined
+          }
+          aria-autocomplete="list"
+          rows={2}
+          value={composerText}
+          onChange={(e) => {
+            setSlashIdx(0);
+            setSlashDismissed(false);
+            const nextVal = e.target.value;
+            const nextCursor = e.target.selectionStart ?? nextVal.length;
+            if (nextVal.startsWith("/") || extractActiveMention(nextVal, nextCursor)) {
+              closeAllDockPopovers();
+            }
+            handleComposerChange(e);
+          }}
+          onClick={(e) => setComposerCursor(e.currentTarget.selectionStart ?? composerText.length)}
+          onKeyUp={(e) => {
+            if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") {
+              setComposerCursor(e.currentTarget.selectionStart ?? composerText.length);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (slashOpen) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSlashIdx((i) => (i + 1) % slashMatches.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                return;
+              }
+              if (e.key === "Enter" && !isImeComposing(e)) {
+                e.preventDefault();
+                runSlashCommand(slashMatches[safeSlashIdx] ?? slashMatches[0]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopPropagation();
+                setSlashDismissed(true);
+                return;
+              }
+            }
+            if (mentionOpen) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setMentionIdx((i) => (i + 1) % mentionMatches.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setMentionIdx((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
+                return;
+              }
+              if ((e.key === "Enter" || e.key === "Tab") && !isImeComposing(e)) {
+                e.preventDefault();
+                selectMentionCandidate(mentionMatches[safeMentionIdx] ?? mentionMatches[0]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopPropagation();
+                setMentionDismissed(true);
+                return;
+              }
+            }
+            if (e.key === "Enter" && !isImeComposing(e) && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
+              e.preventDefault();
+              handleSend();
+            }
+          }}
+          aria-label="Agent prompt composer"
+          placeholder={
+            cfg.orchestrationMode === "planner-workers"
+              ? "Define scoped objective for Planner → Workers… (type @ for context, / for playbooks)"
+              : tI18n("agent.placeholder")
+          }
+          style={{
+            resize: "none",
+            minHeight: "calc(48px * var(--ui-zoom, 1))",
+            maxHeight: "min(calc(150px * var(--ui-zoom, 1)), 28vh)",
+            lineHeight: 1.45,
+            fontFamily: "var(--font-ui)",
+            fontSize: "var(--fs-base)",
+          }}
+        />
+
+        {/* Inline Single-Row Uncluttered Model, Reasoning & Permission Bar + Send */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4, rowGap: 4, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, flex: "1 1 min(calc(160px * var(--ui-zoom, 1)), 100%)", flexWrap: "wrap" }}>
+            <button
+              ref={footerConfigTriggerRef}
+              type="button"
+              className="pill-btn"
+              aria-haspopup="dialog"
+              aria-expanded={configOpen}
+              aria-controls={configOpen ? "agent-config-panel" : undefined}
+              onClick={() => {
+                const next = !configOpen;
+                configReturnTriggerRef.current = footerConfigTriggerRef.current;
+                closeAllDockPopovers();
+                setConfigOpen(next);
+              }}
+              title={`Agent Config — Provider: ${providerPreset.name} · Model: ${displayModel} · Turns: ${cfg.maxToolRounds === 0 ? "∞ Unlimited" : cfg.maxToolRounds}`}
+              style={{ flex: "1 1 min(calc(74px * var(--ui-zoom, 1)), 100%)", maxWidth: "100%", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+            >
+              <span style={{ color: "var(--accent-gold)", fontWeight: 600, flexShrink: 0 }}>{cfg.provider}</span>
+              <span style={{ color: "var(--ink-muted)", flexShrink: 0 }}>/</span>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                {displayModel}
+              </span>
+            </button>
+
+            <div style={{ minWidth: "calc(74px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}>
+              <Dropdown
+                compact
+                direction="up"
+                width="100%"
+                value={cfg.reasoningEffort}
+                onChange={(reasoningEffort) => updateActiveAgentConfig({ reasoningEffort })}
+                options={reasoningOptions}
+                ariaLabel="Quick switch reasoning effort"
+              />
+            </div>
+
+            <div style={{ minWidth: "calc(68px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}>
+              <Dropdown
+                compact
+                direction="up"
+                width="100%"
+                value={cfg.policy}
+                onChange={(policy) => {
+                  if (policy === "full-auto-lab") {
+                    setMaxRoundsDraft("0");
+                    updateActiveAgentConfig({ policy, maxToolRounds: 0 });
+                    updateSettings({ defaultExecutionPolicy: policy, defaultMaxToolRounds: 0 });
+                  } else {
+                    updateActiveAgentConfig({ policy });
+                    updateSettings({ defaultExecutionPolicy: policy });
+                  }
+                  announce(
+                    policy === "full-auto-lab"
+                      ? "Permission mode set to Full Auto (Always Allow)"
+                      : policy === "auto-in-scope"
+                        ? "Permission mode set to Semi-Auto (Ask Shell & Delete)"
+                        : "Permission mode set to Always Ask"
+                  );
+                }}
+                options={POLICY_COMPACT_OPTIONS.map((opt) => ({
+                  ...opt,
+                  label:
+                    opt.value === "full-auto-lab"
+                      ? tI18n("agent.policyFullAuto")
+                      : opt.value === "auto-in-scope"
+                        ? tI18n("agent.policySemiAuto")
+                        : tI18n("agent.policyAsk"),
+                }))}
+                ariaLabel="Quick switch permission mode (Full Auto, Semi-Auto, Always Ask)"
+              />
+            </div>
+          </div>
+
+          {activeRunId || compactingThreadId ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%", flexShrink: 0 }}>
+              {activeRunId && composerText.trim() && (
+                <>
+                  <button
+                    type="button"
+                    className="pill-btn gold-outline"
+                    disabled={steeringBusy}
+                    aria-label="Steer active agent run mid-turn"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => {
+                      void handleSteer();
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                    title="Inject live mid-turn steering note into the running agent at the next round boundary (does not cancel)"
+                  >
+                    <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>{steeringBusy ? `${tI18n("agent.steer")}…` : tI18n("agent.steer")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    aria-label="Queue follow-up prompt"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => {
+                      handleSend();
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                    title="Queue follow-up prompt to run automatically after the active turn finishes (Enter)"
+                  >
+                    <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>{tI18n("agent.queue")}</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="pill-btn danger"
+                aria-label={activeRunId ? "Stop active agent run" : "Cancel thread compaction"}
+                title={activeRunId ? "Stop active agent run" : "Cancel thread compaction"}
+                onClick={() => {
+                  stopActiveRun();
+                  restoreFocusRaf(() => composerRef.current);
+                }}
+                style={{ flexShrink: 0 }}
+              >
+                <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{tI18n("agent.stop")}</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="pill-btn gold"
+              style={{ flexShrink: 0 }}
+              onClick={() => {
+                handleSend();
+                restoreFocusRaf(() => composerRef.current);
+              }}
+            >
+              <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>{cfg.orchestrationMode === "planner-workers" ? tI18n("agent.launch") : tI18n("agent.send")}</span>
+            </button>
+          )}
+        </div>
+        </div>
+      </div>
+      <ContextMenu
+        open={Boolean(dockExtraCtx)}
+        x={dockExtraCtx?.x ?? 0}
+        y={dockExtraCtx?.y ?? 0}
+        items={dockExtraCtx?.items ?? []}
+        onClose={() => setDockExtraCtx(null)}
+        ariaLabel={dockExtraCtx?.label ?? "Agent dock context menu"}
+      />
+    </aside>
+  );
+};

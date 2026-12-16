@@ -1,0 +1,47 @@
+# Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
+# Proprietary — All Rights Reserved. See LICENSE for terms.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/abliterated-platform",
+    "crates/abliterated-db",
+    "crates/abliterated-ide",
+    "crates/abliterated-security",
+    "crates/abliterated-agent",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+authors = ["Eric Jang <eric@dealign.ai>"]
+homepage = "https://abliterated.tools"
+repository = "https://github.com/jjang-ai/abliteratedtools"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+getrandom = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+ignore = "0.4"
+portable-pty = "0.8"
+url = "2"
+ipnet = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks", "gzip", "deflate", "brotli"] }
+futures-util = "0.3"
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = "0.26"
+notify = "6"
