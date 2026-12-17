@@ -165,7 +165,13 @@ pub struct RepeaterResponse {
     pub scope_reason: String,
     pub status: u16,
     pub headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ordered_headers: Vec<(String, String)>,
     pub body: String,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
     pub duration_ms: u64,
     pub size_bytes: usize,
     pub error: Option<String>,
@@ -216,9 +222,16 @@ pub struct BatchResultRow {
 }
 
 /// Scope-brokered parameter variation runner (Automate / Fuzzer) replacing `§FUZZ§` markers.
-/// UI callers use `run_repeater_batch` (cancellable via `cancel_repeater_batch`); agent callers
-/// use `run_repeater_batch_with_control` with isolated cancel tokens and per-request RPS pacing.
+/// UI callers use `run_repeater_batch` / `run_repeater_batch_with_rps` (cancellable via `cancel_repeater_batch`);
+/// agent callers use `run_repeater_batch_with_control` with isolated cancel tokens and per-request RPS pacing.
 pub async fn run_repeater_batch(req: BatchTestRequest) -> Vec<BatchResultRow> {
+    run_repeater_batch_with_rps(req, None).await
+}
+
+pub async fn run_repeater_batch_with_rps(
+    req: BatchTestRequest,
+    max_rps: Option<u32>,
+) -> Vec<BatchResultRow> {
     let token = BatchCancelToken::new();
     if let Ok(mut guard) = ui_batch_tokens().lock() {
         guard.push(Arc::clone(&token));
@@ -232,7 +245,7 @@ pub async fn run_repeater_batch(req: BatchTestRequest) -> Vec<BatchResultRow> {
         }
     }
     let _guard = UiTokenDrop(Arc::clone(&token));
-    run_repeater_batch_with_control(req, Some(token), None).await
+    run_repeater_batch_with_control(req, Some(token), max_rps).await
 }
 
 pub async fn run_repeater_batch_with_control(
@@ -471,6 +484,63 @@ pub async fn send_repeater_request(req: RepeaterRequest) -> RepeaterResponse {
     send_repeater_request_with_pool(req, true).await
 }
 
+/// Scope-brokered Repeater request with optional multi-hop redirect following (up to 6 hops,
+/// checking RoE scope on every redirect hop and stripping credentials on cross-origin hops).
+pub async fn send_repeater_request_with_redirects(
+    mut req: RepeaterRequest,
+    use_proxy_pool: bool,
+    follow_redirects: bool,
+) -> RepeaterResponse {
+    if !follow_redirects {
+        return send_repeater_request_with_pool(req, use_proxy_pool).await;
+    }
+    let initial_origin = url::Url::parse(req.url.trim())
+        .ok()
+        .map(|u| (u.scheme().to_ascii_lowercase(), u.host_str().unwrap_or("").to_ascii_lowercase(), u.port_or_known_default()));
+    let mut hops = 0usize;
+    loop {
+        let resp = send_repeater_request_with_pool(req.clone(), use_proxy_pool).await;
+        if !resp.ok || resp.blocked_by_scope || hops >= 6 || !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            return resp;
+        }
+        let loc = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let Some(loc_raw) = loc else {
+            return resp;
+        };
+        let Some(next_url) = url::Url::parse(req.url.trim()).ok().and_then(|base| base.join(&loc_raw).ok()) else {
+            return resp;
+        };
+        let next_origin = Some((
+            next_url.scheme().to_ascii_lowercase(),
+            next_url.host_str().unwrap_or("").to_ascii_lowercase(),
+            next_url.port_or_known_default(),
+        ));
+        if next_origin != initial_origin {
+            req.headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("authorization")
+                    && !k.eq_ignore_ascii_case("proxy-authorization")
+                    && !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("x-api-key")
+                    && !k.eq_ignore_ascii_case("x-auth-token")
+            });
+        }
+        if matches!(resp.status, 301..=303) && !req.method.eq_ignore_ascii_case("HEAD") {
+            req.method = "GET".to_string();
+            req.body = None;
+            req.headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+            });
+        }
+        req.url = next_url.to_string();
+        hops += 1;
+    }
+}
+
 pub async fn send_repeater_request_with_pool(
     req: RepeaterRequest,
     use_proxy_pool: bool,
@@ -481,7 +551,10 @@ pub async fn send_repeater_request_with_pool(
         scope_reason,
         status: 0,
         headers: HashMap::new(),
+        ordered_headers: Vec::new(),
         body: String::new(),
+        is_binary: false,
+        body_base64: None,
         duration_ms: 0,
         size_bytes: 0,
         error: Some(error),
@@ -590,31 +663,49 @@ pub async fn send_repeater_request_with_pool(
         let eff_timeout = Duration::from_secs(req.timeout_secs.unwrap_or(20).clamp(1, 90));
         let mut pinned_direct_client: Option<reqwest::Client> = None;
         let proxied_client_owned: Option<reqwest::Client> = if let Some(ref sel) = selected_proxy {
-            // Verify upstream proxy hostname does not resolve to forbidden metadata/link-local IPs
-            let proxy_dns_err = if let Ok(pu) = url::Url::parse(&sel.raw_url) {
+            // Fail-closed + IP-pin upstream proxy hostname DNS resolution against forbidden metadata/link-local IPs
+            let mut proxy_pin: Option<(String, Vec<SocketAddr>)> = None;
+            let proxy_dns_err: Option<String> = if let Ok(pu) = url::Url::parse(&sel.raw_url) {
                 if let (Some(ph), Some(pp)) = (pu.host_str(), pu.port_or_known_default()) {
                     let clean_ph = ph.trim_start_matches('[').trim_end_matches(']');
-                    if clean_ph.parse::<IpAddr>().is_err() {
+                    if let Ok(ip) = clean_ph.parse::<IpAddr>() {
+                        if is_forbidden_proxy_ip(ip) {
+                            Some(format!("proxy IP {ip} is forbidden"))
+                        } else {
+                            None
+                        }
+                    } else {
                         match tokio::time::timeout(
                             Duration::from_secs(3),
                             tokio::net::lookup_host((clean_ph, pp)),
                         )
                         .await
                         {
-                            Ok(Ok(addrs)) => addrs
-                                .into_iter()
-                                .find(|a| is_forbidden_proxy_ip(a.ip()))
-                                .map(|bad| format!("proxy host resolved to forbidden IP {}", bad.ip())),
-                            _ => None,
+                            Ok(Ok(iter)) => {
+                                let resolved_px: Vec<SocketAddr> = iter.collect();
+                                if resolved_px.is_empty() {
+                                    Some(format!("proxy host '{clean_ph}' returned no DNS addresses (fail-closed)"))
+                                } else if let Some(bad) =
+                                    resolved_px.iter().find(|a| is_forbidden_proxy_ip(a.ip()))
+                                {
+                                    Some(format!("proxy host resolved to forbidden IP {}", bad.ip()))
+                                } else {
+                                    proxy_pin = Some((clean_ph.to_string(), resolved_px));
+                                    None
+                                }
+                            }
+                            Ok(Err(e)) => Some(format!(
+                                "proxy host DNS lookup failed (fail-closed): {}",
+                                sanitize_proxy_error(&e.to_string(), sel)
+                            )),
+                            Err(_) => Some("proxy host DNS lookup timed out (fail-closed)".to_string()),
                         }
-                    } else {
-                        None
                     }
                 } else {
-                    None
+                    Some("invalid upstream proxy host/port".to_string())
                 }
             } else {
-                None
+                Some("invalid upstream proxy URL".to_string())
             };
             if let Some(bad_msg) = proxy_dns_err {
                 global_proxy_pool().record_outcome(&sel.id, false, None, Some(bad_msg.clone()));
@@ -624,7 +715,10 @@ pub async fn send_repeater_request_with_pool(
                     scope_reason: scope_reason.clone(),
                     status: 0,
                     headers: HashMap::new(),
+                    ordered_headers: Vec::new(),
                     body: String::new(),
+                    is_binary: false,
+                    body_base64: None,
                     duration_ms: 0,
                     size_bytes: 0,
                     error: Some(format!("Upstream proxy '{}' blocked: {bad_msg}", sel.masked_url)),
@@ -633,12 +727,15 @@ pub async fn send_repeater_request_with_pool(
                 continue;
             }
             match reqwest::Proxy::all(&sel.raw_url).and_then(|px| {
-                reqwest::Client::builder()
+                let mut cb = reqwest::Client::builder()
                     .proxy(px)
                     .danger_accept_invalid_certs(req.insecure_tls)
                     .timeout(eff_timeout)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
+                    .redirect(reqwest::redirect::Policy::none());
+                if let Some((ref host_pin, ref addrs_pin)) = proxy_pin {
+                    cb = cb.resolve_to_addrs(host_pin, addrs_pin);
+                }
+                cb.build()
             }) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -650,7 +747,10 @@ pub async fn send_repeater_request_with_pool(
                         scope_reason: scope_reason.clone(),
                         status: 0,
                         headers: HashMap::new(),
+                        ordered_headers: Vec::new(),
                         body: String::new(),
+                        is_binary: false,
+                        body_base64: None,
                         duration_ms: 0,
                         size_bytes: 0,
                         error: Some(format!("Upstream proxy '{}' init failed: {clean_e}", sel.masked_url)),
@@ -757,9 +857,17 @@ pub async fn send_repeater_request_with_pool(
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 let mut headers: HashMap<String, String> = HashMap::new();
+                let mut ordered_headers: Vec<(String, String)> = Vec::new();
+                let mut content_type_low = String::new();
                 for (k, v) in resp.headers() {
                     let key = k.to_string();
                     let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
+                    if k.as_str().eq_ignore_ascii_case("content-type") {
+                        content_type_low = val.to_ascii_lowercase();
+                    }
+                    if ordered_headers.len() < 128 {
+                        ordered_headers.push((key.clone(), val.clone()));
+                    }
                     headers
                         .entry(key)
                         .and_modify(|existing| {
@@ -803,7 +911,38 @@ pub async fn send_repeater_request_with_pool(
                     }
                 }
                 let size_bytes = buf.len();
-                let mut body = String::from_utf8_lossy(&buf).into_owned();
+                let binary_ct = content_type_low.starts_with("image/")
+                    || content_type_low.starts_with("audio/")
+                    || content_type_low.starts_with("video/")
+                    || content_type_low.starts_with("font/")
+                    || content_type_low.starts_with("application/octet-stream")
+                    || content_type_low.starts_with("application/pdf")
+                    || content_type_low.starts_with("application/wasm")
+                    || content_type_low.starts_with("application/zip")
+                    || content_type_low.starts_with("application/gzip");
+                let is_binary = !buf.is_empty() && (binary_ct || std::str::from_utf8(&buf).is_err() || buf.contains(&0));
+                let body_base64 = if is_binary {
+                    use base64::Engine;
+                    let cap = buf.len().min(2 * 1024 * 1024);
+                    Some(base64::engine::general_purpose::STANDARD.encode(&buf[..cap]))
+                } else {
+                    None
+                };
+                let mut body = if is_binary {
+                    let hex_preview: String = buf
+                        .iter()
+                        .take(96)
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!(
+                        "[binary response: {size_bytes} bytes, content-type: {}]\nHex preview (first {} bytes): {hex_preview}",
+                        if content_type_low.is_empty() { "unknown" } else { &content_type_low },
+                        buf.len().min(96)
+                    )
+                } else {
+                    String::from_utf8_lossy(&buf).into_owned()
+                };
                 if truncated {
                     body.push_str("\n\n[abliterated.tools: response body truncated at 4 MiB limit]");
                 }
@@ -825,7 +964,10 @@ pub async fn send_repeater_request_with_pool(
                     scope_reason,
                     status,
                     headers,
+                    ordered_headers,
                     body,
+                    is_binary,
+                    body_base64,
                     duration_ms,
                     size_bytes,
                     error: stream_err,
@@ -848,7 +990,10 @@ pub async fn send_repeater_request_with_pool(
                     scope_reason: scope_reason.clone(),
                     status: 0,
                     headers: HashMap::new(),
+                    ordered_headers: Vec::new(),
                     body: String::new(),
+                    is_binary: false,
+                    body_base64: None,
                     duration_ms: started.elapsed().as_millis() as u64,
                     size_bytes: 0,
                     error: Some(err_msg),

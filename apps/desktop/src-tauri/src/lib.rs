@@ -1647,6 +1647,7 @@ async fn run_decoder(operation: String, input: String) -> Result<DecodeResult, S
 async fn send_http_repeater(
     mut req: RepeaterRequest,
     mandatory_scope_attestation: Option<bool>,
+    follow_redirects: Option<bool>,
 ) -> RepeaterResponse {
     if let Some(mand) = mandatory_scope_attestation {
         req.mandatory_scope_attestation = mand;
@@ -1654,13 +1655,15 @@ async fn send_http_repeater(
             req.enforce_scope = true;
         }
     }
-    repeater::send_repeater_request(req).await
+    repeater::send_repeater_request_with_redirects(req, true, follow_redirects.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
 async fn run_http_batch(
     mut req: BatchTestRequest,
     mandatory_scope_attestation: Option<bool>,
+    max_rps: Option<u32>,
 ) -> Vec<BatchResultRow> {
     if let Some(mand) = mandatory_scope_attestation {
         req.mandatory_scope_attestation = mand;
@@ -1668,7 +1671,7 @@ async fn run_http_batch(
             req.enforce_scope = true;
         }
     }
-    repeater::run_repeater_batch(req).await
+    repeater::run_repeater_batch_with_rps(req, max_rps).await
 }
 
 #[tauri::command]

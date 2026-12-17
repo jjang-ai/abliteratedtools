@@ -40,6 +40,12 @@ pub struct ReportFindingInput {
     #[serde(default)]
     pub cwe: Option<String>,
     #[serde(default)]
+    pub verification_status: Option<String>,
+    #[serde(default)]
+    pub poc_command: Option<String>,
+    #[serde(default)]
+    pub evidence_http_ids: Vec<String>,
+    #[serde(default)]
     pub snippet: Option<String>,
     pub description: String,
     pub source_sink_trace: Vec<String>,
@@ -371,6 +377,30 @@ fn render_markdown(req: &ExportReportRequest) -> String {
                 md.push_str(&format!("- **CVSS v3.1 Vector:** `{safe_vec}`\n"));
             }
         }
+        if let Some(cwe) = f.cwe.as_deref().filter(|v| !v.trim().is_empty()) {
+            let safe_cwe = sanitize_md_inline(cwe);
+            if !safe_cwe.is_empty() {
+                md.push_str(&format!("- **CWE:** `{safe_cwe}`\n"));
+            }
+        }
+        if let Some(vs) = f.verification_status.as_deref().filter(|v| !v.trim().is_empty()) {
+            let safe_vs = sanitize_md_inline(vs);
+            if !safe_vs.is_empty() {
+                md.push_str(&format!("- **Verification Status:** `{safe_vs}`\n"));
+            }
+        }
+        if !f.evidence_http_ids.is_empty() {
+            let safe_ids: Vec<String> = f
+                .evidence_http_ids
+                .iter()
+                .map(|id| sanitize_md_inline(id))
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("`{id}`"))
+                .collect();
+            if !safe_ids.is_empty() {
+                md.push_str(&format!("- **Evidence HTTP IDs:** {}\n", safe_ids.join(", ")));
+            }
+        }
         if let Some(t) = &f.target {
             let safe_t = sanitize_md_inline(t);
             if !safe_t.is_empty() {
@@ -394,6 +424,11 @@ fn render_markdown(req: &ExportReportRequest) -> String {
                 md.push_str(&format!("{}. `{}`\n", i + 1, sanitize_md_inline(step)));
             }
             md.push('\n');
+        }
+        if let Some(cmd) = f.poc_command.as_deref().filter(|c| !c.trim().is_empty()) {
+            let safe_cmd = sanitize_md_code_block(cmd);
+            let fence = markdown_fence_for(&safe_cmd);
+            md.push_str(&format!("#### Reproducible PoC Command\n{fence}\n{safe_cmd}\n{fence}\n\n"));
         }
         if !f.poc.trim().is_empty() {
             let safe_poc = sanitize_md_code_block(&f.poc);
@@ -440,6 +475,34 @@ fn render_html(req: &ExportReportRequest) -> String {
             .filter(|v| !v.trim().is_empty())
             .map(|v| format!("<div class=\"muted\">CVSS v3.1: <code>{}</code></div>", escape_html(v)))
             .unwrap_or_default();
+        let cwe_line = f
+            .cwe
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| format!("<div class=\"muted\">CWE: <code>{}</code></div>", escape_html(v)))
+            .unwrap_or_default();
+        let verification_line = f
+            .verification_status
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| format!("<div class=\"muted\">Verification: <code>{}</code></div>", escape_html(v)))
+            .unwrap_or_default();
+        let evidence_line = if f.evidence_http_ids.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = f
+                .evidence_http_ids
+                .iter()
+                .map(|id| format!("<code>{}</code>", escape_html(id)))
+                .collect();
+            format!("<div class=\"muted\">HTTP Evidence: {}</div>", items.join(", "))
+        };
+        let poc_cmd_section = f
+            .poc_command
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| format!("<h4>Reproducible PoC Command</h4><pre>{}</pre>", escape_html(c)))
+            .unwrap_or_default();
         let target_line = f
             .target
             .as_deref()
@@ -462,10 +525,11 @@ fn render_html(req: &ExportReportRequest) -> String {
             r#"<section class="card">
   <div class="meta"><span class="badge sev-{sev}">{sev_up} · CVSS {cvss:.1}</span> <span class="muted">{id} · {status}</span></div>
   <h3>{title}</h3>
-  {vector_line}{target_line}{file_line}
+  {vector_line}{cwe_line}{verification_line}{evidence_line}{target_line}{file_line}
   <p>{desc}</p>
   <h4>Source → Sink Trace</h4>
   <ol>{trace}</ol>
+  {poc_cmd_section}
   <h4>Verification Evidence</h4>
   <pre>{poc}</pre>
   <h4>Remediation</h4>
@@ -478,6 +542,10 @@ fn render_html(req: &ExportReportRequest) -> String {
             status = escape_html(&f.status.to_uppercase()),
             title = escape_html(&f.title),
             vector_line = vector_line,
+            cwe_line = cwe_line,
+            verification_line = verification_line,
+            evidence_line = evidence_line,
+            poc_cmd_section = poc_cmd_section,
             target_line = target_line,
             file_line = file_line,
             desc = escape_html(&f.description),
@@ -657,6 +725,9 @@ fn render_sarif(req: &ExportReportRequest) -> Result<String, String> {
                     "severity": f.severity,
                     "status": f.status,
                     "cwe": f.cwe,
+                    "verificationStatus": f.verification_status,
+                    "pocCommand": f.poc_command,
+                    "evidenceHttpIds": f.evidence_http_ids,
                     "tags": result_tags,
                     "sourceSinkTrace": f.source_sink_trace,
                     "poc": f.poc
@@ -709,6 +780,9 @@ mod tests {
                 file_path: Some(r"C:\work\demo\src\auth.ts".into()),
                 line_number: Some(42),
                 cwe: Some("CWE-347".into()),
+                verification_status: Some("dynamically_verified".into()),
+                poc_command: Some("curl -s https://api.acme-lab.local/auth -H 'Authorization: Bearer eyJ...'".into()),
+                evidence_http_ids: vec!["http-agent-123".into()],
                 snippet: Some("jwt.verify(token, key)".into()),
                 description: "Accepts unsigned JWTs".into(),
                 source_sink_trace: vec!["src/auth.ts:42".into()],
@@ -765,6 +839,9 @@ mod tests {
                 file_path: Some("src/a`b.ts".into()),
                 line_number: Some(10),
                 cwe: None,
+                verification_status: None,
+                poc_command: None,
+                evidence_http_ids: Vec::new(),
                 snippet: None,
                 description: "Desc".into(),
                 source_sink_trace: vec!["step`1\nbreak".into()],

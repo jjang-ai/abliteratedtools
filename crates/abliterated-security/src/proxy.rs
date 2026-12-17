@@ -451,6 +451,27 @@ impl ProxyManager {
         }
     }
 
+    /// Lists only pending intercepts belonging to `workspace_root` (or untagged intercepts).
+    pub fn list_pending_intercepts_for_workspace(&self, workspace_root: &str) -> Vec<InterceptedRequest> {
+        let want_ws = canonicalize_workspace_tag(workspace_root);
+        if let Ok(map) = self.pending_intercepts.lock() {
+            let mut items: Vec<InterceptedRequest> = map
+                .values()
+                .filter(|e| match (&e.request.workspace_root, &want_ws) {
+                    (None, _) => true,
+                    (Some(ws), Some(want)) => canonicalize_workspace_tag(ws)
+                        .is_some_and(|c| abliterated_platform::paths_equal_platform(&c, want)),
+                    (Some(_), None) => false,
+                })
+                .map(|e| e.request.clone())
+                .collect();
+            items.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+            items
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn drop_all_pending_intercepts(&self) {
         if let Ok(mut map) = self.pending_intercepts.lock() {
             for (_, entry) in map.drain() {
@@ -463,6 +484,37 @@ impl ProxyManager {
                 });
             }
         }
+    }
+
+    /// Drops only pending intercepts belonging to `workspace_root` (or untagged), returning dropped count.
+    pub fn drop_all_pending_intercepts_for_workspace(&self, workspace_root: &str) -> usize {
+        let want_ws = canonicalize_workspace_tag(workspace_root);
+        let mut dropped = 0usize;
+        if let Ok(mut map) = self.pending_intercepts.lock() {
+            let drop_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, e)| match (&e.request.workspace_root, &want_ws) {
+                    (None, _) => true,
+                    (Some(ws), Some(want)) => canonicalize_workspace_tag(ws)
+                        .is_some_and(|c| abliterated_platform::paths_equal_platform(&c, want)),
+                    (Some(_), None) => false,
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in drop_ids {
+                if let Some(entry) = map.remove(&id) {
+                    dropped += 1;
+                    let _ = entry.tx.send(InterceptResolution {
+                        action: "drop".to_string(),
+                        method: None,
+                        url: None,
+                        headers: None,
+                        body: None,
+                    });
+                }
+            }
+        }
+        dropped
     }
 
     /// Atomically disables Breakpoint Intercept AND drops all currently held requests (fail-closed),
@@ -510,6 +562,32 @@ impl ProxyManager {
 
     pub fn resolve_intercept(&self, id: &str, resolution: InterceptResolution) -> bool {
         if let Ok(mut map) = self.pending_intercepts.lock() {
+            if let Some(entry) = map.remove(id) {
+                let _ = entry.tx.send(resolution);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves a pending intercept only if it belongs to `workspace_root` (or is untagged).
+    pub fn resolve_intercept_for_workspace(
+        &self,
+        id: &str,
+        workspace_root: &str,
+        resolution: InterceptResolution,
+    ) -> bool {
+        let want_ws = canonicalize_workspace_tag(workspace_root);
+        if let Ok(mut map) = self.pending_intercepts.lock() {
+            let allowed = map.get(id).is_some_and(|e| match (&e.request.workspace_root, &want_ws) {
+                (None, _) => true,
+                (Some(ws), Some(want)) => canonicalize_workspace_tag(ws)
+                    .is_some_and(|c| abliterated_platform::paths_equal_platform(&c, want)),
+                (Some(_), None) => false,
+            });
+            if !allowed {
+                return false;
+            }
             if let Some(entry) = map.remove(id) {
                 let _ = entry.tx.send(resolution);
                 return true;
@@ -898,12 +976,12 @@ where
         .map_err(|e| HttpReadError::Io(e.to_string()))
 }
 
-async fn read_chunked_body<S>(
+async fn read_chunked_body_with_leftover<S>(
     stream: &mut S,
     mut raw: Vec<u8>,
     max_bytes: usize,
     deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, HttpReadError>
+) -> Result<(Vec<u8>, Vec<u8>), HttpReadError>
 where
     S: AsyncRead + Unpin,
 {
@@ -989,7 +1067,7 @@ where
                 };
                 if line_end == 0 {
                     raw.drain(..2);
-                    return Ok(decoded);
+                    return Ok((decoded, raw));
                 }
                 let trailer_line = &raw[..line_end];
                 if trailer_line
@@ -1080,17 +1158,37 @@ fn has_illegal_http_header_value_bytes(val: &str) -> bool {
     val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
+#[cfg(test)]
 async fn read_full_http_request<S>(stream: &mut S) -> Result<(String, Vec<u8>), HttpReadError>
 where
     S: AsyncRead + Unpin,
 {
+    let mut leftover = Vec::new();
+    read_full_http_request_buffered(stream, &mut leftover).await
+}
+
+async fn read_full_http_request_buffered<S>(
+    stream: &mut S,
+    leftover: &mut Vec<u8>,
+) -> Result<(String, Vec<u8>), HttpReadError>
+where
+    S: AsyncRead + Unpin,
+{
     let deadline = tokio::time::Instant::now() + MAX_HTTP_READ_DURATION;
-    let mut buf = Vec::with_capacity(8192);
+    let mut buf = std::mem::take(leftover);
+    if buf.capacity() < 8192 {
+        buf.reserve(8192 - buf.capacity());
+    }
     let mut temp = [0u8; 4096];
-    let mut header_end = None;
+    let mut header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
 
     // 1. Read until \r\n\r\n (cap headers at 64 KiB within overall request deadline)
     while header_end.is_none() {
+        if buf.len() > 65_536 {
+            return Err(HttpReadError::BadRequest(
+                "HTTP request headers exceeded 64 KiB".to_string(),
+            ));
+        }
         let n = read_with_deadline(
             stream,
             &mut temp,
@@ -1210,7 +1308,9 @@ where
                 transfer_codings.join(", ")
             )));
         }
-        let decoded = read_chunked_body(stream, body_bytes, MAX_PROXY_REQ_BYTES, deadline).await?;
+        let (decoded, rem) =
+            read_chunked_body_with_leftover(stream, body_bytes, MAX_PROXY_REQ_BYTES, deadline).await?;
+        *leftover = rem;
         return Ok((head, decoded));
     }
 
@@ -1237,7 +1337,9 @@ where
         }
         body_bytes.extend_from_slice(&temp[..n]);
     }
-    body_bytes.truncate(expected_len);
+    if body_bytes.len() > expected_len {
+        *leftover = body_bytes.split_off(expected_len);
+    }
 
     Ok((head, body_bytes))
 }
@@ -1852,7 +1954,8 @@ where
     G: Fn(InterceptedRequest) + Send + Sync,
     H: Fn(String) + Send + Sync,
 {
-    let (head_part, body_part) = match read_full_http_request(&mut stream).await {
+    let mut plain_leftover: Vec<u8> = Vec::new();
+    let (head_part, body_part) = match read_full_http_request_buffered(&mut stream, &mut plain_leftover).await {
         Ok(parsed) => parsed,
         Err(HttpReadError::BadRequest(msg)) => {
             write_simple_http_error(&mut stream, "400 Bad Request", &msg).await;
@@ -1938,11 +2041,13 @@ where
                 .map_err(|e| format!("MITM TLS handshake failed for {clean_target}: {e}"))?;
 
             // Support HTTP/1.1 keep-alive inside MITM TLS tunnels (up to 64 requests per tunnel)
+            let mut tls_leftover: Vec<u8> = Vec::new();
             for _ in 0..64 {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let (inner_head, inner_body) = match read_full_http_request(&mut tls_stream).await {
+                let (inner_head, inner_body) =
+                    match read_full_http_request_buffered(&mut tls_stream, &mut tls_leftover).await {
                     Ok((h, _)) if h.is_empty() => break,
                     Ok(parsed) => parsed,
                     Err(HttpReadError::BadRequest(msg)) => {
@@ -2011,7 +2116,7 @@ where
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                match read_full_http_request(&mut stream).await {
+                match read_full_http_request_buffered(&mut stream, &mut plain_leftover).await {
                     Ok((hd, _)) if hd.is_empty() => break,
                     Ok(pair) => pair,
                     Err(HttpReadError::BadRequest(msg)) => {
@@ -2238,6 +2343,7 @@ where
     // Live Breakpoint Intercept Queue (when enabled, pause until operator clicks Forward / Modify / Drop)
     // Check `intercept_enabled` & `shutdown_rx` strictly INSIDE `pending_intercepts.lock()` to eliminate
     // TOCTOU races where disarming/stopping leaves an orphaned request stuck for 120s.
+    let mut intercept_edited_headers = false;
     if intercept_enabled.load(Ordering::SeqCst) && !*shutdown_rx.borrow() {
         let intercept_id = format!("int-{}", &Uuid::new_v4().to_string()[..8]);
         let (tx, rx) = oneshot::channel();
@@ -2338,7 +2444,19 @@ where
             }
             if let Some(m) = resolution.method {
                 if !m.trim().is_empty() {
-                    method = m.trim().to_uppercase();
+                    let cand = m.trim().to_uppercase();
+                    if cand.parse::<reqwest::Method>().is_err()
+                        || cand.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                    {
+                        write_simple_http_error(
+                            stream,
+                            "400 Bad Request",
+                            "Invalid HTTP request method in intercept resolution",
+                        )
+                        .await;
+                        return Ok(false);
+                    }
+                    method = cand;
                 }
             }
             if let Some(u) = resolution.url {
@@ -2347,6 +2465,7 @@ where
                 }
             }
             if let Some(h) = resolution.headers {
+                intercept_edited_headers = true;
                 req_headers = h;
             }
             if let Some(b) = resolution.body {
@@ -2451,7 +2570,22 @@ where
         let ws_rules = scope_rules.read().map(|g| g.clone()).unwrap_or_default();
         let ws_insecure = allow_insecure_upstream_tls.load(Ordering::SeqCst);
         let started = Instant::now();
-        let mut raw_upgrade = format!("{method} {path} HTTP/1.1\r\nHost: {ws_host_header}\r\n");
+        let safe_ws_path: String = path
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect();
+        let ws_host_override = if intercept_edited_headers {
+            req_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty() && validate_request_authority(v, parsed.scheme()).is_ok())
+                .map(String::from)
+        } else {
+            None
+        };
+        let effective_ws_host = ws_host_override.as_deref().unwrap_or(&ws_host_header);
+        let mut raw_upgrade = format!("{method} {safe_ws_path} HTTP/1.1\r\nHost: {effective_ws_host}\r\n");
         for (k, v) in &req_headers {
             let kt = k.trim();
             if kt.is_empty()
@@ -2500,26 +2634,41 @@ where
                                     if !body_bytes.is_empty() {
                                         let _ = wss_upstream.write_all(&body_bytes).await;
                                     }
-                                    on_capture(CapturedHttpRecord {
-                                        id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                                        method,
-                                        host,
-                                        path,
-                                        url,
-                                        status: 101,
-                                        length: body_bytes.len(),
-                                        duration_ms: started.elapsed().as_millis() as u64,
-                                        tags: vec!["HTTPS-MITM".into(), "WEBSOCKET".into()],
-                                        timestamp: Local::now().format("%H:%M:%S").to_string(),
-                                        req_headers,
-                                        req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
-                                        res_headers: HashMap::new(),
-                                        res_body: "[WSS WebSocket upgrade tunnelled]".into(),
-                                        workspace_root: origin_workspace_root.clone(),
-                                    });
-                                    tokio::select! {
-                                        _ = shutdown_rx.changed() => {}
-                                        _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut wss_upstream)) => {}
+                                    match read_ws_upgrade_response(&mut wss_upstream).await {
+                                        Ok((ws_status, ws_res_headers, raw_resp_bytes)) => {
+                                            let write_ok = stream.write_all(&raw_resp_bytes).await.is_ok()
+                                                && stream.flush().await.is_ok();
+                                            on_capture(CapturedHttpRecord {
+                                                id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                                                method,
+                                                host,
+                                                path,
+                                                url,
+                                                status: ws_status,
+                                                length: raw_resp_bytes.len(),
+                                                duration_ms: started.elapsed().as_millis() as u64,
+                                                tags: vec!["HTTPS-MITM".into(), "WEBSOCKET".into()],
+                                                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                                req_headers,
+                                                req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                                                res_headers: ws_res_headers,
+                                                res_body: if ws_status == 101 {
+                                                    "[WSS WebSocket upgrade tunnelled]".into()
+                                                } else {
+                                                    format!("[WSS upgrade returned HTTP {ws_status}]")
+                                                },
+                                                workspace_root: origin_workspace_root.clone(),
+                                            });
+                                            if write_ok && ws_status == 101 {
+                                                tokio::select! {
+                                                    _ = shutdown_rx.changed() => {}
+                                                    _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut wss_upstream)) => {}
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            write_simple_http_error(stream, "502 Bad Gateway", &format!("WSS upstream handshake error: {e}")).await;
+                                        }
                                     }
                                 }
                             }
@@ -2538,26 +2687,41 @@ where
                     if !body_bytes.is_empty() {
                         let _ = base_upstream.write_all(&body_bytes).await;
                     }
-                    on_capture(CapturedHttpRecord {
-                        id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                        method,
-                        host,
-                        path,
-                        url,
-                        status: 101,
-                        length: body_bytes.len(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        tags: vec!["WEBSOCKET".into()],
-                        timestamp: Local::now().format("%H:%M:%S").to_string(),
-                        req_headers,
-                        req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
-                        res_headers: HashMap::new(),
-                        res_body: "[WebSocket upgrade tunnelled]".into(),
-                        workspace_root: origin_workspace_root.clone(),
-                    });
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => {}
-                        _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut base_upstream)) => {}
+                    match read_ws_upgrade_response(&mut base_upstream).await {
+                        Ok((ws_status, ws_res_headers, raw_resp_bytes)) => {
+                            let write_ok = stream.write_all(&raw_resp_bytes).await.is_ok()
+                                && stream.flush().await.is_ok();
+                            on_capture(CapturedHttpRecord {
+                                id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                                method,
+                                host,
+                                path,
+                                url,
+                                status: ws_status,
+                                length: raw_resp_bytes.len(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                tags: vec!["WEBSOCKET".into()],
+                                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                req_headers,
+                                req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                                res_headers: ws_res_headers,
+                                res_body: if ws_status == 101 {
+                                    "[WebSocket upgrade tunnelled]".into()
+                                } else {
+                                    format!("[WebSocket upgrade returned HTTP {ws_status}]")
+                                },
+                                workspace_root: origin_workspace_root.clone(),
+                            });
+                            if write_ok && ws_status == 101 {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => {}
+                                    _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut base_upstream)) => {}
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            write_simple_http_error(stream, "502 Bad Gateway", &format!("WebSocket upstream handshake error: {e}")).await;
+                        }
                     }
                 }
             }
@@ -2793,10 +2957,23 @@ where
         };
         let mut builder = active_client.request(req_method.clone(), &url);
         for (k, v) in &req_headers {
+            // Preserve operator-modified `Host` headers from Proxy Intercept (virtual-host / Host header testing),
+            // while stripping normal `Host` so reqwest derives canonical authority from URL.
+            if k.eq_ignore_ascii_case("host") {
+                if intercept_edited_headers {
+                    let vt = v.trim();
+                    if !vt.is_empty()
+                        && !vt.eq_ignore_ascii_case(&host)
+                        && validate_request_authority(vt, parsed.scheme()).is_ok()
+                    {
+                        builder = builder.header("Host", vt);
+                    }
+                }
+                continue;
+            }
             // Strip `accept-encoding` so reqwest transparently negotiates & decompresses gzip/deflate/br
             // bodies for both downstream clients and passive workflows / HTTPQL search.
-            if !k.eq_ignore_ascii_case("host")
-                && !k.eq_ignore_ascii_case("content-length")
+            if !k.eq_ignore_ascii_case("content-length")
                 && !k.eq_ignore_ascii_case("accept-encoding")
                 && !is_hop_by_hop_header(k, &req_connection_nominated)
             {
@@ -2903,10 +3080,25 @@ where
                         })
                         .or_insert_with(|| safe_val.clone());
                 }
-                // Strip RFC 9110 hop-by-hop, content-length, and content-encoding headers before emitting
-                // controlled decompressed framing.
+                // Strip RFC 9110 hop-by-hop & content-length headers before emitting controlled framing.
+                // Only strip `content-encoding` on non-HEAD/non-bodyless responses when the codec is one
+                // reqwest transparently decompressed (gzip/deflate/br) — preserve `zstd` & HEAD metadata!
+                let is_decoded_ce = k.as_str().eq_ignore_ascii_case("content-encoding")
+                    && !is_head_request
+                    && !((100..=199).contains(&status) || status == 204 || status == 304)
+                    && {
+                        let codings: Vec<&str> = safe_val
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        !codings.is_empty()
+                            && codings.iter().all(|c| {
+                                matches!(c.to_ascii_lowercase().as_str(), "gzip" | "x-gzip" | "deflate" | "br")
+                            })
+                    };
                 if !k.as_str().eq_ignore_ascii_case("content-length")
-                    && !k.as_str().eq_ignore_ascii_case("content-encoding")
+                    && !is_decoded_ce
                     && !is_hop_by_hop_header(k.as_str(), &resp_connection_nominated)
                 {
                     raw_resp.push_str(&format!("{k}: {safe_val}\r\n"));
@@ -3169,6 +3361,65 @@ where
     }
 
     Ok(keep_alive_ok)
+}
+
+/// Reads the upstream HTTP response header block for a WebSocket upgrade handshake,
+/// returning `(status_code, parsed_headers, raw_bytes_including_any_coalesced_frames)`.
+async fn read_ws_upgrade_response<S>(
+    upstream: &mut S,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), String>
+where
+    S: AsyncRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut buf = Vec::with_capacity(2048);
+    let mut temp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 32_768 {
+            return Err("WebSocket upstream handshake headers exceeded 32 KiB".into());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("Timed out waiting for WebSocket upstream handshake response".into());
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let n = tokio::time::timeout(rem, upstream.read(&mut temp))
+            .await
+            .map_err(|_| "Timed out waiting for WebSocket upstream handshake response".to_string())?
+            .map_err(|e| format!("WebSocket upstream read error: {e}"))?;
+        if n == 0 {
+            return Err("WebSocket upstream closed before completing HTTP handshake".into());
+        }
+        buf.extend_from_slice(&temp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if !key.is_empty() {
+                headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str(", ");
+                        existing.push_str(&val);
+                    })
+                    .or_insert(val);
+            }
+        }
+    }
+    Ok((status, headers, buf))
 }
 
 /// Passive traffic tagging workflows running in Rust on every proxied record.

@@ -4138,6 +4138,7 @@ async fn exec_web3_rpc_call(
     }
 
     let record = crate::autonomous_tools::build_captured_http_record(
+        workspace_root,
         "POST",
         rpc_url,
         &req_headers_copy,

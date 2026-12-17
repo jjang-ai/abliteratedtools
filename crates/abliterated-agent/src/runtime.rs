@@ -4484,11 +4484,54 @@ where
                 .map(|s| s.trim().to_ascii_uppercase())
                 .filter(|m| matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"))
                 .unwrap_or_else(|| "GET".to_string());
-            let headers = args
+            let mut headers = args
                 .get("headers")
                 .and_then(Value::as_str)
                 .map(|s| abliterated_platform::safe_truncate_prefix(s, 8192))
                 .unwrap_or_default();
+            if let Some(sname) = args
+                .get("session_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(snap) = crate::tools::snapshot_http_session_jar(
+                    &req.workspace_root,
+                    &req.thread_id,
+                    sname,
+                    parsed_u.as_str(),
+                ) {
+                    let mut existing_keys: std::collections::HashSet<String> = headers
+                        .lines()
+                        .filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase()))
+                        .collect();
+                    let mut appended: Vec<String> = Vec::new();
+                    if !snap.cookies.is_empty() && !existing_keys.contains("cookie") {
+                        let pairs: Vec<String> = snap
+                            .cookies
+                            .iter()
+                            .map(|c| format!("{}={}", c.name, c.value))
+                            .collect();
+                        appended.push(format!("Cookie: {}", pairs.join("; ")));
+                        existing_keys.insert("cookie".into());
+                    }
+                    let mut extra_list: Vec<(String, String)> = snap.extra_headers.into_iter().collect();
+                    extra_list.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (hk, hv) in extra_list {
+                        if !existing_keys.contains(&hk.to_ascii_lowercase()) {
+                            appended.push(format!("{hk}: {hv}"));
+                            existing_keys.insert(hk.to_ascii_lowercase());
+                        }
+                    }
+                    if !appended.is_empty() {
+                        if !headers.is_empty() && !headers.ends_with('\n') {
+                            headers.push('\n');
+                        }
+                        headers.push_str(&appended.join("\n"));
+                        headers = abliterated_platform::safe_truncate_prefix(&headers, 8192);
+                    }
+                }
+            }
             let body = args
                 .get("body")
                 .and_then(Value::as_str)

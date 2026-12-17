@@ -1473,6 +1473,7 @@ fn is_sensitive_http_header(name: &str) -> bool {
 /// Builds a `CapturedHttpRecord`-compatible JSON payload from a completed Repeater/agent HTTP exchange
 /// so agent HTTP/RPC requests stream live into HTTPQL Workbench & Proxy Stream.
 pub(crate) fn build_captured_http_record(
+    workspace_root: &str,
     method: &str,
     url: &str,
     req_headers: &HashMap<String, String>,
@@ -1549,6 +1550,7 @@ pub(crate) fn build_captured_http_record(
         "reqBody": safe_truncate_prefix(req_body, 16_000),
         "resHeaders": safe_res_headers,
         "resBody": safe_truncate_prefix(&resp.body, 16_000),
+        "workspaceRoot": (!workspace_root.trim().is_empty()).then_some(workspace_root),
     })
 }
 
@@ -2232,6 +2234,7 @@ pub fn cleanup_workspace_disk_artifacts(workspace_root: &str) {
     if !drop_tids.is_empty() {
         cleanup_thread_tool_state(&drop_tids);
     }
+    crate::tools::clear_workspace_http_sessions(workspace_root);
 }
 
 /// Exports workspace blackboard entries as a JSON array string for `WorkspaceBundle` export.
@@ -4905,7 +4908,7 @@ async fn exec_http_security_audit(
         .filter(|s| !s.is_empty())
         .map(String::from);
     if let Some(ref sname) = session_name {
-        crate::tools::apply_http_session_jar(thread_id, sname, &url, &mut headers);
+        let _ = crate::tools::apply_http_session_jar(workspace_root, thread_id, sname, &url, &mut headers);
     }
     let probed_origin = if check_cors {
         if let Some((_, existing_origin)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin")) {
@@ -4973,7 +4976,7 @@ async fn exec_http_security_audit(
         };
     }
     if let Some(ref sname) = session_name {
-        crate::tools::record_http_session_jar(thread_id, sname, &url, &audit_req_headers, &resp.headers);
+        crate::tools::record_http_session_jar(workspace_root, thread_id, sname, &url, &audit_req_headers, &resp.headers);
     }
 
     let get_hdr = |want: &str| -> Option<&str> {
@@ -5244,6 +5247,7 @@ async fn exec_http_security_audit(
         .map(|p| format!(" via {p}"))
         .unwrap_or_default();
     let record = build_captured_http_record(
+        workspace_root,
         &method,
         &url,
         &audit_req_headers,

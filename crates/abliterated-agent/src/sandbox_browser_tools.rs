@@ -3034,15 +3034,16 @@ async fn exec_headless_browser_tool(
             .as_deref()
             .or(effective_target_url)
             .unwrap_or("");
-        if let Some(sname) = args
+        let requested_session_name = args
             .get("session_name")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .map(String::from);
+        if let Some(ref sname) = requested_session_name {
             if !seed_url_for_auth.is_empty() {
                 if let Some(snap) =
-                    crate::tools::snapshot_http_session_jar(thread_id, sname, seed_url_for_auth)
+                    crate::tools::snapshot_http_session_jar(workspace_root, thread_id, sname, seed_url_for_auth)
                 {
                     for (hk, hv) in snap.extra_headers {
                         session_scoped_headers.push((hk, hv));
@@ -3423,6 +3424,17 @@ async fn exec_headless_browser_tool(
                 .ok()
                 .and_then(|v| v.get("cookies").cloned())
                 .unwrap_or(json!([]));
+            if let Some(ref sname) = requested_session_name {
+                if final_url.starts_with("http://") || final_url.starts_with("https://") {
+                    crate::tools::record_cdp_cookies_into_http_session_jar(
+                        workspace_root,
+                        thread_id,
+                        sname,
+                        final_url,
+                        &cks,
+                    );
+                }
+            }
             (dom_summary, cks, step_results, saved_shots)
         } else {
             // Remove any screenshots taken during out-of-scope navigation so no out-of-scope artifact remains on disk.

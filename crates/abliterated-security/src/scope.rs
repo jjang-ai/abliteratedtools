@@ -45,7 +45,7 @@ pub fn evaluate_scope(target: &str, rules: &[ScopeRule]) -> ScopeDecision {
             allowed: false,
             target: trimmed.to_string(),
             matched_rule: None,
-            reason: "Only http:// and https:// schemes with valid RFC-1035 host or IP are permitted".to_string(),
+            reason: "Only http://, https://, ws://, and wss:// schemes with valid RFC-1035 host or IP are permitted".to_string(),
         };
     }
 
@@ -261,7 +261,18 @@ pub fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<Str
     if mode == "allow" {
         if matches!(
             lower.as_str(),
-            "*" | "*.*" | "0.0.0.0/0" | "::/0" | "http://*" | "https://*" | "http://*/*" | "https://*/*"
+            "*"
+                | "*.*"
+                | "0.0.0.0/0"
+                | "::/0"
+                | "http://*"
+                | "https://*"
+                | "ws://*"
+                | "wss://*"
+                | "http://*/*"
+                | "https://*/*"
+                | "ws://*/*"
+                | "wss://*/*"
         ) {
             return Err("Refusing blanket wildcard ALLOW rule ('*', '0.0.0.0/0', '::/0'); specify the exact authorized host, domain, URL, or CIDR.".to_string());
         }
@@ -285,7 +296,11 @@ pub fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<Str
             return Ok(trimmed.to_string());
         }
         // 3. URL / authority host extraction (resolves hex/decimal/octal IPv4 like 0xa9fea9fe & 2852039166!)
-        let synthetic_url = if lower.starts_with("http://") || lower.starts_with("https://") {
+        let synthetic_url = if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+        {
             lower.clone()
         } else {
             format!("http://{lower}")
@@ -418,6 +433,10 @@ pub fn evaluate_connect_scope(
             (Some("http"), rest)
         } else if let Some(rest) = pat.strip_prefix("https://") {
             (Some("https"), rest)
+        } else if let Some(rest) = pat.strip_prefix("ws://") {
+            (Some("ws"), rest)
+        } else if let Some(rest) = pat.strip_prefix("wss://") {
+            (Some("wss"), rest)
         } else {
             (None, pat.as_str())
         };
@@ -488,6 +507,10 @@ pub fn evaluate_connect_scope(
                 ("http://", rest)
             } else if let Some(rest) = pat.strip_prefix("https://") {
                 ("https://", rest)
+            } else if let Some(rest) = pat.strip_prefix("ws://") {
+                ("ws://", rest)
+            } else if let Some(rest) = pat.strip_prefix("wss://") {
+                ("wss://", rest)
             } else {
                 ("", pat.as_str())
             };
@@ -573,6 +596,8 @@ pub fn validate_resolved_ips_against_scope(
             let host_only = pat
                 .strip_prefix("http://")
                 .or_else(|| pat.strip_prefix("https://"))
+                .or_else(|| pat.strip_prefix("ws://"))
+                .or_else(|| pat.strip_prefix("wss://"))
                 .unwrap_or(pat)
                 .split('/')
                 .next()
@@ -637,6 +662,8 @@ pub fn has_path_or_port_scoped_deny_for_host(host: &str, rules: &[ScopeRule]) ->
         let body = pat
             .strip_prefix("http://")
             .or_else(|| pat.strip_prefix("https://"))
+            .or_else(|| pat.strip_prefix("ws://"))
+            .or_else(|| pat.strip_prefix("wss://"))
             .unwrap_or(pat.as_str());
         let (rule_auth, pat_path_opt) = split_rule_authority_and_path(body);
         let pat_port = parse_explicit_authority_port(rule_auth);
@@ -732,7 +759,8 @@ fn extract_host_and_path(raw: &str) -> (bool, Option<String>, String, Option<u16
         if let Ok(parsed) = Url::parse(raw) {
             let scheme = parsed.scheme().to_lowercase();
             let host = normalize_host(parsed.host_str().unwrap_or(""));
-            let ok = (scheme == "http" || scheme == "https") && is_valid_scope_host(&host);
+            let ok = matches!(scheme.as_str(), "http" | "https" | "ws" | "wss")
+                && is_valid_scope_host(&host);
             let port = parsed.port_or_known_default();
             return (ok, Some(scheme), host, port, parsed.path().to_string());
         }
@@ -891,6 +919,8 @@ pub(crate) fn has_port_scoped_deny_for_host(raw_host: &str, rules: &[ScopeRule])
         let body = pat
             .strip_prefix("http://")
             .or_else(|| pat.strip_prefix("https://"))
+            .or_else(|| pat.strip_prefix("ws://"))
+            .or_else(|| pat.strip_prefix("wss://"))
             .unwrap_or(pat.as_str());
         if body.contains("://") {
             continue;
@@ -953,13 +983,17 @@ fn matches_pattern(
         return host == normalize_host(&pat);
     }
 
-    // Parse optional http:// or https:// scheme.
-    // DENY rules remain scheme-broad (fail-closed across http/https); ALLOW rules with an explicit
-    // scheme enforce that scheme so `ALLOW https://api.local` never authorizes plaintext `http://`.
+    // Parse optional http://, https://, ws://, or wss:// scheme.
+    // DENY rules remain scheme-broad (fail-closed across http/https/ws/wss); ALLOW rules with an explicit
+    // scheme enforce transport security (https allows https+wss; http allows http+ws; ws/wss match strictly).
     let (rule_scheme, body) = if let Some(rest) = pat.strip_prefix("http://") {
         (Some("http"), rest)
     } else if let Some(rest) = pat.strip_prefix("https://") {
         (Some("https"), rest)
+    } else if let Some(rest) = pat.strip_prefix("ws://") {
+        (Some("ws"), rest)
+    } else if let Some(rest) = pat.strip_prefix("wss://") {
+        (Some("wss"), rest)
     } else if pat.contains("://") {
         return false;
     } else {
@@ -967,7 +1001,12 @@ fn matches_pattern(
     };
     if !is_deny {
         if let Some(req_scheme) = rule_scheme {
-            if target_scheme != Some(req_scheme) {
+            let scheme_matches = match req_scheme {
+                "https" => matches!(target_scheme, Some("https" | "wss")),
+                "http" => matches!(target_scheme, Some("http" | "ws")),
+                other => target_scheme == Some(other),
+            };
+            if !scheme_matches {
                 return false;
             }
         }
