@@ -195,6 +195,8 @@ export const SettingsPage: React.FC = () => {
     addScopeRule,
     toggleScopeRule,
     removeScopeRule,
+    mountedFolders,
+    unmountExternalFolder,
     detectedTools,
     setDetectedTools,
     proxyRunning,
@@ -266,6 +268,8 @@ export const SettingsPage: React.FC = () => {
       addScopeRule: s.addScopeRule,
       toggleScopeRule: s.toggleScopeRule,
       removeScopeRule: s.removeScopeRule,
+      mountedFolders: s.mountedFolders,
+      unmountExternalFolder: s.unmountExternalFolder,
       detectedTools: s.detectedTools,
       setDetectedTools: s.setDetectedTools,
       proxyRunning: s.proxyRunning,
@@ -5159,6 +5163,81 @@ export const SettingsPage: React.FC = () => {
                   }}
                 >
                   {scopeTestResult.allowed ? "ALLOWED" : "BLOCKED"} — {scopeTestResult.reason}
+                </div>
+              )}
+            </div>
+
+            {/* Mounted External Folders */}
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 6,
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-hairline)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="eyebrow">Mounted External Folders ({mountedFolders.length})</div>
+                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
+                    External directories granted to this workspace via agent <code className="inline-code">workbench_control(mount_folder)</code>.
+                  </div>
+                </div>
+                {mountedFolders.length > 0 && (
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    onClick={() => void unmountExternalFolder(null)}
+                  >
+                    Unmount All
+                  </button>
+                )}
+              </div>
+              {mountedFolders.length === 0 ? (
+                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                  No external folders mounted for this workspace.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  {mountedFolders.map((m) => (
+                    <div
+                      key={m.path}
+                      className="mono"
+                      style={{
+                        padding: "5px 8px",
+                        borderRadius: 4,
+                        background: "var(--bg-canvas)",
+                        border: "1px solid var(--border-hairline)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: "var(--fs-xs)",
+                      }}
+                    >
+                      <span
+                        title={m.path}
+                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: 1 }}
+                      >
+                        {m.path}
+                      </span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <span className={`sev-badge ${m.writable ? "sev-medium" : "sev-info"}`}>
+                          {m.writable ? "RW" : "RO"}
+                        </span>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          onClick={() => void unmountExternalFolder(m.path)}
+                        >
+                          Unmount
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

@@ -7,6 +7,19 @@ export function isMacPlatform(): boolean {
   return /mac|darwin/i.test(plat);
 }
 
+export function isWindowsPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const plat = navigator.platform || navigator.userAgent || "";
+  return /win/i.test(plat);
+}
+
+/** Platform-accurate file manager reveal label (macOS Finder, Windows Explorer, Linux File Manager). */
+export function revealInFileManagerLabel(): string {
+  if (isMacPlatform()) return "Reveal in Finder";
+  if (isWindowsPlatform()) return "Show in Explorer";
+  return "Show in File Manager";
+}
+
 /** Formats a primary shortcut using ⌘ on macOS and Ctrl+ on Windows/Linux. */
 export function modKey(key: string): string {
   return isMacPlatform() ? `⌘${key}` : `Ctrl+${key}`;

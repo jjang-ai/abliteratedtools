@@ -2357,8 +2357,8 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       },
       ...LANGUAGE_OPTIONS.map((opt) => ({
         id: `cmd:lang-${opt.id}`,
-        group: "Locale",
-        label: `Language: ${opt.nativeLabel} (${opt.englishLabel})`,
+        group: t("palette.groupLanguage"),
+        label: t("palette.switchLanguage", { lang: `${opt.nativeLabel} (${opt.englishLabel})` }),
         detail: opt.code,
         restoreFocus: true,
         run: () => {

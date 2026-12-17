@@ -170,7 +170,7 @@ export const ActivityRail: React.FC = () => {
       },
       {
         id: "settings",
-        label: "Settings & Preferences",
+        label: t("nav.settings"),
         shortcut: settingsKey,
         icon: <Settings size={12} />,
         onSelect: () => dispatchWorkbenchMenuAction("open-settings"),

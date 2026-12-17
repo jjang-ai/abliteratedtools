@@ -62,6 +62,7 @@ import { WorkspaceTreeRail } from "@/features/workspaces/WorkspaceTreeRail";
 import { buildFindingContextChip, buildHttpContextChip } from "@/lib/contextChips";
 import { dispatchWorkbenchMenuAction } from "@/lib/menuActions";
 import { ipc, type GitWorktreeInfo } from "@/lib/ipc";
+import { revealInFileManagerLabel } from "@/lib/platform";
 import {
   ancestorDirsWithinRoot,
   isVirtualDiffPath,
@@ -2255,7 +2256,7 @@ const SearchView: React.FC = () => {
         },
         {
           id: "reveal",
-          label: "Reveal in Finder / Explorer",
+          label: revealInFileManagerLabel(),
           icon: <FolderOpen size={12} />,
           onSelect: () => {
             ipc.revealInFileManager(m.filePath).catch(() => {});
@@ -4719,7 +4720,7 @@ const GitView: React.FC = () => {
                         },
                         {
                           id: "reveal",
-                          label: "Reveal in Finder / Explorer",
+                          label: revealInFileManagerLabel(),
                           icon: <FolderOpen size={12} />,
                           onSelect: () => {
                             ipc.revealInFileManager(full).catch(() => {});

@@ -2824,8 +2824,9 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
               >
                 {activeSession.lanes
                   .filter((lane) => !swarmSearch || swarmSearch.matchingThreadIds.has(lane.threadId))
-                  .map((lane) => {
+                  .map((lane, laneIdx) => {
                   const m = stats.perLane.find((x) => x.laneId === lane.id);
+                  const displayLaneIdx = m?.laneIndex ?? (lane.index > 0 ? lane.index : laneIdx + 1);
                   const isRunning = !!m?.isRunning;
                   const lanePendingApproval = getPendingApprovalForThread(lane.threadId, threads);
                   const tone = laneStatusTone(lane.status, isRunning, Boolean(lanePendingApproval));
@@ -2846,11 +2847,11 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         setLaneCtxMenu({
                           x: e.clientX,
                           y: e.clientY,
-                          label: `Lane ${lane.index} actions`,
+                          label: `Lane ${displayLaneIdx} actions`,
                           items: [
                             {
                               id: "inspect",
-                              label: `Inspect Lane ${lane.index}`,
+                              label: `Inspect Lane ${displayLaneIdx}`,
                               icon: <Bot size={12} />,
                               onSelect: () => {
                                 setSelectedThreadId(lane.threadId);
@@ -2937,7 +2938,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             setInspectorCollapsed(false);
                           }}
                           aria-pressed={isSelected}
-                          aria-label={`Inspect Lane ${lane.index}: ${lane.title}`}
+                          aria-label={`Inspect Lane ${displayLaneIdx}: ${lane.title}`}
                           style={{
                             border: "none",
                             padding: "2px 4px",
@@ -2952,7 +2953,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         >
                           <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                             <span className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 700, color: "var(--accent-gold)" }}>
-                              LANE {lane.index}
+                              LANE {displayLaneIdx}
                             </span>
                             <span
                               className="mono"

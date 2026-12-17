@@ -413,7 +413,7 @@ export const Titlebar: React.FC = () => {
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                 <span className="eyebrow" style={{ color: "var(--ink-secondary)" }}>
-                  Workspaces
+                  {t("titlebar.recentWorkspaces")}
                 </span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   <button
@@ -427,7 +427,7 @@ export const Titlebar: React.FC = () => {
                     }}
                   >
                     <FolderPlus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span>{pickingFolder ? "Adding…" : "Add Folder(s)…"}</span>
+                    <span>{pickingFolder ? "Adding…" : t("titlebar.openFolder")}</span>
                   </button>
                   <button
                     ref={workspaceCloseBtnRef}

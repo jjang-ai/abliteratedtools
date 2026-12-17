@@ -16,16 +16,19 @@ import {
   ExternalLink,
   FileCode,
   FileDiff,
+  FolderOpen,
   Image as ImageIcon,
   Layers,
   ListChecks,
   Maximize2,
+  PanelLeftOpen,
   PanelRightClose,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Server,
+  Shield,
   ShieldAlert,
   Square,
   Terminal,
@@ -82,6 +85,9 @@ export const PureHarnessWorkspace: React.FC = () => {
     swarmSessions,
     intentNodes,
     findings,
+    sastDiagnostics,
+    mountedFolders,
+    scopeRules,
     checkpoints,
     bgProcesses,
     workspaceMemories,
@@ -107,6 +113,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     openTabs,
     activeTabId,
     settings,
+    setLeftOpen,
     setRightOpen,
     setShellMode,
     setHarnessPeekOpen,
@@ -127,6 +134,12 @@ export const PureHarnessWorkspace: React.FC = () => {
     pruneExitedBgProcesses,
     refreshBgProcesses,
     revertCheckpointById,
+    unmountExternalFolder,
+    addScopeRule,
+    toggleScopeRule,
+    removeScopeRule,
+    createFinding,
+    setSastDiagnostics,
     attachContextChip,
     refreshWorkspaceMemories,
     upsertWorkspaceMemory,
@@ -150,6 +163,9 @@ export const PureHarnessWorkspace: React.FC = () => {
       swarmSessions: s.swarmSessions,
       intentNodes: s.intentNodes,
       findings: s.findings,
+      sastDiagnostics: s.sastDiagnostics,
+      mountedFolders: s.mountedFolders,
+      scopeRules: s.scopeRules,
       checkpoints: s.checkpoints,
       bgProcesses: s.bgProcesses,
       workspaceMemories: s.workspaceMemories,
@@ -175,6 +191,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       openTabs: s.openTabs,
       activeTabId: s.activeTabId,
       settings: s.settings,
+      setLeftOpen: s.setLeftOpen,
       setRightOpen: s.setRightOpen,
       setShellMode: s.setShellMode,
       setHarnessPeekOpen: s.setHarnessPeekOpen,
@@ -195,6 +212,12 @@ export const PureHarnessWorkspace: React.FC = () => {
       pruneExitedBgProcesses: s.pruneExitedBgProcesses,
       refreshBgProcesses: s.refreshBgProcesses,
       revertCheckpointById: s.revertCheckpointById,
+      unmountExternalFolder: s.unmountExternalFolder,
+      addScopeRule: s.addScopeRule,
+      toggleScopeRule: s.toggleScopeRule,
+      removeScopeRule: s.removeScopeRule,
+      createFinding: s.createFinding,
+      setSastDiagnostics: s.setSastDiagnostics,
       attachContextChip: s.attachContextChip,
       refreshWorkspaceMemories: s.refreshWorkspaceMemories,
       upsertWorkspaceMemory: s.upsertWorkspaceMemory,
@@ -238,6 +261,9 @@ export const PureHarnessWorkspace: React.FC = () => {
   const [startingBg, setStartingBg] = useState(false);
   const [stoppingBgId, setStoppingBgId] = useState<string | null>(null);
   const [peekedBgLogId, setPeekedBgLogId] = useState<string | null>(null);
+  const [scopePatternDraft, setScopePatternDraft] = useState("");
+  const [scopeModeDraft, setScopeModeDraft] = useState<"allow" | "deny">("allow");
+  const [scanningHarnessSast, setScanningHarnessSast] = useState(false);
   const [peekedBgLogText, setPeekedBgLogText] = useState<string>("");
   const [loadingBgLog, setLoadingBgLog] = useState(false);
   const [todoDraft, setTodoDraft] = useState("");
@@ -809,31 +835,48 @@ export const PureHarnessWorkspace: React.FC = () => {
           <AgentDock
             harnessCenterStage
             harnessHeaderLeading={
-              openTabs.length > 0 ? (
-                <button
-                  ref={peekTriggerBtnRef}
-                  type="button"
-                  className={`pill-btn ${peekSheetVisible ? "gold-outline" : ""}`}
-                  style={{ flexShrink: 0 }}
-                  aria-expanded={peekSheetVisible}
-                  aria-controls={peekSheetVisible ? "harness-peek-sheet" : undefined}
-                  onClick={() => {
-                    if (harnessPeekOpen) {
-                      closePeekAndRestoreFocus();
-                    } else {
-                      setHarnessPeekOpen(true);
-                    }
-                  }}
-                  title={`Toggle Inline Workbench Peek (${activePeekTab?.title ?? "Workbench"} · ${openTabs.length} open${dirtyTabsCount > 0 ? `, ${dirtyTabsCount} unsaved` : ""})`}
-                >
-                  <FileCode size={11} aria-hidden="true" color="var(--accent-gold)" />
-                  <span className="pill-btn-label">
-                    {peekSheetVisible ? tI18n("harness.hidePeek") : `${tI18n("harness.peek")} (${openTabs.length})`}
-                  </span>
-                  {dirtyTabsCount > 0 && (
-                    <span className="sev-badge sev-medium mono">{dirtyTabsCount}</span>
+              !leftOpen || openTabs.length > 0 ? (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                  {!leftOpen && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => setLeftOpen(true)}
+                      aria-label={`Show ${tI18n("harness.missions")} sidebar`}
+                      title={`Show ${tI18n("harness.missions")} & Workspaces sidebar`}
+                    >
+                      <PanelLeftOpen size={11} aria-hidden="true" />
+                      <span className="pill-btn-label">{tI18n("harness.missions")}</span>
+                    </button>
                   )}
-                </button>
+                  {openTabs.length > 0 && (
+                    <button
+                      ref={peekTriggerBtnRef}
+                      type="button"
+                      className={`pill-btn ${peekSheetVisible ? "gold-outline" : ""}`}
+                      style={{ flexShrink: 0 }}
+                      aria-expanded={peekSheetVisible}
+                      aria-controls={peekSheetVisible ? "harness-peek-sheet" : undefined}
+                      onClick={() => {
+                        if (harnessPeekOpen) {
+                          closePeekAndRestoreFocus();
+                        } else {
+                          setHarnessPeekOpen(true);
+                        }
+                      }}
+                      title={`Toggle Inline Workbench Peek (${activePeekTab?.title ?? "Workbench"} · ${openTabs.length} open${dirtyTabsCount > 0 ? `, ${dirtyTabsCount} unsaved` : ""})`}
+                    >
+                      <FileCode size={11} aria-hidden="true" color="var(--accent-gold)" />
+                      <span className="pill-btn-label">
+                        {peekSheetVisible ? tI18n("harness.hidePeek") : `${tI18n("harness.peek")} (${openTabs.length})`}
+                      </span>
+                      {dirtyTabsCount > 0 && (
+                        <span className="sev-badge sev-medium mono">{dirtyTabsCount}</span>
+                      )}
+                    </button>
+                  )}
+                </div>
               ) : undefined
             }
           />
@@ -2298,6 +2341,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                               borderRadius: 4,
                               background: "var(--bg-elevated)",
                               border: "1px solid var(--border-hairline)",
+                              opacity: chk.reverted ? 0.65 : 1,
                               display: "flex",
                               alignItems: "center",
                               justifyContent: "space-between",
@@ -2312,7 +2356,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                               style={{
                                 padding: "2px 4px",
                                 borderRadius: 3,
-                                color: "var(--ink-primary)",
+                                color: chk.reverted ? "var(--ink-muted)" : "var(--ink-primary)",
+                                textDecoration: chk.reverted ? "line-through" : undefined,
                                 fontSize: "var(--fs-xs)",
                                 overflow: "hidden",
                                 textOverflow: "ellipsis",
@@ -2321,11 +2366,16 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 flex: 1,
                                 minWidth: 80,
                               }}
-                              title={`Peek ${rel}`}
+                              title={chk.reverted ? `${rel} (reverted)` : `Peek ${rel}`}
                             >
                               {rel}
                             </button>
                             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              {chk.reverted && (
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                                  REVERTED
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 className="code-action-btn"
@@ -2417,6 +2467,82 @@ export const PureHarnessWorkspace: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                {/* 1b. Mounted External Folders */}
+                {mountedFolders.length > 0 && (
+                  <div
+                    style={{
+                      padding: "8px",
+                      borderRadius: 5,
+                      background: "var(--bg-void)",
+                      border: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <FolderOpen size={11} aria-hidden="true" color="var(--accent-gold)" />
+                        <span>Mounted Folders ({mountedFolders.length})</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        onClick={() => void unmountExternalFolder(null)}
+                        title="Unmount all external directories"
+                      >
+                        Unmount All
+                      </button>
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      {mountedFolders.map((m) => (
+                        <div
+                          key={m.path}
+                          style={{
+                            padding: "4px 6px",
+                            borderRadius: 4,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-hairline)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                          }}
+                        >
+                          <span
+                            className="mono"
+                            title={m.path}
+                            style={{
+                              fontSize: "var(--fs-2xs)",
+                              color: "var(--ink-primary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              minWidth: 0,
+                              flex: 1,
+                            }}
+                          >
+                            {pathBasename(m.path) || m.path}
+                          </span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            <span className={`sev-badge ${m.writable ? "sev-medium" : "sev-info"}`}>
+                              {m.writable ? "RW" : "RO"}
+                            </span>
+                            <button
+                              type="button"
+                              className="code-action-btn"
+                              aria-label={`Unmount ${m.path}`}
+                              onClick={() => void unmountExternalFolder(m.path)}
+                            >
+                              <X size={9} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* 2. Captured Browser Screenshots */}
                 {capturedScreenshots.length > 0 && (
@@ -2577,24 +2703,35 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     }),
                                 },
                                 { id: "div-proc", divider: true },
-                                proc.status === "running"
-                                  ? {
-                                      id: "stop-proc",
-                                      label: "Stop Process (SIGTERM)",
-                                      icon: <Square size={12} />,
-                                      danger: true,
-                                      onSelect: () => void stopBgProcess(proc.id, false),
-                                    }
-                                  : {
-                                      id: "restart-proc",
-                                      label: "Restart Command",
-                                      icon: <Play size={12} />,
-                                      disabled: !inCurrentWs,
-                                      onSelect: () => {
-                                        if (!inCurrentWs) return;
-                                        void startBgProcess(proc.command, { label: proc.label, cwd: proc.cwd });
+                                ...(proc.status === "running"
+                                  ? [
+                                      {
+                                        id: "stop-proc",
+                                        label: "Stop Process (SIGTERM)",
+                                        icon: <Square size={12} />,
+                                        danger: true,
+                                        onSelect: () => void stopBgProcess(proc.id, false),
                                       },
-                                    },
+                                      {
+                                        id: "kill-proc",
+                                        label: "Force Kill (SIGKILL)",
+                                        icon: <Trash2 size={12} />,
+                                        danger: true,
+                                        onSelect: () => void stopBgProcess(proc.id, true),
+                                      },
+                                    ]
+                                  : [
+                                      {
+                                        id: "restart-proc",
+                                        label: "Restart Command",
+                                        icon: <Play size={12} />,
+                                        disabled: !inCurrentWs,
+                                        onSelect: () => {
+                                          if (!inCurrentWs) return;
+                                          void startBgProcess(proc.command, { label: proc.label, cwd: proc.cwd });
+                                        },
+                                      },
+                                    ]),
                               ],
                             });
                           }}
@@ -2842,6 +2979,96 @@ export const PureHarnessWorkspace: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                {/* 4. Local SAST & Web3 Diagnostics */}
+                <div
+                  style={{
+                    padding: "8px",
+                    borderRadius: 5,
+                    background: "var(--bg-void)",
+                    border: "1px solid var(--border-hairline)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                    <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <ShieldAlert size={11} aria-hidden="true" color="var(--accent-gold)" />
+                      <span>SAST &amp; Web3 ({sastDiagnostics.length})</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      disabled={!workspaceRoot || scanningHarnessSast}
+                      onClick={async () => {
+                        if (!workspaceRoot || scanningHarnessSast) return;
+                        const startRoot = workspaceRoot;
+                        setScanningHarnessSast(true);
+                        try {
+                          const [sast, web3] = await Promise.all([
+                            ipc.runSastScan(startRoot).catch(() => []),
+                            ipc.runWeb3SecurityScan(startRoot, undefined, "all", false).catch(() => []),
+                          ]);
+                          if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                          const seen = new Set<string>();
+                          const merged = [...sast, ...web3].filter((d) => {
+                            const k = `${d.filePath}:${d.lineNumber}:${d.ruleId}`;
+                            if (seen.has(k)) return false;
+                            seen.add(k);
+                            return true;
+                          });
+                          setSastDiagnostics(merged);
+                          pushToast("info", `SAST & Web3 scan found ${merged.length} diagnostics`);
+                        } finally {
+                          if (mountedRef.current) setScanningHarnessSast(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw size={9} aria-hidden="true" className={scanningHarnessSast ? "spin" : undefined} />
+                      <span>{scanningHarnessSast ? "Scanning…" : "Scan"}</span>
+                    </button>
+                  </div>
+                  {sastDiagnostics.length === 0 ? (
+                    <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                      Run static security &amp; smart-contract checks (Solidity, Solana, Vyper, Move, Cairo, CosmWasm, Web/API) directly from Pure Harness.
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      {sastDiagnostics.slice(0, 6).map((d) => (
+                        <button
+                          key={d.id}
+                          type="button"
+                          className="ide-card-btn"
+                          onClick={() => void openWorkspaceFileRef(d.filePath, d.lineNumber)}
+                          title={`${d.ruleId}: ${d.title}`}
+                          style={{
+                            padding: "5px 6px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            textAlign: "left",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, width: "100%" }}>
+                            <span className={`sev-badge sev-${d.severity}`}>{d.ruleId}</span>
+                            <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {pathBasename(d.filePath)}:{d.lineNumber}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%" }}>
+                            {d.title}
+                          </span>
+                        </button>
+                      ))}
+                      {sastDiagnostics.length > 6 && (
+                        <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", textAlign: "right" }}>
+                          +{sastDiagnostics.length - 6} more diagnostics
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </>
             )}
 
@@ -2864,18 +3091,33 @@ export const PureHarnessWorkspace: React.FC = () => {
                       <Layers size={11} aria-hidden="true" color="var(--accent-gold)" />
                       <span>Agent Swarms ({swarmSessions.length})</span>
                     </span>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() =>
-                        openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
-                          subtitle: "Multi-Lane Harness & DAG",
-                        })
-                      }
-                    >
-                      <ExternalLink size={10} aria-hidden="true" />
-                      <span>Swarm Hub</span>
-                    </button>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() =>
+                          openSpecialTab("telemetry", "special:telemetry", "Telemetry & Posture", {
+                            subtitle: "Security & Agent Analytics",
+                          })
+                        }
+                        title="Open Telemetry & Security Posture Hub in Peek"
+                      >
+                        <Activity size={10} aria-hidden="true" />
+                        <span>Telemetry</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() =>
+                          openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                            subtitle: "Multi-Lane Harness & DAG",
+                          })
+                        }
+                      >
+                        <ExternalLink size={10} aria-hidden="true" />
+                        <span>Swarm Hub</span>
+                      </button>
+                    </div>
                   </div>
                   {(() => {
                     const assetCount = intentNodes.filter((n) => n.role === "asset").length;
@@ -3518,6 +3760,116 @@ export const PureHarnessWorkspace: React.FC = () => {
                   )}
                 </div>
 
+                {/* Permanent RoE Scope Rules Card (Always Reachable) */}
+                <div
+                  style={{
+                    padding: "8px",
+                    borderRadius: 5,
+                    background: "var(--bg-void)",
+                    border: "1px solid var(--border-hairline)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                    <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <Shield size={11} aria-hidden="true" color="var(--accent-gold)" />
+                      <span>RoE Scope ({scopeRules.filter((r) => r.enabled).length})</span>
+                    </span>
+                    <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: settings.mandatoryScopeAttestation ? "var(--sev-medium)" : "var(--sev-ok)" }}>
+                      {settings.mandatoryScopeAttestation ? "STRICT ALLOWLIST" : "OPEN LAB"}
+                    </span>
+                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const pat = scopePatternDraft.trim();
+                      if (!pat) return;
+                      addScopeRule(pat, scopeModeDraft);
+                      setScopePatternDraft("");
+                      announce(`Added ${scopeModeDraft.toUpperCase()} scope rule ${pat}`);
+                    }}
+                    style={{ display: "flex", gap: 4, alignItems: "center" }}
+                  >
+                    <button
+                      type="button"
+                      className={`code-action-btn ${scopeModeDraft === "deny" ? "danger" : "gold"}`}
+                      onClick={() => setScopeModeDraft((m) => (m === "allow" ? "deny" : "allow"))}
+                      title="Toggle ALLOW / DENY rule mode"
+                      style={{ flexShrink: 0 }}
+                    >
+                      {scopeModeDraft.toUpperCase()}
+                    </button>
+                    <input
+                      type="text"
+                      className="field-input mono"
+                      aria-label="Add RoE scope pattern"
+                      placeholder="*.target.local or /admin"
+                      value={scopePatternDraft}
+                      onChange={(e) => setScopePatternDraft(e.target.value)}
+                      style={{ flex: 1, minWidth: 0, fontSize: "var(--fs-2xs)" }}
+                    />
+                    <button
+                      type="submit"
+                      className="code-action-btn gold"
+                      disabled={!scopePatternDraft.trim()}
+                      aria-label="Add RoE scope rule"
+                    >
+                      <Plus size={10} aria-hidden="true" />
+                    </button>
+                  </form>
+                  {scopeRules.length === 0 ? (
+                    <div style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                      {settings.mandatoryScopeAttestation
+                        ? "Strict allowlist active — add at least one ALLOW rule."
+                        : "Open Lab mode — all non-metadata targets allowed unless explicitly DENY-listed."}
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      {scopeRules.slice(0, 8).map((r) => (
+                        <div
+                          key={r.id}
+                          className="mono"
+                          style={{
+                            padding: "3px 6px",
+                            borderRadius: 4,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-hairline)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 5,
+                            opacity: r.enabled ? 1 : 0.5,
+                            fontSize: "var(--fs-2xs)",
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="search-hit-row"
+                            onClick={() => toggleScopeRule(r.id)}
+                            title={r.enabled ? "Click to disable rule" : "Click to enable rule"}
+                            style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1, padding: 0, textAlign: "left" }}
+                          >
+                            <span style={{ color: r.mode === "deny" ? "var(--sev-critical)" : "var(--sev-ok)", fontWeight: 700, flexShrink: 0 }}>
+                              {r.mode.toUpperCase()}
+                            </span>
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.pattern}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            aria-label={`Remove scope rule ${r.pattern}`}
+                            onClick={() => removeScopeRule(r.id)}
+                          >
+                            <X size={9} aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {/* Security Findings */}
                 <div
                   style={{
@@ -3530,10 +3882,27 @@ export const PureHarnessWorkspace: React.FC = () => {
                     gap: 6,
                   }}
                 >
-                  <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <ShieldAlert size={11} aria-hidden="true" color="var(--sev-critical)" />
-                    <span>Findings Ledger ({findings.length})</span>
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <ShieldAlert size={11} aria-hidden="true" color="var(--sev-critical)" />
+                      <span>Findings Ledger ({findings.length})</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="code-action-btn gold"
+                      onClick={() => {
+                        const created = createFinding();
+                        openSpecialTab("finding", `finding:${created.id}`, created.title, {
+                          findingId: created.id,
+                          subtitle: created.severity.toUpperCase(),
+                        });
+                        announce(`Created finding ${created.id.toUpperCase()}`);
+                      }}
+                    >
+                      <Plus size={10} aria-hidden="true" />
+                      <span>New</span>
+                    </button>
+                  </div>
                   {findings.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
                       Verified vulnerabilities recorded via <code className="inline-code">engagement_upsert_finding</code> stream here live.

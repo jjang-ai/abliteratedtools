@@ -4,6 +4,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
+  Activity,
   AlertTriangle,
   ArrowUpCircle,
   Copy,
@@ -323,9 +324,18 @@ export const StatusBar: React.FC = () => {
         : []),
       {
         id: "toggle-mode",
-        label: shellMode === "harness" ? "Switch to Full IDE Workbench" : "Switch to Pure Harness Mode",
+        label: shellMode === "harness" ? t("harness.ideWorkbench") : t("titlebar.modeHarness"),
         icon: <Sparkles size={12} />,
         onSelect: () => toggleShellMode(),
+      },
+      {
+        id: "open-telemetry",
+        label: "Telemetry & Security Posture Hub",
+        icon: <Activity size={12} />,
+        onSelect: () =>
+          openSpecialTab("telemetry", "special:telemetry", "Telemetry & Posture", {
+            subtitle: "Security & Agent Analytics",
+          }),
       },
       ...((settings.uiZoom ?? 100) !== 100
         ? [

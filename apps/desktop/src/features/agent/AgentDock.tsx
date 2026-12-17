@@ -3592,9 +3592,11 @@ export const AgentDock: React.FC<{
             }
           }}
           style={{
-            top: "calc(32px * var(--ui-zoom, 1))",
+            top: harnessCenterStage ? "calc(46px * var(--ui-zoom, 1))" : "calc(32px * var(--ui-zoom, 1))",
             left: 8,
             right: 8,
+            maxWidth: harnessCenterStage ? "min(calc(540px * var(--ui-zoom, 1)), calc(100% - 16px))" : undefined,
+            marginLeft: harnessCenterStage ? "auto" : undefined,
             padding: 9,
             maxHeight: "min(calc(340px * var(--ui-zoom, 1)), 60vh)",
             overflowY: "auto",
@@ -3844,9 +3846,11 @@ export const AgentDock: React.FC<{
           role="dialog"
           aria-label="Agent Configuration Panel"
           style={{
-            top: "calc(34px * var(--ui-zoom, 1))",
+            top: harnessCenterStage ? "calc(46px * var(--ui-zoom, 1))" : "calc(34px * var(--ui-zoom, 1))",
             left: 7,
             right: 7,
+            maxWidth: harnessCenterStage ? "min(calc(540px * var(--ui-zoom, 1)), calc(100% - 14px))" : undefined,
+            marginLeft: harnessCenterStage ? "auto" : undefined,
             padding: 11,
             maxHeight: "calc(100% - calc(88px * var(--ui-zoom, 1)))",
             overflowY: "auto",
@@ -6840,13 +6844,14 @@ export const AgentDock: React.FC<{
         {showJumpLatest && !contextMenuOpen && !ctxBreakdownOpen && !turnOutlineOpen && !slashOpen && !mentionOpen && activeThread.messages.length > 0 && (
           <button
             type="button"
-            className="pill-btn gold"
+            className="pill-btn gold jump-latest-btn"
             onClick={scrollToLatest}
             aria-label={activeRunId ? "Follow live stream" : "Jump to latest message"}
             style={{
               position: "absolute",
               bottom: "calc(100% + 8px)",
-              right: 12,
+              right: harnessCenterStage ? 24 : 12,
+              width: "auto",
               maxWidth: "calc(100% - 24px)",
               zIndex: 20,
               boxShadow: "var(--shadow-popover)",
@@ -6935,6 +6940,9 @@ export const AgentDock: React.FC<{
                 bottom: "calc(100% + 5px)",
                 left: 8,
                 right: 8,
+                maxWidth: harnessCenterStage ? "min(calc(760px * var(--ui-zoom, 1)), calc(100% - 16px))" : undefined,
+                marginLeft: harnessCenterStage ? "auto" : undefined,
+                marginRight: harnessCenterStage ? "auto" : undefined,
                 padding: 7,
                 maxHeight: "min(calc(220px * var(--ui-zoom, 1)), 42vh)",
                 overflowY: "auto",
@@ -7454,6 +7462,9 @@ export const AgentDock: React.FC<{
                 bottom: "calc(100% + 5px)",
                 left: 8,
                 right: 8,
+                maxWidth: harnessCenterStage ? "min(calc(760px * var(--ui-zoom, 1)), calc(100% - 16px))" : undefined,
+                marginLeft: harnessCenterStage ? "auto" : undefined,
+                marginRight: harnessCenterStage ? "auto" : undefined,
                 maxHeight: "min(calc(320px * var(--ui-zoom, 1)), 55vh)",
                 overflowY: "auto",
                 padding: 10,
@@ -7631,6 +7642,9 @@ export const AgentDock: React.FC<{
               bottom: "calc(100% + 5px)",
               left: 8,
               right: 8,
+              maxWidth: harnessCenterStage ? "min(calc(760px * var(--ui-zoom, 1)), calc(100% - 16px))" : undefined,
+              marginLeft: harnessCenterStage ? "auto" : undefined,
+              marginRight: harnessCenterStage ? "auto" : undefined,
               maxHeight: "min(calc(240px * var(--ui-zoom, 1)), 45vh)",
               padding: 5,
               display: "flex",
@@ -7736,6 +7750,9 @@ export const AgentDock: React.FC<{
               bottom: "calc(100% + 5px)",
               left: 8,
               right: 8,
+              maxWidth: harnessCenterStage ? "min(calc(760px * var(--ui-zoom, 1)), calc(100% - 16px))" : undefined,
+              marginLeft: harnessCenterStage ? "auto" : undefined,
+              marginRight: harnessCenterStage ? "auto" : undefined,
               padding: 6,
               maxHeight: "min(calc(220px * var(--ui-zoom, 1)), 38vh)",
               zIndex: 95,

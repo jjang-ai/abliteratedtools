@@ -915,7 +915,7 @@ html[data-reduced-motion="true"] .tab-pin-hover {
   margin-right: auto;
 }
 
-.agent-dock--harness-stage .agent-composer-footer > * {
+.agent-dock--harness-stage .agent-composer-footer > :not(.floating-popover):not(.jump-latest-btn) {
   width: 100%;
   max-width: min(calc(760px * var(--ui-zoom, 1)), 100%);
   margin-left: auto;
@@ -1978,17 +1978,18 @@ html[data-focus-rings="true"] .field-textarea[aria-invalid="true"]:focus {
 
 .ui-switch-thumb {
   position: absolute;
-  top: calc(1.5px * var(--ui-zoom, 1));
+  top: 50%;
   left: calc(1.5px * var(--ui-zoom, 1));
   width: calc(10px * var(--ui-zoom, 1));
   height: calc(10px * var(--ui-zoom, 1));
   border-radius: 50%;
   background: var(--ink-secondary);
+  transform: translateY(-50%);
   transition: transform 0.14s cubic-bezier(0.2, 0, 0, 1), background-color 0.14s ease;
 }
 
 .ui-switch.checked .ui-switch-thumb {
-  transform: translateX(calc(13px * var(--ui-zoom, 1)));
+  transform: translate(calc(13px * var(--ui-zoom, 1)), -50%);
   background: var(--accent-ink);
 }
 

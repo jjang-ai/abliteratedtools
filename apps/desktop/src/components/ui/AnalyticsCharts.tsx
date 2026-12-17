@@ -374,7 +374,8 @@ export const SwarmTelemetryChart: React.FC<{
               : lane.health.level === "warn"
                 ? "var(--sev-medium)"
                 : "var(--accent-gold)";
-          const laneSummary = `Inspect Lane ${idx + 1} (${lane.title}): ${formatTokenCount(laneTotalTokens)} total tokens${laneCachedTokens > 0 ? `, ${formatTokenCount(laneCachedTokens)} cached` : ""}${lane.avgTokPerSec ? `, ${lane.avgTokPerSec} tokens per second` : ""}, ${safeCtxPct}% context window used`;
+          const displayLaneIdx = lane.laneIndex > 0 ? lane.laneIndex : idx + 1;
+          const laneSummary = `Inspect Lane ${displayLaneIdx} (${lane.title}): ${formatTokenCount(laneTotalTokens)} total tokens${laneCachedTokens > 0 ? `, ${formatTokenCount(laneCachedTokens)} cached` : ""}${lane.avgTokPerSec ? `, ${lane.avgTokPerSec} tokens per second` : ""}, ${safeCtxPct}% context window used`;
           return (
             <button
               key={lane.laneId}
@@ -404,7 +405,7 @@ export const SwarmTelemetryChart: React.FC<{
                 }}
               >
                 <span
-                  title={`Lane ${idx + 1}: ${lane.title}`}
+                  title={`Lane ${displayLaneIdx}: ${lane.title}`}
                   style={{
                     fontSize: "var(--fs-2xs)",
                     fontWeight: 600,
@@ -417,7 +418,7 @@ export const SwarmTelemetryChart: React.FC<{
                     flex: "1 1 min(calc(90px * var(--ui-zoom, 1)), 100%)",
                   }}
                 >
-                  L{idx + 1} · {lane.title}
+                  L{displayLaneIdx} · {lane.title}
                 </span>
                 <span
                   style={{

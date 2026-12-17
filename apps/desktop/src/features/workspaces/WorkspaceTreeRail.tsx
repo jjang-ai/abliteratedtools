@@ -39,6 +39,7 @@ import { ipc } from "@/lib/ipc";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
 import { isImeComposing } from "@/lib/ime";
 import { pathBasename, pathsEqualCrossPlatform } from "@/lib/pathUtils";
+import { revealInFileManagerLabel } from "@/lib/platform";
 import { sortThreadsPinnedFirst } from "@/lib/agentTelemetry";
 import { getPendingApprovalForThread } from "@/lib/toolPresentation";
 
@@ -428,12 +429,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       },
       {
         id: "reveal-finder",
-        label:
-          typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
-            ? "Reveal in Finder"
-            : typeof navigator !== "undefined" && /Win/i.test(navigator.platform)
-              ? "Reveal in Explorer"
-              : "Reveal in File Manager",
+        label: revealInFileManagerLabel(),
         icon: <ExternalLink size={12} />,
         disabled: !ws.existsOnDisk,
         onSelect: () => {

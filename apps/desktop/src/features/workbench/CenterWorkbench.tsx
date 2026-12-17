@@ -88,7 +88,7 @@ import {
   type ProblemSeverityFilter,
 } from "@/lib/problemNav";
 import { formatChordForDisplay, resolveChord } from "@/lib/keybindings";
-import { isMacPlatform } from "@/lib/platform";
+import { isMacPlatform, revealInFileManagerLabel } from "@/lib/platform";
 import {
   CVSS31_METRIC_GROUPS,
   DEFAULT_CVSS31_METRICS,
@@ -2934,19 +2934,16 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                       </button>
                     );
                   }
-                  if (selected.role !== "finding") {
-                    return (
-                      <button
-                        type="button"
-                        className="pill-btn gold-outline"
-                        onClick={handlePromoteNodeToFinding}
-                      >
-                        <Plus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                        <span>Promote Finding</span>
-                      </button>
-                    );
-                  }
-                  return null;
+                  return (
+                    <button
+                      type="button"
+                      className="pill-btn gold-outline"
+                      onClick={handlePromoteNodeToFinding}
+                    >
+                      <Plus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span>Promote Finding</span>
+                    </button>
+                  );
                 })()}
                 <button
                   ref={deleteNodeBtnRef}
@@ -3166,8 +3163,39 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                       </div>
                     )}
                     {selected.evidenceRefs && selected.evidenceRefs.length > 0 && (
-                      <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", overflowWrap: "anywhere" }}>
-                        Evidence: {selected.evidenceRefs.join(" · ")}
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+                        <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                          Evidence:
+                        </span>
+                        {selected.evidenceRefs.map((refStr, idx) => {
+                          const isHttpUrl = /^https?:\/\//i.test(refStr.trim());
+                          return (
+                            <button
+                              key={`${refStr}-${idx}`}
+                              type="button"
+                              className="code-action-btn mono"
+                              title={isHttpUrl ? `Copy / test ${refStr} in HTTP Repeater` : `Open ${refStr}`}
+                              onClick={() => {
+                                const trimmed = refStr.trim();
+                                if (isHttpUrl) {
+                                  const st = useWorkbenchStore.getState();
+                                  st.setRepeaterDraft({ method: "GET", url: trimmed });
+                                  st.openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                                    subtitle: trimmed,
+                                  });
+                                  pushToast("info", `Loaded ${trimmed} into HTTP Repeater`);
+                                } else {
+                                  const match = trimmed.match(/^(.+?):(\d+)(?::\d+)?$/);
+                                  const refPath = match ? match[1]! : trimmed;
+                                  const refLine = match ? Number(match[2]) : undefined;
+                                  void useWorkbenchStore.getState().openWorkspaceFileRef(refPath, refLine);
+                                }
+                              }}
+                            >
+                              {refStr}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </>
@@ -8206,7 +8234,7 @@ export const CenterWorkbench: React.FC = () => {
                                   { id: "div-1", divider: true },
                                   {
                                     id: "reveal",
-                                    label: "Reveal in Finder / Explorer",
+                                    label: revealInFileManagerLabel(),
                                     icon: <FolderOpen size={12} />,
                                     onSelect: () => {
                                       ipc.revealInFileManager(fullFile).catch(() => {});

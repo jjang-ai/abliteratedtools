@@ -496,7 +496,8 @@ test("contrastAudit strictly validates CSS colors and verifies all 5 built-in th
       assert.ok(selParsed && selParsed.a >= 0.1, `${themeId} (${intensity}): xterm selection must stay visible`);
       if (palette.appearance === "light") {
         assert.equal(xtermDef.black, "#1E222B");
-        assert.equal(xtermDef.brightWhite, "#E2E8F0");
+        assert.equal(xtermDef.white, "#374151");
+        assert.equal(xtermDef.brightWhite, "#111827");
       }
     }
     const selSubtle = parseCssColor(buildXtermTheme(palette, "subtle").selectionBackground);

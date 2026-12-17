@@ -705,7 +705,7 @@ export function buildXtermTheme(palette: ThemePalette, accentIntensity?: AccentI
     blue: t.sevLow,
     magenta: t.agentThink,
     cyan: isLight ? "#0F626A" : "#56D4DD",
-    white: isLight ? "#94A3B8" : t.inkPrimary,
+    white: isLight ? "#374151" : t.inkPrimary,
     brightBlack: t.inkMuted,
     brightRed: t.sevCritical,
     brightGreen: t.sevOk,
@@ -713,6 +713,6 @@ export function buildXtermTheme(palette: ThemePalette, accentIntensity?: AccentI
     brightBlue: isLight ? "#4B505E" : "#C4CBD6",
     brightMagenta: t.agentThink,
     brightCyan: isLight ? "#0E4F55" : "#7CE8F0",
-    brightWhite: isLight ? "#E2E8F0" : "#FFFFFF",
+    brightWhite: isLight ? "#111827" : "#FFFFFF",
   };
 }

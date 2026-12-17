@@ -7,6 +7,7 @@ import { computeContextHealth, estimateTextTokens, type ContextHealth } from "./
 
 export interface SwarmLaneMetrics {
   laneId: string;
+  laneIndex: number;
   threadId: string;
   title: string;
   isRunning: boolean;
@@ -95,7 +96,7 @@ export function computeSwarmContextStats(
   let peakHealthLevel: ContextHealth["level"] = "ok";
   let sumContextPct = 0;
 
-  const perLane: SwarmLaneMetrics[] = session.lanes.map((lane) => {
+  const perLane: SwarmLaneMetrics[] = session.lanes.map((lane, idx) => {
     const thread = threadById.get(lane.threadId);
     const isRunning = !!activeRunIdsByThread[lane.threadId];
     if (isRunning || lane.status === "running") runningLanes += 1;
@@ -150,6 +151,7 @@ export function computeSwarmContextStats(
 
     return {
       laneId: lane.id,
+      laneIndex: lane.index > 0 ? lane.index : idx + 1,
       threadId: lane.threadId,
       title: lane.title,
       isRunning,

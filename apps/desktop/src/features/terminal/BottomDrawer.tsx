@@ -4583,7 +4583,17 @@ export const BottomDrawer: React.FC = () => {
                           onClick={() => {
                             const snapshot = [...interceptQueue];
                             for (const item of snapshot) {
-                              resolveInterceptedRequest(item.id, { action: "forward" });
+                              if (item.id === activeIntercept.id) {
+                                resolveInterceptedRequest(item.id, {
+                                  action: "forward",
+                                  method: intMethod,
+                                  url: intUrl,
+                                  headers: parseInterceptHeaders(intHeaders),
+                                  body: intBody,
+                                });
+                              } else {
+                                resolveInterceptedRequest(item.id, { action: "forward" });
+                              }
                             }
                             announce(`Forwarded all ${snapshot.length} held requests`);
                             restoreFocusSafe(() => drawerTabBtnRefs.current["proxy-stream"]);
