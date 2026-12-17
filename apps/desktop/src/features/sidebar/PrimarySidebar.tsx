@@ -177,7 +177,6 @@ import { loadWorkspaceSastBaseline } from "@/lib/sastBaseline";
 import { Dropdown, ToggleSwitch } from "@/components/ui/Controls";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { SeverityBreakdownBar, countBySeverity } from "@/components/ui/AnalyticsCharts";
-import { replaceBuiltinSastDiagnostics } from "@/lib/sarifImport";
 import {
   buildExplorerSecurityHeatmap,
   formatExplorerHeatSummary,
@@ -7679,7 +7678,6 @@ const ScannersView: React.FC = () => {
     remoteModelsByProvider,
     syncProviderModels,
     setDetectedTools,
-    setSastDiagnostics,
     addScannerRows,
     setActiveBottomTab,
     attachContextChip,
@@ -7710,7 +7708,6 @@ const ScannersView: React.FC = () => {
       remoteModelsByProvider: s.remoteModelsByProvider,
       syncProviderModels: s.syncProviderModels,
       setDetectedTools: s.setDetectedTools,
-      setSastDiagnostics: s.setSastDiagnostics,
       addScannerRows: s.addScannerRows,
       setActiveBottomTab: s.setActiveBottomTab,
       attachContextChip: s.attachContextChip,
@@ -7729,7 +7726,25 @@ const ScannersView: React.FC = () => {
   );
   const [scanningSast, setScanningSast] = useState(false);
   const [probingTools, setProbingTools] = useState(false);
-  const [scannerProfile, setScannerProfile] = useState<"semgrep" | "gitleaks" | "nmap" | "nuclei">("semgrep");
+  const [scannerProfile, setScannerProfile] = useState<
+    | "semgrep"
+    | "gitleaks"
+    | "trivy"
+    | "slither"
+    | "aderyn"
+    | "forge"
+    | "nmap"
+    | "nuclei"
+    | "httpx"
+    | "subfinder"
+    | "katana"
+  >("semgrep");
+  const isNetworkScannerProfile =
+    scannerProfile === "nmap" ||
+    scannerProfile === "nuclei" ||
+    scannerProfile === "httpx" ||
+    scannerProfile === "subfinder" ||
+    scannerProfile === "katana";
   const [scannerTarget, setScannerTarget] = useState("");
   const [scannerBlockedHost, setScannerBlockedHost] = useState<string | null>(null);
   useEffect(() => {
@@ -7931,12 +7946,12 @@ const ScannersView: React.FC = () => {
     scanningSastRef.current = true;
     setScanningSast(true);
     try {
-      const diags = await ipc.runSastScan(startRoot);
+      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
       if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      setSastDiagnostics(replaceBuiltinSastDiagnostics(useWorkbenchStore.getState().sastDiagnostics, diags));
+      const totalDiags = useWorkbenchStore.getState().sastDiagnostics.length;
       setActiveBottomTab("problems");
-      const sastMsg = `Static scan complete: ${diags.length} diagnostic${diags.length === 1 ? "" : "s"} found`;
-      pushToast(diags.length > 0 ? "info" : "success", sastMsg);
+      const sastMsg = `SAST & Web3 scan complete: ${totalDiags} diagnostic${totalDiags === 1 ? "" : "s"} found`;
+      pushToast(totalDiags > 0 ? "info" : "success", sastMsg);
       announce(sastMsg);
     } catch (e) {
       if (scannersMountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
@@ -7958,14 +7973,22 @@ const ScannersView: React.FC = () => {
     runningCliRef.current = true;
     setRunningCli(true);
     setScannerBlockedHost(null);
+    const useHttpProxy =
+      curState.proxyRunning &&
+      (scannerProfile === "nuclei" || scannerProfile === "httpx" || scannerProfile === "katana");
+    const proxyUrl = useHttpProxy
+      ? `http://${curState.settings.proxyHost || "127.0.0.1"}:${curState.settings.proxyPort || 8080}`
+      : null;
     try {
       const res = await ipc.runScannerProfile({
         toolId: scannerProfile,
         workspaceRoot: startRoot,
-        target: scannerProfile === "nmap" || scannerProfile === "nuclei" ? scannerTarget : null,
+        target: isNetworkScannerProfile ? scannerTarget : null,
         scopeRules: curState.scopeRules,
         scrubEnv: settings.defaultScrubWorkerEnv,
         mandatoryScopeAttestation: settings.mandatoryScopeAttestation,
+        maxRate: Math.max(1, Math.min(120, Math.round(curState.settings.maxAgentRps || 15))),
+        proxyUrl,
       });
       if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       if (res.blockedByScope) {
@@ -7978,15 +8001,61 @@ const ScannersView: React.FC = () => {
         }
         setScannerBlockedHost(host || null);
         pushToast("error", res.error ?? "Blocked by RoE Scope Broker");
-      } else if (res.error) {
-        pushToast("error", res.error);
       } else {
         setScannerBlockedHost(null);
-        if (res.rows.length > 0) addScannerRows(res.rows);
-        setActiveBottomTab("tool-runs");
-        const cliMsg = `${scannerProfile}: ${res.rows.length} row${res.rows.length === 1 ? "" : "s"} in ${res.durationMs}ms`;
-        pushToast("success", cliMsg);
-        announce(cliMsg);
+        if (res.rows.length > 0) {
+          addScannerRows(res.rows);
+          // Populate Dual-Graph Assets Map with newly discovered endpoints/hosts/contracts (bounded & deduped)
+          const stAfter = useWorkbenchStore.getState();
+          const existingLabels = new Set(
+            stAfter.intentNodes.map((n) => `${n.role}:${n.label.toLowerCase()}`)
+          );
+          let addedAssets = 0;
+          const isWeb3Tool =
+            scannerProfile === "slither" || scannerProfile === "aderyn" || scannerProfile === "forge";
+          for (const row of res.rows) {
+            if (addedAssets >= 20) break;
+            const assetLabel = (row.target || row.filePath || row.title || "").trim();
+            if (!assetLabel) continue;
+            const key = `asset:${assetLabel.toLowerCase()}`;
+            if (existingLabels.has(key)) continue;
+            existingLabels.add(key);
+            stAfter.addIntentNode({
+              role: "asset",
+              status: "completed",
+              label: assetLabel.slice(0, 120),
+              assetKind: isWeb3Tool
+                ? "contract"
+                : scannerProfile === "subfinder" || scannerProfile === "nmap"
+                  ? "host"
+                  : isNetworkScannerProfile
+                    ? "endpoint"
+                    : "file",
+              detail: `[${scannerProfile}] ${row.title}${row.detail ? ` — ${row.detail.slice(0, 180)}` : ""}`,
+              evidenceRefs: row.filePath
+                ? [`${row.filePath}${row.lineNumber ? `:${row.lineNumber}` : ""}`]
+                : undefined,
+            });
+            addedAssets += 1;
+          }
+          setActiveBottomTab("tool-runs");
+        }
+        if (res.partial) {
+          const partialMsg = `${scannerProfile} timed out — kept ${res.rows.length} partial row${res.rows.length === 1 ? "" : "s"}`;
+          pushToast("warning", partialMsg);
+          announce(partialMsg);
+        } else if (res.error) {
+          if (res.rows.length > 0) {
+            pushToast("warning", `${scannerProfile} kept ${res.rows.length} row(s) with error: ${res.error}`);
+          } else {
+            pushToast("error", res.error);
+          }
+        } else {
+          setActiveBottomTab("tool-runs");
+          const cliMsg = `${scannerProfile}: ${res.rows.length} row${res.rows.length === 1 ? "" : "s"} in ${res.durationMs}ms`;
+          pushToast("success", cliMsg);
+          announce(cliMsg);
+        }
       }
     } catch (e) {
       if (scannersMountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
@@ -8808,13 +8877,20 @@ const ScannersView: React.FC = () => {
             value={scannerProfile}
             onChange={(v) => setScannerProfile(v as typeof scannerProfile)}
             options={[
-              { value: "semgrep", label: "Semgrep (--json · local repo)" },
+              { value: "semgrep", label: "Semgrep (--json · SAST)" },
               { value: "gitleaks", label: "Gitleaks (secrets · local repo)" },
-              { value: "nmap", label: "Nmap (top 50 · RoE-gated)" },
+              { value: "trivy", label: "Trivy (SCA & IaC · local repo)" },
+              { value: "slither", label: "Slither (Solidity / EVM)" },
+              { value: "aderyn", label: "Aderyn (Solidity AST)" },
+              { value: "forge", label: "Forge Test (Foundry fuzz/inv)" },
+              { value: "nmap", label: "Nmap (ports · RoE-gated)" },
               { value: "nuclei", label: "Nuclei (-jsonl · RoE-gated)" },
+              { value: "httpx", label: "httpx (HTTP probe · RoE-gated)" },
+              { value: "subfinder", label: "Subfinder (subdomains · RoE)" },
+              { value: "katana", label: "Katana (web crawl · RoE-gated)" },
             ]}
           />
-          {(scannerProfile === "nmap" || scannerProfile === "nuclei") && (
+          {isNetworkScannerProfile && (
             <input
               type="text"
               className="field-input"

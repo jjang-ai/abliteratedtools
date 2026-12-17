@@ -519,6 +519,10 @@ export const SettingsPage: React.FC = () => {
   const [profileImportJson, setProfileImportJson] = useState("");
   const [profileImportError, setProfileImportError] = useState<string | null>(null);
   const [confirmImportProfile, setConfirmImportProfile] = useState(false);
+  const [fontFamilyDraft, setFontFamilyDraft] = useState(settings.editorFontFamily);
+  useEffect(() => {
+    setFontFamilyDraft(settings.editorFontFamily);
+  }, [settings.editorFontFamily]);
   const [pendingDeleteKeyProvider, setPendingDeleteKeyProvider] = useState<{ id: ProviderId; name: string } | null>(null);
   const [pendingHygieneAction, setPendingHygieneAction] = useState<
     null | "prune-reverted" | "keep-30" | "clear-http" | "clear-audit"
@@ -1034,6 +1038,11 @@ export const SettingsPage: React.FC = () => {
       return;
     }
     updateSettings(parsed.patch);
+    if (parsed.patch.defaultExecutionPolicy !== undefined) {
+      void setExecutionPolicyEverywhere(parsed.patch.defaultExecutionPolicy, {
+        notify: false,
+      });
+    }
     const stNow = useWorkbenchStore.getState();
     const activeIdle =
       !stNow.activeRunIdsByThread[stNow.activeThreadId] &&
@@ -1043,9 +1052,6 @@ export const SettingsPage: React.FC = () => {
       if (parsed.patch.defaultPersona !== undefined) threadPatch.persona = parsed.patch.defaultPersona;
       if (parsed.patch.defaultOrchestrationMode !== undefined) {
         threadPatch.orchestrationMode = parsed.patch.defaultOrchestrationMode;
-      }
-      if (parsed.patch.defaultExecutionPolicy !== undefined) {
-        threadPatch.policy = parsed.patch.defaultExecutionPolicy;
       }
       if (parsed.patch.defaultMaxToolRounds !== undefined) {
         threadPatch.maxToolRounds = parsed.patch.defaultMaxToolRounds;
@@ -2785,8 +2791,8 @@ export const SettingsPage: React.FC = () => {
                 <input
                   type="range"
                   className="ui-slider"
-                  min={11}
-                  max={14.5}
+                  min={10}
+                  max={16}
                   step={0.5}
                   aria-valuetext={`${settings.uiFontSize}px`}
                   value={settings.uiFontSize}
@@ -2798,8 +2804,8 @@ export const SettingsPage: React.FC = () => {
                 <input
                   type="range"
                   className="ui-slider"
-                  min={11}
-                  max={17}
+                  min={10}
+                  max={20}
                   step={0.5}
                   aria-valuetext={`${settings.editorFontSize}px`}
                   value={settings.editorFontSize}
@@ -2815,8 +2821,28 @@ export const SettingsPage: React.FC = () => {
                 className="field-input mono"
                 aria-label="Editor and terminal monospace font family"
                 placeholder="'JetBrains Mono', 'SF Mono', Menlo, monospace"
-                value={settings.editorFontFamily}
-                onChange={(e) => updateSettings({ editorFontFamily: e.target.value })}
+                value={fontFamilyDraft}
+                onChange={(e) => setFontFamilyDraft(e.target.value)}
+                onBlur={() => {
+                  const trimmed = fontFamilyDraft.trim();
+                  if (!trimmed) {
+                    setFontFamilyDraft(settings.editorFontFamily);
+                    return;
+                  }
+                  if (trimmed !== settings.editorFontFamily) {
+                    updateSettings({ editorFontFamily: trimmed });
+                    const latest = useWorkbenchStore.getState().settings.editorFontFamily;
+                    setFontFamilyDraft(latest);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !isImeComposing(e)) {
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    setFontFamilyDraft(settings.editorFontFamily);
+                    e.currentTarget.blur();
+                  }
+                }}
               />
             </label>
 
@@ -3206,8 +3232,8 @@ export const SettingsPage: React.FC = () => {
               <input
                 type="range"
                 className="ui-slider"
-                min={10.5}
-                max={16}
+                min={10}
+                max={18}
                 step={0.5}
                 aria-valuetext={`${settings.terminalFontSize}px`}
                 value={settings.terminalFontSize}
@@ -8215,8 +8241,7 @@ export const SettingsPage: React.FC = () => {
                 />
 
                 <ToggleSwitch
-                  checked={Boolean(settings.includeBetaUpdates || APP_VERSION.includes("-"))}
-                  disabled={APP_VERSION.includes("-")}
+                  checked={Boolean(settings.includeBetaUpdates)}
                   onChange={(next) => {
                     updateSettings({ includeBetaUpdates: next });
                     if (!next && appUpdateInfo?.isPrerelease) {
@@ -8226,9 +8251,9 @@ export const SettingsPage: React.FC = () => {
                   }}
                   label="Include beta / prerelease builds"
                   description={
-                    APP_VERSION.includes("-")
-                      ? "Active while running a beta build — automatically tracks newer betas and the next stable release."
-                      : "Opt into signed beta prereleases before general release. Running a beta build automatically tracks newer betas and the next stable release."
+                    APP_VERSION.includes("-") && !settings.includeBetaUpdates
+                      ? "Opted out of further beta builds — update checks will only notify when the next stable release ships."
+                      : "Opt into signed beta prereleases before general release. Turn off at any time to graduate cleanly to stable releases."
                   }
                 />
 
@@ -8300,6 +8325,51 @@ export const SettingsPage: React.FC = () => {
                         )}
                       </div>
                     </div>
+                    {appUpdateInfo.sha256 && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          flexWrap: "wrap",
+                          padding: "4px 6px",
+                          borderRadius: 4,
+                          background: "var(--bg-canvas)",
+                          border: "1px solid var(--border-hairline)",
+                          fontSize: "var(--fs-2xs)",
+                        }}
+                      >
+                        <span
+                          className="mono"
+                          style={{
+                            color: "var(--ink-secondary)",
+                            overflowWrap: "anywhere",
+                            wordBreak: "break-all",
+                            flex: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          SHA-256: {appUpdateInfo.sha256}
+                        </span>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          onClick={() => {
+                            void copyTextToClipboard(appUpdateInfo.sha256!).then((ok) => {
+                              if (mountedRef.current) {
+                                pushToast(
+                                  ok ? "info" : "error",
+                                  ok ? "Copied installer SHA-256 digest" : "Clipboard write failed"
+                                );
+                              }
+                            });
+                          }}
+                        >
+                          Copy SHA-256
+                        </button>
+                      </div>
+                    )}
                     {appUpdateInfo.releaseNotes && (
                       <div
                         role="region"

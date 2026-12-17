@@ -721,6 +721,8 @@ export interface WorkspaceThreadSummary {
   swarmId?: string | null;
   swarmLaneId?: string | null;
   swarmLaneRole?: string | null;
+  parentThreadId?: string | null;
+  subagentStatus?: string | null;
   messageCount?: number;
   createdAt?: string;
 }

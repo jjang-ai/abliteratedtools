@@ -124,6 +124,9 @@ export const App: React.FC = () => {
     if (safeOverrides) {
       const applied: string[] = [];
       for (const [k, v] of Object.entries(safeOverrides)) {
+        if (settings.highContrastBorders && (k === "--border-hairline" || k === "--border-strong")) {
+          continue;
+        }
         document.documentElement.style.setProperty(k, v);
         applied.push(k);
       }

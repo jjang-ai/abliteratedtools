@@ -39,7 +39,7 @@ import {
   X,
 } from "lucide-react";
 import type { ReasoningEffort, SwarmLaneStatus, SwarmSession } from "@abliterated/contracts";
-import { resolvePathWithinWorkspace, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { Dropdown } from "@/components/ui/Controls";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { RichMarkdown } from "@/components/ui/RichMarkdown";
@@ -52,7 +52,7 @@ import {
 } from "@/lib/toolPresentation";
 import { deriveLiveTurnPhase, formatElapsedMs, formatTokenCount } from "@/lib/agentTelemetry";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
-import { pathBasename, resolvePathWithinRoot } from "@/lib/pathUtils";
+import { pathBasename, resolvePathWithinWorkspaceOrMounts } from "@/lib/pathUtils";
 import { isImeComposing } from "@/lib/ime";
 import { extractUniqueOutputFileLinks } from "@/lib/terminalFileLinks";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
@@ -209,6 +209,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   const {
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     swarmSessions,
     activeSwarmId,
     threads,
@@ -259,6 +260,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       swarmSessions: s.swarmSessions,
       activeSwarmId: s.activeSwarmId,
       threads: s.threads,
@@ -3608,7 +3610,11 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         wordBreak: "break-word",
                       }}
                     >
-                      {inspectedLane ? `Lane ${inspectedLane.index}: ${inspectedLane.title}` : "Swarm Synthesis Coordinator"}
+                      {inspectedLane
+                        ? `Lane ${inspectedLane.index}: ${inspectedLane.title}`
+                        : inspectedThread.parentThreadId
+                          ? `Sub-Agent: ${inspectedThread.title}`
+                          : "Swarm Synthesis Coordinator"}
                     </span>
                     {inspectedLaneMetrics && (
                       <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
@@ -3942,7 +3948,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 }}
                               >
                                 <span style={{ minWidth: 0, overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                                  {msg.role === "user" ? "LANE TASK / STEER" : `${msg.modelUsed ?? activeSession.modelId}`} · {msg.timestamp}
+                                  {msg.role === "user"
+                                    ? inspectedThread.parentThreadId
+                                      ? "SUB-AGENT TASK / STEER"
+                                      : "LANE TASK / STEER"
+                                    : `${msg.modelUsed ?? activeSession.modelId}`}{" "}
+                                  · {msg.timestamp}
                                 </span>
                                 {(msg.tokensUsed || msg.tokensPerSec) && (
                                   <span style={{ flexShrink: 0 }}>
@@ -4497,7 +4508,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                       {(() => {
                                         const safeFile =
                                           tc.filePath && tc.toolName !== "fs_delete_file" && tc.toolName !== "fs_create_dir"
-                                            ? resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, tc.filePath)
+                                            ? resolvePathWithinWorkspaceOrMounts(
+                                                workspaceRoot,
+                                                canonicalWorkspaceRoot,
+                                                mountedFolders,
+                                                tc.filePath
+                                              )
                                             : null;
                                         if (!safeFile && !tc.checkpointId) return null;
                                         const chkId = tc.checkpointId ?? null;

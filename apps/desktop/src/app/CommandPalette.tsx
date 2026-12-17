@@ -133,7 +133,6 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
     requestCloseTab,
     recentFilesVersion,
     clearRecentFiles,
-    pruneRecentFile,
     bookmarksVersion,
     toggleBookmark,
     clearBookmarks,
@@ -152,7 +151,6 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
     resetLayout,
     setActiveView,
     setActiveTab,
-    openFileTab,
     openFileAtLine,
     openDiffTab,
     compareTabWithClipboard,
@@ -199,7 +197,6 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       requestCloseTab: s.requestCloseTab,
       recentFilesVersion: s.recentFilesVersion,
       clearRecentFiles: s.clearRecentFiles,
-      pruneRecentFile: s.pruneRecentFile,
       bookmarksVersion: s.bookmarksVersion,
       toggleBookmark: s.toggleBookmark,
       clearBookmarks: s.clearBookmarks,
@@ -218,7 +215,6 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       resetLayout: s.resetLayout,
       setActiveView: s.setActiveView,
       setActiveTab: s.setActiveTab,
-      openFileTab: s.openFileTab,
       openFileAtLine: s.openFileAtLine,
       openDiffTab: s.openDiffTab,
       compareTabWithClipboard: s.compareTabWithClipboard,
@@ -483,26 +479,12 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         id: `recent-file:${entry.filePath}`,
         group: "Recent File",
         label: entry.relativePath,
-        detail: "Recent · Open in Monaco",
+        detail: "Recent · Open",
         run: async () => {
-          const startRoot = workspaceRoot;
-          try {
-            const text = await ipc.readFileText(entry.filePath);
-            if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-            openFileTab(entry.filePath, text);
-          } catch (err) {
-            if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/not found|no such file|enoent|does not exist|os error 2|os error 3/i.test(msg)) {
-              pruneRecentFile(entry.filePath);
-              pushToast("info", `Removed missing recent file: ${entry.relativePath}`);
-            } else {
-              pushToast("error", `Failed opening ${entry.relativePath}: ${msg}`);
-            }
-          }
+          await openFileAtLine(entry.filePath, 1);
         },
       }));
-  }, [recentWorkspaceFiles, openTabs, workspaceRoot, openFileTab, pruneRecentFile, pushToast]);
+  }, [recentWorkspaceFiles, openTabs, openFileAtLine]);
 
   const fileItems = useMemo<PaletteItem[]>(() => {
     const excludedPaths = [
@@ -517,21 +499,13 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           id: `file:${f}`,
           group: "File",
           label: rel,
-          detail: "Open in Monaco",
+          detail: "Open",
           run: async () => {
-            const startRoot = workspaceRoot;
-            try {
-              const text = await ipc.readFileText(f);
-              if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-              openFileTab(f, text);
-            } catch (err) {
-              if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-              pushToast("error", `Failed opening ${rel}: ${String(err)}`);
-            }
+            await openFileAtLine(f, 1);
           },
         };
       });
-  }, [files, openTabs, recentWorkspaceFiles, workspaceRoot, openFileTab, pushToast]);
+  }, [files, openTabs, recentWorkspaceFiles, workspaceRoot, openFileAtLine]);
 
   const items = useMemo<PaletteItem[]>(() => {
     if (paletteMode === "line") {
@@ -2475,7 +2449,11 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       detail: `SBOM · ${comp.ecosystem}${comp.manifestPath ? ` · ${comp.manifestPath}` : ""}`,
       run: () => {
         if (comp.manifestPath && workspaceRoot) {
-          const full = comp.manifestPath.startsWith("/") ? comp.manifestPath : `${workspaceRoot}/${comp.manifestPath}`;
+          const isAbs =
+            comp.manifestPath.startsWith("/") ||
+            comp.manifestPath.startsWith("\\") ||
+            /^[A-Za-z]:[\\/]/.test(comp.manifestPath);
+          const full = isAbs ? comp.manifestPath : joinPath(workspaceRoot, comp.manifestPath);
           void openFileAtLine(full, 1);
         } else {
           setActiveView("scanners");
@@ -2581,7 +2559,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
     remoteModelsByProvider,
     syncProviderModels,
     sbomInventory,
-    openFileTab,
+    openFileAtLine,
     recentCmdIds,
     announce,
     pushToast,

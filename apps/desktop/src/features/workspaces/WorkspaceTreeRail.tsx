@@ -626,7 +626,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
       { id: "div-1", divider: true },
       {
         id: "reveal",
-        label: "Reveal Workspace in Finder",
+        label: revealInFileManagerLabel(),
         icon: <ExternalLink size={12} />,
         disabled: !ws.existsOnDisk,
         onSelect: () => {
@@ -1068,14 +1068,27 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
             )
           : [];
         const savedThreadsMatching = !ws.isActive
-          ? savedThreads.filter((st) => {
-              if (wsMatchesFilter || st.title.toLowerCase().includes(normalizedQuery)) return true;
-              if (st.swarmId) {
-                const sw = savedSwarms.find((s) => s.id === st.swarmId);
-                if (sw && sw.title.toLowerCase().includes(normalizedQuery)) return true;
+          ? (() => {
+              if (!normalizedQuery || wsMatchesFilter) return savedThreads;
+              const matchedIds = new Set<string>();
+              const byId = new Map(savedThreads.map((t) => [t.id, t]));
+              for (const st of savedThreads) {
+                const sw = st.swarmId ? savedSwarms.find((s) => s.id === st.swarmId) : undefined;
+                if (
+                  st.title.toLowerCase().includes(normalizedQuery) ||
+                  (sw && sw.title.toLowerCase().includes(normalizedQuery))
+                ) {
+                  let cur: WorkspaceThreadSummary | undefined = st;
+                  const seen = new Set<string>();
+                  while (cur && !seen.has(cur.id)) {
+                    seen.add(cur.id);
+                    matchedIds.add(cur.id);
+                    cur = cur.parentThreadId ? byId.get(cur.parentThreadId) : undefined;
+                  }
+                }
               }
-              return false;
-            })
+              return savedThreads.filter((st) => matchedIds.has(st.id));
+            })()
           : [];
         const visible =
           !normalizedQuery ||
@@ -2166,89 +2179,120 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                               </button>
                             </div>
                           ) : (
-                            savedThreadsMatching.map((st) => {
-                              const matchedSwarm = st.swarmId
-                                ? savedSwarms.find((sw) => sw.id === st.swarmId)
-                                : undefined;
-                              const isWorker = st.swarmLaneRole === "worker";
-                              return (
-                                <div
-                                  key={st.id}
-                                  role="listitem"
-                                  className="ws-tree-item-row"
-                                  onContextMenu={(e) => openSavedThreadContextMenu(e, ws, st)}
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 5,
-                                    padding: isWorker ? "3px 6px 3px 16px" : "4px 6px",
-                                    borderRadius: 5,
-                                    minWidth: 0,
-                                  }}
-                                >
-                                  <button
-                                    type="button"
-                                    disabled={!ws.existsOnDisk}
-                                    onClick={() => {
-                                      if (!ws.existsOnDisk) return;
-                                      void openWorkspace(ws.root, { targetThreadId: st.id }).then((switched) => {
-                                        if (switched && mountedRef.current) {
-                                          announce(`Opened ${st.title} in ${ws.name}`, "verbose");
-                                        }
-                                      });
-                                    }}
-                                    title={`${st.title} (${ws.name})${st.messageCount ? ` · ${st.messageCount} msgs` : ""}`}
-                                    style={{
-                                      flex: 1,
-                                      minWidth: 0,
-                                      display: "flex",
-                                      alignItems: "center",
-                                      gap: 5,
-                                      background: "transparent",
-                                      border: "none",
-                                      padding: 0,
-                                      cursor: ws.existsOnDisk ? "pointer" : "not-allowed",
-                                      textAlign: "left",
-                                      color: "var(--ink-secondary)",
-                                    }}
-                                  >
-                                    {matchedSwarm && !isWorker ? (
-                                      <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-gold)" }} />
-                                    ) : (
-                                      <MessageSquare size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.5 }} />
-                                    )}
-                                    <span
+                            (() => {
+                              const idSet = new Set(savedThreadsMatching.map((t) => t.id));
+                              const childrenByParent = new Map<string, WorkspaceThreadSummary[]>();
+                              const roots: WorkspaceThreadSummary[] = [];
+                              for (const st of savedThreadsMatching) {
+                                if (st.parentThreadId && idSet.has(st.parentThreadId)) {
+                                  const arr = childrenByParent.get(st.parentThreadId) ?? [];
+                                  arr.push(st);
+                                  childrenByParent.set(st.parentThreadId, arr);
+                                } else {
+                                  roots.push(st);
+                                }
+                              }
+                              const renderSavedNode = (
+                                st: WorkspaceThreadSummary,
+                                depth: number,
+                                visited: Set<string>
+                              ): React.ReactNode => {
+                                const matchedSwarm = st.swarmId
+                                  ? savedSwarms.find((sw) => sw.id === st.swarmId)
+                                  : undefined;
+                                const isWorker = st.swarmLaneRole === "worker";
+                                const isSubagent = depth > 0 || Boolean(st.parentThreadId);
+                                const kids =
+                                  depth < 3
+                                    ? (childrenByParent.get(st.id) ?? []).filter((c) => !visited.has(c.id))
+                                    : [];
+                                const nextVisited = new Set(visited);
+                                nextVisited.add(st.id);
+                                const padLeft = isSubagent ? 6 + depth * 12 : isWorker ? 16 : 6;
+                                return (
+                                  <React.Fragment key={st.id}>
+                                    <div
+                                      role="listitem"
+                                      className="ws-tree-item-row"
+                                      onContextMenu={(e) => openSavedThreadContextMenu(e, ws, st)}
                                       style={{
-                                        fontSize: "var(--fs-xs)",
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                        whiteSpace: "nowrap",
-                                        flex: 1,
+                                        display: "flex",
+                                        alignItems: "center",
+                                        gap: 5,
+                                        padding: `${isSubagent || isWorker ? 3 : 4}px 6px ${isSubagent || isWorker ? 3 : 4}px ${padLeft}px`,
+                                        borderRadius: 5,
                                         minWidth: 0,
                                       }}
                                     >
-                                      {st.title}
-                                    </span>
-                                    {typeof st.messageCount === "number" && st.messageCount > 0 && (
-                                      <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                                        {st.messageCount}
+                                      <button
+                                        type="button"
+                                        disabled={!ws.existsOnDisk}
+                                        onClick={() => {
+                                          if (!ws.existsOnDisk) return;
+                                          void openWorkspace(ws.root, { targetThreadId: st.id }).then((switched) => {
+                                            if (switched && mountedRef.current) {
+                                              announce(`Opened ${st.title} in ${ws.name}`, "verbose");
+                                            }
+                                          });
+                                        }}
+                                        title={`${st.title} (${ws.name})${st.messageCount ? ` · ${st.messageCount} msgs` : ""}`}
+                                        style={{
+                                          flex: 1,
+                                          minWidth: 0,
+                                          display: "flex",
+                                          alignItems: "center",
+                                          gap: 5,
+                                          background: "transparent",
+                                          border: "none",
+                                          padding: 0,
+                                          cursor: ws.existsOnDisk ? "pointer" : "not-allowed",
+                                          textAlign: "left",
+                                          color: "var(--ink-secondary)",
+                                        }}
+                                      >
+                                        {isSubagent ? (
+                                          <CornerDownRight size={9} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.65 }} />
+                                        ) : matchedSwarm && !isWorker ? (
+                                          <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-gold)" }} />
+                                        ) : (
+                                          <MessageSquare size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.5 }} />
+                                        )}
+                                        <span
+                                          style={{
+                                            fontSize: isSubagent ? "var(--fs-2xs)" : "var(--fs-xs)",
+                                            overflow: "hidden",
+                                            textOverflow: "ellipsis",
+                                            whiteSpace: "nowrap",
+                                            flex: 1,
+                                            minWidth: 0,
+                                          }}
+                                        >
+                                          {st.title}
+                                        </span>
+                                        {typeof st.messageCount === "number" && st.messageCount > 0 && (
+                                          <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                                            {st.messageCount}
+                                          </span>
+                                        )}
+                                      </button>
+                                      <span className="ws-tree-row-actions">
+                                        <button
+                                          type="button"
+                                          className="icon-btn"
+                                          aria-label={`Saved chat actions for ${st.title}`}
+                                          onClick={(e) => openSavedThreadContextMenu(e, ws, st)}
+                                          style={{ width: iconHitSize, height: iconHitSize, flexShrink: 0 }}
+                                        >
+                                          <MoreHorizontal size={10} aria-hidden="true" />
+                                        </button>
                                       </span>
-                                    )}
-                                  </button>
-                                  <span className="ws-tree-row-actions">
-                                    <button
-                                      type="button"
-                                      className="icon-btn"
-                                      aria-label={`Saved chat actions for ${st.title}`}
-                                      onClick={(e) => openSavedThreadContextMenu(e, ws, st)}
-                                      style={{ width: iconHitSize, height: iconHitSize, flexShrink: 0 }}
-                                    >
-                                      <MoreHorizontal size={10} aria-hidden="true" />
-                                    </button>
-                                  </span>
-                                </div>
-                              );
-                            })
+                                    </div>
+                                    {kids.map((child) => renderSavedNode(child, depth + 1, nextVisited))}
+                                  </React.Fragment>
+                                );
+                              };
+                              return roots.map((st) => renderSavedNode(st, 0, new Set([st.id])));
+                            })()
                           )}
                           {!normalizedQuery &&
                             typeof ws.summary?.threadCount === "number" &&

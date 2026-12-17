@@ -514,6 +514,7 @@ export interface ScannerRunResult {
   rows: ScannerFindingRow[];
   rawSummary: string;
   error: string | null;
+  partial?: boolean;
 }
 
 export interface ReplaceResult {
@@ -1693,6 +1694,14 @@ export const ipc = {
     scopeRules: ScopeRule[];
     scrubEnv: boolean;
     mandatoryScopeAttestation?: boolean;
+    config?: string | null;
+    tags?: string | null;
+    ports?: string | null;
+    serviceVersion?: boolean | null;
+    scanGit?: boolean | null;
+    timeoutSecs?: number | null;
+    maxRate?: number | null;
+    proxyUrl?: string | null;
   }): Promise<ScannerRunResult> {
     if (!isTauriRuntime()) {
       return {
