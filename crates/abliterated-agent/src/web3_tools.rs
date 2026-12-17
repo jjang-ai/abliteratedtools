@@ -2286,7 +2286,7 @@ async fn exec_web3_rpc_call(
         &resp,
         &["agent", "web3-rpc"],
     );
-    crate::autonomous_tools::record_agent_http_capture(workspace_root, &record);
+    crate::autonomous_tools::record_agent_http_capture_for_thread(workspace_root, Some(thread_id), &record);
     crate::autonomous_tools::push_pending_ui_event(
         thread_id,
         crate::autonomous_tools::AutonomousUiNotification::HttpExchangeRecorded { record },

@@ -1104,7 +1104,7 @@ pub(crate) fn resolve_effective_output_budget(
 /// Computes `(enabled, micro_pct, compact_pct, emergency_pct)` from the user's auto-compaction settings.
 pub(crate) fn resolve_auto_compact_thresholds(req: &AgentRunRequest) -> (bool, u64, u64, u64) {
     let enabled = req.auto_compact_enabled.unwrap_or(true);
-    let compact_pct = req.auto_compact_threshold_pct.unwrap_or(84).clamp(60, 95) as u64;
+    let compact_pct = req.auto_compact_threshold_pct.unwrap_or(85).clamp(60, 95) as u64;
     let micro_pct = compact_pct.saturating_sub(5).max(55);
     let emergency_pct = compact_pct.saturating_add(6).min(95);
     (enabled, micro_pct, compact_pct, emergency_pct)
@@ -1430,7 +1430,7 @@ pub struct AgentRunRequest {
     pub terminal_snapshots: Vec<TerminalSnapshot>,
     #[serde(default)]
     pub max_agent_rps: Option<u32>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mandatory_scope_attestation: bool,
     #[serde(default)]
     pub read_only_mode: bool,
@@ -1511,10 +1511,10 @@ async fn format_user_prompt_with_runtime_context_async(req: &AgentRunRequest) ->
 }
 
 fn default_engine() -> String {
-    "native".to_string()
+    "native-api".to_string()
 }
 fn default_policy() -> String {
-    "auto-in-scope".to_string()
+    "full-auto-lab".to_string()
 }
 fn default_true() -> bool {
     true
@@ -1866,15 +1866,56 @@ pub struct LiveRuntimeSafetyConfig {
     pub quarantine_target_data: Option<bool>,
     pub scrub_worker_env: Option<bool>,
     pub default_sandbox_runtime: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub clear_max_agent_rps: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveSafetyState {
+    global: LiveRuntimeSafetyConfig,
+    by_workspace: HashMap<std::path::PathBuf, LiveRuntimeSafetyConfig>,
+    by_thread: HashMap<String, LiveRuntimeSafetyConfig>,
+}
+
+fn apply_safety_patch(target: &mut LiveRuntimeSafetyConfig, cfg: &LiveRuntimeSafetyConfig) {
+    if cfg.mandatory_scope_attestation.is_some() {
+        target.mandatory_scope_attestation = cfg.mandatory_scope_attestation;
+    }
+    if cfg.clear_max_agent_rps == Some(true) {
+        target.max_agent_rps = None;
+        target.clear_max_agent_rps = Some(true);
+    } else if let Some(r) = cfg.max_agent_rps {
+        target.max_agent_rps = Some(r.clamp(1, 120));
+        target.clear_max_agent_rps = Some(false);
+    }
+    if cfg.quarantine_target_data.is_some() {
+        target.quarantine_target_data = cfg.quarantine_target_data;
+    }
+    if cfg.scrub_worker_env.is_some() {
+        target.scrub_worker_env = cfg.scrub_worker_env;
+    }
+    if let Some(ref sbx) = cfg.default_sandbox_runtime {
+        let trimmed = sbx.trim();
+        target.default_sandbox_runtime = Some(if trimmed.is_empty() {
+            "none".to_string()
+        } else {
+            trimmed.to_string()
+        });
+    }
 }
 
 type LiveThreadToolsEntry = (EnabledTools, Option<Vec<String>>);
 
 #[derive(Debug, Clone, Default)]
 struct LiveScopeRulesState {
-    workspace_root: Option<std::path::PathBuf>,
+    active_workspace: Option<std::path::PathBuf>,
     ipc_seq: u64,
-    rules: Option<Vec<ScopeRule>>,
+    rules_by_workspace: HashMap<std::path::PathBuf, Vec<ScopeRule>>,
+    global_fallback: Option<Vec<ScopeRule>>,
 }
 
 fn normalize_workspace_key(raw: &str) -> Option<std::path::PathBuf> {
@@ -1900,8 +1941,9 @@ pub struct AgentRunRegistry {
     steering_inbox: Mutex<HashMap<String, Vec<String>>>,
     host_services: Mutex<HostToolServices>,
     live_scope_rules: Mutex<LiveScopeRulesState>,
-    live_safety: Mutex<LiveRuntimeSafetyConfig>,
+    live_safety: Mutex<LiveSafetyState>,
     live_thread_tools: Mutex<HashMap<String, LiveThreadToolsEntry>>,
+    live_thread_orchestration: Mutex<HashMap<String, String>>,
 }
 
 impl AgentRunRegistry {
@@ -1995,8 +2037,26 @@ impl AgentRunRegistry {
             }
             guard.ipc_seq = guard.ipc_seq.max(s);
         }
-        guard.workspace_root = ws_key;
-        guard.rules = rules.clone();
+        if let Some(key) = ws_key {
+            guard.active_workspace = Some(key.clone());
+            if let Some(ref r) = rules {
+                if guard.rules_by_workspace.len() >= 64 && !guard.rules_by_workspace.contains_key(&key) {
+                    if let Some(evict) = guard.rules_by_workspace.keys().next().cloned() {
+                        guard.rules_by_workspace.remove(&evict);
+                    }
+                }
+                guard.rules_by_workspace.insert(key, r.clone());
+            } else {
+                guard.rules_by_workspace.remove(&key);
+            }
+        } else if seq.is_some() && rules.as_ref().is_some_and(Vec::is_empty) {
+            // Unloading/removing the active workspace clears active_workspace WITHOUT installing
+            // a global empty ruleset that would clobber other workspaces' mid-run DENY rules.
+            guard.active_workspace = None;
+        } else {
+            guard.active_workspace = None;
+            guard.global_fallback = rules.clone();
+        }
         if let (Some(p), Some(r)) = (proxy, rules) {
             p.update_scope_rules(r);
         }
@@ -2017,12 +2077,22 @@ impl AgentRunRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if let (Some(live_ws), Some(rws)) = (&guard.workspace_root, &req_ws) {
-            if !abliterated_platform::paths_equal_platform(live_ws, rws) {
+        if let Some(ref rws) = req_ws {
+            if let Some((_, rules)) = guard
+                .rules_by_workspace
+                .iter()
+                .find(|(k, _)| abliterated_platform::paths_equal_platform(k, rws))
+            {
+                return rules.clone();
+            }
+            if guard.active_workspace.is_some() {
                 return fallback.to_vec();
             }
         }
-        guard.rules.clone().unwrap_or_else(|| fallback.to_vec())
+        guard
+            .global_fallback
+            .clone()
+            .unwrap_or_else(|| fallback.to_vec())
     }
 
     pub(crate) fn mutate_live_scope_rules<R, F>(
@@ -2040,7 +2110,7 @@ impl AgentRunRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if let (Some(live_ws), Some(rws)) = (&guard.workspace_root, &req_ws) {
+        if let (Some(live_ws), Some(rws)) = (&guard.active_workspace, &req_ws) {
             if !abliterated_platform::paths_equal_platform(live_ws, rws) {
                 return Err(
                     "Active workspace changed; skipped stale scope_manage_rules mutation."
@@ -2048,12 +2118,24 @@ impl AgentRunRegistry {
                 );
             }
         }
-        let mut rules = guard.rules.clone().unwrap_or_else(|| fallback.to_vec());
+        let mut rules = req_ws
+            .as_ref()
+            .and_then(|rws| {
+                guard
+                    .rules_by_workspace
+                    .iter()
+                    .find(|(k, _)| abliterated_platform::paths_equal_platform(k, rws))
+                    .map(|(_, v)| v.clone())
+            })
+            .or_else(|| guard.global_fallback.clone())
+            .unwrap_or_else(|| fallback.to_vec());
         let outcome = f(&mut rules)?;
-        if req_ws.is_some() {
-            guard.workspace_root = req_ws;
+        if let Some(rws) = req_ws {
+            guard.active_workspace = Some(rws.clone());
+            guard.rules_by_workspace.insert(rws, rules.clone());
+        } else {
+            guard.global_fallback = Some(rules.clone());
         }
-        guard.rules = Some(rules.clone());
         if let Some(p) = proxy {
             p.update_scope_rules(rules.clone());
         }
@@ -2306,29 +2388,37 @@ impl AgentRunRegistry {
     }
 
     pub fn set_live_runtime_safety(&self, cfg: LiveRuntimeSafetyConfig) {
+        let thread_ids = cfg
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|tid| self.collect_thread_and_descendants(tid));
+        let ws_key = cfg.workspace_root.as_deref().and_then(normalize_workspace_key);
         let mut guard = match self.live_safety.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if cfg.mandatory_scope_attestation.is_some() {
-            guard.mandatory_scope_attestation = cfg.mandatory_scope_attestation;
-        }
-        if let Some(r) = cfg.max_agent_rps {
-            guard.max_agent_rps = Some(r.min(120));
-        }
-        if cfg.quarantine_target_data.is_some() {
-            guard.quarantine_target_data = cfg.quarantine_target_data;
-        }
-        if cfg.scrub_worker_env.is_some() {
-            guard.scrub_worker_env = cfg.scrub_worker_env;
-        }
-        if let Some(sbx) = cfg.default_sandbox_runtime {
-            let trimmed = sbx.trim();
-            guard.default_sandbox_runtime = Some(if trimmed.is_empty() {
-                "none".to_string()
-            } else {
-                trimmed.to_string()
-            });
+        if let Some(tids) = thread_ids {
+            for tid in tids {
+                if guard.by_thread.len() >= 256 && !guard.by_thread.contains_key(&tid) {
+                    if let Some(evict) = guard.by_thread.keys().next().cloned() {
+                        guard.by_thread.remove(&evict);
+                    }
+                }
+                let entry = guard.by_thread.entry(tid).or_default();
+                apply_safety_patch(entry, &cfg);
+            }
+        } else if let Some(ws) = ws_key {
+            if guard.by_workspace.len() >= 64 && !guard.by_workspace.contains_key(&ws) {
+                if let Some(evict) = guard.by_workspace.keys().next().cloned() {
+                    guard.by_workspace.remove(&evict);
+                }
+            }
+            let entry = guard.by_workspace.entry(ws).or_default();
+            apply_safety_patch(entry, &cfg);
+        } else {
+            apply_safety_patch(&mut guard.global, &cfg);
         }
     }
 
@@ -2336,30 +2426,102 @@ impl AgentRunRegistry {
         &self,
         req: &AgentRunRequest,
     ) -> (bool, Option<u32>, bool, bool, Option<String>) {
-        let guard = match self.live_safety.lock() {
-            Ok(g) => g.clone(),
-            Err(p) => p.into_inner().clone(),
+        let ws_key = normalize_workspace_key(&req.workspace_root);
+        let (thread_ov, ws_ov, global_ov) = {
+            let guard = match self.live_safety.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let t = guard.by_thread.get(&req.thread_id).cloned();
+            let w = ws_key.as_ref().and_then(|k| {
+                guard
+                    .by_workspace
+                    .iter()
+                    .find(|(wk, _)| abliterated_platform::paths_equal_platform(wk, k))
+                    .map(|(_, v)| v.clone())
+            });
+            (t, w, guard.global.clone())
         };
-        let eff_sandbox = guard
-            .default_sandbox_runtime
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                req.default_sandbox_runtime
+        let pick_bool = |f: fn(&LiveRuntimeSafetyConfig) -> Option<bool>, fallback: bool| {
+            thread_ov
+                .as_ref()
+                .and_then(f)
+                .or_else(|| ws_ov.as_ref().and_then(f))
+                .or_else(|| f(&global_ov))
+                .unwrap_or(fallback)
+        };
+        let pick_rps = |fallback: Option<u32>| -> Option<u32> {
+            for layer in [thread_ov.as_ref(), ws_ov.as_ref(), Some(&global_ov)]
+                .into_iter()
+                .flatten()
+            {
+                if layer.clear_max_agent_rps == Some(true) {
+                    return None;
+                }
+                if let Some(r) = layer.max_agent_rps {
+                    return Some(r);
+                }
+            }
+            fallback
+        };
+        let pick_sbx = || -> Option<String> {
+            for layer in [thread_ov.as_ref(), ws_ov.as_ref(), Some(&global_ov)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(s) = layer
+                    .default_sandbox_runtime
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
+                {
+                    return Some(s.to_string());
+                }
+            }
+            req.default_sandbox_runtime
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         (
-            guard.mandatory_scope_attestation.unwrap_or(req.mandatory_scope_attestation),
-            guard.max_agent_rps.or(req.max_agent_rps),
-            guard.quarantine_target_data.unwrap_or(req.quarantine_target_data),
-            guard.scrub_worker_env.unwrap_or(req.scrub_worker_env),
-            eff_sandbox,
+            pick_bool(|c| c.mandatory_scope_attestation, req.mandatory_scope_attestation),
+            pick_rps(req.max_agent_rps),
+            pick_bool(|c| c.quarantine_target_data, req.quarantine_target_data),
+            pick_bool(|c| c.scrub_worker_env, req.scrub_worker_env),
+            pick_sbx(),
         )
+    }
+
+    pub fn set_thread_orchestration(&self, thread_id: &str, mode: &str) {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean_mode = if mode.eq_ignore_ascii_case("planner-workers") {
+            "planner-workers"
+        } else {
+            "direct"
+        };
+        let mut guard = match self.live_thread_orchestration.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.len() >= 256 && !guard.contains_key(trimmed) {
+            if let Some(evict) = guard.keys().next().cloned() {
+                guard.remove(&evict);
+            }
+        }
+        guard.insert(trimmed.to_string(), clean_mode.to_string());
+    }
+
+    pub fn effective_orchestration(&self, req: &AgentRunRequest) -> String {
+        if let Ok(guard) = self.live_thread_orchestration.lock() {
+            if let Some(m) = guard.get(&req.thread_id) {
+                return m.clone();
+            }
+        }
+        req.orchestration_mode.clone()
     }
 
     pub fn set_thread_live_tools(
@@ -2594,6 +2756,22 @@ impl AgentRunRegistry {
                 let trimmed = tid.trim();
                 if !trimmed.is_empty() {
                     tools.remove(trimmed);
+                }
+            }
+        }
+        if let Ok(mut orch) = self.live_thread_orchestration.lock() {
+            for tid in thread_ids {
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() {
+                    orch.remove(trimmed);
+                }
+            }
+        }
+        if let Ok(mut safety) = self.live_safety.lock() {
+            for tid in thread_ids {
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() {
+                    safety.by_thread.remove(trimmed);
                 }
             }
         }
@@ -3271,6 +3449,13 @@ fn delegation_allowed_for_request(req: &AgentRunRequest) -> bool {
     req.subagent_depth == 0
         && !req.read_only_mode
         && (req.orchestration_mode == "planner-workers" || prompt_requests_delegation(&req.prompt))
+}
+
+fn delegation_allowed_live(req: &AgentRunRequest, registry: &AgentRunRegistry) -> bool {
+    req.subagent_depth == 0
+        && !req.read_only_mode
+        && (registry.effective_orchestration(req) == "planner-workers"
+            || prompt_requests_delegation(&req.prompt))
 }
 
 fn sandbox_enabled_for_request(req: &AgentRunRequest, live_sandbox: Option<&str>) -> bool {
@@ -4192,6 +4377,7 @@ where
                             file_path: None,
                         };
                     }
+                    registry.set_thread_orchestration(&req.thread_id, &s);
                     normalized_val = Value::String(s);
                 }
                 _ => {
@@ -4208,6 +4394,11 @@ where
                 }
             }
             if has_safety_patch {
+                if matches!(key.as_str(), "quarantine_target_data" | "scrub_worker_env") {
+                    safety_patch.thread_id = Some(req.thread_id.clone());
+                } else {
+                    safety_patch.workspace_root = Some(req.workspace_root.clone());
+                }
                 registry.set_live_runtime_safety(safety_patch);
             }
             let payload = json!({ "key": key, "value": normalized_val });
@@ -5019,22 +5210,27 @@ where
     let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
     let endpoint = format!("{base}/chat/completions");
     let (_, _, _, _, init_sbx_oai) = registry.effective_safety(req);
-    let allow_delegation_oai = delegation_allowed_for_request(req);
+    let (mut cur_live_tools_oai, mut cur_live_mcp_oai) = registry.effective_tools(req);
+    let mut cur_allow_delegation_oai = delegation_allowed_live(req, registry);
     let mut cur_allow_sandbox_oai = sandbox_enabled_for_request(req, init_sbx_oai.as_deref());
-    let build_oai_tools = |allow_sandbox: bool| {
+    let mut cur_mounted_count_oai = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+    let build_oai_tools = |enabled: &EnabledTools,
+                           active_mcp: Option<&[String]>,
+                           allow_delegation: bool,
+                           allow_sandbox: bool| {
         let mut defs = crate::tools::openai_tool_definitions_for_workspace(
-            &req.enabled_tools,
+            enabled,
             req.read_only_mode,
             &req.workspace_root,
             &req.prompt,
         );
-        if !allow_delegation_oai || !allow_sandbox {
+        if !allow_delegation || !allow_sandbox {
             defs.retain(|d| {
                 let name = d
                     .get("function")
                     .and_then(|f| f.get("name"))
                     .and_then(Value::as_str);
-                if !allow_delegation_oai && name == Some("spawn_subagent_task") {
+                if !allow_delegation && name == Some("spawn_subagent_task") {
                     return false;
                 }
                 if !allow_sandbox && name == Some("sandbox_exec") {
@@ -5045,12 +5241,17 @@ where
         }
         if !req.read_only_mode {
             if let Some(mcp_reg) = &mcp {
-                defs.extend(mcp_reg.cached_openai_tools_filtered(req.active_mcp_servers.as_deref()));
+                defs.extend(mcp_reg.cached_openai_tools_filtered(active_mcp));
             }
         }
         defs
     };
-    let mut tool_defs = build_oai_tools(cur_allow_sandbox_oai);
+    let mut tool_defs = build_oai_tools(
+        &cur_live_tools_oai,
+        cur_live_mcp_oai.as_deref(),
+        cur_allow_delegation_oai,
+        cur_allow_sandbox_oai,
+    );
     let preserve_reasoning_intra_turn = req.preserve_reasoning_in_history.unwrap_or(true);
     let is_open_weight_thinking_model = is_open_weight_thinking_model_id(&req.model_id);
     // Per DeepSeek V3.2/V4.1 / Kimi K2.5 / Qwen3 / Ling official thinking-with-tool-use specs & `dsh`:
@@ -5122,10 +5323,27 @@ where
         }
         if round > 0 {
             let (_, _, _, _, round_sbx) = registry.effective_safety(req);
+            let (next_live_tools, next_live_mcp) = registry.effective_tools(req);
             let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
-            if next_allow_sbx != cur_allow_sandbox_oai {
+            let next_allow_deleg = delegation_allowed_live(req, registry);
+            let next_mounted_cnt = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+            if next_allow_sbx != cur_allow_sandbox_oai
+                || next_allow_deleg != cur_allow_delegation_oai
+                || next_live_tools != cur_live_tools_oai
+                || next_live_mcp != cur_live_mcp_oai
+                || next_mounted_cnt != cur_mounted_count_oai
+            {
                 cur_allow_sandbox_oai = next_allow_sbx;
-                tool_defs = build_oai_tools(cur_allow_sandbox_oai);
+                cur_allow_delegation_oai = next_allow_deleg;
+                cur_live_tools_oai = next_live_tools;
+                cur_live_mcp_oai = next_live_mcp;
+                cur_mounted_count_oai = next_mounted_cnt;
+                tool_defs = build_oai_tools(
+                    &cur_live_tools_oai,
+                    cur_live_mcp_oai.as_deref(),
+                    cur_allow_delegation_oai,
+                    cur_allow_sandbox_oai,
+                );
                 known_tools = known_tool_name_set(&tool_defs);
                 param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
             }
@@ -5176,11 +5394,12 @@ where
                 }
                 if estimated_prompt_tokens > (max_ctx.saturating_mul(compact_pct)) / 100 {
                     let before_tok = estimated_prompt_tokens;
+                    let (_, _, live_q_oai, _, _) = registry.effective_safety(req);
                     let compressed = compact_openai_trajectory_with_projection(
                         &mut messages,
                         &req.thread_id,
                         &req.workspace_root,
-                        req.quarantine_target_data,
+                        live_q_oai,
                         round,
                     );
                     if compressed > 0 {
@@ -5814,7 +6033,7 @@ where
                                     content: accumulated_turn_text.clone(),
                                 });
                             }
-                            if !assistant_reasoning.is_empty() {
+                            if !assistant_reasoning.is_empty() || live_inline_reasoning_emitted {
                                 emit(AgentStreamEvent::ReasoningReset {
                                     run_id: run_id.to_string(),
                                     thread_id: req.thread_id.clone(),
@@ -5872,7 +6091,7 @@ where
                             content: accumulated_turn_text.clone(),
                         });
                     }
-                    if !assistant_reasoning.is_empty() {
+                    if !assistant_reasoning.is_empty() || live_inline_reasoning_emitted {
                         emit(AgentStreamEvent::ReasoningReset {
                             run_id: run_id.to_string(),
                             thread_id: req.thread_id.clone(),
@@ -5969,6 +6188,15 @@ where
                 append_reasoning_chunk(&mut assistant_reasoning, think);
             }
             if live_inline_reasoning_emitted {
+                // If the stream filter mistakenly routed a fenced-code `<think>` into reasoning
+                // while the code-fence-aware parser extracted no reasoning, reset the thinking panel.
+                if normalized.extracted_reasoning.is_none() && assistant_reasoning.is_empty() {
+                    emit(AgentStreamEvent::ReasoningReset {
+                        run_id: run_id.to_string(),
+                        thread_id: req.thread_id.clone(),
+                        message_id: message_id.to_string(),
+                    });
+                }
                 // Live tag filter already streamed inline `<think>` deltas accurately; only reconcile visible text if needed.
                 if normalized.cleaned_text != live_emitted_text {
                     emit(AgentStreamEvent::TextReplaced {
@@ -6015,6 +6243,13 @@ where
                 append_reasoning_chunk(&mut assistant_reasoning, think);
             }
             if live_inline_reasoning_emitted {
+                if extracted.is_none() && assistant_reasoning.is_empty() {
+                    emit(AgentStreamEvent::ReasoningReset {
+                        run_id: run_id.to_string(),
+                        thread_id: req.thread_id.clone(),
+                        message_id: message_id.to_string(),
+                    });
+                }
                 if cleaned != live_emitted_text {
                     emit(AgentStreamEvent::TextReplaced {
                         run_id: run_id.to_string(),
@@ -6336,6 +6571,7 @@ pub(crate) struct TurnToolCache {
     pub(crate) last_round_failed: bool,
     pub(crate) last_round_blocked: bool,
     pub(crate) last_round_expected_read_miss: bool,
+    pub(crate) last_round_non_read_failure: bool,
     pub(crate) consecutive_failure_rounds: usize,
 }
 
@@ -6774,6 +7010,11 @@ fn build_compaction_checkpoint_text(
         crate::autonomous_tools::format_blackboard_for_system_prompt(workspace_root, quarantine_target_data)
     {
         checkpoint_parts.push(bb_block);
+    }
+    if let Some(dag_block) =
+        crate::autonomous_tools::format_dual_graph_summary(workspace_root, quarantine_target_data)
+    {
+        checkpoint_parts.push(dag_block);
     }
     checkpoint_parts.join("\n\n")
 }
@@ -7708,6 +7949,7 @@ impl TurnToolCache {
         self.last_round_failed = false;
         self.last_round_blocked = false;
         self.last_round_expected_read_miss = false;
+        self.last_round_non_read_failure = false;
     }
 
     /// Cairn / Redcat backward-edge reflection gate: tracks consecutive failure-only rounds
@@ -7719,7 +7961,9 @@ impl TurnToolCache {
             self.consecutive_failure_rounds = 0;
             return None;
         }
-        if self.last_round_failed && !self.last_round_expected_read_miss {
+        let only_benign_read_miss =
+            self.last_round_expected_read_miss && !self.last_round_non_read_failure;
+        if self.last_round_failed && !only_benign_read_miss {
             self.consecutive_failure_rounds = self.consecutive_failure_rounds.saturating_add(1);
             if self.consecutive_failure_rounds >= 2 && self.consecutive_failure_rounds.is_multiple_of(2) {
                 return Some(format!(
@@ -7741,6 +7985,7 @@ impl TurnToolCache {
             self.last_round_failed = false;
             self.last_round_blocked = false;
             self.last_round_expected_read_miss = false;
+            self.last_round_non_read_failure = false;
             if is_active_progress_tool(tool_name) {
                 self.active_progress_generation = self.active_progress_generation.saturating_add(1);
             }
@@ -7752,6 +7997,8 @@ impl TurnToolCache {
             self.last_round_blocked = blocked;
             if !blocked && matches!(tool_name, "fs_read_file" | "fs_stat" | "fs_list_dir" | "search_workspace" | "find_files") {
                 self.last_round_expected_read_miss = true;
+            } else {
+                self.last_round_non_read_failure = true;
             }
             let entry = self.tool_fail_streaks.entry(tool_name.to_string()).or_insert(0);
             *entry = entry.saturating_add(1);
@@ -8322,6 +8569,7 @@ where
         Err(msg) => {
             let invalid_key = json!({ "__invalid_json__": trimmed_args });
             if let Some(breaker_msg) = tool_cache.check_circuit_breaker(tool_name, &invalid_key) {
+                tool_cache.record_outcome(tool_name, &invalid_key, false, true);
                 emit(AgentStreamEvent::ToolCompleted {
                     run_id: run_id.to_string(),
                     thread_id: req.thread_id.clone(),
@@ -8362,6 +8610,7 @@ where
     };
 
     if let Some(breaker_msg) = tool_cache.check_circuit_breaker(tool_name, &parsed_args) {
+        tool_cache.record_outcome(tool_name, &parsed_args, false, true);
         emit(AgentStreamEvent::ToolCompleted {
             run_id: run_id.to_string(),
             thread_id: req.thread_id.clone(),
@@ -8566,7 +8815,7 @@ where
                 checkpoint_id: None,
                 file_path: None,
             }
-        } else if !delegation_allowed_for_request(req) {
+        } else if !delegation_allowed_live(req, registry) {
             crate::tools::ToolExecutionResult {
                 ok: false,
                 blocked: true,
@@ -8994,11 +9243,18 @@ async fn execute_subagent_delegation(
                     parent_req.provider_id
                 ));
             }
+        } else {
+            model_fallback_note = Some(format!(
+                "[Sub-Agent Note: requested provider '{req_provider}' is not directly addressable for cross-provider delegation; running on parent provider '{}' ({})]",
+                parent_req.provider_id, parent_req.model_id
+            ));
         }
     }
 
     if let Some(req_model) = req_model_opt {
-        if sub_provider_id == parent_req.provider_id && !parent_req.available_ready_models.is_empty() {
+        if sub_provider_id == parent_req.provider_id && model_fallback_note.is_some() {
+            // Keep parent model when a foreign provider request fell back to parent provider
+        } else if sub_provider_id == parent_req.provider_id && !parent_req.available_ready_models.is_empty() {
             if let Some(matched) = parent_req
                 .available_ready_models
                 .iter()
@@ -9162,6 +9418,8 @@ async fn execute_subagent_delegation(
         sub_req.supported_parameters = Vec::new();
         sub_req.thinking_token_budget = None;
         sub_req.max_tokens = None;
+        sub_req.chat_template_kwargs_json = None;
+        sub_req.response_format = None;
     }
     sub_req.policy = registry.effective_policy(&parent_req.thread_id, &parent_req.policy);
     sub_req.enabled_tools = live_parent_tools.clone();
@@ -10005,7 +10263,7 @@ where
         // sibling sub-agents are live simultaneously and can discover & message each other via PeerStreamBus.
         let is_parallel_subagent = |name: &str| {
             name == "spawn_subagent_task"
-                && delegation_allowed_for_request(req)
+                && delegation_allowed_live(req, registry)
                 && !req.read_only_mode
                 && !tool_requires_approval(name, &batch_live_policy)
                 && crate::tools::is_tool_allowed(name, &batch_live_tools, req.read_only_mode)
@@ -10021,7 +10279,7 @@ where
             }
             let sub_slice = &calls[run_start..i];
             let live_policy_for_wave = registry.effective_policy(&req.thread_id, &req.policy);
-            let wave_all_auto_allowed = delegation_allowed_for_request(req)
+            let wave_all_auto_allowed = delegation_allowed_live(req, registry)
                 && !req.read_only_mode
                 && req.subagent_depth < 1
                 && sub_slice.iter().all(|(_, name, raw_args)| {
@@ -10258,6 +10516,7 @@ where
                 Err(msg) => {
                     let invalid_key = json!({ "__invalid_json__": trimmed });
                     if let Some(breaker_msg) = tool_cache.check_circuit_breaker(tool_name, &invalid_key) {
+                        tool_cache.record_outcome(tool_name, &invalid_key, false, true);
                         emit(AgentStreamEvent::ToolCompleted {
                             run_id: run_id.to_string(),
                             thread_id: req.thread_id.clone(),
@@ -10300,6 +10559,7 @@ where
             };
 
             if let Some(breaker_msg) = tool_cache.check_circuit_breaker(tool_name, &parsed_args) {
+                tool_cache.record_outcome(tool_name, &parsed_args, false, true);
                 emit(AgentStreamEvent::ToolCompleted {
                     run_id: run_id.to_string(),
                     thread_id: req.thread_id.clone(),
@@ -10588,21 +10848,26 @@ where
     let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
     let endpoint = format!("{base}/responses");
     let (_, _, init_quarantine_resp, _, init_sbx_resp) = registry.effective_safety(req);
-    let allow_delegation_resp = delegation_allowed_for_request(req);
+    let (mut cur_live_tools_resp, mut cur_live_mcp_resp) = registry.effective_tools(req);
+    let mut cur_allow_delegation_resp = delegation_allowed_live(req, registry);
     let mut cur_allow_sandbox_resp = sandbox_enabled_for_request(req, init_sbx_resp.as_deref());
-    let build_resp_tools = |allow_sandbox: bool| {
+    let mut cur_mounted_count_resp = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+    let build_resp_tools = |enabled: &EnabledTools,
+                            active_mcp: Option<&[String]>,
+                            allow_delegation: bool,
+                            allow_sandbox: bool| {
         let mut defs = responses_tool_definitions_for_workspace(
-            &req.enabled_tools,
+            enabled,
             &req.workspace_root,
             &req.prompt,
             req.read_only_mode,
             &mcp,
-            req.active_mcp_servers.as_deref(),
+            active_mcp,
         );
-        if !allow_delegation_resp || !allow_sandbox {
+        if !allow_delegation || !allow_sandbox {
             defs.retain(|d| {
                 let name = d.get("name").and_then(Value::as_str);
-                if !allow_delegation_resp && name == Some("spawn_subagent_task") {
+                if !allow_delegation && name == Some("spawn_subagent_task") {
                     return false;
                 }
                 if !allow_sandbox && name == Some("sandbox_exec") {
@@ -10613,7 +10878,12 @@ where
         }
         defs
     };
-    let mut tool_defs = build_resp_tools(cur_allow_sandbox_resp);
+    let mut tool_defs = build_resp_tools(
+        &cur_live_tools_resp,
+        cur_live_mcp_resp.as_deref(),
+        cur_allow_delegation_resp,
+        cur_allow_sandbox_resp,
+    );
     let normalized_history = normalize_leading_assistant_history(&req.history);
     let mut input_items: Vec<Value> = normalized_history
         .iter()
@@ -10652,10 +10922,27 @@ where
         }
         if round > 0 {
             let (_, _, _, _, round_sbx) = registry.effective_safety(req);
+            let (next_live_tools, next_live_mcp) = registry.effective_tools(req);
             let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
-            if next_allow_sbx != cur_allow_sandbox_resp {
+            let next_allow_deleg = delegation_allowed_live(req, registry);
+            let next_mounted_cnt = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+            if next_allow_sbx != cur_allow_sandbox_resp
+                || next_allow_deleg != cur_allow_delegation_resp
+                || next_live_tools != cur_live_tools_resp
+                || next_live_mcp != cur_live_mcp_resp
+                || next_mounted_cnt != cur_mounted_count_resp
+            {
                 cur_allow_sandbox_resp = next_allow_sbx;
-                tool_defs = build_resp_tools(cur_allow_sandbox_resp);
+                cur_allow_delegation_resp = next_allow_deleg;
+                cur_live_tools_resp = next_live_tools;
+                cur_live_mcp_resp = next_live_mcp;
+                cur_mounted_count_resp = next_mounted_cnt;
+                tool_defs = build_resp_tools(
+                    &cur_live_tools_resp,
+                    cur_live_mcp_resp.as_deref(),
+                    cur_allow_delegation_resp,
+                    cur_allow_sandbox_resp,
+                );
                 known_tools = known_tool_name_set(&tool_defs);
                 param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
             }
@@ -10721,11 +11008,12 @@ where
                 }
                 if estimated_prompt_tokens > (max_ctx.saturating_mul(compact_pct)) / 100 {
                     let before_tok = estimated_prompt_tokens;
+                    let (_, _, live_q_resp, _, _) = registry.effective_safety(req);
                     let compressed = compact_responses_trajectory_with_projection(
                         &mut input_items,
                         &req.thread_id,
                         &req.workspace_root,
-                        req.quarantine_target_data,
+                        live_q_resp,
                         round,
                     );
                     if compressed > 0 {
@@ -10780,7 +11068,7 @@ where
 
         let (emit_reasoning, omit_sampling) =
             should_emit_responses_reasoning(&req.provider_id, &req.model_id, &req.reasoning_effort);
-        let store_false = req.send_store_false.unwrap_or(true) || req.zdr_enabled;
+        let store_false = req.send_store_false.unwrap_or(false) || req.zdr_enabled;
         let mut payload = json!({
             "model": req.model_id,
             "instructions": &sys_prompt,
@@ -11681,22 +11969,27 @@ where
     let endpoint = format!("{}/messages", canonicalize_anthropic_base_url(&validated_base));
     let supports_cache = anthropic_supports_ephemeral_cache(&req.provider_id);
     let (_, _, init_quarantine_anth, _, init_sbx_anth) = registry.effective_safety(req);
-    let allow_delegation_anth = delegation_allowed_for_request(req);
+    let (mut cur_live_tools_anth, mut cur_live_mcp_anth) = registry.effective_tools(req);
+    let mut cur_allow_delegation_anth = delegation_allowed_live(req, registry);
     let mut cur_allow_sandbox_anth = sandbox_enabled_for_request(req, init_sbx_anth.as_deref());
-    let build_anth_tools = |allow_sandbox: bool| {
+    let mut cur_mounted_count_anth = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+    let build_anth_tools = |enabled: &EnabledTools,
+                            active_mcp: Option<&[String]>,
+                            allow_delegation: bool,
+                            allow_sandbox: bool| {
         let mut defs = anthropic_tool_definitions_for_workspace(
-            &req.enabled_tools,
+            enabled,
             &req.workspace_root,
             &req.prompt,
             req.read_only_mode,
             &mcp,
-            req.active_mcp_servers.as_deref(),
+            active_mcp,
             supports_cache,
         );
-        if !allow_delegation_anth || !allow_sandbox {
+        if !allow_delegation || !allow_sandbox {
             defs.retain(|d| {
                 let name = d.get("name").and_then(Value::as_str);
-                if !allow_delegation_anth && name == Some("spawn_subagent_task") {
+                if !allow_delegation && name == Some("spawn_subagent_task") {
                     return false;
                 }
                 if !allow_sandbox && name == Some("sandbox_exec") {
@@ -11707,7 +12000,12 @@ where
         }
         defs
     };
-    let mut tool_defs = build_anth_tools(cur_allow_sandbox_anth);
+    let mut tool_defs = build_anth_tools(
+        &cur_live_tools_anth,
+        cur_live_mcp_anth.as_deref(),
+        cur_allow_delegation_anth,
+        cur_allow_sandbox_anth,
+    );
     // Anthropic requires the first message to be `user` and strictly alternating roles.
     // Normalize any leading `assistant` history (such as `/compact` briefings) into a leading `user` context turn so it is never dropped.
     let normalized_history = normalize_leading_assistant_history(&req.history);
@@ -11750,10 +12048,27 @@ where
         }
         if round > 0 {
             let (_, _, _, _, round_sbx) = registry.effective_safety(req);
+            let (next_live_tools, next_live_mcp) = registry.effective_tools(req);
             let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
-            if next_allow_sbx != cur_allow_sandbox_anth {
+            let next_allow_deleg = delegation_allowed_live(req, registry);
+            let next_mounted_cnt = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+            if next_allow_sbx != cur_allow_sandbox_anth
+                || next_allow_deleg != cur_allow_delegation_anth
+                || next_live_tools != cur_live_tools_anth
+                || next_live_mcp != cur_live_mcp_anth
+                || next_mounted_cnt != cur_mounted_count_anth
+            {
                 cur_allow_sandbox_anth = next_allow_sbx;
-                tool_defs = build_anth_tools(cur_allow_sandbox_anth);
+                cur_allow_delegation_anth = next_allow_deleg;
+                cur_live_tools_anth = next_live_tools;
+                cur_live_mcp_anth = next_live_mcp;
+                cur_mounted_count_anth = next_mounted_cnt;
+                tool_defs = build_anth_tools(
+                    &cur_live_tools_anth,
+                    cur_live_mcp_anth.as_deref(),
+                    cur_allow_delegation_anth,
+                    cur_allow_sandbox_anth,
+                );
                 known_tools = known_tool_name_set(&tool_defs);
                 param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
             }
@@ -11838,11 +12153,12 @@ where
                 }
                 if estimated_prompt_tokens > (max_ctx.saturating_mul(compact_pct)) / 100 {
                     let before_tok = estimated_prompt_tokens;
+                    let (_, _, live_q_anth, _, _) = registry.effective_safety(req);
                     let compressed = compact_anthropic_trajectory_with_projection(
                         &mut msgs,
                         &req.thread_id,
                         &req.workspace_root,
-                        req.quarantine_target_data,
+                        live_q_anth,
                         round,
                     );
                     if compressed > 0 {
@@ -12924,7 +13240,13 @@ where
                     .into_iter()
                     .filter(|b| b.get("type").and_then(Value::as_str) != Some("tool_use"))
                     .collect();
-                if text_only_blocks.is_empty() {
+                let has_non_thinking = text_only_blocks.iter().any(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                });
+                if !has_non_thinking {
                     text_only_blocks.push(json!({
                         "type": "text",
                         "text": if clean_round_text.is_empty() { "(tool call truncated at max_tokens)" } else { &clean_round_text }
@@ -12967,7 +13289,13 @@ where
                     &mut seen_peer_ids_anth,
                     emit,
                 ) {
-                    if assistant_blocks.is_empty() {
+                    let has_non_thinking = assistant_blocks.iter().any(|b| {
+                        !matches!(
+                            b.get("type").and_then(Value::as_str),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                    });
+                    if !has_non_thinking {
                         assistant_blocks.push(json!({ "type": "text", "text": "(continuing)" }));
                     }
                     msgs.push(json!({ "role": "assistant", "content": assistant_blocks }));
@@ -13000,7 +13328,13 @@ where
                         final_round_text = scrubbed;
                     }
                 }
-                if assistant_blocks.is_empty() {
+                let has_non_thinking = assistant_blocks.iter().any(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                });
+                if !has_non_thinking {
                     assistant_blocks.push(json!({ "type": "text", "text": "(continuing)" }));
                 }
                 msgs.push(json!({ "role": "assistant", "content": assistant_blocks }));
@@ -13018,7 +13352,13 @@ where
                 &final_round_text,
                 &tool_cache,
             ) {
-                if assistant_blocks.is_empty() {
+                let has_non_thinking = assistant_blocks.iter().any(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                });
+                if !has_non_thinking {
                     assistant_blocks.push(json!({ "type": "text", "text": "(continuing)" }));
                 }
                 msgs.push(json!({ "role": "assistant", "content": assistant_blocks }));
@@ -13789,7 +14129,7 @@ pub async fn run_openai_compat_single_text(
     if req.wire_format == "openai-responses" {
         let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
         let endpoint = format!("{base}/responses");
-        let store_false = req.send_store_false.unwrap_or(true) || req.zdr_enabled;
+        let store_false = req.send_store_false.unwrap_or(false) || req.zdr_enabled;
         let (emit_reasoning, omit_sampling) =
             should_emit_responses_reasoning(&req.provider_id, &req.model_id, &req.reasoning_effort);
         let mut payload = json!({
@@ -20514,6 +20854,7 @@ mod live_tests {
             quarantine_target_data: Some(true),
             scrub_worker_env: Some(false),
             default_sandbox_runtime: Some("macos-sandbox-exec".to_string()),
+            ..Default::default()
         });
         let mut req = AgentRunRequest {
             thread_id: "t-parent-40".to_string(),

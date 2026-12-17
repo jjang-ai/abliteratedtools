@@ -467,6 +467,15 @@ pub struct McpDiscoveryResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpPersistedEnvelope {
+    version: u32,
+    servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    cached_tools: HashMap<String, Vec<McpToolInfo>>,
+}
+
 #[derive(Default)]
 struct McpRegistryInner {
     servers: HashMap<String, McpServerConfig>,
@@ -482,9 +491,14 @@ type SessionPoolMap = HashMap<(String, PathBuf), Arc<tokio::sync::Mutex<PooledMc
 pub struct McpRegistry {
     inner: Mutex<McpRegistryInner>,
     pool: Mutex<SessionPoolMap>,
+    shutting_down: std::sync::atomic::AtomicBool,
 }
 
-fn save_mcp_servers_atomic(path: &Path, servers: &[McpServerConfig]) {
+fn save_mcp_servers_atomic(
+    path: &Path,
+    servers: &[McpServerConfig],
+    cached_tools: &HashMap<String, Vec<McpToolInfo>>,
+) {
     let Some(parent) = path.parent() else {
         return;
     };
@@ -501,7 +515,12 @@ fn save_mcp_servers_atomic(path: &Path, servers: &[McpServerConfig]) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return,
     }
-    let Ok(payload) = serde_json::to_string_pretty(servers) else {
+    let envelope = McpPersistedEnvelope {
+        version: 2,
+        servers: servers.to_vec(),
+        cached_tools: cached_tools.clone(),
+    };
+    let Ok(payload) = serde_json::to_string_pretty(&envelope) else {
         return;
     };
     let tmp = parent.join(format!(".mcp_servers.{}.tmp", uuid::Uuid::new_v4()));
@@ -589,13 +608,47 @@ impl McpRegistry {
                         if file.take(MAX_MCP_PERSIST_BYTES + 1).read_to_end(&mut raw).is_ok()
                             && (raw.len() as u64) <= MAX_MCP_PERSIST_BYTES
                         {
-                            if let Ok(list) = serde_json::from_slice::<Vec<McpServerConfig>>(&raw) {
+                            type LoadedMcpSnapshot =
+                                (Vec<McpServerConfig>, HashMap<String, Vec<McpToolInfo>>);
+                            let loaded: Option<LoadedMcpSnapshot> =
+                                if let Ok(env) = serde_json::from_slice::<McpPersistedEnvelope>(&raw) {
+                                    Some((env.servers, env.cached_tools))
+                                } else if let Ok(list) = serde_json::from_slice::<Vec<McpServerConfig>>(&raw) {
+                                    Some((list, HashMap::new()))
+                                } else {
+                                    None
+                                };
+                            if let Some((list, persisted_tools)) = loaded {
                                 for mut cfg in list {
                                     cfg.id = sanitize_server_id(&cfg.id);
                                     cfg.command = cfg.command.trim().to_string();
                                     cfg.env = sanitize_mcp_env(&cfg.env);
                                     if validate_mcp_command_and_args(&cfg.command, &cfg.args).is_ok() {
-                                        inner.servers.insert(cfg.id.clone(), cfg);
+                                        let sid = cfg.id.clone();
+                                        inner.servers.insert(sid.clone(), cfg);
+                                        if let Some(tools) = persisted_tools.get(&sid) {
+                                            let mut used_suffixes = HashSet::new();
+                                            let mut valid_tools = Vec::with_capacity(tools.len().min(MAX_MCP_TOOLS_PER_SERVER));
+                                            for t in tools.iter().take(MAX_MCP_TOOLS_PER_SERVER) {
+                                                let clean_name = t.name.trim();
+                                                if clean_name.is_empty() {
+                                                    continue;
+                                                }
+                                                let suffix = sanitize_mcp_tool_suffix(&sid, clean_name, &mut used_suffixes);
+                                                inner
+                                                    .exposed_to_raw
+                                                    .insert((sid.clone(), suffix), clean_name.to_string());
+                                                valid_tools.push(McpToolInfo {
+                                                    server_id: sid.clone(),
+                                                    name: clean_name.to_string(),
+                                                    description: safe_truncate_prefix(t.description.trim(), 400),
+                                                    input_schema: sanitize_mcp_schema(Some(&t.input_schema)),
+                                                });
+                                            }
+                                            if !valid_tools.is_empty() {
+                                                inner.cached_tools.insert(sid, valid_tools);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -611,20 +664,73 @@ impl McpRegistry {
         if let Some(ref p) = inner.persist_path {
             let mut list: Vec<McpServerConfig> = inner.servers.values().cloned().collect();
             list.sort_by(|a, b| a.id.cmp(&b.id));
-            save_mcp_servers_atomic(p, &list);
+            save_mcp_servers_atomic(p, &list, &inner.cached_tools);
         }
     }
 
     fn evict_server_sessions(&self, server_id: &str) {
-        if let Ok(mut pool) = self.pool.lock() {
-            pool.retain(|(sid, _), _| sid != server_id);
+        // Drain evicted sessions out of the mutex BEFORE dropping them so OS process cleanup
+        // (including Windows `taskkill`) never blocks while holding `self.pool`.
+        let evicted: Vec<Arc<tokio::sync::Mutex<PooledMcpSession>>> =
+            if let Ok(mut pool) = self.pool.lock() {
+                let keys: Vec<(String, PathBuf)> = pool
+                    .keys()
+                    .filter(|(sid, _)| sid == server_id)
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| pool.remove(&k)).collect()
+            } else {
+                Vec::new()
+            };
+        drop(evicted);
+    }
+
+    /// Evicts any pooled stdio MCP server sessions spawned inside `workspace_root`
+    /// (called on workspace deletion so directory handles & idle processes are released immediately).
+    pub fn evict_workspace_sessions(&self, workspace_root: &str) {
+        let trimmed = workspace_root.trim();
+        if trimmed.is_empty() {
+            return;
         }
+        let ws_raw = abliterated_platform::normalize_path_for_compare(Path::new(trimmed));
+        let ws_canon = std::fs::canonicalize(trimmed)
+            .ok()
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p));
+        let evicted: Vec<Arc<tokio::sync::Mutex<PooledMcpSession>>> =
+            if let Ok(mut pool) = self.pool.lock() {
+                let keys: Vec<(String, PathBuf)> = pool
+                    .keys()
+                    .filter(|(_, work_dir)| {
+                        let norm_wd = abliterated_platform::normalize_path_for_compare(work_dir);
+                        abliterated_platform::path_starts_with_platform(&norm_wd, &ws_raw)
+                            || ws_canon.as_ref().is_some_and(|c| {
+                                abliterated_platform::path_starts_with_platform(&norm_wd, c)
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| pool.remove(&k)).collect()
+            } else {
+                Vec::new()
+            };
+        drop(evicted);
     }
 
     pub fn shutdown_all_sessions(&self) {
-        if let Ok(mut pool) = self.pool.lock() {
-            pool.clear();
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut inner) = self.inner.lock() {
+            for gen in inner.generations.values_mut() {
+                *gen = gen.wrapping_add(1);
+            }
         }
+        let evicted: Vec<Arc<tokio::sync::Mutex<PooledMcpSession>>> =
+            if let Ok(mut pool) = self.pool.lock() {
+                pool.drain().map(|(_, v)| v).collect()
+            } else {
+                Vec::new()
+            };
+        drop(evicted);
     }
 
     pub fn upsert_server(&self, mut cfg: McpServerConfig) {
@@ -898,6 +1004,8 @@ impl McpRegistry {
                         };
                     }
                 }
+                // Evict stale pooled sessions whenever discovery updates config/tools.
+                self.evict_server_sessions(&cfg.id);
                 McpDiscoveryResult {
                     ok: true,
                     server_id: cfg.id,
@@ -974,67 +1082,128 @@ impl McpRegistry {
         let fp = config_fingerprint(&cfg);
         let pool_key = (cfg.id.clone(), work_dir.clone());
 
-        // Reap idle pooled sessions (>120s) before checking out or spawning
-        let existing_handle = if let Ok(mut pool) = self.pool.lock() {
-            pool.retain(|_, arc| {
+        // Reap idle pooled sessions (>120s) before checking out or spawning; drop evicted
+        // sessions outside `self.pool` mutex so OS process teardown never blocks the lock.
+        let (existing_handle, reaped) = if let Ok(mut pool) = self.pool.lock() {
+            let mut stale_keys = Vec::new();
+            for (k, arc) in pool.iter() {
                 if let Ok(mut guard) = arc.try_lock() {
-                    guard.last_used.elapsed() < Duration::from_secs(120) && guard.is_alive()
-                } else {
-                    true
+                    if guard.last_used.elapsed() >= Duration::from_secs(120) || !guard.is_alive() {
+                        stale_keys.push(k.clone());
+                    }
                 }
-            });
-            pool.get(&pool_key).cloned()
+            }
+            let reaped: Vec<Arc<tokio::sync::Mutex<PooledMcpSession>>> = stale_keys
+                .into_iter()
+                .filter_map(|k| pool.remove(&k))
+                .collect();
+            (pool.get(&pool_key).cloned(), reaped)
         } else {
-            None
+            (None, Vec::new())
+        };
+        drop(reaped);
+
+        let remove_if_same = |handle: &Arc<tokio::sync::Mutex<PooledMcpSession>>| {
+            let removed = if let Ok(mut pool) = self.pool.lock() {
+                if pool.get(&pool_key).is_some_and(|cur| Arc::ptr_eq(cur, handle)) {
+                    pool.remove(&pool_key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(removed);
         };
 
         let mut resp_opt: Option<Value> = None;
         if let Some(handle) = existing_handle {
+            // Cancellation-safe guard: if `tokio::select!` cancels `call_tool_in_dir` mid-request,
+            // evict ONLY this Arc from `self.pool` so subsequent callers never read desynced frames.
+            struct CancelPoisonGuard<'a> {
+                pool: &'a Mutex<SessionPoolMap>,
+                key: (String, PathBuf),
+                handle: Arc<tokio::sync::Mutex<PooledMcpSession>>,
+                armed: bool,
+            }
+            impl Drop for CancelPoisonGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+                    let removed = if let Ok(mut pool) = self.pool.lock() {
+                        if pool
+                            .get(&self.key)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &self.handle))
+                        {
+                            pool.remove(&self.key)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    drop(removed);
+                }
+            }
             let mut guard = handle.lock().await;
             if guard.fingerprint == fp && guard.is_alive() {
-                match guard.request("tools/call", call_params.clone(), call_timeout).await {
+                let mut cancel_guard = CancelPoisonGuard {
+                    pool: &self.pool,
+                    key: pool_key.clone(),
+                    handle: Arc::clone(&handle),
+                    armed: true,
+                };
+                let req_res = guard.request("tools/call", call_params.clone(), call_timeout).await;
+                cancel_guard.armed = false;
+                match req_res {
                     Ok(v) => resp_opt = Some(v),
                     Err(e) if e.contains("(eof)") || e.to_ascii_lowercase().contains("broken pipe") => {
                         drop(guard);
-                        if let Ok(mut pool) = self.pool.lock() {
-                            pool.remove(&pool_key);
-                        }
+                        remove_if_same(&handle);
                     }
                     Err(e) => {
                         // Always evict poisoned/timed-out sessions so subsequent calls never read desynchronized JSON-RPC frames
                         drop(guard);
-                        if let Ok(mut pool) = self.pool.lock() {
-                            pool.remove(&pool_key);
-                        }
+                        remove_if_same(&handle);
                         return Err(e);
                     }
                 }
             } else {
                 drop(guard);
-                if let Ok(mut pool) = self.pool.lock() {
-                    pool.remove(&pool_key);
-                }
+                remove_if_same(&handle);
             }
         }
 
         let resp = if let Some(v) = resp_opt {
             v
         } else {
+            if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("MCP registry is shutting down".to_string());
+            }
             let mut sess = PooledMcpSession::spawn(&cfg, &work_dir).await?;
             let v = sess.request("tools/call", call_params, call_timeout).await?;
-            // Re-verify server is still registered, enabled, and at the same generation before pooling
-            let still_valid = self
-                .inner
-                .lock()
-                .ok()
-                .is_some_and(|inner| {
-                    inner.servers.get(&cfg.id).is_some_and(|s| s.enabled)
-                        && inner.generations.get(&cfg.id).copied().unwrap_or(0) == pre_gen
-                });
+            // Re-verify server is still registered, enabled, not shutting down, and at the same generation before pooling
+            let still_valid = !self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .inner
+                    .lock()
+                    .ok()
+                    .is_some_and(|inner| {
+                        inner.servers.get(&cfg.id).is_some_and(|s| s.enabled)
+                            && inner.generations.get(&cfg.id).copied().unwrap_or(0) == pre_gen
+                    });
             if still_valid {
-                if let Ok(mut pool) = self.pool.lock() {
-                    pool.insert(pool_key, Arc::new(tokio::sync::Mutex::new(sess)));
-                }
+                let prev = if let Ok(mut pool) = self.pool.lock() {
+                    if !self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                        pool.insert(pool_key, Arc::new(tokio::sync::Mutex::new(sess)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                drop(prev);
             }
             v
         };

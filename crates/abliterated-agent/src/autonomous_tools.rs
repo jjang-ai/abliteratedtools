@@ -374,6 +374,7 @@ pub fn mark_peer_stream_running(
         Err(p) => p.into_inner(),
     };
     bus.running_threads.insert(tid.to_string(), ws_key.clone());
+    bus.deleted_thread_ids.remove(tid);
     bus.inboxes.remove(tid);
     bus.received_hop_depth.remove(tid);
     bus.direct_send_counts.retain(|(from, _), _| from != tid);
@@ -1500,7 +1501,16 @@ pub(crate) fn build_captured_http_record(
 /// Mirrors a captured agent HTTP exchange (`http_send_request`, `http_security_audit`, `web3_rpc_call`)
 /// into the workspace-scoped in-process live capture buffer so same-turn `proxy_query_traffic` and
 /// `engagement_prove_goal` provenance checks see it immediately without cross-workspace leakage (`F-H4`, `F-H6`).
+#[cfg(test)]
 pub(crate) fn record_agent_http_capture(workspace_root: &str, record_json: &Value) {
+    record_agent_http_capture_for_thread(workspace_root, None, record_json);
+}
+
+pub(crate) fn record_agent_http_capture_for_thread(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+    record_json: &Value,
+) {
     if let Ok(rec) = serde_json::from_value::<abliterated_security::proxy::CapturedHttpRecord>(record_json.clone()) {
         abliterated_security::proxy::record_live_http_capture(Some(workspace_root), &rec);
         // Deterministically enrich the separate Workspace Assets Map (0 extra LLM turns/tokens)
@@ -1514,7 +1524,7 @@ pub(crate) fn record_agent_http_capture(workspace_root: &str, record_json: &Valu
         let detail = format!("HTTP {} ({}B, {}ms){tags_sfx}", rec.status, rec.length, rec.duration_ms);
         let _ = record_discovered_asset(
             workspace_root,
-            None,
+            thread_id,
             "endpoint",
             &label,
             &detail,
@@ -3910,21 +3920,230 @@ pub(crate) fn record_discovered_asset(
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
     let path = workspace_dag_file_path(workspace_root)?;
+    let merged = {
+        let _guard = workspace_dag_lock()
+            .lock()
+            .map_err(|_| "Workspace DAG lock poisoned".to_string())?;
+        let mut nodes = load_dag_nodes_unlocked(&path)?;
+        let merged = if let Some(existing) = nodes.iter_mut().find(|n| n.id == node.id) {
+            let mut merged_refs = existing.evidence_refs.clone();
+            for r in &node.evidence_refs {
+                if !merged_refs.contains(r) {
+                    merged_refs.push(r.clone());
+                }
+            }
+            if merged_refs.len() > 24 {
+                let excess = merged_refs.len() - 24;
+                merged_refs.drain(..excess);
+            }
+            let updated = PersistedDagNode {
+                id: existing.id.clone(),
+                label: if node.label.trim().is_empty() {
+                    existing.label.clone()
+                } else {
+                    node.label.clone()
+                },
+                role: node.role.clone(),
+                status: node.status.clone(),
+                detail: if node.detail.trim().is_empty() {
+                    existing.detail.clone()
+                } else {
+                    node.detail.clone()
+                },
+                x: existing.x,
+                y: existing.y,
+                parent_id: node.parent_id.clone().or_else(|| existing.parent_id.clone()),
+                edge_kind: node.edge_kind.clone().or_else(|| existing.edge_kind.clone()),
+                hypothesis: node.hypothesis.clone().or_else(|| existing.hypothesis.clone()),
+                observation: node.observation.clone().or_else(|| existing.observation.clone()),
+                asset_kind: node.asset_kind.clone().or_else(|| existing.asset_kind.clone()),
+                confidence: node.confidence.or(existing.confidence),
+                evidence_refs: merged_refs,
+                linked_thread_id: node
+                    .linked_thread_id
+                    .clone()
+                    .or_else(|| existing.linked_thread_id.clone()),
+                updated_at: node.updated_at.clone(),
+            };
+            *existing = updated.clone();
+            updated
+        } else {
+            if nodes.len() >= 256 {
+                nodes.remove(0);
+            }
+            nodes.push(node.clone());
+            node.clone()
+        };
+        save_dag_nodes_unlocked(&path, &nodes)?;
+        merged
+    };
+    if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = serde_json::to_value(&merged) {
+            push_pending_ui_event(tid, AutonomousUiNotification::SwarmNodeUpserted { node: val });
+        }
+    }
+    Ok(())
+}
+
+/// Loads the workspace Dual-Graph JSON sidecar nodes for frontend/DB reconciliation.
+pub fn load_workspace_dag_nodes(workspace_root: &str) -> Result<Vec<Value>, String> {
+    if workspace_root.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = workspace_dag_file_path(workspace_root)?;
     let _guard = workspace_dag_lock()
         .lock()
         .map_err(|_| "Workspace DAG lock poisoned".to_string())?;
     let nodes = load_dag_nodes_unlocked(&path)?;
-    let existed = nodes.iter().any(|n| n.id == node.id);
-    drop(_guard);
-    let merged = persist_dag_node(workspace_root, &node, false)?;
-    if !existed {
-        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(val) = serde_json::to_value(&merged) {
-                push_pending_ui_event(tid, AutonomousUiNotification::SwarmNodeUpserted { node: val });
-            }
-        }
+    Ok(nodes
+        .into_iter()
+        .filter_map(|n| serde_json::to_value(n).ok())
+        .collect())
+}
+
+/// Synchronizes frontend/SQLite `intentNodes` back into `workspace_dag/{hash}.json` so manual
+/// UI edits, node deletions, clears, and workspace bundle imports stay strictly consistent with
+/// `format_dual_graph_summary` and `intent_dag_query` (eliminating Dual-Graph split-brain).
+pub fn sync_workspace_dag_nodes(workspace_root: &str, nodes_json: &str) -> Result<usize, String> {
+    if workspace_root.trim().is_empty() {
+        return Ok(0);
     }
-    Ok(())
+    let parsed: Vec<Value> = serde_json::from_str(nodes_json)
+        .map_err(|e| format!("Invalid intent nodes JSON: {e}"))?;
+    let mut sanitized: Vec<PersistedDagNode> = Vec::with_capacity(parsed.len().min(256));
+    let mut seen_ids = std::collections::HashSet::new();
+    let now = chrono::Utc::now().to_rfc3339();
+    for item in parsed.into_iter().take(256) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96));
+        let Some(id) = id else {
+            continue;
+        };
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 120))
+            .unwrap_or_else(|| id.clone());
+        let role = match obj.get("role").and_then(Value::as_str).unwrap_or("worker") {
+            r @ ("objective" | "planner" | "worker" | "asset" | "finding") => r.to_string(),
+            _ => "worker".to_string(),
+        };
+        let status = match obj.get("status").and_then(Value::as_str).unwrap_or("active") {
+            s @ ("active" | "completed" | "queued" | "blocked" | "refuted") => s.to_string(),
+            _ => "active".to_string(),
+        };
+        let detail = obj
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(|s| safe_truncate_prefix(s.trim(), 320))
+            .unwrap_or_default();
+        let x = obj.get("x").and_then(Value::as_i64).unwrap_or(120).clamp(-4000, 8000) as i32;
+        let y = obj.get("y").and_then(Value::as_i64).unwrap_or(120).clamp(-4000, 8000) as i32;
+        let parent_id = obj
+            .get("parentId")
+            .or_else(|| obj.get("parent_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != id)
+            .map(|s| safe_truncate_prefix(s, 96));
+        let edge_kind = obj
+            .get("edgeKind")
+            .or_else(|| obj.get("edge_kind"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 32));
+        let hypothesis = obj
+            .get("hypothesis")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 260));
+        let observation = obj
+            .get("observation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 260));
+        let asset_kind = obj
+            .get("assetKind")
+            .or_else(|| obj.get("asset_kind"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 32));
+        let confidence = obj
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
+        let evidence_refs = obj
+            .get("evidenceRefs")
+            .or_else(|| obj.get("evidence_refs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(24)
+                    .map(|s| safe_truncate_prefix(s, 160))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let linked_thread_id = obj
+            .get("linkedThreadId")
+            .or_else(|| obj.get("linked_thread_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96));
+        let updated_at = obj
+            .get("updatedAt")
+            .or_else(|| obj.get("updated_at"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| now.clone());
+        sanitized.push(PersistedDagNode {
+            id,
+            label,
+            role,
+            status,
+            detail,
+            x,
+            y,
+            parent_id,
+            edge_kind,
+            hypothesis,
+            observation,
+            asset_kind,
+            confidence,
+            evidence_refs,
+            linked_thread_id,
+            updated_at,
+        });
+    }
+    let count = sanitized.len();
+    let path = workspace_dag_file_path(workspace_root)?;
+    let _guard = workspace_dag_lock()
+        .lock()
+        .map_err(|_| "Workspace DAG lock poisoned".to_string())?;
+    save_dag_nodes_unlocked(&path, &sanitized)?;
+    Ok(count)
 }
 
 /// Compact, compaction-proof Dual-Graph summary separating the **Assets Map** from the
@@ -4736,7 +4955,7 @@ async fn exec_http_security_audit(
         &resp,
         &["agent", "http-audit"],
     );
-    record_agent_http_capture(workspace_root, &record);
+    record_agent_http_capture_for_thread(workspace_root, Some(thread_id), &record);
     push_pending_ui_event(
         thread_id,
         AutonomousUiNotification::HttpExchangeRecorded { record },

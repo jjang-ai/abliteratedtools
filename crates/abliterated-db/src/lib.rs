@@ -143,6 +143,10 @@ pub struct WorkspaceThreadSummary {
     #[serde(default)]
     pub swarm_lane_role: Option<String>,
     #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub subagent_status: Option<String>,
+    #[serde(default)]
     pub message_count: usize,
     #[serde(default)]
     pub created_at: String,
@@ -399,7 +403,7 @@ fn validate_intent_nodes_json(raw: &str) -> Result<String, String> {
             return Err(format!("intentNodesJson[{idx}].role must be a valid node role"));
         }
         let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(status, "active" | "completed" | "queued" | "blocked") {
+        if !matches!(status, "active" | "completed" | "queued" | "blocked" | "refuted") {
             return Err(format!("intentNodesJson[{idx}].status must be a valid node status"));
         }
         if !obj.get("detail").is_some_and(|v| v.is_string()) {
@@ -489,9 +493,13 @@ fn validate_swarm_sessions_json(raw: &str) -> Result<String, String> {
     serde_json::to_string(&val).map_err(|e| e.to_string())
 }
 
+type RecentAgentFindingsMap =
+    std::collections::HashMap<String, Vec<(String, serde_json::Value, std::time::Instant)>>;
+
 pub struct Database {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    recent_agent_findings: Mutex<RecentAgentFindingsMap>,
 }
 
 const MAX_SNAPSHOT_JSON_BYTES: usize = 25 * 1024 * 1024;
@@ -759,6 +767,7 @@ impl Database {
         Ok(Self {
             db_path: path,
             conn: Mutex::new(conn),
+            recent_agent_findings: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -873,6 +882,50 @@ impl Database {
                     .map_err(|e| format!("Failed removing duplicate workspace alias: {e}"))?;
                 }
             }
+            let merged_findings_json = if clear_workspace_checkpoints {
+                if let Ok(mut recent) = self.recent_agent_findings.lock() {
+                    recent.retain(|k, _| !workspace_root_matches_variants(k, &target_variants));
+                }
+                snap.findings_json.clone()
+            } else {
+                let mut pending_unacked: Vec<(String, serde_json::Value)> = Vec::new();
+                if let Ok(mut recent) = self.recent_agent_findings.lock() {
+                    let now_inst = std::time::Instant::now();
+                    for (_, entries) in recent.iter_mut() {
+                        entries.retain(|(_, _, ts)| now_inst.duration_since(*ts).as_secs() < 12);
+                    }
+                    recent.retain(|_, entries| !entries.is_empty());
+                    if let Ok(incoming_arr) = serde_json::from_str::<Vec<serde_json::Value>>(&snap.findings_json) {
+                        let incoming_ids: std::collections::HashSet<String> = incoming_arr
+                            .iter()
+                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_string))
+                            .collect();
+                        for (k, entries) in recent.iter_mut() {
+                            if workspace_root_matches_variants(k, &target_variants) {
+                                // Acknowledge findings already reflected in frontend snapshot
+                                entries.retain(|(fid, _, _)| !incoming_ids.contains(fid));
+                                for (fid, fval, _) in entries.iter() {
+                                    if !pending_unacked.iter().any(|(id, _)| id == fid) {
+                                        pending_unacked.push((fid.clone(), fval.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if pending_unacked.is_empty() {
+                    snap.findings_json.clone()
+                } else if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&snap.findings_json) {
+                    for (_, fval) in pending_unacked {
+                        if arr.len() < 500 {
+                            arr.insert(0, fval);
+                        }
+                    }
+                    serde_json::to_string(&arr).unwrap_or_else(|_| snap.findings_json.clone())
+                } else {
+                    snap.findings_json.clone()
+                }
+            };
             conn.execute(
                 "INSERT INTO workspace_state
                     (workspace_root, engagement_name, scope_rules_json, findings_json, threads_json, http_records_json, intent_nodes_json, swarm_sessions_json, updated_at)
@@ -890,7 +943,7 @@ impl Database {
                     canonical_key,
                     snap.engagement_name,
                     snap.scope_rules_json,
-                    snap.findings_json,
+                    merged_findings_json,
                     snap.threads_json,
                     snap.http_records_json,
                     intent_nodes_json,
@@ -986,6 +1039,7 @@ impl Database {
                 .and_then(|(_, fj)| serde_json::from_str(fj).ok())
                 .unwrap_or_default();
 
+            let finding_for_cache = finding.clone();
             let mut updated_existing = false;
             for existing in &mut findings {
                 if existing.get("id").and_then(|v| v.as_str()) == Some(finding_id.as_str()) {
@@ -1005,12 +1059,13 @@ impl Database {
                 return Err("Workspace findings payload exceeds safety limit".into());
             }
 
-            if let Some((existing_key, _)) = matched_key {
+            let committed_key = if let Some((existing_key, _)) = matched_key {
                 conn.execute(
                     "UPDATE workspace_state SET findings_json = ?1, updated_at = ?2 WHERE workspace_root = ?3",
                     params![findings_json, now, existing_key],
                 )
                 .map_err(|e| format!("Failed updating findings_json: {e}"))?;
+                existing_key
             } else {
                 let eng_name = Path::new(trimmed_root)
                     .file_name()
@@ -1025,6 +1080,13 @@ impl Database {
                     params![trimmed_root, eng_name, findings_json, now],
                 )
                 .map_err(|e| format!("Failed inserting workspace finding row: {e}"))?;
+                trimmed_root.to_string()
+            };
+            if let Ok(mut recent) = self.recent_agent_findings.lock() {
+                let now_inst = std::time::Instant::now();
+                let list = recent.entry(committed_key).or_default();
+                list.retain(|(id, _, ts)| id != &finding_id && now_inst.duration_since(*ts).as_secs() < 12);
+                list.push((finding_id.clone(), finding_for_cache, now_inst));
             }
             Ok((updated_existing, findings.len()))
         })();
@@ -1114,6 +1176,10 @@ impl Database {
             swarm_lane_id: Option<String>,
             #[serde(default)]
             swarm_lane_role: Option<String>,
+            #[serde(default)]
+            parent_thread_id: Option<String>,
+            #[serde(default)]
+            subagent_status: Option<String>,
             #[serde(default)]
             messages: Vec<serde::de::IgnoredAny>,
             #[serde(default)]
@@ -1209,6 +1275,8 @@ impl Database {
                                     swarm_id: v.swarm_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                                     swarm_lane_id: v.swarm_lane_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                                     swarm_lane_role: v.swarm_lane_role.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                                    parent_thread_id: v.parent_thread_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                                    subagent_status: v.subagent_status.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                                     message_count: v.messages.len(),
                                     created_at: v.created_at,
                                 })
@@ -1441,9 +1509,86 @@ impl Database {
         }
         let scope_rules_json = validate_scope_rules_json(&bundle.scope_rules_json)?;
         let findings_json = validate_findings_json(&bundle.findings_json)?;
-        let threads_json = validate_and_harden_threads_json(&bundle.threads_json)?;
-        let intent_nodes_json = validate_intent_nodes_json(&bundle.intent_nodes_json)?;
-        let swarm_sessions_json = validate_swarm_sessions_json(&bundle.swarm_sessions_json)?;
+        let threads_json_raw = validate_and_harden_threads_json(&bundle.threads_json)?;
+        let intent_nodes_json_raw = validate_intent_nodes_json(&bundle.intent_nodes_json)?;
+        let swarm_sessions_json_raw = validate_swarm_sessions_json(&bundle.swarm_sessions_json)?;
+
+        // Remap imported thread IDs (and cross-references across parentThreadId, swarmSessions,
+        // and intentNodes.linkedThreadId) so importing a bundle into another workspace never
+        // collides with the source workspace's live or recently-stopped thread IDs.
+        let (threads_json, intent_nodes_json, swarm_sessions_json) = {
+            let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut threads_val: serde_json::Value =
+                serde_json::from_str(&threads_json_raw).unwrap_or_else(|_| serde_json::json!([]));
+            if let Some(arr) = threads_val.as_array_mut() {
+                for item in arr.iter() {
+                    if let Some(old_id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        let new_id = if old_id.contains("-sub-") {
+                            format!("imp-sub-{}", &Uuid::new_v4().to_string()[..12])
+                        } else {
+                            format!("imp-{}", &Uuid::new_v4().to_string()[..12])
+                        };
+                        id_map.insert(old_id.to_string(), new_id);
+                    }
+                }
+                for item in arr.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(old_id) = obj.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                            if let Some(new_id) = id_map.get(&old_id) {
+                                obj.insert("id".into(), serde_json::Value::String(new_id.clone()));
+                            }
+                        }
+                        if let Some(old_p) = obj.get("parentThreadId").and_then(|v| v.as_str()).map(str::to_string) {
+                            if let Some(new_p) = id_map.get(&old_p) {
+                                obj.insert("parentThreadId".into(), serde_json::Value::String(new_p.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut nodes_val: serde_json::Value =
+                serde_json::from_str(&intent_nodes_json_raw).unwrap_or_else(|_| serde_json::json!([]));
+            if let Some(arr) = nodes_val.as_array_mut() {
+                for item in arr.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(old_lt) = obj.get("linkedThreadId").and_then(|v| v.as_str()).map(str::to_string) {
+                            if let Some(new_lt) = id_map.get(&old_lt) {
+                                obj.insert("linkedThreadId".into(), serde_json::Value::String(new_lt.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut swarms_val: serde_json::Value =
+                serde_json::from_str(&swarm_sessions_json_raw).unwrap_or_else(|_| serde_json::json!([]));
+            if let Some(arr) = swarms_val.as_array_mut() {
+                for item in arr.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(old_c) = obj.get("coordinatorThreadId").and_then(|v| v.as_str()).map(str::to_string) {
+                            if let Some(new_c) = id_map.get(&old_c) {
+                                obj.insert("coordinatorThreadId".into(), serde_json::Value::String(new_c.clone()));
+                            }
+                        }
+                        if let Some(lanes) = obj.get_mut("lanes").and_then(|v| v.as_array_mut()) {
+                            for lane in lanes.iter_mut() {
+                                if let Some(lobj) = lane.as_object_mut() {
+                                    if let Some(old_lt) = lobj.get("threadId").and_then(|v| v.as_str()).map(str::to_string) {
+                                        if let Some(new_lt) = id_map.get(&old_lt) {
+                                            lobj.insert("threadId".into(), serde_json::Value::String(new_lt.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                serde_json::to_string(&threads_val).unwrap_or(threads_json_raw),
+                serde_json::to_string(&nodes_val).unwrap_or(intent_nodes_json_raw),
+                serde_json::to_string(&swarms_val).unwrap_or(swarm_sessions_json_raw),
+            )
+        };
 
         let clean_engagement: String = bundle
             .engagement_name
@@ -1612,10 +1757,18 @@ impl Database {
                 .max(0) as usize;
             if ws_chk > AUTO_RETENTION_CHECKPOINT_CAP {
                 let excess = ws_chk.saturating_sub(AUTO_RETENTION_CHECKPOINT_CAP) as i64;
+                // Delete oldest reverted checkpoints AND their linked pair partners atomically so
+                // fs_move_file linked_checkpoint_id pairs are never split across the retention boundary.
                 let _ = conn.execute(
-                    "DELETE FROM checkpoints WHERE rowid IN (
-                        SELECT rowid FROM checkpoints WHERE workspace_root = ?1 AND reverted = 1 ORDER BY rowid ASC LIMIT ?2
-                     )",
+                    "WITH victims AS (
+                        SELECT id, linked_checkpoint_id FROM checkpoints
+                        WHERE workspace_root = ?1 AND reverted = 1
+                        ORDER BY rowid ASC LIMIT ?2
+                     )
+                     DELETE FROM checkpoints
+                     WHERE id IN (SELECT id FROM victims)
+                        OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
+                        OR linked_checkpoint_id IN (SELECT id FROM victims)",
                     params![ws_trimmed, excess],
                 );
                 let remaining_ws = conn
@@ -1630,9 +1783,15 @@ impl Database {
                     let hard_excess =
                         remaining_ws.saturating_sub(MAX_TOTAL_CHECKPOINTS_HARD_CAP) as i64;
                     let _ = conn.execute(
-                        "DELETE FROM checkpoints WHERE rowid IN (
-                            SELECT rowid FROM checkpoints WHERE workspace_root = ?1 ORDER BY rowid ASC LIMIT ?2
-                         )",
+                        "WITH victims AS (
+                            SELECT id, linked_checkpoint_id FROM checkpoints
+                            WHERE workspace_root = ?1
+                            ORDER BY rowid ASC LIMIT ?2
+                         )
+                         DELETE FROM checkpoints
+                         WHERE id IN (SELECT id FROM victims)
+                            OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
+                            OR linked_checkpoint_id IN (SELECT id FROM victims)",
                         params![ws_trimmed, hard_excess],
                     );
                 }
@@ -1645,9 +1804,14 @@ impl Database {
             if global_chk > GLOBAL_CHECKPOINTS_SAFETY_CAP {
                 let global_excess = global_chk.saturating_sub(GLOBAL_CHECKPOINTS_SAFETY_CAP) as i64;
                 let _ = conn.execute(
-                    "DELETE FROM checkpoints WHERE rowid IN (
-                        SELECT rowid FROM checkpoints ORDER BY rowid ASC LIMIT ?1
-                     )",
+                    "WITH victims AS (
+                        SELECT id, linked_checkpoint_id FROM checkpoints
+                        ORDER BY rowid ASC LIMIT ?1
+                     )
+                     DELETE FROM checkpoints
+                     WHERE id IN (SELECT id FROM victims)
+                        OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
+                        OR linked_checkpoint_id IN (SELECT id FROM victims)",
                     params![global_excess],
                 );
             }

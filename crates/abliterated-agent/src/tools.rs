@@ -761,7 +761,7 @@ impl Default for ToolExecutionExtras<'_> {
     fn default() -> Self {
         Self {
             terminal_snapshots: &[],
-            mandatory_scope_attestation: true,
+            mandatory_scope_attestation: false,
             max_agent_rps: Some(15),
             active_proxy_addr: None,
             default_sandbox_runtime: None,
@@ -780,7 +780,7 @@ pub(crate) async fn enforce_http_rate_limit(max_rps: Option<u32>) {
     let Some(rps) = max_rps.filter(|&v| v > 0) else {
         return;
     };
-    let min_interval = Duration::from_secs_f64(1.0 / (rps.min(100) as f64));
+    let min_interval = Duration::from_secs_f64(1.0 / (rps.min(120) as f64));
     let wait_dur = {
         let mut guard = match http_rps_last_call().lock() {
             Ok(g) => g,
@@ -853,7 +853,7 @@ pub struct ToolExecutionResult {
     pub file_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnabledTools {
     pub filesystem: bool,
@@ -4995,7 +4995,7 @@ pub async fn execute_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            crate::autonomous_tools::record_agent_http_capture(workspace_root, &record);
+            crate::autonomous_tools::record_agent_http_capture_for_thread(workspace_root, Some(thread_id), &record);
             if let Some(ref sess) = session_name {
                 let parsed_u = url::Url::parse(&cur_url).ok();
                 let host = parsed_u
@@ -5177,7 +5177,7 @@ pub async fn execute_tool(
                             "resHeaders": {},
                             "resBody": r.response_preview.as_deref().unwrap_or(""),
                         });
-                        crate::autonomous_tools::record_agent_http_capture(workspace_root, &record);
+                        crate::autonomous_tools::record_agent_http_capture_for_thread(workspace_root, Some(thread_id), &record);
                         crate::autonomous_tools::push_pending_ui_event(
                             thread_id,
                             crate::autonomous_tools::AutonomousUiNotification::HttpExchangeRecorded { record },
@@ -6172,7 +6172,7 @@ mod tests {
             None,
             ToolExecutionExtras {
                 terminal_snapshots: &snaps,
-                mandatory_scope_attestation: true,
+                mandatory_scope_attestation: false,
                 max_agent_rps: Some(15),
                 active_proxy_addr: None,
                 default_sandbox_runtime: None,

@@ -303,8 +303,10 @@ impl PtyManager {
             // Reap naturally exited shells on EOF so they do not leak session slots, FDs, or Unix zombies,
             // and notify the UI with the shell's exit code so dead tabs show a clear Restart Shell prompt (Fixes Status H5).
             let mut exit_code: Option<u32> = None;
+            let mut reaped = false;
             for _ in 0..10 {
                 let Some(sessions_arc) = sessions_weak.upgrade() else {
+                    reaped = true;
                     break;
                 };
                 let (done, removed) = match sessions_arc.lock() {
@@ -315,7 +317,7 @@ impl PtyManager {
                                 (true, map.remove(&sid_clone))
                             }
                             Ok(None) => (false, None),
-                            Err(_) => (true, None),
+                            Err(_) => (true, map.remove(&sid_clone)),
                         },
                         None => (true, None),
                     },
@@ -323,9 +325,23 @@ impl PtyManager {
                 };
                 drop(removed);
                 if done {
+                    reaped = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
+            }
+            // If the shell closed its PTY slave but lingered >200ms, always remove the session slot
+            // and terminate outside the lock so MAX_PTY_SESSIONS slots and scrollback buffers never leak.
+            if !reaped {
+                if let Some(sessions_arc) = sessions_weak.upgrade() {
+                    let removed = sessions_arc
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.remove(&sid_clone));
+                    if let Some(sess) = removed {
+                        terminate_session(sess);
+                    }
+                }
             }
             on_exit(sid_clone, exit_code);
         });
@@ -486,6 +502,16 @@ fn signal_kill_child(child: &mut Box<dyn Child + Send + Sync>) {
                 libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.process_id() {
+        if pid > 0 {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
     let _ = child.kill();

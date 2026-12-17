@@ -235,22 +235,41 @@ fn is_app_install_or_bundle_dir(norm: &std::path::Path, exe_dir: Option<&std::pa
     false
 }
 
+fn default_scratch_workspace(home_dir: &str) -> String {
+    let trimmed = home_dir.trim();
+    if trimmed.is_empty() {
+        return std::env::temp_dir()
+            .join("abliterated-workspace")
+            .to_string_lossy()
+            .to_string();
+    }
+    std::path::Path::new(trimmed)
+        .join("abliterated-workspace")
+        .to_string_lossy()
+        .to_string()
+}
+
 fn resolve_safe_default_workspace_with_exe(
     cwd: Option<std::path::PathBuf>,
     exe_dir: Option<&std::path::Path>,
     home_dir: &str,
 ) -> String {
+    let scratch = default_scratch_workspace(home_dir);
     let Some(p) = cwd else {
-        return home_dir.to_string();
+        return scratch;
     };
     let norm = abliterated_platform::normalize_path_for_compare(&p);
+    let norm_home = abliterated_platform::normalize_path_for_compare(std::path::Path::new(home_dir));
     // Avoid opening filesystem root (`/` on macOS Finder launch, `C:\` on Windows),
+    // bare `$HOME` (which triggers macOS TCC popups and breaks container sandbox/replace),
     // protected credential dirs, or the app's own binary/release install directory.
     if norm.parent().is_none()
+        || (!home_dir.trim().is_empty()
+            && abliterated_platform::paths_equal_platform(&norm, &norm_home))
         || is_protected_credential_path(&norm)
         || is_app_install_or_bundle_dir(&norm, exe_dir)
     {
-        return home_dir.to_string();
+        return scratch;
     }
     norm.to_string_lossy().to_string()
 }
@@ -277,14 +296,19 @@ async fn get_default_workspace() -> String {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(std::path::Path::to_path_buf));
-        resolve_safe_default_workspace_with_exe(
+        let resolved = resolve_safe_default_workspace_with_exe(
             std::env::current_dir().ok(),
             exe_dir.as_deref(),
             &info.home_dir,
-        )
+        );
+        let resolved_path = std::path::Path::new(&resolved);
+        if !resolved_path.exists() {
+            let _ = std::fs::create_dir_all(resolved_path);
+        }
+        resolved
     })
     .await
-    .unwrap_or_else(|_| platform_info().home_dir)
+    .unwrap_or_else(|_| default_scratch_workspace(&platform_info().home_dir))
 }
 
 #[tauri::command]
@@ -875,7 +899,7 @@ async fn ai_commit_message(
         &wire_format,
         &model_id,
         &diff_summary,
-        zdr_enabled.unwrap_or(false),
+        zdr_enabled.unwrap_or(true),
     )
     .await
 }
@@ -909,7 +933,7 @@ async fn compact_agent_thread(
         &model_id,
         &transcript,
         cancel_rx,
-        zdr_enabled.unwrap_or(false),
+        zdr_enabled.unwrap_or(true),
     )
     .await;
     if let (Some(id), Some(tok)) = (tid, compact_token) {
@@ -1253,7 +1277,15 @@ async fn read_workspace_image_data_url(
             .map_err(|e| format!("Cannot resolve image file: {e}"))?;
         let norm_root = abliterated_platform::normalize_path_for_compare(&canon_root);
         let norm_file = abliterated_platform::normalize_path_for_compare(&canon_file);
-        if !abliterated_platform::path_starts_with_platform(&norm_file, &norm_root) {
+        let in_primary = abliterated_platform::path_starts_with_platform(&norm_file, &norm_root);
+        let in_mount = !in_primary
+            && abliterated_agent::tools::list_mounted_workspace_folders(&workspace_root)
+                .into_iter()
+                .any(|m| {
+                    let norm_m = abliterated_platform::normalize_path_for_compare(&m.path);
+                    abliterated_platform::path_starts_with_platform(&norm_file, &norm_m)
+                });
+        if !in_primary && !in_mount {
             return Err("Refusing image outside active workspace".into());
         }
         if abliterated_platform::is_protected_credential_path(&norm_file) {
@@ -2257,12 +2289,65 @@ async fn check_workspace_dir(path: String) -> WorkspaceDirCheck {
 }
 
 #[tauri::command]
+async fn list_mounted_folders(workspace_root: String) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let list = abliterated_agent::tools::list_mounted_workspace_folders(&workspace_root);
+        Ok(list
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "path": m.path.to_string_lossy().to_string(),
+                    "writable": m.writable,
+                    "mode": if m.writable { "read_write" } else { "read_only" }
+                })
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("List mounted folders task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn unmount_folder(
+    workspace_root: String,
+    folder_path: Option<String>,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::tools::unmount_workspace_folder(&workspace_root, folder_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Unmount folder task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn load_workspace_dag(workspace_root: String) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::autonomous_tools::load_workspace_dag_nodes(&workspace_root)
+    })
+    .await
+    .map_err(|e| format!("Load workspace DAG task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn sync_workspace_dag(workspace_root: String, nodes_json: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::autonomous_tools::sync_workspace_dag_nodes(&workspace_root, &nodes_json)
+    })
+    .await
+    .map_err(|e| format!("Sync workspace DAG task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn delete_workspace_snapshot(
     state: State<'_, AppState>,
     workspace_root: String,
 ) -> Result<bool, String> {
+    let bg = Arc::clone(&state.bg_processes);
+    let mcp = Arc::clone(&state.mcp);
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         let _ = tauri::async_runtime::spawn_blocking(move || {
+            bg.stop_for_workspace(&workspace_root);
+            mcp.evict_workspace_sessions(&workspace_root);
             abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
             abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
             abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
@@ -2272,6 +2357,8 @@ async fn delete_workspace_snapshot(
     };
     tauri::async_runtime::spawn_blocking(move || {
         let deleted = db.delete_workspace_snapshot(&workspace_root)?;
+        bg.stop_for_workspace(&workspace_root);
+        mcp.evict_workspace_sessions(&workspace_root);
         abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
         abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
         abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
@@ -2312,7 +2399,12 @@ async fn import_workspace_bundle(
         // sidecar artifacts & live captures AFTER the import commits (Fixes F-H1 & F-H4).
         let snap = db.import_workspace_bundle(&target_workspace_root, &bundle_json)?;
         abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&target_workspace_root);
+        abliterated_agent::tools::clear_mounted_workspace_folders(&target_workspace_root);
         abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&target_workspace_root);
+        let _ = abliterated_agent::autonomous_tools::sync_workspace_dag_nodes(
+            &target_workspace_root,
+            &snap.intent_nodes_json,
+        );
         Ok(snap)
     })
     .await
@@ -2462,9 +2554,36 @@ fn validate_checkpoint_revert_target(
         let norm_canon_root = abliterated_platform::normalize_path_for_compare(&canon_root);
         let norm_raw_root = abliterated_platform::normalize_path_for_compare(&ws_clean);
 
-        let rel = abliterated_platform::strip_prefix_platform(&norm_target, &norm_canon_root)
-            .or_else(|| abliterated_platform::strip_prefix_platform(&norm_target, &norm_raw_root))
-            .ok_or_else(|| "Refusing to revert checkpoint outside active workspace root".to_string())?;
+        // Match primary workspace root first; otherwise allow writable mounted external folders
+        // for the same workspace so reverting agent edits inside `read_write` mounts succeeds.
+        let mut active_canon_root = canon_root.clone();
+        let rel = if let Some(r) =
+            abliterated_platform::strip_prefix_platform(&norm_target, &norm_canon_root)
+                .or_else(|| abliterated_platform::strip_prefix_platform(&norm_target, &norm_raw_root))
+        {
+            r
+        } else {
+            let mut matched_mount: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+            for m in abliterated_agent::tools::list_mounted_workspace_folders(ws_raw) {
+                if !m.writable {
+                    continue;
+                }
+                if let Ok(canon_m) = std::fs::canonicalize(&m.path) {
+                    let norm_m = abliterated_platform::normalize_path_for_compare(&canon_m);
+                    if let Some(r) = abliterated_platform::strip_prefix_platform(&norm_target, &norm_m) {
+                        matched_mount = Some((canon_m, r));
+                        break;
+                    }
+                }
+            }
+            if let Some((canon_m, r)) = matched_mount {
+                assert_not_protected_credential_path(&canon_m.to_string_lossy())?;
+                active_canon_root = canon_m;
+                r
+            } else {
+                return Err("Refusing to revert checkpoint outside active workspace root".to_string());
+            }
+        };
 
         let mut parts: Vec<std::ffi::OsString> = Vec::new();
         for comp in rel.components() {
@@ -2480,8 +2599,8 @@ fn validate_checkpoint_revert_target(
             return Err("Refusing to revert checkpoint targeting workspace root directly".into());
         }
 
-        // Walk every ancestor directory component inside the workspace and reject symlinks or non-dirs
-        let mut cursor = canon_root.clone();
+        // Walk every ancestor directory component inside the confining root and reject symlinks or non-dirs
+        let mut cursor = active_canon_root.clone();
         for dir_part in &parts[..parts.len() - 1] {
             cursor.push(dir_part);
             match std::fs::symlink_metadata(&cursor) {
@@ -2501,7 +2620,7 @@ fn validate_checkpoint_revert_target(
         }
         match std::fs::canonicalize(&cursor) {
             Ok(canon_parent) => {
-                if !abliterated_platform::path_starts_with_platform(&canon_parent, &canon_root) {
+                if !abliterated_platform::path_starts_with_platform(&canon_parent, &active_canon_root) {
                     return Err("Refusing to revert checkpoint outside active workspace root".into());
                 }
             }
@@ -3329,6 +3448,10 @@ pub fn run() {
             post_workspace_agent_blackboard,
             clear_workspace_agent_blackboard,
             prune_workspace_agent_blackboard_for_threads,
+            list_mounted_folders,
+            unmount_folder,
+            load_workspace_dag,
+            sync_workspace_dag,
             evaluate_scope_target,
             discover_tools,
             run_decoder,
@@ -3457,13 +3580,18 @@ mod tests {
     #[test]
     fn guard_23_default_workspace_avoids_root_and_protected_dirs() {
         let home = platform_info().home_dir;
+        let expected_scratch = default_scratch_workspace(&home);
         assert_eq!(
             resolve_safe_default_workspace(Some(std::path::PathBuf::from("/")), &home),
-            home
+            expected_scratch
+        );
+        assert_eq!(
+            resolve_safe_default_workspace(Some(std::path::PathBuf::from(&home)), &home),
+            expected_scratch
         );
         let app_data = std::path::PathBuf::from(platform_info().app_data_dir);
-        assert_eq!(resolve_safe_default_workspace(Some(app_data), &home), home);
-        assert_eq!(resolve_safe_default_workspace(None, &home), home);
+        assert_eq!(resolve_safe_default_workspace(Some(app_data), &home), expected_scratch);
+        assert_eq!(resolve_safe_default_workspace(None, &home), expected_scratch);
         // Never trap startup workspace inside the app's own release/binary directory or .app bundle
         let release_dir = std::path::PathBuf::from("/tmp/release/windows-x64");
         assert_eq!(
@@ -3472,7 +3600,7 @@ mod tests {
                 Some(release_dir.as_path()),
                 &home,
             ),
-            home
+            expected_scratch
         );
         assert_eq!(
             resolve_safe_default_workspace_with_exe(
@@ -3480,7 +3608,7 @@ mod tests {
                 None,
                 &home,
             ),
-            home
+            expected_scratch
         );
     }
 

@@ -45,6 +45,14 @@ pub fn cancel_active_scanners() -> usize {
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
         }
+        #[cfg(windows)]
+        if pid > 0 {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
     count
 }
@@ -636,6 +644,14 @@ impl ProcessGroupGuard {
                     libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
                 }
             }
+            #[cfg(windows)]
+            if pid > 0 {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
     }
 
@@ -665,7 +681,18 @@ async fn kill_scanner_process_group(child_pid: Option<u32>, child: &mut tokio::p
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = child_pid {
+        if pid > 0 {
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child_pid;
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;

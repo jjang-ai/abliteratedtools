@@ -3138,7 +3138,10 @@ mod tests {
             false,
             &[],
             true,
-            ToolExecutionExtras::default(),
+            ToolExecutionExtras {
+                mandatory_scope_attestation: true,
+                ..ToolExecutionExtras::default()
+            },
             Instant::now(),
         )
         .await;

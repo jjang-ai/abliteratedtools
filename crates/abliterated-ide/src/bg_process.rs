@@ -712,6 +712,88 @@ impl BgProcessManager {
         Ok(before.saturating_sub(map.len()))
     }
 
+    /// Terminates all background processes whose `cwd` lies inside `workspace_root`
+    /// (used when deleting or removing an inactive workspace so OS processes never leak).
+    pub fn stop_for_workspace(&self, workspace_root: &str) -> usize {
+        let trimmed = workspace_root.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let ws_raw = abliterated_platform::normalize_path_for_compare(Path::new(trimmed));
+        let ws_canon = std::fs::canonicalize(trimmed)
+            .ok()
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p));
+        let matches_ws = |cwd: &str| -> bool {
+            let norm_cwd = abliterated_platform::normalize_path_for_compare(Path::new(cwd));
+            if abliterated_platform::path_starts_with_platform(&norm_cwd, &ws_raw) {
+                return true;
+            }
+            if let Some(ref c) = ws_canon {
+                if abliterated_platform::path_starts_with_platform(&norm_cwd, c) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        type StdinHandle = Arc<Mutex<Option<ChildStdin>>>;
+        type StopBatch = (
+            Vec<(Child, Option<u32>)>,
+            Vec<Option<u32>>,
+            Vec<StdinHandle>,
+            usize,
+        );
+        let (children, stopping_pids, stdins, stopped_count): StopBatch = {
+            let Ok(mut map) = self.entries.lock() else {
+                return 0;
+            };
+            let matching_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, e)| matches_ws(&e.cwd))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::new();
+            let mut in_flight_pids = Vec::new();
+            let mut sin = Vec::new();
+            let count = matching_ids.len();
+            for id in matching_ids {
+                if let Some(mut entry) = map.remove(&id) {
+                    sin.push(Arc::clone(&entry.stdin));
+                    if let Some(child) = entry.child.take() {
+                        out.push((child, entry.pid));
+                    } else if entry.stopping && entry.pid.is_some() {
+                        in_flight_pids.push(entry.pid);
+                    }
+                }
+            }
+            (out, in_flight_pids, sin, count)
+        };
+        for pid in stopping_pids {
+            signal_force_kill_pid(pid);
+        }
+        let mut live_children: Vec<Child> = Vec::with_capacity(children.len());
+        for (mut child, pid) in children {
+            signal_force_kill_pid(pid);
+            let _ = child.kill();
+            live_children.push(child);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for mut child in live_children {
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        for s in stdins {
+            if let Ok(mut g) = s.lock() {
+                *g = None;
+            }
+        }
+        stopped_count
+    }
+
     pub fn kill_all(&self) {
         type StdinHandle = Arc<Mutex<Option<ChildStdin>>>;
         type KillBatch = (Vec<(Child, Option<u32>)>, Vec<Option<u32>>, Vec<StdinHandle>);
@@ -735,12 +817,25 @@ impl BgProcessManager {
             }
             (out, in_flight_pids, sin)
         };
-        // Kill all process trees FIRST so blocked write_stdin() callers unblock before closing stdin handles.
+        // Signal all process trees FIRST under a shared 500ms reap deadline so a single hung
+        // child never blocks RunEvent::Exit before SQLite WAL checkpointing runs.
         for pid in stopping_pids {
             signal_force_kill_pid(pid);
         }
-        for (child, pid) in children {
-            let _ = terminate_os_process_tree(child, pid, true);
+        let mut live_children: Vec<Child> = Vec::with_capacity(children.len());
+        for (mut child, pid) in children {
+            signal_force_kill_pid(pid);
+            let _ = child.kill();
+            live_children.push(child);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for mut child in live_children {
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
         }
         for s in stdins {
             if let Ok(mut g) = s.lock() {
