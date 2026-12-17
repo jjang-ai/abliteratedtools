@@ -509,6 +509,7 @@ export const AgentDock: React.FC<{
     lyberAccountStatus,
     signingInLyber,
     signInWithLyberAccount,
+    cancelLyberSignInAccount,
     connectDetectedLocalLyberKey,
     expandedTimelineKeys,
     toggleTimelineExpanded,
@@ -610,6 +611,7 @@ export const AgentDock: React.FC<{
       lyberAccountStatus: s.lyberAccountStatus,
       signingInLyber: s.signingInLyber,
       signInWithLyberAccount: s.signInWithLyberAccount,
+      cancelLyberSignInAccount: s.cancelLyberSignInAccount,
       connectDetectedLocalLyberKey: s.connectDetectedLocalLyberKey,
       expandedTimelineKeys: s.expandedTimelineKeys,
       toggleTimelineExpanded: s.toggleTimelineExpanded,
@@ -3140,8 +3142,8 @@ export const AgentDock: React.FC<{
 
       {/* 1-Click Lyber.ai Quick-Connect Strip when Default Provider has no Keychain credential yet */}
       {cfg.provider === "lyber" &&
-        !lyberAccountStatus?.hasStoredKey &&
-        liveModels.length === 0 &&
+        lyberAccountStatus !== null &&
+        !lyberAccountStatus.hasStoredKey &&
         !isSyncingProvider && (
           <div
             role="region"
@@ -3205,8 +3207,17 @@ export const AgentDock: React.FC<{
                 }}
               >
                 <KeyRound size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>{signingInLyber ? "Signing in…" : "Sign in with Lyber.ai"}</span>
+                <span>{signingInLyber ? "Approve in browser…" : "Sign in with Lyber.ai"}</span>
               </button>
+              {signingInLyber && (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => void cancelLyberSignInAccount()}
+                >
+                  Cancel
+                </button>
+              )}
               <button
                 type="button"
                 className="pill-btn"
@@ -3246,7 +3257,16 @@ export const AgentDock: React.FC<{
                 : "Lyber.ai balance is $0.00 — add credits or switch provider to run turns."}
             </span>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
-              {lyberAccountStatus.connected !== false && (
+              {lyberAccountStatus.connected === false ? (
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  disabled={signingInLyber}
+                  onClick={() => void signInWithLyberAccount()}
+                >
+                  {signingInLyber ? "Approve in browser…" : "Reconnect with Lyber.ai"}
+                </button>
+              ) : (
                 <button
                   type="button"
                   className="code-action-btn gold"
@@ -8126,11 +8146,17 @@ export const AgentDock: React.FC<{
           const isKeyless = cfg.provider === "ollama" || cfg.provider === "lmstudio" || cfg.provider === "custom";
           const keyStatusLoaded = cfg.provider in providerKeyStatuses;
           const hasKey = Boolean(providerKeyStatuses[cfg.provider]?.hasKey);
+          const lyberTopConnectBannerShown =
+            cfg.provider === "lyber" &&
+            lyberAccountStatus !== null &&
+            !lyberAccountStatus.hasStoredKey &&
+            !isSyncingProvider;
           const missingApiKey =
             !isKeyless &&
             !isSyncingProvider &&
             keyStatusLoaded &&
             !hasKey &&
+            !lyberTopConnectBannerShown &&
             discoveredAll.length === 0;
           const modelPausedOrMissing =
             !isSyncingProvider &&

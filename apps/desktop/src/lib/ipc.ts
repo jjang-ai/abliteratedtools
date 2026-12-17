@@ -207,6 +207,16 @@ export interface ProviderKeyStatus {
   maskedHint: string | null;
 }
 
+export interface ProviderCustomHeaderEntry {
+  name: string;
+  value: string;
+}
+
+export interface ProviderCustomHeaderSummary {
+  name: string;
+  maskedHint: string;
+}
+
 export interface FsChangedEvent {
   workspaceRoot: string;
   paths: string[];
@@ -1270,6 +1280,21 @@ export const ipc = {
     return tauriInvoke("list_provider_key_statuses");
   },
 
+  async setProviderCustomHeaders(
+    providerId: string,
+    headers: ProviderCustomHeaderEntry[]
+  ): Promise<ProviderCustomHeaderSummary[]> {
+    if (!isTauriRuntime()) {
+      return headers.map((h) => ({ name: h.name, maskedHint: "••••preview" }));
+    }
+    return tauriInvoke("set_provider_custom_headers", { providerId, headers });
+  },
+
+  async listProviderCustomHeaders(): Promise<Record<string, ProviderCustomHeaderSummary[]>> {
+    if (!isTauriRuntime()) return {};
+    return tauriInvoke("list_provider_custom_headers");
+  },
+
   async getLyberAccountStatus(baseUrl?: string): Promise<LyberAccountStatus> {
     if (!isTauriRuntime()) {
       return {
@@ -1291,11 +1316,16 @@ export const ipc = {
     return tauriInvoke("get_lyber_account_status", { baseUrl: baseUrl ?? null });
   },
 
-  async signInWithLyber(): Promise<LyberSignInOutcome> {
+  async signInWithLyber(baseUrl?: string): Promise<LyberSignInOutcome> {
     if (!isTauriRuntime()) {
       throw new Error("Native Lyber.ai sign-in requires the Tauri desktop runtime.");
     }
-    return tauriInvoke("sign_in_with_lyber");
+    return tauriInvoke("sign_in_with_lyber", { baseUrl: baseUrl ?? null });
+  },
+
+  async cancelLyberSignIn(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return tauriInvoke("cancel_lyber_sign_in");
   },
 
   async listRemoteProviderModels(providerId: string, baseUrl: string): Promise<RemoteModelDescriptor[]> {

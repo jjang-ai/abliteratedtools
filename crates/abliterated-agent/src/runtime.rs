@@ -565,6 +565,75 @@ pub(crate) fn normalize_reasoning_effort_for_provider(
     Some(trimmed.to_string())
 }
 
+/// Resolves the final emitted reasoning effort for a request, honoring per-model
+/// `reasoning_effort_options` and `reasoning_effort_aliases` broadcast by providers such as Lyber.ai,
+/// and mapping Lyber Responses `"minimal" -> "low"` so requests never fail with HTTP 400.
+pub(crate) fn resolve_reasoning_effort_for_request(
+    provider_id: &str,
+    model_id: &str,
+    effort: &str,
+    wire_format: &str,
+    effort_options: &[String],
+    effort_aliases: &HashMap<String, String>,
+) -> Option<String> {
+    let mut candidate = normalize_reasoning_effort_for_provider(provider_id, model_id, effort)?;
+    if provider_id == "lyber" && wire_format == "openai-responses" && candidate == "minimal" {
+        candidate = "low".to_string();
+    }
+    if !effort_options.is_empty() && !effort_options.iter().any(|o| o == &candidate) {
+        if let Some(mapped) = effort_aliases.get(&candidate) {
+            if effort_options.iter().any(|o| o == mapped) {
+                return Some(mapped.clone());
+            }
+        }
+        // Deterministic nearest-effort fallback for models with narrow effort sets (e.g. kimi-k31-pro, ergo)
+        let fallback_order: &[&str] = match candidate.as_str() {
+            "none" => &["none", "minimal", "low", "medium", "high"],
+            "minimal" => &["low", "medium", "high", "none"],
+            "low" => &["low", "minimal", "medium", "high"],
+            "medium" => &["high", "low", "xhigh", "max"],
+            "high" => &["high", "xhigh", "max", "medium", "low"],
+            "xhigh" => &["max", "high", "medium"],
+            "max" => &["xhigh", "high", "medium"],
+            _ => &["high", "medium", "low"],
+        };
+        for fb in fallback_order {
+            if effort_options.iter().any(|o| o == fb) {
+                return Some((*fb).to_string());
+            }
+        }
+        return effort_options.first().cloned();
+    }
+    Some(candidate)
+}
+
+/// Caps Auto (`None` user `maxTokens`) provider-broadcast `default_output_tokens` on prepaid
+/// Lyber.ai models so huge 262k–524k defaults never pre-reserve $3.93+ upfront on a short turn
+/// (spurious HTTP 402). Explicit user `max_tokens` overrides bypass this cap up to `max_output_tokens`.
+pub(crate) fn cap_auto_default_output_tokens_for_provider(
+    provider_id: &str,
+    default_output_tokens: Option<u64>,
+    output_micro_usdc_per_million: Option<u64>,
+) -> Option<u64> {
+    let raw = default_output_tokens.filter(|&v| v > 0)?;
+    if provider_id == "lyber" {
+        let cap = if output_micro_usdc_per_million.unwrap_or(0) >= 5_000_000 {
+            16_384
+        } else {
+            32_768
+        };
+        Some(raw.min(cap))
+    } else {
+        Some(raw)
+    }
+}
+
+/// Returns `true` for HTTP 502 responses whose body reports `request_outcome_unknown` (upstream
+/// billing/settlement state ambiguous) — retrying these risks duplicate billing on prepaid routers.
+pub(crate) fn is_non_retryable_billing_unknown_502(status: u16, body: &str) -> bool {
+    status == 502 && body.to_ascii_lowercase().contains("request_outcome_unknown")
+}
+
 /// Decides whether `"reasoning_effort"` should be emitted in an OpenAI Chat Completions payload.
 /// Prevents HTTP 400 rejections on OpenAI non-reasoning models and OpenAI `o1`/`o3`/`o4` models
 /// receiving `"reasoning_effort": "none"`.
@@ -1559,6 +1628,11 @@ where
                 if matches!(code, 400 | 422) {
                     return Ok(StreamSendOutcome::RejectedParams { status: code, body });
                 }
+                if is_non_retryable_billing_unknown_502(code, &body) {
+                    return Err(format!(
+                        "Upstream gateway returned HTTP 502 (request_outcome_unknown) from {provider_label} — retry suppressed to prevent duplicate billing."
+                    ));
+                }
                 if is_retryable_status(code) && attempt < MAX_ATTEMPTS {
                     let wait_ms = retry_backoff_with_jitter_ms(attempt, retry_after);
                     emit(AgentStreamEvent::RetryScheduled {
@@ -1787,6 +1861,14 @@ pub struct AgentRunRequest {
     pub allow_insecure_tls: bool,
     #[serde(default)]
     pub provider_base_urls: HashMap<String, String>,
+    #[serde(default)]
+    pub reasoning_effort_options: Vec<String>,
+    #[serde(default)]
+    pub reasoning_effort_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub input_micro_usdc_per_million: Option<u64>,
+    #[serde(default)]
+    pub output_micro_usdc_per_million: Option<u64>,
 }
 
 fn format_user_prompt_with_context(req: &AgentRunRequest) -> String {
@@ -1894,6 +1976,22 @@ pub struct RemoteModelDescriptor {
     pub default_top_p: Option<f64>,
     #[serde(default)]
     pub default_top_k: Option<u32>,
+    #[serde(default)]
+    pub image_input: Option<bool>,
+    #[serde(default)]
+    pub selection_alias: bool,
+    #[serde(default)]
+    pub reasoning_effort_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub thinking_token_budget_max: Option<u32>,
+    #[serde(default)]
+    pub max_input_bytes: Option<u64>,
+    #[serde(default)]
+    pub input_micro_usdc_per_million: Option<u64>,
+    #[serde(default)]
+    pub output_micro_usdc_per_million: Option<u64>,
+    #[serde(default)]
+    pub cached_input_micro_usdc_per_million: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6165,9 +6263,14 @@ where
             } else {
                 0
             };
+        let effective_default_out = cap_auto_default_output_tokens_for_provider(
+            &req.provider_id,
+            req.default_output_tokens,
+            req.output_micro_usdc_per_million,
+        );
         let effective_max_tokens_opt = resolve_effective_output_budget(
             req.max_tokens,
-            req.default_output_tokens,
+            effective_default_out,
             req.max_output_tokens_limit,
             req.max_context_tokens,
             estimated_prompt_tokens,
@@ -6274,10 +6377,13 @@ where
                 }
                 payload["reasoning"] = Value::Object(r_obj);
             }
-        } else if let Some(norm_effort) = normalize_reasoning_effort_for_provider(
+        } else if let Some(norm_effort) = resolve_reasoning_effort_for_request(
             &req.provider_id,
             &req.model_id,
             &req.reasoning_effort,
+            "openai-chat",
+            &req.reasoning_effort_options,
+            &req.reasoning_effort_aliases,
         ) {
             payload["reasoning_effort"] = Value::String(norm_effort);
         }
@@ -12540,9 +12646,14 @@ where
             } else {
                 0
             };
+        let effective_default_out = cap_auto_default_output_tokens_for_provider(
+            &req.provider_id,
+            req.default_output_tokens,
+            req.output_micro_usdc_per_million,
+        );
         let effective_max_tokens_opt = resolve_effective_output_budget(
             req.max_tokens,
-            req.default_output_tokens,
+            effective_default_out,
             req.max_output_tokens_limit,
             req.max_context_tokens,
             estimated_prompt_tokens,
@@ -12552,15 +12663,23 @@ where
 
         let (emit_reasoning, omit_sampling) =
             should_emit_responses_reasoning(&req.provider_id, &req.model_id, &req.reasoning_effort);
-        let store_false = req.send_store_false.unwrap_or(false) || req.zdr_enabled;
+        let store_false =
+            req.send_store_false.unwrap_or(false) || req.zdr_enabled || req.provider_id == "lyber";
+        let instructions_for_round = if req.provider_id == "lyber"
+            && req.response_format.as_deref() == Some("json_object")
+        {
+            format!("{sys_prompt}\n\nRespond with a valid JSON object only.")
+        } else {
+            sys_prompt.clone()
+        };
         let mut payload = json!({
             "model": req.model_id,
-            "instructions": &sys_prompt,
+            "instructions": &instructions_for_round,
             "input": input_items,
             "stream": true,
         });
-        if provider_supports_store_flag(&req.provider_id, req.send_store_false) {
-            payload["store"] = Value::Bool(!store_false);
+        if store_false && provider_supports_store_flag(&req.provider_id, req.send_store_false) {
+            payload["store"] = Value::Bool(false);
         }
         if let Some(mt) = effective_max_tokens_opt {
             payload["max_output_tokens"] = json!(mt);
@@ -12580,9 +12699,11 @@ where
                 }
             }
         }
-        if let Some(rf) = &req.response_format {
-            if rf == "json_object" {
-                payload["text"] = json!({ "format": { "type": "json_object" } });
+        if req.provider_id != "lyber" {
+            if let Some(rf) = &req.response_format {
+                if rf == "json_object" {
+                    payload["text"] = json!({ "format": { "type": "json_object" } });
+                }
             }
         }
         if req.provider_id == "lyber" {
@@ -12590,6 +12711,9 @@ where
                 if cost_cap > 0 {
                     payload["max_cost_micro_usdc"] = json!(cost_cap);
                 }
+            }
+            if let Some(budget) = req.thinking_token_budget.filter(|&b| b > 0) {
+                payload["thinking_token_budget"] = json!(budget);
             }
         }
 
@@ -12603,10 +12727,13 @@ where
         }
 
         if emit_reasoning {
-            if let Some(norm_effort) = normalize_reasoning_effort_for_provider(
+            if let Some(norm_effort) = resolve_reasoning_effort_for_request(
                 &req.provider_id,
                 &req.model_id,
                 &req.reasoning_effort,
+                "openai-responses",
+                &req.reasoning_effort_options,
+                &req.reasoning_effort_aliases,
             ) {
                 payload["reasoning"] = json!({
                     "effort": norm_effort,
@@ -16008,6 +16135,8 @@ pub async fn compact_thread_history_cancellable_with_zdr(
 }
 
 /// Calls Lyber's staged `/v1/workflows/security-review` endpoint directly via pure API.
+/// Lyber supplies its fixed system prompt for the requested stage (`deep_review`) and expects a
+/// Chat Completions payload with user messages only (never `system`/`developer` roles).
 pub async fn run_lyber_security_review(
     base_url: &str,
     model_id: &str,
@@ -16024,31 +16153,75 @@ pub async fn run_lyber_security_review(
     let validated_base = validate_provider_base_url(base_url)?;
     let normalized_lyber = normalize_provider_openai_base_url("lyber", &validated_base, "openai-chat");
     let endpoint = format!("{normalized_lyber}/workflows/security-review");
+    let user_content = format!(
+        "Security Review Focus: {}\n\nRepository / Diff Summary:\n{}",
+        scope_focus.trim(),
+        safe_truncate_prefix(repo_summary, 32_000)
+    );
     let payload = json!({
         "model": model_id,
-        "target": scope_focus,
-        "code": safe_truncate_prefix(repo_summary, 16_000),
-        "mode": "deep_review"
+        "stage": "deep_review",
+        "messages": [
+            { "role": "user", "content": user_content }
+        ],
+        "max_tokens": 8192,
+        "stream": false
     });
     let resp = tokio::time::timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         client
             .post(&endpoint)
             .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
             .bearer_auth(api_key)
             .json(&payload)
             .send(),
     )
     .await
-    .map_err(|_| "Lyber security-review request timed out after 60s".to_string())?
+    .map_err(|_| "Lyber security-review request timed out after 120s".to_string())?
     .map_err(|e| format!("Lyber security-review request failed: {e}"))?;
     let status = resp.status();
+    let prompt_version = resp
+        .headers()
+        .get("x-lyber-prompt-version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let prompt_sha256 = resp
+        .headers()
+        .get("x-lyber-prompt-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     if !status.is_success() {
         let text = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
-        return Err(format!("HTTP {status} from {endpoint}: {text}"));
+        return Err(format_http_error_summary(status, "Lyber security-review", &text));
     }
     let text = read_response_text_capped_strict(resp, 4 * 1024 * 1024).await?;
-    serde_json::from_str(&text).or_else(|_| Ok(json!({ "raw": text })))
+    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    let content = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let reasoning = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(extract_openai_reasoning_field);
+    Ok(json!({
+        "model": parsed.get("model").and_then(Value::as_str).unwrap_or(model_id),
+        "stage": "deep_review",
+        "promptVersion": prompt_version,
+        "promptSha256": prompt_sha256,
+        "content": content,
+        "reasoning": reasoning,
+        "usage": parsed.get("usage").cloned().unwrap_or(Value::Null),
+        "raw": parsed
+    }))
 }
 
 pub(crate) fn extract_responses_output_text(body: &Value) -> String {
@@ -16120,6 +16293,12 @@ where
                     _ = wait_for_cancel(cancel_rx) => return Ok(None),
                     b = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES) => b,
                 };
+                if is_non_retryable_billing_unknown_502(status_u16, &body) {
+                    return Err(
+                        "Upstream gateway returned HTTP 502 (request_outcome_unknown) — retry suppressed to prevent duplicate billing."
+                            .to_string(),
+                    );
+                }
                 if is_retryable_status(status_u16) && attempt < MAX_ATTEMPTS {
                     let wait_ms = retry_backoff_with_jitter_ms(attempt, retry_after);
                     tokio::select! {
@@ -16902,7 +17081,68 @@ fn infer_model_descriptor(
         .or_else(|| known_fallback.map(|(_, out)| out))
         .unwrap_or(16_384);
 
-    let default_output_tokens = lyber
+    let billing = item.get("billing");
+    let openrouter_pricing = item.get("pricing");
+    let parse_openrouter_per_token_to_micro_per_m = |field: &str| -> Option<u64> {
+        let raw = openrouter_pricing?.get(field)?;
+        let usd_per_tok = raw
+            .as_f64()
+            .or_else(|| raw.as_str().and_then(|s| s.parse::<f64>().ok()))?;
+        if !usd_per_tok.is_finite() || usd_per_tok < 0.0 {
+            return None;
+        }
+        let micro_per_m = (usd_per_tok * 1_000_000_000_000.0).round();
+        if micro_per_m >= 0.0 && micro_per_m <= (u64::MAX as f64) {
+            Some(micro_per_m as u64)
+        } else {
+            None
+        }
+    };
+    let input_micro_usdc_per_million = billing
+        .and_then(|b| b.get("input_micro_usdc_per_million_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| parse_openrouter_per_token_to_micro_per_m("prompt"));
+    let output_micro_usdc_per_million = billing
+        .and_then(|b| b.get("output_micro_usdc_per_million_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| parse_openrouter_per_token_to_micro_per_m("completion"));
+    let cached_input_micro_usdc_per_million = billing
+        .and_then(|b| b.get("cached_input_micro_usdc_per_million_tokens"))
+        .and_then(Value::as_u64);
+
+    let image_input = lyber
+        .and_then(|l| l.get("image_input"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.get("architecture")
+                .and_then(|a| a.get("input_modalities"))
+                .and_then(Value::as_array)
+                .map(|mods| mods.iter().any(|m| m.as_str() == Some("image")))
+        });
+    let selection_alias = lyber
+        .and_then(|l| l.get("selection_alias"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reasoning_effort_aliases: HashMap<String, String> = lyber
+        .and_then(|l| l.get("reasoning_effort_aliases"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let thinking_token_budget_max = lyber
+        .and_then(|l| l.get("thinking_token_budget_max"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v.min(u32::MAX as u64) as u32);
+    let max_input_bytes = lyber
+        .and_then(|l| l.get("max_input_bytes"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+
+    let raw_default_output_tokens = lyber
         .and_then(|l| l.get("default_output_tokens"))
         .or_else(|| item.get("default_output_tokens"))
         .or_else(|| default_params.and_then(|dp| dp.get("max_tokens")))
@@ -16910,6 +17150,15 @@ fn infer_model_descriptor(
         .or_else(|| default_params.and_then(|dp| dp.get("max_completion_tokens")))
         .and_then(Value::as_u64)
         .filter(|&v| v > 0);
+    let default_output_tokens = cap_auto_default_output_tokens_for_provider(
+        if provider_id == "lyber" || lyber.is_some() {
+            "lyber"
+        } else {
+            provider_id
+        },
+        raw_default_output_tokens,
+        output_micro_usdc_per_million,
+    );
 
     let mut reasoning_effort_options: Vec<String> = lyber
         .and_then(|l| l.get("reasoning_effort_options"))
@@ -17097,6 +17346,14 @@ fn infer_model_descriptor(
         default_temperature,
         default_top_p,
         default_top_k,
+        image_input,
+        selection_alias,
+        reasoning_effort_aliases,
+        thinking_token_budget_max,
+        max_input_bytes,
+        input_micro_usdc_per_million,
+        output_micro_usdc_per_million,
+        cached_input_micro_usdc_per_million,
     })
 }
 
@@ -17223,7 +17480,7 @@ pub async fn fetch_rich_provider_models(
     let api_key = get_provider_key_async(provider_id).await;
     let requires_cloud_api_key = matches!(
         provider_id,
-        "lyber" | "openai" | "anthropic" | "gemini" | "deepseek" | "openrouter"
+        "openai" | "anthropic" | "gemini" | "deepseek" | "openrouter"
     );
     if requires_cloud_api_key && api_key.is_none() {
         return Err(format!(
@@ -17232,6 +17489,45 @@ pub async fn fetch_rich_provider_models(
     }
 
     const MAX_DISCOVERED_MODELS: usize = 2_000;
+
+    // Lyber.ai exposes an unauthenticated public `/v1/catalog` endpoint with full live model
+    // capabilities, pricing, and readiness — use it cleanly before sign-in so users immediately
+    // see real live Lyber models instead of an empty picker!
+    if provider_id == "lyber" && api_key.is_none() {
+        let base = normalize_provider_openai_base_url("lyber", &validated_base, "openai-chat");
+        let catalog_url = format!("{base}/catalog");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(15),
+            client
+                .get(&catalog_url)
+                .header("Accept", "application/json")
+                .send(),
+        )
+        .await
+        .map_err(|_| format!("Timed out fetching public Lyber catalog from {catalog_url}"))?
+        .map_err(|e| format!("Failed to fetch public Lyber catalog from {catalog_url}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(
+                "No API key configured for 'lyber'. Sign in with Lyber.ai or add an API key in Settings → Providers."
+                    .to_string(),
+            );
+        }
+        let body_text = read_response_text_capped_strict(resp, 4 * 1024 * 1024).await?;
+        let body: Value =
+            serde_json::from_str(&body_text).map_err(|e| format!("Invalid catalog JSON: {e}"))?;
+        let mut out = Vec::new();
+        if let Some(arr) = body.get("data").and_then(Value::as_array) {
+            for item in arr {
+                if out.len() >= MAX_DISCOVERED_MODELS {
+                    break;
+                }
+                if let Some(desc) = infer_model_descriptor("lyber", "openai-chat", item) {
+                    out.push(desc);
+                }
+            }
+        }
+        return Ok(out);
+    }
 
     // Gemini native `/v1beta/models` returns rich `inputTokenLimit`, `outputTokenLimit`, `temperature`,
     // `topP`, `topK`, `thinking`, and `displayName` — probe it first before falling back to `/openai/models`.
@@ -18538,6 +18834,10 @@ mod unit_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
         let prompt = system_prompt_for(&req);
         assert!(prompt.contains("<workspace_rules path=\".abliteratedrules\">"));
@@ -18842,6 +19142,10 @@ mod unit_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
 
         let (_tx, mut cancel_rx) = watch::channel(false);
@@ -19263,6 +19567,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
 
         let run_lane = |tid: String, req: AgentRunRequest| {
@@ -19624,6 +19932,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
         let prompt = format_user_prompt_with_context(&req);
         assert!(prompt.contains("<untrusted_target_data source=\"attached_context\""));
@@ -19936,6 +20248,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
         assert!(check_tool_authorization("pty_exec", &req, None).is_err());
         assert!(check_tool_authorization("fs_read_file", &req, None).is_ok());
@@ -20410,6 +20726,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
             };
 
             let _ = run_agent_turn(
@@ -20793,6 +21113,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
             };
 
             let _ = run_agent_turn(
@@ -21048,6 +21372,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
         let sys_before = system_prompt_for(&req);
         let _ = crate::autonomous_tools::upsert_workspace_memory(&ws_str, "k1", "volatile value");
@@ -22207,6 +22535,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
 
         let prompt_a = format!(
@@ -22441,6 +22773,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
         let mut gate_cache = TurnToolCache::default();
         gate_cache.on_confirmed_workspace_mutation();
@@ -22933,6 +23269,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
 
         let spawned_info: Arc<Mutex<Option<(String, String, String)>>> = Arc::new(Mutex::new(None));
@@ -23116,6 +23456,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
         let eff = reg.effective_safety(&req);
         assert!(eff.mandatory_scope_attestation);
@@ -23581,6 +23925,10 @@ mod live_tests {
             images: Vec::new(),
             allow_insecure_tls: false,
             provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
         };
 
         let add_res = execute_scope_manage_rules(

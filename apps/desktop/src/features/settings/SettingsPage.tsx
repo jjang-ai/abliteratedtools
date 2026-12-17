@@ -224,6 +224,10 @@ export const SettingsPage: React.FC = () => {
     signingInLyber,
     refreshLyberAccountStatus,
     signInWithLyberAccount,
+    cancelLyberSignInAccount,
+    disconnectLyberAccount,
+    providerKeyStatuses,
+    refreshProviderKeyStatuses,
     appUpdateInfo,
     checkingForUpdates,
     lastUpdateCheckAt,
@@ -298,6 +302,10 @@ export const SettingsPage: React.FC = () => {
       signingInLyber: s.signingInLyber,
       refreshLyberAccountStatus: s.refreshLyberAccountStatus,
       signInWithLyberAccount: s.signInWithLyberAccount,
+      cancelLyberSignInAccount: s.cancelLyberSignInAccount,
+      disconnectLyberAccount: s.disconnectLyberAccount,
+      providerKeyStatuses: s.providerKeyStatuses,
+      refreshProviderKeyStatuses: s.refreshProviderKeyStatuses,
       appUpdateInfo: s.appUpdateInfo,
       checkingForUpdates: s.checkingForUpdates,
       lastUpdateCheckAt: s.lastUpdateCheckAt,
@@ -399,7 +407,7 @@ export const SettingsPage: React.FC = () => {
     ro.observe(el);
     return () => ro.disconnect();
   }, [settings.uiZoom]);
-  const [keyStatuses, setKeyStatuses] = useState<Record<string, ProviderKeyStatus>>({});
+  const keyStatuses = providerKeyStatuses;
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [savingProvider, setSavingProvider] = useState<string | null>(null);
   const [syncingCatalog, setSyncingCatalog] = useState<string | null>(null);
@@ -1595,11 +1603,7 @@ export const SettingsPage: React.FC = () => {
 
   const refreshKeyStatuses = async () => {
     try {
-      const list = await ipc.listProviderKeyStatuses();
-      if (!mountedRef.current) return;
-      const map: Record<string, ProviderKeyStatus> = {};
-      for (const item of list) map[item.providerId] = item;
-      setKeyStatuses(map);
+      await refreshProviderKeyStatuses();
     } catch {
       // ignore key status poll failures
     }
@@ -1717,7 +1721,6 @@ export const SettingsPage: React.FC = () => {
       const status = await ipc.setProviderApiKey(providerId, keyDrafts[providerId] ?? "");
       if (!mountedRef.current) return;
       saved = true;
-      setKeyStatuses((prev) => ({ ...prev, [providerId]: status }));
       setProviderKeyStatus(status);
       setKeyDrafts((prev) => ({ ...prev, [providerId]: "" }));
       if (providerId === "lyber") {
@@ -1790,7 +1793,6 @@ export const SettingsPage: React.FC = () => {
       } catch {
         // ignore
       }
-      setKeyStatuses((prev) => ({ ...prev, lyber: st }));
       setProviderKeyStatus(st);
       void refreshLyberAccountStatus();
       setCatalogMsg(`Imported Lyber.ai key into Keychain (${st.maskedHint}) — discovering live models…`);
@@ -3538,17 +3540,7 @@ export const SettingsPage: React.FC = () => {
                     try {
                       const ok = await signInWithLyberAccount();
                       if (ok && mountedRef.current) {
-                        try {
-                          localStorage.removeItem(LYBER_AUTO_IMPORT_DISMISSED_KEY);
-                        } catch {
-                          // ignore
-                        }
-                        const statuses = await ipc.listProviderKeyStatuses().catch(() => []);
-                        if (mountedRef.current) {
-                          const nextMap: Record<string, ProviderKeyStatus> = {};
-                          for (const s of statuses) nextMap[s.providerId] = s;
-                          setKeyStatuses((prev) => ({ ...prev, ...nextMap }));
-                        }
+                        await refreshProviderKeyStatuses().catch(() => {});
                       }
                     } finally {
                       if (mountedRef.current) {
@@ -3562,12 +3554,22 @@ export const SettingsPage: React.FC = () => {
                   <KeyRound size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span className="pill-btn-label">
                     {signingInLyber
-                      ? "Waiting for Lyber.ai Sign-In…"
+                      ? "Waiting for Browser Approval…"
                       : lyberAccountStatus?.connected
                         ? "Reconnect / Switch Lyber Account"
                         : "Sign in with Lyber.ai"}
                   </span>
                 </button>
+
+                {signingInLyber && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => void cancelLyberSignInAccount()}
+                  >
+                    <span className="pill-btn-label">Cancel Sign-In</span>
+                  </button>
+                )}
 
                 {(!lyberAccountStatus?.connected || lyberAccountStatus?.detectedLocalSource) && (
                   <button
@@ -3576,7 +3578,7 @@ export const SettingsPage: React.FC = () => {
                     className={`pill-btn ${!lyberAccountStatus?.connected && lyberAccountStatus?.detectedLocalSource ? "sev-ok" : ""}`}
                     disabled={savingProvider === "lyber"}
                     onClick={handleImportLyberEnv}
-                    title="Auto-detect & import key from $LYBER_API_KEY, ~/.codex/lyber-api-key, ~/.config/lyber/mcp.json, or ~/.config/lyber/api.env"
+                    title="Auto-detect & import key from $LYBER_API_KEY, ~/.codex/lyber-api-key, ~/.hermes/.env, ~/.config/opencode/opencode.json, ~/.claude/settings.json, ~/.config/lyber/mcp.json, or ~/.config/lyber/api.env"
                   >
                     <Download size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                     <span className="pill-btn-label">
@@ -3589,7 +3591,9 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 )}
 
-                {lyberAccountStatus?.connected && lyberAccountStatus.availableMicroUsdc === 0 && (
+                {lyberAccountStatus?.connected &&
+                  typeof lyberAccountStatus.availableMicroUsdc === "number" &&
+                  lyberAccountStatus.availableMicroUsdc <= 0 && (
                   <button
                     type="button"
                     className="pill-btn gold-outline"
@@ -3611,6 +3615,17 @@ export const SettingsPage: React.FC = () => {
                   <Globe size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span className="pill-btn-label">Lyber Dashboard ↗</span>
                 </button>
+
+                {lyberAccountStatus?.hasStoredKey && (
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    onClick={() => void disconnectLyberAccount()}
+                    title="Sign out of Lyber.ai and remove the stored API key from Vault & Keychain"
+                  >
+                    <span className="pill-btn-label">Sign Out</span>
+                  </button>
+                )}
 
                 {lyberAccountStatus?.hasStoredKey && (
                   <button
@@ -3714,7 +3729,27 @@ export const SettingsPage: React.FC = () => {
                       {models.map((m) => (
                         <tr key={m.id}>
                           <td className="ide-table-cell-clip" title={m.id} style={{ color: "var(--ink-primary)", maxWidth: "calc(220px * var(--ui-zoom, 1))" }}>
-                            {m.id}
+                            <span>{m.id}</span>
+                            {m.imageInput === true && (
+                              <span className="ui-mini-badge" style={{ marginLeft: 5 }}>
+                                Vision
+                              </span>
+                            )}
+                            {typeof m.inputMicroUsdcPerMillion === "number" &&
+                              typeof m.outputMicroUsdcPerMillion === "number" && (
+                                <span
+                                  style={{
+                                    marginLeft: 6,
+                                    fontSize: "var(--fs-2xs)",
+                                    color: "var(--ink-muted)",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                  title="Input / Output price per 1M tokens"
+                                >
+                                  ${(m.inputMicroUsdcPerMillion / 1_000_000).toFixed(2)}/$
+                                  {(m.outputMicroUsdcPerMillion / 1_000_000).toFixed(2)}
+                                </span>
+                              )}
                           </td>
                           <td style={{ whiteSpace: "nowrap" }}>
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: m.ready ? "var(--ink-secondary)" : "var(--sev-medium)" }}>
@@ -4026,7 +4061,6 @@ export const SettingsPage: React.FC = () => {
                               const cleared = await ipc.setProviderApiKey(p.id, "");
                               if (!mountedRef.current) return;
                               deleted = true;
-                              setKeyStatuses((prev) => ({ ...prev, [p.id]: cleared }));
                               setProviderKeyStatus(cleared);
                               setRemoteModels(p.id, []);
                               if (p.id === "lyber") {

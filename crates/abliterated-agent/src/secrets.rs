@@ -356,6 +356,9 @@ pub fn delete_provider_key(provider_id: &str) -> Result<(), String> {
     if let Ok(entry) = entry_for(provider_id) {
         let _ = entry.delete_credential();
     }
+    if provider_id == "lyber" {
+        crate::lyber_auth::clear_cached_lyber_profile();
+    }
     vault_res
 }
 
@@ -410,6 +413,305 @@ fn mask_key(key: &str) -> String {
     let head: String = chars[..4].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}••••{tail}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCustomHeaderEntry {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCustomHeaderSummary {
+    pub name: String,
+    pub masked_hint: String,
+}
+
+const MAX_CUSTOM_HEADERS_PER_PROVIDER: usize = 24;
+const MAX_CUSTOM_HEADER_NAME_BYTES: usize = 128;
+const MAX_CUSTOM_HEADER_VALUE_BYTES: usize = 4096;
+
+fn local_headers_vault_path() -> Option<PathBuf> {
+    let dir = app_data_path(&resolve_home_dir());
+    Some(dir.join("provider-headers.local.json"))
+}
+
+fn validate_custom_header_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CUSTOM_HEADER_NAME_BYTES {
+        return Err(format!(
+            "HTTP header name must be 1..={MAX_CUSTOM_HEADER_NAME_BYTES} ASCII token characters"
+        ));
+    }
+    // RFC 7230 token characters (tchar)
+    let valid_tchar = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~'
+            )
+    });
+    if !valid_tchar {
+        return Err(format!("Invalid HTTP header name '{trimmed}'"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" | "te"
+    ) {
+        return Err(format!(
+            "HTTP header '{trimmed}' is reserved by the transport layer and cannot be overridden"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_custom_header_value(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CUSTOM_HEADER_VALUE_BYTES {
+        return Err(format!(
+            "HTTP header value must be 1..={MAX_CUSTOM_HEADER_VALUE_BYTES} bytes"
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("HTTP header value cannot contain control characters or newlines".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_headers_vault_at(
+    path: &Path,
+) -> Result<HashMap<String, Vec<ProviderCustomHeaderEntry>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(sym_meta) => {
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                return Err(
+                    "Refusing to read symlink or non-regular custom headers vault file".into(),
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("Failed inspecting custom headers vault: {e}")),
+    }
+    let file = match open_regular_no_follow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("Failed reading custom headers vault: {e}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting custom headers vault: {e}"))?;
+    if !meta.is_file() {
+        return Err("Refusing to read non-regular custom headers vault file".into());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_VAULT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading custom headers vault: {e}"))?;
+    if buf.len() as u64 > MAX_VAULT_BYTES {
+        return Err(format!(
+            "Custom headers vault exceeds maximum safety limit ({} KiB)",
+            MAX_VAULT_BYTES / 1024
+        ));
+    }
+    let raw =
+        String::from_utf8(buf).map_err(|_| "Custom headers vault is not valid UTF-8".to_string())?;
+    if raw.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "Custom headers vault JSON is corrupted (refusing overwrite to protect saved headers): {e}"
+        )
+    })
+}
+
+fn write_headers_vault_at(
+    path: &Path,
+    map: &HashMap<String, Vec<ProviderCustomHeaderEntry>>,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Unable to resolve custom headers vault parent directory".to_string())?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Unable to resolve custom headers vault file name".to_string())?;
+    abliterated_platform::ensure_private_dir(parent, "custom headers vault directory")?;
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("Unable to canonicalize custom headers vault directory: {e}"))?;
+    let target_path = canon_parent.join(file_name);
+
+    let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    if json.len() as u64 > MAX_VAULT_BYTES {
+        return Err(format!(
+            "Custom headers vault exceeds maximum safety limit ({} KiB)",
+            MAX_VAULT_BYTES / 1024
+        ));
+    }
+    reject_non_regular_vault_target(&target_path)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = VAULT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_parent.join(format!(
+        ".provider-headers.local.json.tmp.{}.{}.{}",
+        std::process::id(),
+        nonce,
+        seq
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Headers vault temp open error: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Headers vault chmod 0600 error: {e}"))?;
+        }
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("Headers vault write error: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Headers vault sync error: {e}"))?;
+        drop(file);
+        reject_non_regular_vault_target(&target_path)?;
+        replace_file_atomically(&tmp_path, &target_path, seq)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+pub fn set_provider_custom_headers(
+    provider_id: &str,
+    headers: Vec<ProviderCustomHeaderEntry>,
+) -> Result<Vec<ProviderCustomHeaderSummary>, String> {
+    let provider_id = validate_provider_id(provider_id)?;
+    if headers.len() > MAX_CUSTOM_HEADERS_PER_PROVIDER {
+        return Err(format!(
+            "At most {MAX_CUSTOM_HEADERS_PER_PROVIDER} custom HTTP headers are allowed per provider"
+        ));
+    }
+    let mut normalized: Vec<ProviderCustomHeaderEntry> = Vec::with_capacity(headers.len());
+    let mut seen_lower: Vec<String> = Vec::with_capacity(headers.len());
+    for entry in headers {
+        let name = validate_custom_header_name(&entry.name)?;
+        let value = validate_custom_header_value(&entry.value)?;
+        let lower = name.to_ascii_lowercase();
+        if let Some(pos) = seen_lower.iter().position(|s| s == &lower) {
+            normalized[pos] = ProviderCustomHeaderEntry { name, value };
+        } else {
+            seen_lower.push(lower);
+            normalized.push(ProviderCustomHeaderEntry { name, value });
+        }
+    }
+
+    let Some(path) = local_headers_vault_path() else {
+        return Err("Unable to resolve app data directory".to_string());
+    };
+    {
+        let _guard = VAULT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut vault = read_headers_vault_at(&path)?;
+        if normalized.is_empty() {
+            vault.remove(provider_id);
+        } else {
+            vault.insert(provider_id.to_string(), normalized.clone());
+        }
+        write_headers_vault_at(&path, &vault)?;
+    }
+
+    Ok(normalized
+        .into_iter()
+        .map(|h| ProviderCustomHeaderSummary {
+            name: h.name,
+            masked_hint: mask_key(&h.value),
+        })
+        .collect())
+}
+
+pub fn get_provider_custom_headers(provider_id: &str) -> Vec<(String, String)> {
+    let Ok(provider_id) = validate_provider_id(provider_id) else {
+        return Vec::new();
+    };
+    let Some(path) = local_headers_vault_path() else {
+        return Vec::new();
+    };
+    let _guard = VAULT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Ok(vault) = read_headers_vault_at(&path) else {
+        return Vec::new();
+    };
+    vault
+        .get(provider_id)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| {
+                    let n = validate_custom_header_name(&e.name).ok()?;
+                    let v = validate_custom_header_value(&e.value).ok()?;
+                    Some((n, v))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn get_provider_custom_headers_async(provider_id: &str) -> Vec<(String, String)> {
+    let pid = provider_id.to_string();
+    tokio::task::spawn_blocking(move || get_provider_custom_headers(&pid))
+        .await
+        .unwrap_or_default()
+}
+
+pub fn list_provider_custom_header_summaries(
+    provider_ids: &[&str],
+) -> HashMap<String, Vec<ProviderCustomHeaderSummary>> {
+    let Some(path) = local_headers_vault_path() else {
+        return HashMap::new();
+    };
+    let _guard = VAULT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let vault = read_headers_vault_at(&path).unwrap_or_default();
+    let mut out = HashMap::new();
+    for pid in provider_ids {
+        if let Ok(valid_pid) = validate_provider_id(pid) {
+            if let Some(entries) = vault.get(valid_pid) {
+                let summaries: Vec<ProviderCustomHeaderSummary> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let name = validate_custom_header_name(&e.name).ok()?;
+                        let val = validate_custom_header_value(&e.value).ok()?;
+                        Some(ProviderCustomHeaderSummary {
+                            name,
+                            masked_hint: mask_key(&val),
+                        })
+                    })
+                    .collect();
+                if !summaries.is_empty() {
+                    out.insert(valid_pid.to_string(), summaries);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,10 +821,71 @@ fn read_lyber_key_from_mcp_json_path(path: &Path) -> Result<String, String> {
     Ok(key.to_string())
 }
 
+fn read_lyber_key_from_hermes_env_path(path: &Path) -> Result<String, String> {
+    let key = read_lyber_key_from_env_path(path)?;
+    if key == "lyber-pairing-pending" {
+        return Err("Hermes Lyber key is still in pairing-pending state".into());
+    }
+    Ok(key)
+}
+
+fn read_lyber_key_from_opencode_json_path(path: &Path) -> Result<String, String> {
+    let raw = read_bounded_regular_utf8_file(path)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?;
+    let lyber_node = parsed
+        .get("provider")
+        .and_then(|p| p.get("lyber"))
+        .or_else(|| parsed.get("providers").and_then(|p| p.get("lyber")));
+    let key = lyber_node
+        .and_then(|l| {
+            l.get("options")
+                .and_then(|o| o.get("apiKey").or_else(|| o.get("api_key")))
+                .or_else(|| l.get("apiKey"))
+                .or_else(|| l.get("api_key"))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if key.starts_with("{env:") {
+        return Err("OpenCode Lyber key is an env template reference".into());
+    }
+    validate_api_key(key)?;
+    Ok(key.to_string())
+}
+
+fn read_lyber_key_from_claude_settings_path(path: &Path) -> Result<String, String> {
+    let raw = read_bounded_regular_utf8_file(path)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?;
+    let Some(env_obj) = parsed.get("env").and_then(|v| v.as_object()) else {
+        return Err("No env block in Claude settings".into());
+    };
+    let base_is_lyber = env_obj
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(|v| v.as_str())
+        .is_some_and(|u| u.to_ascii_lowercase().contains("lyber.ai"));
+    let candidate = env_obj
+        .get("LYBER_API_KEY")
+        .or_else(|| env_obj.get("ANTHROPIC_AUTH_TOKEN"))
+        .or_else(|| env_obj.get("ANTHROPIC_API_KEY"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !candidate.starts_with("lyber_") && !base_is_lyber {
+        return Err("Claude settings do not point to Lyber.ai".into());
+    }
+    validate_api_key(candidate)?;
+    Ok(candidate.to_string())
+}
+
 fn discover_local_lyber_key_secret() -> Result<(String, String), String> {
     if let Ok(env_key) = std::env::var("LYBER_API_KEY") {
         let trimmed = env_key.trim();
-        if !trimmed.is_empty() && validate_api_key(trimmed).is_ok() {
+        if !trimmed.is_empty()
+            && trimmed != "lyber-pairing-pending"
+            && validate_api_key(trimmed).is_ok()
+        {
             return Ok((trimmed.to_string(), "$LYBER_API_KEY".to_string()));
         }
     }
@@ -542,13 +905,34 @@ fn discover_local_lyber_key_secret() -> Result<(String, String), String> {
         return Ok((key, "~/.codex/lyber-api-key".to_string()));
     }
 
-    // 2. Lyber MCP connector config (~/.config/lyber/mcp.json)
+    // 2. Hermes connector dotenv ($HERMES_HOME/.env or ~/.hermes/.env)
+    let hermes_env_path = match std::env::var("HERMES_HOME") {
+        Ok(hh) if !hh.trim().is_empty() => PathBuf::from(hh.trim()).join(".env"),
+        _ => home_path.join(".hermes").join(".env"),
+    };
+    if let Ok(key) = read_lyber_key_from_hermes_env_path(&hermes_env_path) {
+        return Ok((key, "~/.hermes/.env".to_string()));
+    }
+
+    // 3. OpenCode provider config (~/.config/opencode/opencode.json)
+    let opencode_path = home_path.join(".config").join("opencode").join("opencode.json");
+    if let Ok(key) = read_lyber_key_from_opencode_json_path(&opencode_path) {
+        return Ok((key, "~/.config/opencode/opencode.json".to_string()));
+    }
+
+    // 4. Claude Code Lyber bridge (~/.claude/settings.json)
+    let claude_path = home_path.join(".claude").join("settings.json");
+    if let Ok(key) = read_lyber_key_from_claude_settings_path(&claude_path) {
+        return Ok((key, "~/.claude/settings.json".to_string()));
+    }
+
+    // 5. Lyber MCP connector config (~/.config/lyber/mcp.json)
     let mcp_path = home_path.join(".config").join("lyber").join("mcp.json");
     if let Ok(key) = read_lyber_key_from_mcp_json_path(&mcp_path) {
         return Ok((key, "~/.config/lyber/mcp.json".to_string()));
     }
 
-    // 3. Local Lyber CLI dotenv (~/.config/lyber/api.env) — never scans ~/.config/lyberai
+    // 6. Local Lyber CLI dotenv (~/.config/lyber/api.env) — never scans internal dev directories
     let env_path = home_path.join(".config").join("lyber").join("api.env");
     let key = read_lyber_key_from_env_path(&env_path)?;
     Ok((key, "~/.config/lyber/api.env".to_string()))
@@ -736,6 +1120,58 @@ mod tests {
             read_lyber_key_from_mcp_json_path(&mcp_file).unwrap(),
             sample_mcp_key
         );
+
+        // Extended CLI local key detection (Hermes, OpenCode, Claude Code)
+        let hermes_env = dir.join("hermes.env");
+        fs::write(&hermes_env, "LYBER_API_KEY=lyber-pairing-pending\n").unwrap();
+        assert!(read_lyber_key_from_hermes_env_path(&hermes_env).is_err());
+        fs::write(&hermes_env, format!("LYBER_API_KEY={sample_codex_key}\n")).unwrap();
+        assert_eq!(
+            read_lyber_key_from_hermes_env_path(&hermes_env).unwrap(),
+            sample_codex_key
+        );
+
+        let opencode_json = dir.join("opencode.json");
+        fs::write(
+            &opencode_json,
+            format!(r#"{{"provider":{{"lyber":{{"options":{{"apiKey":"{sample_mcp_key}"}}}}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            read_lyber_key_from_opencode_json_path(&opencode_json).unwrap(),
+            sample_mcp_key
+        );
+
+        let claude_json = dir.join("claude-settings.json");
+        fs::write(
+            &claude_json,
+            format!(
+                r#"{{"env":{{"ANTHROPIC_BASE_URL":"https://api.lyber.ai","ANTHROPIC_AUTH_TOKEN":"{sample_codex_key}"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_lyber_key_from_claude_settings_path(&claude_json).unwrap(),
+            sample_codex_key
+        );
+
+        // Custom headers vault round-trip & validation
+        let headers_path = dir.join("provider-headers.local.json");
+        let mut hmap = HashMap::new();
+        hmap.insert(
+            "custom".to_string(),
+            vec![ProviderCustomHeaderEntry {
+                name: "CF-Access-Client-Id".into(),
+                value: "test-client-id-12345".into(),
+            }],
+        );
+        write_headers_vault_at(&headers_path, &hmap).unwrap();
+        let loaded = read_headers_vault_at(&headers_path).unwrap();
+        assert_eq!(loaded["custom"][0].name, "CF-Access-Client-Id");
+        assert!(validate_custom_header_name("Host").is_err());
+        assert!(validate_custom_header_name("Bad Header").is_err());
+        assert!(validate_custom_header_value("ok-val").is_ok());
+        assert!(validate_custom_header_value("bad\r\nval").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -15,7 +15,9 @@ use abliterated_agent::runtime::{
     RemoteModelDescriptor, WorkspaceRulesPayload,
 };
 use abliterated_agent::tools::EnabledTools;
-use abliterated_agent::secrets::{self, ProviderKeyStatus};
+use abliterated_agent::secrets::{
+    self, ProviderCustomHeaderEntry, ProviderCustomHeaderSummary, ProviderKeyStatus,
+};
 use abliterated_agent::swarm::{plan_swarm_lanes, SwarmPlanRequest, SwarmPlanResponse};
 use abliterated_db::{
     CheckpointRecord, Database, GlobalSearchHit, StorageStats, TurnCheckpointRecord,
@@ -141,6 +143,7 @@ pub struct AppState {
     pub mcp: Arc<McpRegistry>,
     pub watcher: Arc<WorkspaceWatcher>,
     pub native_menu_checks: Mutex<NativeMenuCheckMap>,
+    pub lyber_signin_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -664,51 +667,53 @@ async fn open_user_confirmed_url(url: String) -> Result<(), String> {
     launch_system_url(parsed.to_string()).await
 }
 
+fn launch_system_url_sync(clean: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(clean)
+        .status();
+
+    #[cfg(target_os = "windows")]
+    let status = {
+        let rundll_bin = abliterated_platform::resolve_in_path("rundll32.exe")
+            .ok_or_else(|| "Windows rundll32.exe was not found in trusted PATH".to_string())?;
+        std::process::Command::new(&rundll_bin)
+            .arg("url.dll,FileProtocolHandler")
+            .arg(clean)
+            .status()
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let xdg_bin = abliterated_platform::resolve_in_path("xdg-open")
+            .ok_or_else(|| "xdg-open executable was not found in trusted PATH".to_string())?;
+        let mut child = std::process::Command::new(&xdg_bin)
+            .arg(clean)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed launching xdg-open: {e}"))?;
+        // Reap detached browser launcher on a background thread so UI IPC never hangs on Linux
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("System URL launcher exited with status {s}")),
+        Err(e) => Err(format!("Failed launching system URL handler: {e}")),
+    }
+}
+
 async fn launch_system_url(clean: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        let status = std::process::Command::new("/usr/bin/open")
-            .arg("--")
-            .arg(&clean)
-            .status();
-
-        #[cfg(target_os = "windows")]
-        let status = {
-            let rundll_bin = abliterated_platform::resolve_in_path("rundll32.exe")
-                .ok_or_else(|| "Windows rundll32.exe was not found in trusted PATH".to_string())?;
-            std::process::Command::new(&rundll_bin)
-                .arg("url.dll,FileProtocolHandler")
-                .arg(&clean)
-                .status()
-        };
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let xdg_bin = abliterated_platform::resolve_in_path("xdg-open")
-                .ok_or_else(|| "xdg-open executable was not found in trusted PATH".to_string())?;
-            let mut child = std::process::Command::new(&xdg_bin)
-                .arg(&clean)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Failed launching xdg-open: {e}"))?;
-            // Reap detached browser launcher on a background thread so UI IPC never hangs on Linux
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Ok(());
-        }
-
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
-        match status {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("System URL launcher exited with status {s}")),
-            Err(e) => Err(format!("Failed launching system URL handler: {e}")),
-        }
-    })
-    .await
-    .map_err(|e| format!("Open external URL task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || launch_system_url_sync(&clean))
+        .await
+        .map_err(|e| format!("Open external URL task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2151,7 +2156,88 @@ async fn get_lyber_account_status(
 }
 
 #[tauri::command]
-async fn sign_in_with_lyber(app: AppHandle) -> Result<LyberSignInOutcome, String> {
+async fn set_provider_custom_headers(
+    provider_id: String,
+    headers: Vec<ProviderCustomHeaderEntry>,
+) -> Result<Vec<ProviderCustomHeaderSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        secrets::set_provider_custom_headers(&provider_id, headers)
+    })
+    .await
+    .map_err(|e| format!("Save custom headers task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_provider_custom_headers(
+) -> Result<HashMap<String, Vec<ProviderCustomHeaderSummary>>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        secrets::list_provider_custom_header_summaries(&[
+            "lyber",
+            "anthropic",
+            "openai",
+            "gemini",
+            "deepseek",
+            "openrouter",
+            "ollama",
+            "lmstudio",
+            "custom",
+        ])
+    })
+    .await
+    .map_err(|e| format!("List custom headers task failed: {e}"))
+}
+
+#[tauri::command]
+async fn cancel_lyber_sign_in(state: State<'_, AppState>) -> Result<bool, String> {
+    let mut guard = state
+        .lyber_signin_cancel
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(tx) = guard.take() {
+        let _ = tx.send(true);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn sign_in_with_lyber(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+) -> Result<LyberSignInOutcome, String> {
+    // Cancel any stale prior browser pairing attempt so re-clicking Sign In always works smoothly
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut guard = state
+            .lyber_signin_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = guard.replace(cancel_tx) {
+            let _ = prev.send(true);
+        }
+    }
+
+    let outcome = lyber_auth::run_lyber_browser_pairing(
+        |pairing_url| launch_system_url_sync(&pairing_url),
+        cancel_rx,
+        base_url.as_deref(),
+    )
+    .await;
+
+    {
+        let mut guard = state
+            .lyber_signin_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+
+    outcome
+}
+
+#[tauri::command]
+async fn sign_in_with_lyber_embedded(app: AppHandle) -> Result<LyberSignInOutcome, String> {
     if let Some(existing) = app.get_webview_window("lyber-auth") {
         let _ = existing.set_focus();
         return Err(
@@ -2204,7 +2290,9 @@ async fn sign_in_with_lyber(app: AppHandle) -> Result<LyberSignInOutcome, String
         host == "lyber.ai"
             || host.ends_with(".lyber.ai")
             || host.ends_with(".supabase.co")
+            || host == "google.com"
             || host == "accounts.google.com"
+            || host == "accounts.youtube.com"
             || host.ends_with(".google.com")
             || host.ends_with(".gstatic.com")
             || host.ends_with(".googleapis.com")
@@ -2213,6 +2301,7 @@ async fn sign_in_with_lyber(app: AppHandle) -> Result<LyberSignInOutcome, String
             || host == "appleid.apple.com"
             || host == "login.microsoftonline.com"
             || host == "challenges.cloudflare.com"
+            || host.ends_with(".cloudflare.com")
             || host.ends_with(".hcaptcha.com")
     })
     .build()
@@ -4295,6 +4384,7 @@ pub fn run() {
             mcp: Arc::new(McpRegistry::with_persistence(mcp_store_path)),
             watcher: Arc::new(WorkspaceWatcher::new()),
             native_menu_checks: Mutex::new(HashMap::new()),
+            lyber_signin_cancel: Mutex::new(None),
         })
         .setup(|app| {
             // Attach native OS menu bar only on macOS (global top menu bar).
@@ -4348,6 +4438,11 @@ pub fn run() {
                             let _ = auth_win.close();
                         }
                         let state = window.state::<AppState>();
+                        if let Ok(mut guard) = state.lyber_signin_cancel.lock() {
+                            if let Some(tx) = guard.take() {
+                                let _ = tx.send(true);
+                            }
+                        }
                         state.mcp.shutdown_all_sessions();
                     }
                     _ => {}
@@ -4493,9 +4588,13 @@ pub fn run() {
             set_mcp_server_enabled,
             remove_mcp_server,
             set_provider_api_key,
+            set_provider_custom_headers,
+            list_provider_custom_headers,
             import_lyber_local_env,
             get_lyber_account_status,
             sign_in_with_lyber,
+            cancel_lyber_sign_in,
+            sign_in_with_lyber_embedded,
             list_provider_key_statuses,
             list_remote_provider_models,
             run_provider_diag,

@@ -80,6 +80,14 @@ export interface RemoteModelDescriptor {
   defaultTemperature?: number | null;
   defaultTopP?: number | null;
   defaultTopK?: number | null;
+  imageInput?: boolean | null;
+  selectionAlias?: boolean;
+  reasoningEffortAliases?: Record<string, string>;
+  thinkingTokenBudgetMax?: number | null;
+  maxInputBytes?: number | null;
+  inputMicroUsdcPerMillion?: number | null;
+  outputMicroUsdcPerMillion?: number | null;
+  cachedInputMicroUsdcPerMillion?: number | null;
 }
 
 export interface ProviderDiagnosticResult {

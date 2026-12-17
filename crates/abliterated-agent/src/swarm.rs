@@ -231,6 +231,10 @@ pub async fn plan_swarm_lanes_cancellable(
         images: Vec::new(),
         allow_insecure_tls: req.allow_insecure_tls,
         provider_base_urls: std::collections::HashMap::new(),
+        reasoning_effort_options: Vec::new(),
+        reasoning_effort_aliases: std::collections::HashMap::new(),
+        input_micro_usdc_per_million: None,
+        output_micro_usdc_per_million: None,
     };
 
     if *cancel_rx.borrow() {

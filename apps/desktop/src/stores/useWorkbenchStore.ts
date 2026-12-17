@@ -2225,6 +2225,8 @@ export interface WorkbenchState {
   signingInLyber: boolean;
   refreshLyberAccountStatus: () => Promise<LyberAccountStatus | null>;
   signInWithLyberAccount: () => Promise<boolean>;
+  cancelLyberSignInAccount: () => Promise<void>;
+  disconnectLyberAccount: () => Promise<void>;
   connectDetectedLocalLyberKey: () => Promise<boolean>;
   appUpdateInfo: AppUpdateCheckResult | null;
   checkingForUpdates: boolean;
@@ -7423,7 +7425,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   setRemoteModels: (providerId, models) =>
     set((s) => {
       const liveReady = models.filter((m) => m.ready);
-      const preferred = liveReady[0];
+      const selectableReady = liveReady.filter((m) => !m.selectionAlias);
+      const preferred = selectableReady[0] ?? liveReady[0];
       const threads = s.threads.map((t) => {
         if (t.config.provider !== providerId) return t;
         if (!preferred) {
@@ -7435,8 +7438,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           };
         }
         const currentId = t.config.customModelOverride.trim() || t.config.modelId;
-        const exact = currentId ? liveReady.find((m) => m.id === currentId) : undefined;
-        if ((!t.config.modelId || !exact) && !t.config.customModelOverride.trim()) {
+        const exactReady = currentId ? liveReady.find((m) => m.id === currentId) : undefined;
+        const exactAny = currentId ? models.find((m) => m.id === currentId) : undefined;
+        // Preserve explicitly selected paused model if user picked it so the paused-model warning
+        // banner can guide them, while auto-selecting a ready non-alias model for empty/missing slots.
+        if ((!t.config.modelId || !exactAny) && !t.config.customModelOverride.trim()) {
           return {
             ...t,
             config: applyDiscoveredModelToConfig(t.config, preferred, true),
@@ -7444,20 +7450,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             maxOutputTokens: preferred.maxOutputTokens || t.maxOutputTokens,
           };
         }
-        if (exact) {
+        if (exactReady) {
           return {
             ...t,
             config: t.config.customModelOverride.trim()
               ? t.config
-              : applyDiscoveredModelToConfig(t.config, exact, false),
-            maxContextTokens: exact.contextLength || t.maxContextTokens,
-            maxOutputTokens: exact.maxOutputTokens || t.maxOutputTokens,
+              : applyDiscoveredModelToConfig(t.config, exactReady, false),
+            maxContextTokens: exactReady.contextLength || t.maxContextTokens,
+            maxOutputTokens: exactReady.maxOutputTokens || t.maxOutputTokens,
           };
         }
         return t;
       });
       return {
-        remoteModelsByProvider: { ...s.remoteModelsByProvider, [providerId]: liveReady },
+        remoteModelsByProvider: { ...s.remoteModelsByProvider, [providerId]: models },
         threads,
       };
     }),
@@ -7486,15 +7492,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const models = await ipc.listRemoteProviderModels(providerId, baseUrl);
       const readyModels = models.filter((m) => m.ready);
       if (providerSyncSeq[providerId] !== seq) {
-        return get().remoteModelsByProvider[providerId] ?? readyModels;
+        return (get().remoteModelsByProvider[providerId] ?? models).filter((m) => m.ready);
       }
-      get().setRemoteModels(providerId, readyModels);
+      get().setRemoteModels(providerId, models);
       set((s) => ({
         providerSyncErrorsByProvider: { ...s.providerSyncErrorsByProvider, [providerId]: null },
       }));
       if (opts?.notify) {
         const pausedCount = models.length - readyModels.length;
-        const pausedSuffix = pausedCount > 0 ? ` (${pausedCount} offline hidden)` : "";
+        const pausedSuffix = pausedCount > 0 ? ` (${pausedCount} paused)` : "";
         get().pushToast(
           readyModels.length > 0 ? "success" : "info",
           readyModels.length > 0
@@ -12545,6 +12551,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             maxOutputTokensLimit: effectiveMaxOutputLimit,
             defaultOutputTokens: effectiveDefaultOutputLimit,
             supportedParameters: liveMeta?.supportedParameters ?? [],
+            reasoningEffortOptions: liveMeta?.reasoningEffortOptions ?? [],
+            reasoningEffortAliases: liveMeta?.reasoningEffortAliases ?? {},
+            inputMicroUsdcPerMillion: liveMeta?.inputMicroUsdcPerMillion ?? null,
+            outputMicroUsdcPerMillion: liveMeta?.outputMicroUsdcPerMillion ?? null,
             autoCompactEnabled: freshThread.config.autoCompactEnabled,
             autoCompactThresholdPct: freshThread.config.autoCompactThresholdPct,
             maxToolRounds: freshThread.config.maxToolRounds,
@@ -14773,12 +14783,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (get().lyberWorkflowRunning) return null;
     set({ lyberWorkflowRunning: true, lyberWorkflowError: null });
     let st = get();
-    let lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
+    let lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready && !m.selectionAlias);
     if (lyberModels.length === 0) {
       await st.syncProviderModels("lyber", { notify: false }).catch(() => {});
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
       st = get();
-      lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
+      lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready && !m.selectionAlias);
     }
     const activeThread = st.threads.find((t) => t.id === st.activeThreadId);
     const customOverride =
@@ -14811,12 +14821,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const cur = get();
         cur.pushToast("success", "Lyber /v1/workflows/security-review completed");
         cur.focusAgentStage();
-        const serializedReceipt = JSON.stringify(result, null, 2).slice(0, 6000);
+        const reviewContent =
+          typeof result?.content === "string" && result.content.trim().length > 0
+            ? result.content.trim()
+            : JSON.stringify(result, null, 2);
+        const promptVer =
+          typeof result?.promptVersion === "string" ? ` (${result.promptVersion})` : "";
+        const serializedReceipt = reviewContent.slice(0, 12_000);
         cur.attachContextChip({
           id: `lyber-sec-review-${Date.now()}`,
           kind: "target",
           label: "@lyber-security-review",
-          detail: "Lyber /v1/workflows/security-review JSON receipt",
+          detail: `Lyber /v1/workflows/security-review${promptVer}`,
           payload: serializedReceipt,
         });
         const summaryPrompt =
@@ -15608,8 +15624,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     try {
       const st = await ipc.importLyberLocalEnv();
       if (!st.hasKey) {
-        get().pushToast("error", "No local Lyber.ai key found in ~/.codex or ~/.config/lyber");
+        get().pushToast(
+          "error",
+          "No local Lyber.ai key found in $LYBER_API_KEY, ~/.codex, ~/.hermes, ~/.config/opencode, ~/.claude, or ~/.config/lyber"
+        );
         return false;
+      }
+      try {
+        localStorage.removeItem(LYBER_AUTO_IMPORT_DISMISSED_KEY);
+      } catch {
+        // ignore storage errors
       }
       get().updateActiveAgentConfig({ provider: "lyber" });
       await get().refreshProviderKeyStatuses();
@@ -15632,7 +15656,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (get().signingInLyber) return false;
     set({ signingInLyber: true });
     try {
-      const outcome = await ipc.signInWithLyber();
+      const baseUrl = get().providerBaseUrls.lyber;
+      const outcome = await ipc.signInWithLyber(baseUrl);
       if (outcome.status === "cancelled") {
         get().announce("Lyber.ai sign-in cancelled", "verbose");
         return false;
@@ -15641,6 +15666,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         get().pushToast("info", outcome.message);
         get().announce(outcome.message);
         return false;
+      }
+      if (outcome.status !== "connected") {
+        get().pushToast("error", outcome.message || "Lyber.ai sign-in did not complete.");
+        get().announce(outcome.message || "Lyber.ai sign-in failed");
+        return false;
+      }
+      try {
+        localStorage.removeItem(LYBER_AUTO_IMPORT_DISMISSED_KEY);
+      } catch {
+        // ignore storage errors
       }
       if (outcome.account) {
         set({ lyberAccountStatus: outcome.account });
@@ -15659,6 +15694,34 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return false;
     } finally {
       set({ signingInLyber: false });
+    }
+  },
+
+  cancelLyberSignInAccount: async () => {
+    try {
+      await ipc.cancelLyberSignIn();
+    } catch {
+      // ignore cancellation race
+    } finally {
+      set({ signingInLyber: false });
+    }
+  },
+
+  disconnectLyberAccount: async () => {
+    try {
+      const cleared = await ipc.setProviderApiKey("lyber", "");
+      try {
+        localStorage.setItem(LYBER_AUTO_IMPORT_DISMISSED_KEY, "1");
+      } catch {
+        // ignore storage errors
+      }
+      get().setProviderKeyStatus(cleared);
+      await get().refreshLyberAccountStatus();
+      await get().syncProviderModels("lyber", { notify: false });
+      get().pushToast("info", "Disconnected Lyber.ai account and removed Keychain key");
+      get().announce("Disconnected Lyber.ai account");
+    } catch (e) {
+      get().pushToast("error", `Failed disconnecting Lyber.ai: ${String(e)}`);
     }
   },
 
