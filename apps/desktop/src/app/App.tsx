@@ -842,10 +842,10 @@ export const App: React.FC = () => {
           return;
         }
       }
-        if (!saveDirtyFirst) {
-          await st.discardOpenDirtyTabDrafts();
-        }
-        st.stopAllRuns();
+      if (!saveDirtyFirst) {
+        await st.discardOpenDirtyTabDrafts();
+      }
+      st.stopAllRuns();
       ipc.cancelActiveScanners().catch(() => {});
       ipc.cancelHttpBatch().catch(() => {});
       if (st.interceptQueue.length > 0) {

@@ -239,7 +239,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       document.removeEventListener("mousedown", onDocPointer);
       window.removeEventListener("keydown", onWinKeyCapture, true);
     };
-  }, [open]);
+  }, [open, disabled]);
 
   const currentModel = models.find((m) => m.id === value);
   const triggerLabel = currentModel ? currentModel.label || currentModel.id : value || placeholder;

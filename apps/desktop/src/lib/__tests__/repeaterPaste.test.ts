@@ -88,4 +88,17 @@ test("parseRepeaterPasteInput handles homebrew/Windows curl paths, merged -b + -
   assert.equal(winParsed.source, "curl");
   assert.equal(winParsed.method, "POST");
   assert.equal(winParsed.url, "https://api.example.test/v2");
+
+  // Raw HTTP/2 request with `:authority:` and `:scheme:` pseudo-headers
+  const rawH2 = [
+    "GET /v1/status HTTP/2",
+    ":authority: internal.example.test",
+    ":scheme: http",
+    "Accept: application/json",
+  ].join("\n");
+  const h2Parsed = parseRepeaterPasteInput(rawH2);
+  assert.ok(h2Parsed);
+  assert.equal(h2Parsed.source, "raw-http");
+  assert.equal(h2Parsed.url, "http://internal.example.test/v1/status");
+  assert.equal(h2Parsed.headersText, "Accept: application/json");
 });

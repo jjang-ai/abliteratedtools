@@ -304,11 +304,11 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
   let schemeHint = "";
   const headers: string[] = [];
   for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    const colon = line.indexOf(":");
+    const trimmedLine = lines[i].trim();
+    const colon = trimmedLine.startsWith(":") ? trimmedLine.indexOf(":", 1) : trimmedLine.indexOf(":");
     if (colon <= 0) continue;
-    const key = line.slice(0, colon).trim();
-    const val = line.slice(colon + 1).trim();
+    const key = trimmedLine.slice(0, colon).trim();
+    const val = trimmedLine.slice(colon + 1).trim();
     if (!key) continue;
     const lowerKey = key.toLowerCase();
     if (lowerKey === "host" || lowerKey === ":authority") {
