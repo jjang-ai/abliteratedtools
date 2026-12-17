@@ -1745,7 +1745,14 @@ pub enum AgentStreamEvent {
         thread_id: String,
         source: String,
         replace_source: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scanned_path: Option<String>,
         diagnostics: Value,
+    },
+    ProxyPoolUpdated {
+        run_id: String,
+        thread_id: String,
+        snapshot: Value,
     },
     SbomUpdated {
         run_id: String,
@@ -3922,13 +3929,17 @@ where
                     | "terminal"
                     | "proxy"
                     | "processes"
+                    | "problems"
+                    | "tool-runs"
+                    | "audit-log"
+                    | "workspaces"
             ) {
                 return crate::tools::ToolExecutionResult {
                     ok: false,
                     blocked: false,
                     scope_status: "local".into(),
                     summary: format!("Unknown workbench view '{view}'"),
-                    output: "Supported views: explorer, search, git, engagement, http, repeater, scanners, graph, swarm, telemetry, settings, terminal, proxy, processes.".into(),
+                    output: "Supported views: explorer, search, git, engagement, http, repeater, scanners, graph, swarm, telemetry, settings, terminal, proxy, processes, problems, tool-runs, audit-log, workspaces.".into(),
                     duration_ms: started.elapsed().as_millis() as u64,
                     checkpoint_id: None,
                     file_path: None,
@@ -8352,6 +8363,7 @@ where
             crate::autonomous_tools::AutonomousUiNotification::SastDiagnosticsUpdated {
                 source,
                 replace_source,
+                scanned_path,
                 diagnostics,
             } => {
                 emit(AgentStreamEvent::SastDiagnosticsUpdated {
@@ -8359,7 +8371,15 @@ where
                     thread_id: thread_id.to_string(),
                     source,
                     replace_source,
+                    scanned_path,
                     diagnostics,
+                });
+            }
+            crate::autonomous_tools::AutonomousUiNotification::ProxyPoolUpdated { snapshot } => {
+                emit(AgentStreamEvent::ProxyPoolUpdated {
+                    run_id: run_id.to_string(),
+                    thread_id: thread_id.to_string(),
+                    snapshot,
                 });
             }
             crate::autonomous_tools::AutonomousUiNotification::SbomUpdated { inventory } => {
@@ -8791,12 +8811,16 @@ where
             emit,
             started,
         );
-        let is_mutating = parsed_args
+        let action_lower = parsed_args
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("status")
             .trim()
-            .eq_ignore_ascii_case("update_setting");
+            .to_ascii_lowercase();
+        let is_mutating = matches!(
+            action_lower.as_str(),
+            "update_setting" | "mount_folder" | "unmount_folder"
+        );
         if is_mutating && outcome.ok && !outcome.blocked {
             tool_cache.clear_read_cache();
         }
@@ -9713,6 +9737,7 @@ async fn execute_subagent_delegation(
         AgentStreamEvent::SastDiagnosticsUpdated {
             source,
             replace_source,
+            scanned_path,
             diagnostics,
             ..
         } => {
@@ -9721,7 +9746,15 @@ async fn execute_subagent_delegation(
                 thread_id: parent_tid_for_sub.clone(),
                 source,
                 replace_source,
+                scanned_path,
                 diagnostics,
+            });
+        }
+        AgentStreamEvent::ProxyPoolUpdated { snapshot, .. } => {
+            parent_emit(AgentStreamEvent::ProxyPoolUpdated {
+                run_id: parent_run_for_sub.clone(),
+                thread_id: parent_tid_for_sub.clone(),
+                snapshot,
             });
         }
         AgentStreamEvent::SbomUpdated { inventory, .. } => {
@@ -19852,6 +19885,7 @@ mod live_tests {
                 mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
+                use_proxy_pool: None,
             },
         )
         .await;

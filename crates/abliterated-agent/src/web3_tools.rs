@@ -1070,6 +1070,7 @@ async fn exec_web3_security_scan(
                 crate::autonomous_tools::AutonomousUiNotification::SastDiagnosticsUpdated {
                     source: "abliterated-web3".into(),
                     replace_source,
+                    scanned_path: None,
                     diagnostics: Value::Array(diags_json),
                 },
             );

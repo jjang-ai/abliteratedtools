@@ -841,16 +841,23 @@ impl ProxyPoolManager {
                         )),
                     );
                 }
-                let res = tokio::time::timeout(
-                    Duration::from_secs(4),
-                    TcpStream::connect(resolved_addrs[0]),
-                )
-                .await;
+                let mut last_err = "TCP probe failed".to_string();
+                let mut connected = false;
+                for addr in resolved_addrs.iter().copied().take(4) {
+                    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+                        Ok(Ok(_stream)) => {
+                            connected = true;
+                            break;
+                        }
+                        Ok(Err(e)) => last_err = format!("TCP connect failed: {e}"),
+                        Err(_) => last_err = "TCP probe timed out".into(),
+                    }
+                }
                 let elapsed = t0.elapsed().as_millis() as u64;
-                match res {
-                    Ok(Ok(_stream)) => (id, true, Some(elapsed), None),
-                    Ok(Err(e)) => (id, false, None, Some(format!("TCP connect failed: {e}"))),
-                    Err(_) => (id, false, None, Some("TCP probe timed out (4s)".into())),
+                if connected {
+                    (id, true, Some(elapsed), None)
+                } else {
+                    (id, false, None, Some(last_err))
                 }
             }));
         }

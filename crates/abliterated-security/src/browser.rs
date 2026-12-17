@@ -93,7 +93,8 @@ pub fn find_chromium_browser() -> Option<(&'static str, PathBuf)> {
     let candidates: &[(&str, &str)] = &[
         ("Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         ("Google Chrome (x86)", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-        ("Microsoft Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        ("Microsoft Edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        ("Microsoft Edge (x86)", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
         ("Brave Browser", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
     ];
 
@@ -114,7 +115,95 @@ pub fn find_chromium_browser() -> Option<(&'static str, PathBuf)> {
         }
     }
 
-    // 2. Non-admin ~/Applications installs on macOS + Playwright cached Chromium across OSes
+    let parse_pw_rev = |p: &std::path::Path| -> u64 {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| {
+                n.strip_prefix("chromium-")
+                    .or_else(|| n.strip_prefix("chromium_headless_shell-"))
+            })
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let search_playwright_root = |pw_dir: &std::path::Path| -> Option<(&'static str, PathBuf)> {
+        let entries = std::fs::read_dir(pw_dir).ok()?;
+        let mut dirs: Vec<(u64, bool, PathBuf)> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter_map(|p| {
+                let name = p.file_name()?.to_str()?;
+                if name.starts_with("chromium-") {
+                    Some((parse_pw_rev(&p), true, p))
+                } else if name.starts_with("chromium_headless_shell-") {
+                    Some((parse_pw_rev(&p), false, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Prefer full chromium over headless_shell, and highest numeric revision (1148 > 999)
+        dirs.sort_by_key(|(rev, is_full, _)| (*is_full, *rev));
+        for (_, _, dir) in dirs.into_iter().rev() {
+            #[cfg(target_os = "macos")]
+            let rels: &[&str] = &[
+                "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+                "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+                "chrome-headless-shell-mac-x64/chrome-headless-shell",
+            ];
+            #[cfg(target_os = "windows")]
+            let rels: &[&str] = &[
+                r"chrome-win\chrome.exe",
+                r"chrome-win64\chrome.exe",
+                r"chrome-headless-shell-win64\chrome-headless-shell.exe",
+            ];
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let rels: &[&str] = &[
+                "chrome-linux/chrome",
+                "chrome-linux64/chrome",
+                "chrome-headless-shell-linux64/chrome-headless-shell",
+            ];
+            for rel in rels {
+                let bin = dir.join(rel);
+                if bin.is_file() {
+                    return Some(("Playwright Chromium", bin));
+                }
+            }
+        }
+        None
+    };
+
+    if let Ok(custom_pw) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
+        let trimmed = custom_pw.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            if let Some(found) = search_playwright_root(std::path::Path::new(trimmed)) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2. Per-user installs + Playwright cached Chromium across macOS / Windows / Linux
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if !local_app.trim().is_empty() {
+            let la = PathBuf::from(&local_app);
+            for (name, rel) in [
+                ("Google Chrome (User)", r"Google\Chrome\Application\chrome.exe"),
+                ("Brave Browser (User)", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                ("Microsoft Edge (User)", r"Microsoft\Edge\Application\msedge.exe"),
+            ] {
+                let p = la.join(rel);
+                if p.is_file() {
+                    return Some((name, p));
+                }
+            }
+            if let Some(found) = search_playwright_root(&la.join("ms-playwright")) {
+                return Some(found);
+            }
+        }
+    }
+
     let home_str = abliterated_platform::resolve_home_dir();
     if !home_str.is_empty() && home_str != "." {
         let home = PathBuf::from(&home_str);
@@ -132,52 +221,14 @@ pub fn find_chromium_browser() -> Option<(&'static str, PathBuf)> {
                         return Some((name, p));
                     }
                 }
-                let pw_dir = home.join("Library").join("Caches").join("ms-playwright");
-                if let Ok(entries) = std::fs::read_dir(&pw_dir) {
-                    let mut dirs: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with("chromium-"))
-                        })
-                        .collect();
-                    dirs.sort();
-                    for dir in dirs.into_iter().rev() {
-                        for rel in [
-                            "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
-                            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-                            "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-                        ] {
-                            let bin = dir.join(rel);
-                            if bin.is_file() {
-                                return Some(("Playwright Chromium", bin));
-                            }
-                        }
-                    }
+                if let Some(found) = search_playwright_root(&home.join("Library").join("Caches").join("ms-playwright")) {
+                    return Some(found);
                 }
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
-                let pw_dir = home.join(".cache").join("ms-playwright");
-                if let Ok(entries) = std::fs::read_dir(&pw_dir) {
-                    let mut dirs: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with("chromium-"))
-                        })
-                        .collect();
-                    dirs.sort();
-                    for dir in dirs.into_iter().rev() {
-                        let bin = dir.join("chrome-linux").join("chrome");
-                        if bin.is_file() {
-                            return Some(("Playwright Chromium", bin));
-                        }
-                    }
+                if let Some(found) = search_playwright_root(&home.join(".cache").join("ms-playwright")) {
+                    return Some(found);
                 }
             }
         }

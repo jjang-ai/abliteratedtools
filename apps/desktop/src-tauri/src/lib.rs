@@ -1648,6 +1648,13 @@ fn set_active_proxy_workspace(workspace_root: Option<String>) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn list_pending_intercepts(
+    state: State<'_, AppState>,
+) -> Vec<abliterated_security::proxy::InterceptedRequest> {
+    state.proxy.list_pending_intercepts()
+}
+
+#[tauri::command]
 fn cancel_http_batch() -> bool {
     repeater::cancel_repeater_batch();
     true
@@ -1717,6 +1724,7 @@ async fn run_scanner_profile(req: ScannerRunRequest) -> ScannerRunResult {
             duration_ms: 0,
             rows: Vec::new(),
             raw_summary: err.clone(),
+            partial: false,
             error: Some(err),
         };
     }
@@ -3340,6 +3348,20 @@ pub fn run() {
             let (menu, checks) = build_native_app_menu(app.handle())?;
             app.set_menu(menu)?;
             let state = app.state::<AppState>();
+            let app_cap = app.handle().clone();
+            let app_int = app.handle().clone();
+            let app_res = app.handle().clone();
+            state.proxy.register_default_event_hooks(
+                move |rec| {
+                    let _ = app_cap.emit("proxy:captured", rec);
+                },
+                move |req| {
+                    let _ = app_int.emit("proxy:intercepted", req);
+                },
+                move |id| {
+                    let _ = app_res.emit("proxy:intercept_resolved", id);
+                },
+            );
             let mut guard = match state.native_menu_checks.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -3472,6 +3494,7 @@ pub fn run() {
             set_proxy_mitm,
             set_proxy_allow_insecure_tls,
             set_active_proxy_workspace,
+            list_pending_intercepts,
             resolve_proxy_intercept,
             drop_all_proxy_intercepts,
             drop_all_and_disable_intercept,

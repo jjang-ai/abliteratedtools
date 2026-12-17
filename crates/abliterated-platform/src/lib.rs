@@ -467,6 +467,12 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
         ("MISE_DATA_DIR", Some("shims")),
         ("NODENV_ROOT", Some("shims")),
         ("FOUNDRY_DIR", Some("bin")),
+        ("PDTM_HOME", Some("go/bin")),
+        ("ELAN_HOME", Some("bin")),
+        ("SOLANA_HOME", Some("bin")),
+        ("AVM_HOME", Some("bin")),
+        ("STARKLI_DIR", Some("bin")),
+        ("SNFOUNDRY_HOME", Some("bin")),
         ("JAVA_HOME", Some("bin")),
         ("VIRTUAL_ENV", Some("bin")),
         ("CONDA_PREFIX", Some("bin")),
@@ -497,6 +503,7 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                     ".local/bin",
                     ".cargo/bin",
                     "go/bin",
+                    ".pdtm/go/bin",
                     ".foundry/bin",
                     ".local/share/solana/install/active_release/bin",
                     ".avm/bin",
@@ -505,6 +512,13 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                     ".aptoscli/bin",
                     ".nargo/bin",
                     ".local/share/scarb-install/bin",
+                    ".starkli/bin",
+                    ".starknet-foundry/bin",
+                    ".snfoundry/bin",
+                    ".ghcup/bin",
+                    ".cabal/bin",
+                    ".heimdall/bin",
+                    ".huff/bin",
                     ".bun/bin",
                     ".deno/bin",
                     ".volta/bin",
@@ -644,6 +658,26 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                             push_unique(b);
                         }
                     }
+                    // Official python.org macOS framework installers (/Library/Frameworks/Python.framework/Versions/*/bin)
+                    let sys_py = Path::new("/Library/Frameworks/Python.framework/Versions");
+                    if let Ok(entries) = std::fs::read_dir(sys_py) {
+                        let mut fw_bins: Vec<((u64, u64, u64), PathBuf)> = entries
+                            .flatten()
+                            .filter_map(|e| {
+                                let bin = e.path().join("bin");
+                                if !bin.is_dir() {
+                                    return None;
+                                }
+                                let name = e.file_name().to_string_lossy().to_string();
+                                let ver = parse_numeric_version_tuple(&name).unwrap_or((0, 0, 0));
+                                Some((ver, bin))
+                            })
+                            .collect();
+                        fw_bins.sort_by_key(|(ver, _)| *ver);
+                        for (_, b) in fw_bins.into_iter().rev() {
+                            push_unique(b);
+                        }
+                    }
                 }
             }
         }
@@ -653,12 +687,16 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
             "/opt/homebrew/bin",
             "/opt/homebrew/sbin",
             "/opt/homebrew/opt/python/libexec/bin",
+            "/opt/homebrew/opt/ruby/bin",
             "/opt/homebrew/Caskroom/miniconda/base/bin",
             "/opt/anaconda3/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/home/linuxbrew/.linuxbrew/sbin",
             "/usr/local/bin",
             "/usr/local/sbin",
             "/usr/local/go/bin",
             "/opt/local/bin",
+            "/opt/metasploit-framework/bin",
             "/opt/podman/bin",
             "/Applications/Docker.app/Contents/Resources/bin",
             "/nix/var/nix/profiles/default/bin",
@@ -685,11 +723,20 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                 for rel in [
                     ".cargo\\bin",
                     "go\\bin",
+                    ".pdtm\\go\\bin",
                     ".foundry\\bin",
+                    ".local\\share\\solana\\install\\active_release\\bin",
+                    ".avm\\bin",
+                    ".elan\\bin",
+                    ".sui\\bin",
+                    ".starkli\\bin",
                     ".local\\bin",
+                    ".poetry\\bin",
                     ".bun\\bin",
                     ".deno\\bin",
                     ".volta\\bin",
+                    "miniconda3\\Scripts",
+                    "anaconda3\\Scripts",
                     "scoop\\shims",
                 ] {
                     push_unique(home.join(rel));
@@ -700,6 +747,7 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
             if !local_app.trim().is_empty() {
                 let la = PathBuf::from(&local_app);
                 push_unique(la.join("pnpm"));
+                push_unique(la.join("mise").join("shims"));
                 push_unique(la.join("Microsoft").join("WinGet").join("Links"));
                 if let Ok(py_dirs) = std::fs::read_dir(la.join("Programs").join("Python")) {
                     for entry in py_dirs.flatten() {
@@ -711,15 +759,27 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                push_unique(PathBuf::from(&appdata).join("npm"));
+                let ad = PathBuf::from(&appdata);
+                push_unique(ad.join("npm"));
+                push_unique(ad.join("nvm"));
             }
         }
         if let Ok(pf) = std::env::var("ProgramFiles") {
             if !pf.trim().is_empty() {
-                push_unique(PathBuf::from(&pf).join("Git").join("cmd"));
-                push_unique(PathBuf::from(&pf).join("nodejs"));
+                let pfb = PathBuf::from(&pf);
+                push_unique(pfb.join("Git").join("cmd"));
+                push_unique(pfb.join("nodejs"));
+                push_unique(pfb.join("Nmap"));
+                push_unique(pfb.join("Docker").join("Docker").join("resources").join("bin"));
+                push_unique(pfb.join("RedHat").join("Podman"));
             }
         }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            if !pf86.trim().is_empty() {
+                push_unique(PathBuf::from(&pf86).join("Nmap"));
+            }
+        }
+        push_unique(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
     }
 
     dirs
@@ -775,12 +835,19 @@ pub fn append_workspace_local_bins_to_env(env: &mut HashMap<String, String>, wor
         .get("PATH")
         .map(|p| std::env::split_paths(p).collect())
         .unwrap_or_default();
-    for (_, bin_dir) in &ws_local_bins {
+    for (label, bin_dir) in &ws_local_bins {
         if !path_entries
             .iter()
             .any(|existing| paths_equal_platform(existing, bin_dir))
         {
             path_entries.push(bin_dir.clone());
+        }
+        if !env.contains_key("VIRTUAL_ENV")
+            && (*label == ".venv/bin" || *label == "venv/bin" || *label == ".venv/Scripts" || *label == "venv/Scripts")
+        {
+            if let Some(venv_root) = bin_dir.parent() {
+                env.insert("VIRTUAL_ENV".to_string(), venv_root.to_string_lossy().to_string());
+            }
         }
     }
     if let Ok(joined) = std::env::join_paths(&path_entries) {
@@ -927,6 +994,32 @@ pub fn detect_os_locale() -> Option<String> {
                 }
             }
 
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(out) = std::process::Command::new("reg.exe")
+                    .args([
+                        "query",
+                        r"HKCU\Control Panel\International",
+                        "/v",
+                        "LocaleName",
+                    ])
+                    .output()
+                {
+                    if out.status.success() {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        for line in raw.lines() {
+                            if line.contains("LocaleName") {
+                                if let Some(val) = line.split_whitespace().last() {
+                                    if let Some(found) = parse_locale_candidate_list(val) {
+                                        return Some(found);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             None
         })
         .clone()
@@ -1034,7 +1127,9 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "RUSTUP_TOOLCHAIN",
         "GOPATH",
         "GOBIN",
+        "GOROOT",
         "GOMODCACHE",
+        "RUSTFLAGS",
         "HOMEBREW_PREFIX",
         "HOMEBREW_CELLAR",
         "HOMEBREW_REPOSITORY",
@@ -1050,6 +1145,14 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "ASDF_DATA_DIR",
         "MISE_DATA_DIR",
         "FOUNDRY_DIR",
+        "FOUNDRY_PROFILE",
+        "SOLC_VERSION",
+        "ELAN_HOME",
+        "SOLANA_HOME",
+        "AVM_HOME",
+        "PDTM_HOME",
+        "NUCLEI_TEMPLATES_PATH",
+        "PLAYWRIGHT_BROWSERS_PATH",
         "POETRY_HOME",
         "XDG_BIN_HOME",
         "UV_CACHE_DIR",
@@ -1073,6 +1176,8 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "HTTPS_PROXY",
         "NO_PROXY",
         "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
         "REQUESTS_CA_BUNDLE",
         "NODE_EXTRA_CA_CERTS",
         "DOCKER_HOST",

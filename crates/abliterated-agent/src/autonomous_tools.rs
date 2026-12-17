@@ -42,7 +42,11 @@ pub enum AutonomousUiNotification {
     SastDiagnosticsUpdated {
         source: String,
         replace_source: bool,
+        scanned_path: Option<String>,
         diagnostics: Value,
+    },
+    ProxyPoolUpdated {
+        snapshot: Value,
     },
     SbomUpdated {
         inventory: Value,
@@ -1593,10 +1597,15 @@ fn bg_process_within_workspace(proc_cwd: &str, workspace_root: &str) -> Result<(
     let confined_ws = resolve_confined_workspace_path(workspace_root, "")?;
     let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
     let norm_proc = normalize_path_for_compare(Path::new(proc_cwd));
-    if !path_starts_with_platform(&norm_proc, &norm_ws) {
-        return Err("Background process belongs to a different workspace".into());
+    if path_starts_with_platform(&norm_proc, &norm_ws) {
+        return Ok(());
     }
-    Ok(())
+    for m in crate::tools::list_mounted_workspace_folders(workspace_root) {
+        if path_starts_with_platform(&norm_proc, &m.path) {
+            return Ok(());
+        }
+    }
+    Err("Background process belongs to a different workspace".into())
 }
 
 pub fn push_autonomous_tool_definitions(
@@ -1738,6 +1747,7 @@ pub fn push_autonomous_tool_definitions(
                             "command": { "type": "string" },
                             "label": { "type": "string" },
                             "cwd": { "type": "string" },
+                            "use_local_proxy": { "type": "boolean", "description": "Inject HTTP_PROXY/HTTPS_PROXY + local CA env vars when Local MITM Proxy is running" },
                             "startup_wait_ms": { "type": "integer", "description": "Default 1200, max 5000" },
                             "ready_pattern": { "type": "string" }
                         },
@@ -1826,6 +1836,7 @@ pub fn push_autonomous_tool_definitions(
                             "url": { "type": "string" },
                             "method": { "type": "string" },
                             "headers": { "type": "object" },
+                            "session_name": { "type": "string", "description": "Named HTTP role session jar to include cookies/auth headers" },
                             "check_cors": { "type": "boolean" },
                             "insecure_tls": { "type": "boolean" },
                             "use_proxy_pool": { "type": "boolean" }
@@ -1894,7 +1905,7 @@ pub fn push_autonomous_tool_definitions(
                         "id": { "type": "string" },
                         "title": { "type": "string" },
                         "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
-                        "status": { "type": "string", "enum": ["draft", "confirmed", "reported", "patched"] },
+                        "status": { "type": "string", "enum": ["draft", "triaged", "validated", "confirmed", "reported", "patched"] },
                         "cwe": { "type": "string" },
                         "verification_status": { "type": "string", "enum": ["hypothesis", "static", "dynamically_verified"] },
                         "cvss": { "type": "number" },
@@ -1974,6 +1985,7 @@ pub async fn execute_autonomous_tool(
                 thread_id,
                 quarantine_target_data,
                 scrub_worker_env,
+                extras,
                 started,
             )
             .await,
@@ -3356,6 +3368,7 @@ async fn exec_bg_process_start(
     thread_id: &str,
     quarantine_target_data: bool,
     scrub_worker_env: bool,
+    extras: ToolExecutionExtras<'_>,
     started: Instant,
 ) -> ToolExecutionResult {
     let command = args
@@ -3372,10 +3385,33 @@ async fn exec_bg_process_start(
         Ok(p) => p,
         Err(reason) => return blocked_with_scope("local", reason, started),
     };
-    let confined_ws = match resolve_confined_workspace_path(workspace_root, "") {
-        Ok(p) => p,
-        Err(reason) => return blocked_with_scope("local", reason, started),
-    };
+    let effective_root = crate::tools::effective_confining_root_for_read_path(workspace_root, &target_cwd);
+    let mut extra_env = HashMap::new();
+    if args.get("use_local_proxy").and_then(Value::as_bool).unwrap_or(false) {
+        let proxy_addr = match extras.live_proxy {
+            Some(p) => p.running_bind_addr(),
+            None => extras.active_proxy_addr.map(str::to_string),
+        };
+        if let Some(addr) = proxy_addr {
+            let proxy_url = if addr.starts_with("http://") || addr.starts_with("https://") {
+                addr
+            } else {
+                format!("http://{addr}")
+            };
+            extra_env.insert("HTTP_PROXY".into(), proxy_url.clone());
+            extra_env.insert("HTTPS_PROXY".into(), proxy_url.clone());
+            extra_env.insert("http_proxy".into(), proxy_url.clone());
+            extra_env.insert("https_proxy".into(), proxy_url.clone());
+            extra_env.insert("ALL_PROXY".into(), proxy_url);
+            let ca = abliterated_security::ca::get_local_ca_status();
+            if ca.exists && !ca.cert_path.is_empty() {
+                extra_env.insert("SSL_CERT_FILE".into(), ca.cert_path.clone());
+                extra_env.insert("REQUESTS_CA_BUNDLE".into(), ca.cert_path.clone());
+                extra_env.insert("NODE_EXTRA_CA_CERTS".into(), ca.cert_path.clone());
+                extra_env.insert("CURL_CA_BUNDLE".into(), ca.cert_path);
+            }
+        }
+    }
     let label = args
         .get("label")
         .and_then(Value::as_str)
@@ -3402,8 +3438,9 @@ async fn exec_bg_process_start(
             cwd: target_cwd,
             scrub_secrets: scrub_worker_env,
             started_by: "agent".into(),
+            extra_env,
         },
-        Some(&confined_ws),
+        Some(&effective_root),
     ) {
         Ok(i) => i,
         Err(e) => return err_local(e, started),
@@ -3479,12 +3516,17 @@ fn exec_bg_process_list(
         Err(reason) => return blocked_with_scope("local", reason, started),
     };
     let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let mounted = crate::tools::list_mounted_workspace_folders(workspace_root);
     let mgr = global_bg_process_manager();
     match mgr.list() {
         Ok(list) => {
             let scoped: Vec<_> = list
                 .into_iter()
-                .filter(|p| path_starts_with_platform(&normalize_path_for_compare(Path::new(&p.cwd)), &norm_ws))
+                .filter(|p| {
+                    let norm_p = normalize_path_for_compare(Path::new(&p.cwd));
+                    path_starts_with_platform(&norm_p, &norm_ws)
+                        || mounted.iter().any(|m| path_starts_with_platform(&norm_p, &m.path))
+                })
                 .collect();
             let running = scoped.iter().filter(|p| p.status == "running").count();
             let summary = format!("{} background process(es) ({running} running)", scoped.len());
@@ -4638,7 +4680,9 @@ async fn exec_audit_surface_radar(
                     if trimmed.starts_with("//")
                         || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
                         || trimmed.starts_with("/*")
-                        || trimmed.starts_with('*')
+                        || trimmed == "*"
+                        || trimmed.starts_with("* ")
+                        || trimmed.starts_with("*/")
                     {
                         continue;
                     }
@@ -4649,12 +4693,13 @@ async fn exec_audit_surface_radar(
                         }
                     }
                     if lines.len() < limit {
-                        let ws_rel = abliterated_platform::strip_prefix_platform(
-                            Path::new(&m.file_path),
-                            Path::new(&ws_root),
-                        )
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|| m.relative_path.clone());
+                        let norm_ws = normalize_path_for_compare(
+                            &std::fs::canonicalize(&ws_root).unwrap_or_else(|_| PathBuf::from(&ws_root)),
+                        );
+                        let norm_file = normalize_path_for_compare(Path::new(&m.file_path));
+                        let ws_rel = abliterated_platform::strip_prefix_platform(&norm_file, &norm_ws)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|| m.file_path.replace('\\', "/"));
                         lines.push(format!(
                             "[{}] {}:{} — {}",
                             cat_id,
@@ -4741,9 +4786,26 @@ async fn exec_http_security_audit(
             }
         }
     }
-    if check_cors && !headers.keys().any(|k| k.eq_ignore_ascii_case("origin")) {
-        headers.insert("Origin".into(), "https://cors-audit.invalid".into());
+    let session_name = args
+        .get("session_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref sname) = session_name {
+        crate::tools::apply_http_session_jar(thread_id, sname, &url, &mut headers);
     }
+    let probed_origin = if check_cors {
+        if let Some((_, existing_origin)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin")) {
+            Some(existing_origin.trim().to_string())
+        } else {
+            let default_origin = "https://cors-audit.invalid".to_string();
+            headers.insert("Origin".into(), default_origin.clone());
+            Some(default_origin)
+        }
+    } else {
+        None
+    };
 
     let use_proxy_pool = args
         .get("use_proxy_pool")
@@ -4798,6 +4860,9 @@ async fn exec_http_security_audit(
             file_path: None,
         };
     }
+    if let Some(ref sname) = session_name {
+        crate::tools::record_http_session_jar(thread_id, sname, &url, &audit_req_headers, &resp.headers);
+    }
 
     let get_hdr = |want: &str| -> Option<&str> {
         resp.headers
@@ -4809,16 +4874,45 @@ async fn exec_http_security_audit(
     let mut risks: Vec<String> = Vec::new();
     let mut controls_ok: Vec<String> = Vec::new();
 
+    let content_type_lower = get_hdr("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_html_response = content_type_lower.contains("text/html")
+        || content_type_lower.contains("application/xhtml+xml")
+        || (content_type_lower.is_empty()
+            && resp
+                .body
+                .trim_start()
+                .chars()
+                .take(32)
+                .collect::<String>()
+                .to_ascii_lowercase()
+                .starts_with("<"));
+
     if url.to_ascii_lowercase().starts_with("https://") {
-        match get_hdr("strict-transport-security") {
-            Some(v) if v.to_ascii_lowercase().contains("max-age=") => {
-                controls_ok.push(format!("HSTS present ({v})"))
+        let hsts_max_age = get_hdr("strict-transport-security").and_then(|v| {
+            v.split(';').find_map(|part| {
+                let t = part.trim();
+                let lower = t.to_ascii_lowercase();
+                lower
+                    .strip_prefix("max-age=")
+                    .and_then(|num| num.trim().trim_matches('"').parse::<u64>().ok())
+            })
+        });
+        match (get_hdr("strict-transport-security"), hsts_max_age) {
+            (Some(v), Some(age)) if age > 0 => controls_ok.push(format!("HSTS present ({v})")),
+            (Some(v), Some(0)) => {
+                risks.push(format!("[MEDIUM] Strict-Transport-Security disabled via max-age=0 ({v})"))
+            }
+            (Some(v), None) => {
+                risks.push(format!("[MEDIUM] Malformed Strict-Transport-Security header without valid max-age ({v})"))
             }
             _ => risks.push("[MEDIUM] Missing Strict-Transport-Security (HSTS) on HTTPS endpoint".into()),
         }
     }
 
-    match get_hdr("content-security-policy") {
+    let csp_hdr = get_hdr("content-security-policy");
+    match csp_hdr {
         Some(csp) => {
             let lower = csp.to_ascii_lowercase();
             if lower.contains("'unsafe-eval'") || lower.contains("'unsafe-inline'") {
@@ -4830,7 +4924,8 @@ async fn exec_http_security_audit(
                 controls_ok.push("CSP header present without unsafe-inline/eval".into());
             }
         }
-        None => risks.push("[LOW] Missing Content-Security-Policy header".into()),
+        None if is_html_response => risks.push("[LOW] Missing Content-Security-Policy header on HTML response".into()),
+        None => {}
     }
 
     match get_hdr("x-content-type-options") {
@@ -4838,68 +4933,147 @@ async fn exec_http_security_audit(
         _ => risks.push("[LOW] Missing X-Content-Type-Options: nosniff".into()),
     }
 
-    let has_frame_guard = get_hdr("x-frame-options").is_some()
-        || get_hdr("content-security-policy")
-            .is_some_and(|c| c.to_ascii_lowercase().contains("frame-ancestors"));
-    if has_frame_guard {
+    let xfo_valid = get_hdr("x-frame-options").is_some_and(|v| {
+        let up = v.trim().to_ascii_uppercase();
+        up == "DENY" || up == "SAMEORIGIN"
+    });
+    let xfo_weak = get_hdr("x-frame-options").is_some_and(|v| {
+        let up = v.trim().to_ascii_uppercase();
+        up == "ALLOWALL" || (!up.is_empty() && up != "DENY" && up != "SAMEORIGIN")
+    });
+    let csp_frame_ancestors_directive = csp_hdr.and_then(|c| {
+        c.split(';').find_map(|d| {
+            let trimmed = d.trim();
+            trimmed
+                .to_ascii_lowercase()
+                .strip_prefix("frame-ancestors")
+                .map(|rest| rest.trim().to_string())
+        })
+    });
+    let csp_frame_wildcard = csp_frame_ancestors_directive
+        .as_deref()
+        .is_some_and(|vals| vals.split_whitespace().any(|tok| tok == "*" || tok == "http:" || tok == "https:"));
+    let csp_frame_valid = csp_frame_ancestors_directive.is_some() && !csp_frame_wildcard;
+    if csp_frame_wildcard {
+        risks.push("[MEDIUM] CSP frame-ancestors allows wildcard/unrestricted framing".into());
+    } else if xfo_weak && !csp_frame_valid {
+        risks.push(format!(
+            "[MEDIUM] Weak or non-standard X-Frame-Options header ({})",
+            get_hdr("x-frame-options").unwrap_or("")
+        ));
+    } else if xfo_valid || csp_frame_valid {
         controls_ok.push("Clickjacking frame guard present".into());
-    } else {
-        risks.push("[LOW] Missing X-Frame-Options or CSP frame-ancestors".into());
+    } else if is_html_response {
+        risks.push("[LOW] Missing X-Frame-Options (DENY/SAMEORIGIN) or CSP frame-ancestors on HTML response".into());
+    }
+
+    match get_hdr("referrer-policy") {
+        Some(rp) if !rp.trim().is_empty() => {
+            if rp.to_ascii_lowercase().contains("unsafe-url") {
+                risks.push(format!("[LOW] Weak Referrer-Policy ({rp}) leaks full URLs"));
+            } else {
+                controls_ok.push(format!("Referrer-Policy present ({rp})"));
+            }
+        }
+        _ if is_html_response => risks.push("[INFO] Missing Referrer-Policy header".into()),
+        _ => {}
+    }
+
+    let is_authed_req = audit_req_headers.keys().any(|k| {
+        k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("cookie")
+            || k.eq_ignore_ascii_case("x-api-key")
+    });
+    if is_authed_req {
+        let cc = get_hdr("cache-control").unwrap_or("").to_ascii_lowercase();
+        if !cc.contains("no-store") && !cc.contains("private") {
+            risks.push("[LOW] Authenticated response missing Cache-Control: no-store or private".into());
+        } else {
+            controls_ok.push(format!("Authenticated Cache-Control set ({})", get_hdr("cache-control").unwrap_or("")));
+        }
     }
 
     if let Some(acao) = get_hdr("access-control-allow-origin") {
         let acac = get_hdr("access-control-allow-credentials")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        if acao.trim() == "https://cors-audit.invalid" && acac {
-            risks.push("[CRITICAL] Arbitrary CORS Origin reflected with Access-Control-Allow-Credentials: true".into());
-        } else if acao.trim() == "https://cors-audit.invalid" {
-            risks.push("[HIGH] Arbitrary untrusted CORS Origin reflected in Access-Control-Allow-Origin".into());
-        } else if acao.trim() == "*" && acac {
+        let trimmed_acao = acao.trim();
+        if let Some(ref origin) = probed_origin {
+            if trimmed_acao.eq_ignore_ascii_case(origin) && acac {
+                risks.push(format!(
+                    "[CRITICAL] Arbitrary CORS Origin '{origin}' reflected with Access-Control-Allow-Credentials: true"
+                ));
+            } else if trimmed_acao.eq_ignore_ascii_case(origin) {
+                risks.push(format!(
+                    "[HIGH] Arbitrary untrusted CORS Origin '{origin}' reflected in Access-Control-Allow-Origin"
+                ));
+            }
+        }
+        if trimmed_acao == "*" && acac {
             risks.push("[HIGH] Misconfigured wildcard Access-Control-Allow-Origin with Credentials: true".into());
         }
     }
     if check_cors {
-        // Probe sandboxed `Origin: null` reflection using a safe/idempotent method (GET/HEAD/OPTIONS;
-        // falls back to OPTIONS for mutating verbs like POST/PUT/DELETE) and obeys rate limiting (`F-M7`).
-        let null_probe_method = if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        // Probe `Origin: null` AND target suffix/subdomain bypass patterns (`https://<host>.evil.invalid`,
+        // `https://evil.<host>`) using safe GET/HEAD/OPTIONS (+ Access-Control-Request-Method on OPTIONS).
+        let cors_probe_method = if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
             method.clone()
         } else {
             "OPTIONS".to_string()
         };
-        enforce_http_rate_limit(extras.max_agent_rps).await;
-        let mut null_headers = audit_req_headers.clone();
-        null_headers.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
-        null_headers.insert("Origin".into(), "null".into());
-        let null_resp = send_repeater_request_with_pool(
-            RepeaterRequest {
-                method: null_probe_method,
-                url: url.clone(),
-                headers: null_headers,
-                body: None,
-                enforce_scope: true,
-                scope_rules: scope_rules.to_vec(),
-                mandatory_scope_attestation: extras.mandatory_scope_attestation,
-                insecure_tls,
-                timeout_secs: Some(10),
-            },
-            use_proxy_pool,
-        )
-        .await;
-        if null_resp.ok {
-            let null_acao = null_resp
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
-                .map(|(_, v)| v.trim());
-            let null_acac = null_resp
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-credentials"))
-                .is_some_and(|(_, v)| v.eq_ignore_ascii_case("true"));
-            if null_acao == Some("null") && null_acac {
-                risks.push("[CRITICAL] CORS reflects Origin: null with Access-Control-Allow-Credentials: true (sandboxed iframe bypass)".into());
-            } else if null_acao == Some("null") {
-                risks.push("[HIGH] CORS reflects Origin: null in Access-Control-Allow-Origin".into());
+        let mut cors_probes: Vec<(&str, String)> = vec![("null", "null".to_string())];
+        if let Ok(parsed_u) = url::Url::parse(&url) {
+            if let Some(host) = parsed_u.host_str() {
+                if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+                    cors_probes.push(("prefix-suffix", format!("https://{host}.evil.invalid")));
+                    cors_probes.push(("subdomain", format!("https://evil.{host}")));
+                }
+            }
+        }
+        for (probe_label, probe_origin) in cors_probes {
+            enforce_http_rate_limit(extras.max_agent_rps).await;
+            let mut probe_headers = audit_req_headers.clone();
+            probe_headers.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
+            probe_headers.insert("Origin".into(), probe_origin.clone());
+            if cors_probe_method == "OPTIONS" {
+                probe_headers.insert("Access-Control-Request-Method".into(), method.clone());
+            }
+            let probe_resp = send_repeater_request_with_pool(
+                RepeaterRequest {
+                    method: cors_probe_method.clone(),
+                    url: url.clone(),
+                    headers: probe_headers,
+                    body: None,
+                    enforce_scope: true,
+                    scope_rules: scope_rules.to_vec(),
+                    mandatory_scope_attestation: extras.mandatory_scope_attestation,
+                    insecure_tls,
+                    timeout_secs: Some(10),
+                },
+                use_proxy_pool,
+            )
+            .await;
+            if probe_resp.ok {
+                let p_acao = probe_resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+                    .map(|(_, v)| v.trim());
+                let p_acac = probe_resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-credentials"))
+                    .is_some_and(|(_, v)| v.eq_ignore_ascii_case("true"));
+                if p_acao.is_some_and(|a| a.eq_ignore_ascii_case(&probe_origin)) {
+                    if p_acac {
+                        risks.push(format!(
+                            "[CRITICAL] CORS reflects Origin '{probe_origin}' ({probe_label} bypass) with Access-Control-Allow-Credentials: true"
+                        ));
+                    } else {
+                        risks.push(format!(
+                            "[HIGH] CORS reflects Origin '{probe_origin}' ({probe_label} bypass) in Access-Control-Allow-Origin"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -4913,12 +5087,22 @@ async fn exec_http_security_audit(
             }
             let mut parts = trimmed_cookie.split(';');
             let first_pair = parts.next().unwrap_or("").trim();
-            let cookie_name = first_pair
+            let (cookie_name, cookie_val) = first_pair
                 .split_once('=')
-                .map(|(n, _)| n.trim())
-                .filter(|n| !n.is_empty())
-                .unwrap_or("(unnamed)");
+                .map(|(n, v)| (n.trim(), v.trim()))
+                .unwrap_or(("(unnamed)", ""));
+            let cookie_name = if cookie_name.is_empty() { "(unnamed)" } else { cookie_name };
             let attrs: Vec<String> = parts.map(|p| p.trim().to_ascii_lowercase()).collect();
+            let is_deletion = cookie_val.is_empty()
+                || attrs.iter().any(|a| {
+                    a.strip_prefix("max-age=")
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .is_some_and(|secs| secs <= 0)
+                        || (a.starts_with("expires=") && a.contains("1970"))
+                });
+            if is_deletion {
+                continue;
+            }
             let has_httponly = attrs.iter().any(|a| a == "httponly");
             let has_secure = attrs.iter().any(|a| a == "secure");
             let has_samesite = attrs.iter().any(|a| a.starts_with("samesite="));
@@ -5269,6 +5453,8 @@ async fn exec_engagement_upsert_finding(
         .as_deref()
     {
         Some("draft") => "draft",
+        Some("triaged") => "triaged",
+        Some("validated") => "validated",
         Some("confirmed") => "confirmed",
         Some("reported") => "reported",
         Some("patched") => "patched",

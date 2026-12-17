@@ -284,6 +284,20 @@ pub struct CapturedHttpRecord {
     pub workspace_root: Option<String>,
 }
 
+struct PendingInterceptEntry {
+    request: InterceptedRequest,
+    tx: oneshot::Sender<InterceptResolution>,
+}
+
+type PendingInterceptMap = Arc<Mutex<HashMap<String, PendingInterceptEntry>>>;
+
+#[derive(Clone)]
+struct DefaultProxyEventHooks {
+    on_capture: Arc<dyn Fn(CapturedHttpRecord) + Send + Sync>,
+    on_intercept: Arc<dyn Fn(InterceptedRequest) + Send + Sync>,
+    on_intercept_resolved: Arc<dyn Fn(String) + Send + Sync>,
+}
+
 pub struct ProxyManager {
     lifecycle_lock: tokio::sync::Mutex<()>,
     running: Mutex<Option<RunningProxy>>,
@@ -294,7 +308,8 @@ pub struct ProxyManager {
     mitm_enabled: Arc<AtomicBool>,
     allow_insecure_upstream_tls: Arc<AtomicBool>,
     ca_signer: Arc<RwLock<Option<Arc<LocalCaSigner>>>>,
-    pending_intercepts: Arc<Mutex<HashMap<String, oneshot::Sender<InterceptResolution>>>>,
+    pending_intercepts: PendingInterceptMap,
+    default_event_hooks: Mutex<Option<DefaultProxyEventHooks>>,
 }
 
 impl Default for ProxyManager {
@@ -311,6 +326,7 @@ impl Default for ProxyManager {
             allow_insecure_upstream_tls: Arc::new(AtomicBool::new(false)),
             ca_signer: Arc::new(RwLock::new(None)),
             pending_intercepts: Arc::new(Mutex::new(HashMap::new())),
+            default_event_hooks: Mutex::new(None),
         }
     }
 }
@@ -359,10 +375,86 @@ impl ProxyManager {
         }
     }
 
+    pub fn register_default_event_hooks<F, G, H>(
+        &self,
+        on_capture: F,
+        on_intercept: G,
+        on_intercept_resolved: H,
+    ) where
+        F: Fn(CapturedHttpRecord) + Send + Sync + 'static,
+        G: Fn(InterceptedRequest) + Send + Sync + 'static,
+        H: Fn(String) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.default_event_hooks.lock() {
+            *guard = Some(DefaultProxyEventHooks {
+                on_capture: Arc::new(on_capture),
+                on_intercept: Arc::new(on_intercept),
+                on_intercept_resolved: Arc::new(on_intercept_resolved),
+            });
+        }
+    }
+
+    pub async fn start_with_default_hooks(
+        &self,
+        host: String,
+        port: u16,
+        scope_rules: Vec<ScopeRule>,
+        initial_mitm: Option<bool>,
+        initial_insecure_tls: Option<bool>,
+    ) -> Result<String, String> {
+        let hooks = self
+            .default_event_hooks
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        match hooks {
+            Some(h) => {
+                let on_cap = Arc::clone(&h.on_capture);
+                let on_int = Arc::clone(&h.on_intercept);
+                let on_res = Arc::clone(&h.on_intercept_resolved);
+                self.start_with_options(
+                    host,
+                    port,
+                    scope_rules,
+                    initial_mitm,
+                    initial_insecure_tls,
+                    move |rec| on_cap(rec),
+                    move |req| on_int(req),
+                    move |id| on_res(id),
+                )
+                .await
+            }
+            None => {
+                self.start_with_options(
+                    host,
+                    port,
+                    scope_rules,
+                    initial_mitm,
+                    initial_insecure_tls,
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                )
+                .await
+            }
+        }
+    }
+
+    pub fn list_pending_intercepts(&self) -> Vec<InterceptedRequest> {
+        if let Ok(map) = self.pending_intercepts.lock() {
+            let mut items: Vec<InterceptedRequest> =
+                map.values().map(|e| e.request.clone()).collect();
+            items.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+            items
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn drop_all_pending_intercepts(&self) {
         if let Ok(mut map) = self.pending_intercepts.lock() {
-            for (_, tx) in map.drain() {
-                let _ = tx.send(InterceptResolution {
+            for (_, entry) in map.drain() {
+                let _ = entry.tx.send(InterceptResolution {
                     action: "drop".to_string(),
                     method: None,
                     url: None,
@@ -379,8 +471,8 @@ impl ProxyManager {
     pub fn drop_all_and_disable_intercept(&self) {
         if let Ok(mut map) = self.pending_intercepts.lock() {
             self.intercept_enabled.store(false, Ordering::SeqCst);
-            for (_, tx) in map.drain() {
-                let _ = tx.send(InterceptResolution {
+            for (_, entry) in map.drain() {
+                let _ = entry.tx.send(InterceptResolution {
                     action: "drop".to_string(),
                     method: None,
                     url: None,
@@ -399,8 +491,8 @@ impl ProxyManager {
             // between the flag flip and map drain (Fixes TOCTOU race).
             if let Ok(mut map) = self.pending_intercepts.lock() {
                 self.intercept_enabled.store(false, Ordering::SeqCst);
-                for (_, tx) in map.drain() {
-                    let _ = tx.send(InterceptResolution {
+                for (_, entry) in map.drain() {
+                    let _ = entry.tx.send(InterceptResolution {
                         action: "forward".to_string(),
                         method: None,
                         url: None,
@@ -418,8 +510,8 @@ impl ProxyManager {
 
     pub fn resolve_intercept(&self, id: &str, resolution: InterceptResolution) -> bool {
         if let Ok(mut map) = self.pending_intercepts.lock() {
-            if let Some(tx) = map.remove(id) {
-                let _ = tx.send(resolution);
+            if let Some(entry) = map.remove(id) {
+                let _ = entry.tx.send(resolution);
                 return true;
             }
         }
@@ -1555,7 +1647,7 @@ async fn connect_tcp_via_optional_pool(
         };
         let clean_ph = ph.trim_start_matches('[').trim_end_matches(']');
         // Resolve upstream proxy DNS and reject metadata/link-local targets
-        let proxy_sock: SocketAddr = match tokio::time::timeout(
+        let proxy_sock: Vec<SocketAddr> = match tokio::time::timeout(
             Duration::from_secs(4),
             tokio::net::lookup_host((clean_ph, pp)),
         )
@@ -1573,15 +1665,13 @@ async fn connect_tcp_via_optional_pool(
                     last_pool_err = Some(msg);
                     continue;
                 }
-                match resolved.first().copied() {
-                    Some(addr) => addr,
-                    None => {
-                        let msg = format!("Upstream proxy '{}' DNS returned no addresses", sel.masked_url);
-                        global_proxy_pool().record_outcome(&sel.id, false, None, Some(msg.clone()));
-                        last_pool_err = Some(msg);
-                        continue;
-                    }
+                if resolved.is_empty() {
+                    let msg = format!("Upstream proxy '{}' DNS returned no addresses", sel.masked_url);
+                    global_proxy_pool().record_outcome(&sel.id, false, None, Some(msg.clone()));
+                    last_pool_err = Some(msg);
+                    continue;
                 }
+                resolved
             }
             Ok(Err(e)) => {
                 let clean = sanitize_proxy_error(&e.to_string(), &sel);
@@ -1598,27 +1688,26 @@ async fn connect_tcp_via_optional_pool(
         };
 
         let started = Instant::now();
-        let mut tcp_stream = match tokio::time::timeout(
-            Duration::from_secs(10),
-            TcpStream::connect(proxy_sock),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let clean = sanitize_proxy_error(&e.to_string(), &sel);
+        let mut connect_res: Result<TcpStream, String> = Err("No validated proxy addresses".into());
+        for sock in proxy_sock.iter().copied() {
+            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(sock)).await {
+                Ok(Ok(s)) => {
+                    connect_res = Ok(s);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    connect_res = Err(sanitize_proxy_error(&e.to_string(), &sel));
+                }
+                Err(_) => {
+                    connect_res = Err("Upstream proxy connect timeout".to_string());
+                }
+            }
+        }
+        let mut tcp_stream = match connect_res {
+            Ok(s) => s,
+            Err(clean) => {
                 global_proxy_pool().record_outcome(&sel.id, false, None, Some(clean.clone()));
                 last_pool_err = Some(format!("Upstream proxy '{}' unreachable: {clean}", sel.masked_url));
-                continue;
-            }
-            Err(_) => {
-                global_proxy_pool().record_outcome(
-                    &sel.id,
-                    false,
-                    None,
-                    Some("Upstream proxy connect timeout".to_string()),
-                );
-                last_pool_err = Some(format!("Upstream proxy '{}' timed out", sel.masked_url));
                 continue;
             }
         };
@@ -1717,12 +1806,16 @@ async fn connect_tcp_via_optional_pool(
     }
     let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
     validate_resolved_ips_against_scope(&ips, Some(port), scope_rules)?;
-    let pinned = resolved[0];
-    tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(pinned))
-        .await
-        .map_err(|_| format!("CONNECT timeout to {target_authority}"))?
-        .map(UpstreamTunnelStream::Plain)
-        .map_err(|e| format!("CONNECT failed to {target_authority}: {e}"))
+    // Try all validated resolved addresses (e.g. IPv6 ::1 + IPv4 127.0.0.1 for `localhost`, or dual-stack hosts)
+    let mut last_conn_err: Option<String> = None;
+    for addr in resolved.into_iter().take(6) {
+        match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => return Ok(UpstreamTunnelStream::Plain(s)),
+            Ok(Err(e)) => last_conn_err = Some(format!("CONNECT failed to {target_authority}: {e}")),
+            Err(_) => last_conn_err = Some(format!("CONNECT timeout to {target_authority}")),
+        }
+    }
+    Err(last_conn_err.unwrap_or_else(|| format!("CONNECT failed to {target_authority}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1737,7 +1830,7 @@ async fn handle_proxy_conn<F, G, H>(
     mitm_enabled: Arc<AtomicBool>,
     allow_insecure_upstream_tls: Arc<AtomicBool>,
     ca_signer: Arc<RwLock<Option<Arc<LocalCaSigner>>>>,
-    pending_intercepts: Arc<Mutex<HashMap<String, oneshot::Sender<InterceptResolution>>>>,
+    pending_intercepts: PendingInterceptMap,
     mut shutdown_rx: watch::Receiver<bool>,
     on_capture: Arc<F>,
     on_intercept: Arc<G>,
@@ -1964,7 +2057,7 @@ async fn process_http_exchange<S, F, G, H>(
     scope_rules: Arc<RwLock<Vec<ScopeRule>>>,
     mandatory_scope_attestation: Arc<AtomicBool>,
     intercept_enabled: Arc<AtomicBool>,
-    pending_intercepts: Arc<Mutex<HashMap<String, oneshot::Sender<InterceptResolution>>>>,
+    pending_intercepts: PendingInterceptMap,
     mut shutdown_rx: watch::Receiver<bool>,
     on_capture: Arc<F>,
     on_intercept: Arc<G>,
@@ -2142,13 +2235,30 @@ where
             SkippedDisarmed,
             QueueFull,
         }
+        let initial_body_preview =
+            preview_bytes_utf8_bounded(&body_bytes, MAX_INTERCEPT_PREVIEW_BYTES);
+        let intercepted_req = InterceptedRequest {
+            id: intercept_id.clone(),
+            method: method.clone(),
+            url: url.clone(),
+            headers: req_headers.clone(),
+            body: initial_body_preview.clone(),
+            timestamp: Local::now().format("%H:%M:%S").to_string(),
+            workspace_root: origin_workspace_root.clone(),
+        };
         let attempt = if let Ok(mut map) = pending_intercepts.lock() {
             if !intercept_enabled.load(Ordering::SeqCst) || *shutdown_rx.borrow() {
                 QueueAttempt::SkippedDisarmed
             } else if map.len() >= MAX_PENDING_INTERCEPTS {
                 QueueAttempt::QueueFull
             } else {
-                map.insert(intercept_id.clone(), tx);
+                map.insert(
+                    intercept_id.clone(),
+                    PendingInterceptEntry {
+                        request: intercepted_req.clone(),
+                        tx,
+                    },
+                );
                 QueueAttempt::Queued
             }
         } else {
@@ -2164,17 +2274,7 @@ where
             return Ok(false);
         }
         if matches!(attempt, QueueAttempt::Queued) {
-            let initial_body_preview =
-                preview_bytes_utf8_bounded(&body_bytes, MAX_INTERCEPT_PREVIEW_BYTES);
-            on_intercept(InterceptedRequest {
-                id: intercept_id.clone(),
-                method: method.clone(),
-                url: url.clone(),
-                headers: req_headers.clone(),
-                body: initial_body_preview.clone(),
-                timestamp: Local::now().format("%H:%M:%S").to_string(),
-                workspace_root: origin_workspace_root.clone(),
-            });
+            on_intercept(intercepted_req);
 
             let wait_outcome = tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -2504,7 +2604,7 @@ where
                 continue;
             }
             // Resolve upstream proxy hostname & block cloud-metadata / link-local / unspecified IPs before connecting
-            let mut proxy_pin: Option<(String, SocketAddr)> = None;
+            let mut proxy_pin: Option<(String, Vec<SocketAddr>)> = None;
             let parsed_px = match url::Url::parse(&sel.raw_url) {
                 Ok(u) => u,
                 Err(_) => {
@@ -2572,7 +2672,7 @@ where
                     send_result = Some(Err(msg));
                     continue;
                 }
-                proxy_pin = Some((clean_ph.to_string(), resolved_px[0]));
+                proxy_pin = Some((clean_ph.to_string(), resolved_px));
             }
             match reqwest::Proxy::all(&sel.raw_url).and_then(|px| {
                 let mut cb = reqwest::Client::builder()
@@ -2580,8 +2680,8 @@ where
                     .danger_accept_invalid_certs(insecure_tls)
                     .connect_timeout(Duration::from_secs(12))
                     .redirect(reqwest::redirect::Policy::none());
-                if let Some((ref host_to_pin, pinned_addr)) = proxy_pin {
-                    cb = cb.resolve(host_to_pin, pinned_addr);
+                if let Some((ref host_to_pin, ref pinned_addrs)) = proxy_pin {
+                    cb = cb.resolve_to_addrs(host_to_pin, pinned_addrs);
                 }
                 cb.build()
             }) {
@@ -2646,10 +2746,9 @@ where
                     .await;
                     return Ok(false);
                 }
-                let pinned = resolved[0];
                 match reqwest::Client::builder()
                     .no_proxy()
-                    .resolve(clean_th, pinned)
+                    .resolve_to_addrs(clean_th, &resolved)
                     .danger_accept_invalid_certs(insecure_tls)
                     .connect_timeout(Duration::from_secs(12))
                     .redirect(reqwest::redirect::Policy::none())
@@ -3423,7 +3522,21 @@ mod tests {
         let mgr = ProxyManager::new();
         mgr.set_intercept_enabled(true);
         let (tx, rx) = oneshot::channel();
-        mgr.pending_intercepts.lock().unwrap().insert("int-test".to_string(), tx);
+        mgr.pending_intercepts.lock().unwrap().insert(
+            "int-test".to_string(),
+            PendingInterceptEntry {
+                request: InterceptedRequest {
+                    id: "int-test".to_string(),
+                    method: "GET".to_string(),
+                    url: "http://127.0.0.1/test".to_string(),
+                    headers: HashMap::new(),
+                    body: String::new(),
+                    timestamp: "00:00:00".to_string(),
+                    workspace_root: None,
+                },
+                tx,
+            },
+        );
         mgr.stop();
         let res = rx.await.expect("pending intercept should resolve on stop");
         assert_eq!(res.action, "drop");

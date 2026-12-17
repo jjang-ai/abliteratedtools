@@ -148,6 +148,18 @@ fn detect_playwright_installed(workspace_root: Option<&str>) -> bool {
     if abliterated_platform::resolve_in_path("playwright").is_some() {
         return true;
     }
+    if let Ok(custom_pw) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
+        let trimmed = custom_pw.trim();
+        if !trimmed.is_empty() && trimmed != "0" && Path::new(trimmed).exists() {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        if !la.trim().is_empty() && PathBuf::from(la).join("ms-playwright").exists() {
+            return true;
+        }
+    }
     let home = resolve_home_dir();
     if !home.is_empty() && home != "." {
         let h = PathBuf::from(home);
@@ -164,23 +176,31 @@ pub async fn detect_sandbox_browser_status(
     workspace_root: Option<&str>,
     active_proxy_addr: Option<String>,
 ) -> SandboxBrowserStatus {
-    let docker_path = find_safe_binary(
-        "docker",
-        &[
-            "/usr/local/bin",
-            "/opt/homebrew/bin",
-            "/usr/bin",
-            "/Applications/Docker.app/Contents/Resources/bin",
-        ],
-    );
+    #[cfg(target_os = "windows")]
+    let docker_dirs: &[&str] = &[
+        r"C:\Program Files\Docker\Docker\resources\bin",
+        r"C:\ProgramData\chocolatey\bin",
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let docker_dirs: &[&str] = &[
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/usr/bin",
+        "/Applications/Docker.app/Contents/Resources/bin",
+    ];
+    let docker_path = find_safe_binary("docker", docker_dirs);
     let docker_running = match docker_path.as_deref() {
         Some(p) => check_daemon_reachable(p, &["info", "--format", "{{.ServerVersion}}"], true).await,
         None => false,
     };
-    let podman_path = find_safe_binary(
-        "podman",
-        &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"],
-    );
+    #[cfg(target_os = "windows")]
+    let podman_dirs: &[&str] = &[
+        r"C:\Program Files\RedHat\Podman",
+        r"C:\ProgramData\chocolatey\bin",
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let podman_dirs: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/podman/bin"];
+    let podman_path = find_safe_binary("podman", podman_dirs);
     let podman_running = match podman_path.as_deref() {
         Some(p) => check_daemon_reachable(p, &["info", "--format", "json"], false).await,
         None => false,
@@ -316,6 +336,9 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                             "wait_ms": { "type": "integer", "description": "0..=10000, default 600" },
                             "screenshot_name": { "type": "string" },
                             "timeout_secs": { "type": "integer", "description": "5..=120, default 45" },
+                            "headers": { "type": "object", "description": "Extra HTTP headers (auth/CSRF)" },
+                            "cookies": { "type": "array", "items": { "type": "object" }, "description": "Cookies [{name,value,url|domain,path}]" },
+                            "session_name": { "type": "string", "description": "Inject role jar cookies/auth header" },
                             "steps": {
                                 "type": "array",
                                 "items": {
@@ -347,10 +370,12 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["status", "list", "import", "set_strategy", "health_check", "clear"] },
+                            "action": { "type": "string", "enum": ["status", "list", "import", "set_strategy", "health_check", "toggle", "remove", "clear"] },
                             "proxies_text": { "type": "string" },
                             "replace": { "type": "boolean" },
-                            "strategy": { "type": "string", "enum": ["off", "round-robin", "random", "sticky"] }
+                            "strategy": { "type": "string", "enum": ["off", "round-robin", "random", "sticky"] },
+                            "entry_id": { "type": "string" },
+                            "enabled": { "type": "boolean" }
                         },
                         "required": ["action"]
                     }
@@ -366,6 +391,7 @@ pub async fn maybe_execute_sandbox_browser_tool(
     tool_name: &str,
     args: &Value,
     workspace_root: &str,
+    thread_id: &str,
     read_only_mode: bool,
     scope_rules: &[ScopeRule],
     quarantine_target_data: bool,
@@ -388,6 +414,7 @@ pub async fn maybe_execute_sandbox_browser_tool(
             exec_headless_browser_tool(
                 args,
                 workspace_root,
+                thread_id,
                 read_only_mode,
                 scope_rules,
                 quarantine_target_data,
@@ -396,7 +423,7 @@ pub async fn maybe_execute_sandbox_browser_tool(
             )
             .await,
         ),
-        "proxy_pool" => Some(exec_proxy_pool_tool(args, read_only_mode, started).await),
+        "proxy_pool" => Some(exec_proxy_pool_tool(args, thread_id, read_only_mode, started).await),
         _ => None,
     }
 }
@@ -758,12 +785,39 @@ fn build_macos_seatbelt_profile(
         sb.push_str(&format!("(deny file-read* (subpath \"{p}\"))\n"));
         sb.push_str(&format!("(deny file-write* (subpath \"{p}\"))\n"));
     }
+    // Permit read-only access to the single PUBLIC MITM CA cert (never the private key!)
+    let public_ca = PathBuf::from(platform_info().app_data_dir).join("abliterated-ca.pem");
+    if let Ok(canon_ca) = fs::canonicalize(&public_ca) {
+        let ca_str = canon_ca.to_string_lossy().to_string();
+        if is_safe_sbpl_path(&ca_str) {
+            sb.push_str(&format!("(allow file-read* (literal \"{ca_str}\"))\n"));
+        }
+    }
     if !allow_network {
         // Block all inbound & remote IP networking while permitting local AF_UNIX IPC sockets
-        // (needed by Node, Python multiprocessing, pytest, and local toolchains).
+        // (needed by Node, Python multiprocessing, pytest), EXCEPT host container/daemon sockets!
         sb.push_str("(deny network-inbound)\n");
         sb.push_str("(deny network-outbound (remote ip))\n");
         sb.push_str("(allow network* (local unix))\n");
+        sb.push_str("(deny network-outbound (remote unix-socket (literal \"/var/run/docker.sock\")))\n");
+        sb.push_str("(deny network-outbound (remote unix-socket (literal \"/private/var/run/docker.sock\")))\n");
+        if !home.is_empty() && home != "." {
+            let home_p = PathBuf::from(&home);
+            for sock_rel in [
+                ".docker/run/docker.sock",
+                ".colima",
+                ".orbstack/run",
+                ".rd/docker.sock",
+                ".local/share/containers/podman/machine",
+            ] {
+                let sock_str = home_p.join(sock_rel).to_string_lossy().to_string();
+                if is_safe_sbpl_path(&sock_str) {
+                    sb.push_str(&format!(
+                        "(deny network-outbound (remote unix-socket (subpath \"{sock_str}\")))\n"
+                    ));
+                }
+            }
+        }
     }
     Ok(sb)
 }
@@ -1053,29 +1107,38 @@ async fn exec_sandbox_tool(
                 cmd.env(k, v);
             }
             apply_safe_container_socket_env(&mut cmd, chosen == "docker");
-            cmd.args([
-                "run",
-                "--rm",
-                "--name",
-                &cname,
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges:true",
-                "--pids-limit=256",
-                "--cpus=2",
-                "--memory",
-                &mem_arg,
-                "--network",
-                net_mode,
-                "-v",
-                &mount_spec,
-                "-w",
-                &container_workdir,
-                "--",
-                image,
-                "sh",
-                "-c",
-                command,
-            ])
+            let mut docker_args: Vec<String> = vec![
+                "run".into(),
+                "--rm".into(),
+                "--name".into(),
+                cname.clone(),
+                "--cap-drop=ALL".into(),
+                "--security-opt=no-new-privileges:true".into(),
+                "--pids-limit=256".into(),
+                "--cpus=2".into(),
+                "--memory".into(),
+                mem_arg,
+                "--network".into(),
+                net_mode.into(),
+                "-v".into(),
+                mount_spec,
+            ];
+            // Protect host `.git` from container writes (hook/config RCE parity with Seatbelt)
+            let git_dir = Path::new(&confined_ws).join(".git");
+            if !read_only_ws && git_dir.exists() {
+                docker_args.push("-v".into());
+                docker_args.push(format!("{}:/workspace/.git:ro", git_dir.to_string_lossy()));
+            }
+            docker_args.extend([
+                "-w".into(),
+                container_workdir.clone(),
+                "--".into(),
+                image.to_string(),
+                "sh".into(),
+                "-c".into(),
+                command.to_string(),
+            ]);
+            cmd.args(&docker_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -1250,6 +1313,11 @@ async fn exec_sandbox_tool(
                         ("PNPM_HOME", "Library/pnpm"),
                         ("GOPATH", "go"),
                         ("FOUNDRY_DIR", ".foundry"),
+                        ("ELAN_HOME", ".elan"),
+                        ("SOLANA_HOME", ".local/share/solana"),
+                        ("AVM_HOME", ".avm"),
+                        ("PDTM_HOME", ".pdtm"),
+                        ("PLAYWRIGHT_BROWSERS_PATH", "Library/Caches/ms-playwright"),
                     ] {
                         if std::env::var_os(env_key).is_none() {
                             let candidate = rh.join(rel_dir);
@@ -1378,6 +1446,7 @@ async fn exec_sandbox_tool(
 
 async fn exec_proxy_pool_tool(
     args: &Value,
+    thread_id: &str,
     read_only_mode: bool,
     started: Instant,
 ) -> ToolExecutionResult {
@@ -1388,6 +1457,14 @@ async fn exec_proxy_pool_tool(
         .trim()
         .to_ascii_lowercase();
     let pool = global_proxy_pool();
+    let emit_pool_update = |snap: &abliterated_security::proxy_pool::ProxyPoolSnapshot| {
+        if let Ok(val) = serde_json::to_value(snap) {
+            crate::autonomous_tools::push_pending_ui_event(
+                thread_id,
+                crate::autonomous_tools::AutonomousUiNotification::ProxyPoolUpdated { snapshot: val },
+            );
+        }
+    };
 
     match action.as_str() {
         "status" | "list" => {
@@ -1430,6 +1507,7 @@ async fn exec_proxy_pool_tool(
             }
             let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
             let (snap, added, skipped) = pool.import_list(raw, replace);
+            emit_pool_update(&snap);
             let out = serde_json::to_string_pretty(&json!({
                 "added": added,
                 "skipped": skipped,
@@ -1462,9 +1540,101 @@ async fn exec_proxy_pool_tool(
                 .unwrap_or("off");
             let strat = ProxyRotationStrategy::parse(raw);
             let snap = pool.set_strategy(strat);
+            emit_pool_update(&snap);
             ok_res(
                 "local",
                 format!("Proxy pool rotation strategy set to '{}'", snap.strategy.as_str()),
+                serde_json::to_string_pretty(&snap).unwrap_or_default(),
+                started,
+                None,
+            )
+        }
+        "toggle" => {
+            if read_only_mode {
+                return err_res(
+                    "proxy_pool action='toggle' is blocked in read-only mode.".into(),
+                    true,
+                    "local",
+                    started,
+                );
+            }
+            let entry_id = args
+                .get("entry_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if entry_id.is_empty() {
+                return err_res(
+                    "proxy_pool action='toggle' requires 'entry_id'.".into(),
+                    false,
+                    "local",
+                    started,
+                );
+            }
+            let current_snap = pool.snapshot();
+            let Some(existing) = current_snap.entries.iter().find(|e| e.id == entry_id) else {
+                return err_res(
+                    format!("Proxy pool entry '{entry_id}' not found."),
+                    false,
+                    "local",
+                    started,
+                );
+            };
+            let next_enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(!existing.enabled);
+            let snap = pool.set_entry_enabled(entry_id, next_enabled);
+            emit_pool_update(&snap);
+            ok_res(
+                "local",
+                format!(
+                    "Proxy pool entry '{entry_id}' {}",
+                    if next_enabled { "enabled" } else { "disabled" }
+                ),
+                serde_json::to_string_pretty(&snap).unwrap_or_default(),
+                started,
+                None,
+            )
+        }
+        "remove" => {
+            if read_only_mode {
+                return err_res(
+                    "proxy_pool action='remove' is blocked in read-only mode.".into(),
+                    true,
+                    "local",
+                    started,
+                );
+            }
+            let entry_id = args
+                .get("entry_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if entry_id.is_empty() {
+                return err_res(
+                    "proxy_pool action='remove' requires 'entry_id'.".into(),
+                    false,
+                    "local",
+                    started,
+                );
+            }
+            let before_total = pool.snapshot().total;
+            let snap = pool.remove_entry(entry_id);
+            if snap.total == before_total {
+                return err_res(
+                    format!("Proxy pool entry '{entry_id}' not found."),
+                    false,
+                    "local",
+                    started,
+                );
+            }
+            emit_pool_update(&snap);
+            ok_res(
+                "local",
+                format!("Removed proxy pool entry '{entry_id}' ({} remaining)", snap.total),
                 serde_json::to_string_pretty(&snap).unwrap_or_default(),
                 started,
                 None,
@@ -1480,6 +1650,7 @@ async fn exec_proxy_pool_tool(
                 );
             }
             let snap = pool.probe_all().await;
+            emit_pool_update(&snap);
             ok_res(
                 "local",
                 format!(
@@ -1501,6 +1672,7 @@ async fn exec_proxy_pool_tool(
                 );
             }
             let snap = pool.clear();
+            emit_pool_update(&snap);
             ok_res(
                 "local",
                 "Cleared upstream proxy pool".into(),
@@ -1510,7 +1682,7 @@ async fn exec_proxy_pool_tool(
             )
         }
         other => err_res(
-            format!("Unsupported proxy_pool action '{other}'. Use status | list | import | set_strategy | health_check | clear."),
+            format!("Unsupported proxy_pool action '{other}'. Use status | list | import | set_strategy | toggle | remove | health_check | clear."),
             false,
             "local",
             started,
@@ -1593,6 +1765,8 @@ struct CdpSession {
     scope_rules: Vec<ScopeRule>,
     mandatory_scope_attestation: bool,
     uses_local_proxy: bool,
+    main_frame_id: Option<String>,
+    dns_cache: HashMap<(String, u16), bool>,
     network_log: Vec<Value>,
     blocked_requests: Vec<String>,
     console_errors: Vec<String>,
@@ -1667,6 +1841,8 @@ impl CdpSession {
             scope_rules,
             mandatory_scope_attestation,
             uses_local_proxy,
+            main_frame_id: None,
+            dns_cache: HashMap::new(),
             network_log: Vec::new(),
             blocked_requests: Vec::new(),
             console_errors: Vec::new(),
@@ -1846,10 +2022,23 @@ impl CdpSession {
                 if allowed && !allow_non_network && !self.uses_local_proxy {
                     if let Ok(parsed) = Url::parse(url) {
                         if let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default()) {
-                            if abliterated_security::scope::enforce_dns_deny_scope(h, p, &self.scope_rules)
+                            let cache_key = (h.to_ascii_lowercase(), p);
+                            let dns_ok = if let Some(&cached) = self.dns_cache.get(&cache_key) {
+                                cached
+                            } else {
+                                let ok = abliterated_security::scope::enforce_dns_deny_scope(
+                                    h,
+                                    p,
+                                    &self.scope_rules,
+                                )
                                 .await
-                                .is_err()
-                            {
+                                .is_ok();
+                                if self.dns_cache.len() < 128 {
+                                    self.dns_cache.insert(cache_key, ok);
+                                }
+                                ok
+                            };
+                            if !dns_ok {
                                 allowed = false;
                             }
                         } else {
@@ -1879,7 +2068,13 @@ impl CdpSession {
                     let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
                     let mime = resp.get("mimeType").and_then(Value::as_str).unwrap_or("");
                     let rtype = params.get("type").and_then(Value::as_str).unwrap_or("");
+                    let frame_id = params.get("frameId").and_then(Value::as_str);
+                    let is_main_frame = self
+                        .main_frame_id
+                        .as_deref()
+                        .is_none_or(|mf| frame_id.is_none_or(|fid| fid == mf));
                     if rtype == "Document"
+                        && is_main_frame
                         && (url.starts_with("http://") || url.starts_with("https://"))
                     {
                         self.last_doc_status = Some(status);
@@ -2300,20 +2495,23 @@ async fn spawn_chromium_cdp(
     };
     pg_guard.register_exit_hooks();
 
-    // SBX-M2: Bounded fixed-chunk stderr reader (64 KiB cap) instead of unbounded read_line
-    let mut stderr_acc = Vec::with_capacity(2048);
+    // SBX-M2: Bounded rolling 64 KiB tail window so noisy Chromium startup logs never abort port discovery early
+    let mut stderr_acc = Vec::with_capacity(4096);
     let mut chunk = [0u8; 1024];
     let mut cdp_port: Option<u16> = None;
     let deadline = Instant::now() + Duration::from_secs(12);
-    while Instant::now() < deadline && stderr_acc.len() < MAX_STARTUP_STDERR_BYTES {
+    while Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, stderr.read(&mut chunk)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
-                let take = (MAX_STARTUP_STDERR_BYTES - stderr_acc.len()).min(n);
-                stderr_acc.extend_from_slice(&chunk[..take]);
+                stderr_acc.extend_from_slice(&chunk[..n]);
+                if stderr_acc.len() > MAX_STARTUP_STDERR_BYTES {
+                    let excess = stderr_acc.len() - MAX_STARTUP_STDERR_BYTES;
+                    stderr_acc.drain(..excess);
+                }
                 let text = String::from_utf8_lossy(&stderr_acc);
-                if let Some(pos) = text.find("ws://127.0.0.1:") {
+                if let Some(pos) = text.rfind("ws://127.0.0.1:") {
                     let rest = &text[pos + "ws://127.0.0.1:".len()..];
                     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
                     let next_byte = rest.as_bytes().get(digits_len).copied();
@@ -2364,14 +2562,21 @@ async fn spawn_chromium_cdp(
         .map(str::to_string)
         .ok_or("No CDP page target found")?;
 
+    // Only skip CDP-side DNS deny checks when traffic is routed through our own RoE-enforcing Local MITM Proxy
+    // (`ignore_cert_errors == true`), NOT when using arbitrary remote upstream proxy-pool relays.
     let mut session = CdpSession::connect(
         &page_ws,
         scope_rules,
         mandatory_scope_attestation,
-        proxy_url.is_some(),
+        ignore_cert_errors,
     )
     .await?;
     let _ = session.call("Page.enable", json!({})).await;
+    if let Ok(tree) = session.call("Page.getFrameTree", json!({})).await {
+        if let Some(fid) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+            session.main_frame_id = Some(fid.to_string());
+        }
+    }
     let _ = session.call("Runtime.enable", json!({})).await;
     let _ = session.call("Log.enable", json!({})).await;
     let _ = session.call("Network.enable", json!({})).await;
@@ -2412,9 +2617,11 @@ const INSPECT_DOM_JS: &str = r#"(() => {
   };
 })()"#;
 
+#[allow(clippy::too_many_arguments)]
 async fn exec_headless_browser_tool(
     args: &Value,
     workspace_root: &str,
+    thread_id: &str,
     read_only_mode: bool,
     scope_rules: &[ScopeRule],
     quarantine_target_data: bool,
@@ -2536,65 +2743,69 @@ async fn exec_headless_browser_tool(
         Some(p) => p.running_bind_addr(),
         None => extras.active_proxy_addr.map(String::from),
     };
-    let (proxy_url, proxy_label, ignore_cert_errors): (Option<String>, Option<String>, bool) =
-        match proxy_mode.as_str() {
-            "direct" => (None, None, false),
-            "local-mitm" => {
-                if let Some(p) = args.get("proxy_port").and_then(Value::as_u64) {
-                    if p == 0 || p > 65535 {
-                        return err_res("proxy_port must be 1..=65535".into(), false, "local", started);
-                    }
-                    let u = format!("http://127.0.0.1:{p}");
-                    (Some(u.clone()), Some(u), true)
-                } else if let Some(active) = live_proxy_addr_owned.as_deref() {
-                    match validate_loopback_proxy_addr(active) {
-                        Ok(u) => (Some(u.clone()), Some(u), true),
-                        Err(e) => return err_res(e, true, "local", started),
-                    }
-                } else {
-                    return err_res(
-                        "proxy_mode='local-mitm' requested, but the local HTTPQL MITM Proxy is not running. Start it in Settings → Network & Proxy (or HTTP & Proxy) or pass proxy_mode='direct'.".into(),
-                        false,
-                        "local",
-                        started,
-                    );
+    let (proxy_url, proxy_label, ignore_cert_errors, selected_pool_id): (
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<String>,
+    ) = match proxy_mode.as_str() {
+        "direct" => (None, None, false, None),
+        "local-mitm" => {
+            if let Some(p) = args.get("proxy_port").and_then(Value::as_u64) {
+                if p == 0 || p > 65535 {
+                    return err_res("proxy_port must be 1..=65535".into(), false, "local", started);
                 }
+                let u = format!("http://127.0.0.1:{p}");
+                (Some(u.clone()), Some(u), true, None)
+            } else if let Some(active) = live_proxy_addr_owned.as_deref() {
+                match validate_loopback_proxy_addr(active) {
+                    Ok(u) => (Some(u.clone()), Some(u), true, None),
+                    Err(e) => return err_res(e, true, "local", started),
+                }
+            } else {
+                return err_res(
+                    "proxy_mode='local-mitm' requested, but the local HTTPQL MITM Proxy is not running. Start it with local_proxy_control(action='start') or Settings → Network & Proxy, or pass proxy_mode='direct'.".into(),
+                    false,
+                    "local",
+                    started,
+                );
             }
-            "proxy-pool" => match global_proxy_pool().select_next(true) {
-                Some(sel) => match format_chromium_proxy_arg(&sel.raw_url) {
-                    Ok(arg) => (Some(arg), Some(sel.masked_url), false),
-                    Err(e) => return err_res(e, false, "local", started),
-                },
-                None => {
-                    return err_res(
-                        "proxy_mode='proxy-pool' requested, but no enabled unauthenticated proxy is active in Proxy Pool (note: Chromium --proxy-server does not accept inline user:pass; use http_send_request/Repeater or route via Local MITM Proxy which chains authenticated upstream proxies).".into(),
-                        false,
-                        "local",
-                        started,
-                    );
-                }
+        }
+        "proxy-pool" => match global_proxy_pool().select_next_for_target(true, target_is_loopback) {
+            Some(sel) => match format_chromium_proxy_arg(&sel.raw_url) {
+                Ok(arg) => (Some(arg), Some(sel.masked_url), false, Some(sel.id)),
+                Err(e) => return err_res(e, false, "local", started),
             },
-            _ => {
-                // "auto": prefer running Local MITM Proxy FIRST (it captures into HTTPQL AND automatically
-                // chains through any active Upstream Proxy Pool including authenticated proxies!), then
-                // fallback to direct unauthenticated Upstream Proxy Pool, then direct.
-                if let Some(active) = live_proxy_addr_owned.as_deref() {
-                    match validate_loopback_proxy_addr(active) {
-                        Ok(u) => (Some(u.clone()), Some(u), true),
-                        Err(_) => (None, None, false),
-                    }
-                } else if let Some(sel) =
-                    global_proxy_pool().select_next_for_target(true, target_is_loopback)
-                {
-                    match format_chromium_proxy_arg(&sel.raw_url) {
-                        Ok(arg) => (Some(arg), Some(sel.masked_url), false),
-                        Err(e) => return err_res(e, false, "local", started),
-                    }
-                } else {
-                    (None, None, false)
-                }
+            None => {
+                return err_res(
+                    "proxy_mode='proxy-pool' requested, but no enabled unauthenticated proxy is active for this target in Proxy Pool (note: Chromium --proxy-server does not accept inline user:pass; use http_send_request/Repeater or route via Local MITM Proxy which chains authenticated upstream proxies).".into(),
+                    false,
+                    "local",
+                    started,
+                );
             }
-        };
+        },
+        _ => {
+            // "auto": prefer running Local MITM Proxy FIRST (it captures into HTTPQL AND automatically
+            // chains through any active Upstream Proxy Pool including authenticated proxies!), then
+            // fallback to direct unauthenticated Upstream Proxy Pool, then direct.
+            if let Some(active) = live_proxy_addr_owned.as_deref() {
+                match validate_loopback_proxy_addr(active) {
+                    Ok(u) => (Some(u.clone()), Some(u), true, None),
+                    Err(_) => (None, None, false, None),
+                }
+            } else if let Some(sel) =
+                global_proxy_pool().select_next_for_target(true, target_is_loopback)
+            {
+                match format_chromium_proxy_arg(&sel.raw_url) {
+                    Ok(arg) => (Some(arg), Some(sel.masked_url), false, Some(sel.id)),
+                    Err(e) => return err_res(e, false, "local", started),
+                }
+            } else {
+                (None, None, false, None)
+            }
+        }
+    };
 
     // Validate initial URL if supplied
     let initial_url = match args
@@ -2652,6 +2863,99 @@ async fn exec_headless_browser_tool(
         .map_err(map_transport)?;
         let mut saved_shots: Vec<String> = Vec::new();
         let mut step_results: Vec<Value> = Vec::new();
+
+        // Inject authenticated role-session jar + explicit caller headers/cookies BEFORE navigation
+        let mut extra_headers_map: serde_json::Map<String, Value> = serde_json::Map::new();
+        let mut cdp_cookies: Vec<Value> = Vec::new();
+        let seed_url_for_auth = initial_url
+            .as_deref()
+            .or(effective_target_url)
+            .unwrap_or("");
+        if let Some(sname) = args
+            .get("session_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !seed_url_for_auth.is_empty() {
+                if let Some(snap) =
+                    crate::tools::snapshot_http_session_jar(thread_id, sname, seed_url_for_auth)
+                {
+                    for (hk, hv) in snap.extra_headers {
+                        extra_headers_map.insert(hk, Value::String(hv));
+                    }
+                    for c in snap.cookies {
+                        let mut cobj = json!({
+                            "name": c.name,
+                            "value": c.value,
+                            "url": seed_url_for_auth,
+                            "secure": c.secure,
+                        });
+                        if let Some(d) = c.domain {
+                            cobj["domain"] = Value::String(d);
+                        }
+                        if let Some(p) = c.path {
+                            cobj["path"] = Value::String(p);
+                        }
+                        cdp_cookies.push(cobj);
+                    }
+                }
+            }
+        }
+        if let Some(hdr_obj) = args.get("headers").and_then(Value::as_object) {
+            for (hk, hv) in hdr_obj {
+                if let Some(s) = hv.as_str() {
+                    if !hk.trim().is_empty() && !hk.chars().any(char::is_control) && !s.chars().any(char::is_control) {
+                        extra_headers_map.insert(hk.clone(), Value::String(s.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(raw_cookies) = args.get("cookies").and_then(Value::as_array) {
+            for raw_c in raw_cookies.iter().take(40) {
+                let Some(obj) = raw_c.as_object() else { continue };
+                let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let value = obj.get("value").and_then(Value::as_str).unwrap_or("");
+                let c_url = obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(seed_url_for_auth);
+                let mut cobj = json!({
+                    "name": name,
+                    "value": value,
+                });
+                if !c_url.is_empty() {
+                    cobj["url"] = Value::String(c_url.to_string());
+                }
+                if let Some(d) = obj.get("domain").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    cobj["domain"] = Value::String(d.to_string());
+                }
+                if let Some(p) = obj.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    cobj["path"] = Value::String(p.to_string());
+                }
+                if let Some(sec) = obj.get("secure").and_then(Value::as_bool) {
+                    cobj["secure"] = Value::Bool(sec);
+                }
+                if let Some(ho) = obj.get("httpOnly").or_else(|| obj.get("http_only")).and_then(Value::as_bool) {
+                    cobj["httpOnly"] = Value::Bool(ho);
+                }
+                cdp_cookies.push(cobj);
+            }
+        }
+        if !extra_headers_map.is_empty() {
+            let _ = cdp
+                .call("Network.setExtraHTTPHeaders", json!({ "headers": Value::Object(extra_headers_map) }))
+                .await;
+        }
+        if !cdp_cookies.is_empty() {
+            let _ = cdp
+                .call("Network.setCookies", json!({ "cookies": cdp_cookies }))
+                .await;
+        }
 
         if let Some(ref url) = initial_url {
             if proxy_url.is_none() {
@@ -2978,11 +3282,49 @@ async fn exec_headless_browser_tool(
             other => other,
         };
 
+        // Populate Dual-Graph Assets Map from in-scope Document/XHR/Fetch/WebSocket traffic
+        if final_in_scope {
+            let mut recorded_assets = 0usize;
+            for entry in &cdp.network_log {
+                if recorded_assets >= 16 {
+                    break;
+                }
+                let rtype = entry.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(rtype, "Document" | "XHR" | "Fetch" | "WebSocket" | "EventSource") {
+                    continue;
+                }
+                let raw_u = entry.get("url").and_then(Value::as_str).unwrap_or("");
+                if raw_u.is_empty()
+                    || validate_browser_url(raw_u, scope_rules, extras.mandatory_scope_attestation).is_err()
+                {
+                    continue;
+                }
+                if let Ok(parsed) = Url::parse(raw_u) {
+                    if let Some(host) = parsed.host_str() {
+                        let status = entry.get("status").and_then(Value::as_u64).unwrap_or(0);
+                        let label = format!("{}{}", host, parsed.path());
+                        let detail = format!("Browser {rtype} (HTTP {status}) via {browser_name}");
+                        let _ = crate::autonomous_tools::record_discovered_asset(
+                            workspace_root,
+                            Some(thread_id),
+                            "endpoint",
+                            &label,
+                            &detail,
+                            None,
+                        );
+                        recorded_assets += 1;
+                    }
+                }
+            }
+        }
+
+        let actually_kept_open = keep_open && final_in_scope && cdp.last_doc_status.is_some();
+
         // Place high-signal navigation/network/step outputs BEFORE capped cookies so output truncation never loses them.
         let report = json!({
             "browser": browser_name,
             "headless": headless,
-            "keptOpen": keep_open,
+            "keptOpen": actually_kept_open,
             "action": action,
             "proxiedVia": proxy_label,
             "httpStatus": cdp.last_doc_status,
@@ -2995,8 +3337,8 @@ async fn exec_headless_browser_tool(
             "dom": safe_dom,
             "cookies": capped_cookies,
         });
-        if keep_open {
-            // Release Fetch interception before disconnecting CDP so the visible browser window stays interactive
+        if actually_kept_open {
+            // Release Fetch interception only when final navigation stayed in-scope and loaded cleanly
             let _ = cdp.call("Fetch.disable", json!({})).await;
             drop(cdp);
             pg_guard.detach_headed_for_user();
@@ -3006,6 +3348,15 @@ async fn exec_headless_browser_tool(
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), session_fut).await {
         Ok(Ok((report, last_shot))) => {
+            if let Some(ref pid) = selected_pool_id {
+                let ok_status = report.get("httpStatus").and_then(Value::as_u64).is_some();
+                global_proxy_pool().record_outcome(
+                    pid,
+                    ok_status,
+                    Some(started.elapsed().as_millis() as u64),
+                    if ok_status { None } else { Some("No main document HTTP response via proxy".into()) },
+                );
+            }
             let raw = serde_json::to_string_pretty(&report).unwrap_or_default();
             let bounded = if raw.chars().count() > 36_000 {
                 format!(
@@ -3064,13 +3415,25 @@ async fn exec_headless_browser_tool(
                 last_shot,
             )
         }
-        Ok(Err((msg, blocked, scope_st))) => err_res(msg, blocked, scope_st, started),
-        Err(_) => err_res(
-            format!("headless_browser session timed out after {timeout_secs}s"),
-            false,
-            "in-scope",
-            started,
-        ),
+        Ok(Err((msg, blocked, scope_st))) => {
+            if let Some(ref pid) = selected_pool_id {
+                if !blocked {
+                    global_proxy_pool().record_outcome(pid, false, None, Some(msg.clone()));
+                }
+            }
+            err_res(msg, blocked, scope_st, started)
+        }
+        Err(_) => {
+            if let Some(ref pid) = selected_pool_id {
+                global_proxy_pool().record_outcome(pid, false, None, Some("Browser session timed out".into()));
+            }
+            err_res(
+                format!("headless_browser session timed out after {timeout_secs}s"),
+                false,
+                "in-scope",
+                started,
+            )
+        }
     }
 }
 
@@ -3123,6 +3486,7 @@ mod tests {
         let file_block = exec_headless_browser_tool(
             &json!({ "action": "inspect", "url": "file:///etc/passwd" }),
             &ws_str,
+            "t-test",
             false,
             &[],
             true,
@@ -3135,6 +3499,7 @@ mod tests {
         let oos_block = exec_headless_browser_tool(
             &json!({ "action": "inspect", "url": "https://example.com/" }),
             &ws_str,
+            "t-test",
             false,
             &[],
             true,
@@ -3150,6 +3515,7 @@ mod tests {
         // 2. Proxy pool tool roundtrip masks passwords and blocks write in read-only mode
         let ro_pool = exec_proxy_pool_tool(
             &json!({ "action": "import", "proxies_text": "http://u:p@127.0.0.1:9999" }),
+            "t-test",
             true,
             Instant::now(),
         )
@@ -3157,6 +3523,7 @@ mod tests {
         assert!(!ro_pool.ok && ro_pool.blocked);
         let imp = exec_proxy_pool_tool(
             &json!({ "action": "import", "proxies_text": "http://alice:topsecret@127.0.0.1:9999", "replace": true }),
+            "t-test",
             false,
             Instant::now(),
         )
@@ -3164,7 +3531,7 @@ mod tests {
         assert!(imp.ok);
         assert!(!imp.output.contains("topsecret"));
         assert!(imp.output.contains("alice:••••@127.0.0.1:9999"));
-        let _ = exec_proxy_pool_tool(&json!({ "action": "clear" }), false, Instant::now()).await;
+        let _ = exec_proxy_pool_tool(&json!({ "action": "clear" }), "t-test", false, Instant::now()).await;
 
         // 3. Sandbox status works in read-only mode, run is blocked in read-only mode
         let ro_status = exec_sandbox_tool(
@@ -3302,6 +3669,7 @@ mod tests {
                     ]
                 }),
                 &ws_str,
+                "t-test",
                 false,
                 &allow_local,
                 true,
@@ -3323,6 +3691,7 @@ mod tests {
                     "proxy_mode": "direct"
                 }),
                 &ws_str,
+                "t-test",
                 false,
                 &allow_local,
                 true,

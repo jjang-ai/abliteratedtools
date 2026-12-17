@@ -71,7 +71,7 @@ pub fn cancel_repeater_batch() {
 fn is_stripped_repeater_header(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "proxy-connection" | "host"
+        "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "proxy-connection"
     )
 }
 
@@ -193,9 +193,11 @@ pub struct BatchTestRequest {
     pub insecure_tls: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub use_proxy_pool: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResultRow {
     pub payload: String,
@@ -207,6 +209,14 @@ pub struct BatchResultRow {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res_headers: Option<HashMap<String, String>>,
 }
 
 /// Scope-brokered parameter variation runner (Automate / Fuzzer) replacing `§FUZZ§` markers.
@@ -247,12 +257,9 @@ pub async fn run_repeater_batch_with_control(
             rows.push(BatchResultRow {
                 payload: "(cancelled)".to_string(),
                 url: req.url_template.chars().take(256).collect(),
-                status: 0,
-                length: 0,
                 duration_ms: batch_started.elapsed().as_millis() as u64,
-                blocked_by_scope: false,
                 error: Some("Batch run cancelled by operator".to_string()),
-                response_preview: None,
+                ..Default::default()
             });
             break;
         }
@@ -260,12 +267,9 @@ pub async fn run_repeater_batch_with_control(
             rows.push(BatchResultRow {
                 payload: payload.chars().take(120).collect(),
                 url: req.url_template.chars().take(256).collect(),
-                status: 0,
-                length: 0,
                 duration_ms: batch_started.elapsed().as_millis() as u64,
-                blocked_by_scope: false,
                 error: Some("Batch run exceeded 90s aggregate safety timeout".to_string()),
-                response_preview: None,
+                ..Default::default()
             });
             break;
         }
@@ -273,12 +277,8 @@ pub async fn run_repeater_batch_with_control(
             rows.push(BatchResultRow {
                 payload: payload.chars().take(120).collect(),
                 url: req.url_template.chars().take(256).collect(),
-                status: 0,
-                length: 0,
-                duration_ms: 0,
-                blocked_by_scope: false,
                 error: Some("Batch payload exceeds 64 KiB safety cap".to_string()),
-                response_preview: None,
+                ..Default::default()
             });
             continue;
         }
@@ -286,14 +286,10 @@ pub async fn run_repeater_batch_with_control(
             rows.push(BatchResultRow {
                 payload: payload.chars().take(120).collect(),
                 url: req.url_template.chars().take(256).collect(),
-                status: 0,
-                length: 0,
-                duration_ms: 0,
-                blocked_by_scope: false,
                 error: Some(format!(
                     "Request exceeds maximum {MAX_REPEATER_HEADERS} headers safety limit"
                 )),
-                response_preview: None,
+                ..Default::default()
             });
             continue;
         }
@@ -308,12 +304,8 @@ pub async fn run_repeater_batch_with_control(
                 rows.push(BatchResultRow {
                     payload: payload.chars().take(120).collect(),
                     url: req.url_template.chars().take(256).collect(),
-                    status: 0,
-                    length: 0,
-                    duration_ms: 0,
-                    blocked_by_scope: false,
                     error: Some(format!("Expanded URL exceeds 64 KiB safety limit ({err})")),
-                    response_preview: None,
+                    ..Default::default()
                 });
                 continue;
             }
@@ -322,19 +314,27 @@ pub async fn run_repeater_batch_with_control(
         let mut total_hdr_bytes = 0usize;
         let mut hdr_err: Option<String> = None;
         for (k, v) in &req.headers {
-            let remaining = MAX_REPEATER_TOTAL_HEADER_BYTES
+            let remaining_k = MAX_REPEATER_TOTAL_HEADER_BYTES.saturating_sub(total_hdr_bytes);
+            let expanded_k = match bounded_replace_marker(k, "§FUZZ§", &payload, remaining_k) {
+                Ok(ek) => ek,
+                Err(_) => {
+                    hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
+                    break;
+                }
+            };
+            let remaining_v = MAX_REPEATER_TOTAL_HEADER_BYTES
                 .saturating_sub(total_hdr_bytes)
-                .saturating_sub(k.len());
-            if total_hdr_bytes.saturating_add(k.len()) > MAX_REPEATER_TOTAL_HEADER_BYTES {
+                .saturating_sub(expanded_k.len());
+            if total_hdr_bytes.saturating_add(expanded_k.len()) > MAX_REPEATER_TOTAL_HEADER_BYTES {
                 hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
                 break;
             }
-            match bounded_replace_marker(v, "§FUZZ§", &payload, remaining) {
+            match bounded_replace_marker(v, "§FUZZ§", &payload, remaining_v) {
                 Ok(expanded_v) => {
                     total_hdr_bytes = total_hdr_bytes
-                        .saturating_add(k.len())
+                        .saturating_add(expanded_k.len())
                         .saturating_add(expanded_v.len());
-                    headers.insert(k.clone(), expanded_v);
+                    headers.insert(expanded_k, expanded_v);
                 }
                 Err(_) => {
                     hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
@@ -352,6 +352,7 @@ pub async fn run_repeater_batch_with_control(
                 blocked_by_scope: false,
                 error: Some(err),
                 response_preview: None,
+                ..Default::default()
             });
             continue;
         }
@@ -373,6 +374,7 @@ pub async fn run_repeater_batch_with_control(
                         blocked_by_scope: false,
                         error: Some("Expanded request body exceeds 4 MiB safety limit".to_string()),
                         response_preview: None,
+                        ..Default::default()
                     });
                     continue;
                 }
@@ -398,15 +400,19 @@ pub async fn run_repeater_batch_with_control(
                         blocked_by_scope: false,
                         error: Some("Batch run cancelled by operator".to_string()),
                         response_preview: None,
+                        ..Default::default()
                     });
                     break;
                 }
             }
         }
         last_send_at = Some(Instant::now());
+        let use_pool = req.use_proxy_pool.unwrap_or(true);
+        let req_headers_for_row = headers.clone();
+        let req_body_for_row = body.clone();
         let resp_opt = tokio::select! {
             _ = cancel_tok.cancelled() => None,
-            r = send_repeater_request(RepeaterRequest {
+            r = send_repeater_request_with_pool(RepeaterRequest {
                 method: req.method.clone(),
                 url: url.clone(),
                 headers,
@@ -416,7 +422,7 @@ pub async fn run_repeater_batch_with_control(
                 mandatory_scope_attestation: req.mandatory_scope_attestation,
                 insecure_tls: req.insecure_tls,
                 timeout_secs: req.timeout_secs,
-            }) => Some(r),
+            }, use_pool) => Some(r),
         };
         let Some(resp) = resp_opt else {
             rows.push(BatchResultRow {
@@ -428,6 +434,7 @@ pub async fn run_repeater_batch_with_control(
                 blocked_by_scope: false,
                 error: Some("Batch run cancelled by operator".to_string()),
                 response_preview: None,
+                ..Default::default()
             });
             break;
         };
@@ -445,20 +452,20 @@ pub async fn run_repeater_batch_with_control(
             blocked_by_scope: resp.blocked_by_scope,
             error: resp.error,
             response_preview: preview,
+            full_url: Some(url.chars().take(4096).collect()),
+            req_headers: Some(req_headers_for_row),
+            req_body: req_body_for_row.map(|b| b.chars().take(16_384).collect()),
+            res_headers: Some(resp.headers),
         });
     }
     if total_payloads > MAX_BATCH_PAYLOADS && !cancel_tok.is_cancelled() {
         rows.push(BatchResultRow {
             payload: format!("(+{} truncated)", total_payloads - MAX_BATCH_PAYLOADS),
             url: req.url_template.chars().take(256).collect(),
-            status: 0,
-            length: 0,
-            duration_ms: 0,
-            blocked_by_scope: false,
             error: Some(format!(
                 "Batch capped at {MAX_BATCH_PAYLOADS} payloads ({total_payloads} supplied); split into smaller batches to run the rest."
             )),
-            response_preview: None,
+            ..Default::default()
         });
     }
     rows
@@ -702,10 +709,9 @@ pub async fn send_repeater_request_with_pool(
                                     "Request blocked by active RoE Scope Broker (DNS IP & SSRF check)".to_string(),
                                 );
                             }
-                            let pinned = resolved[0];
                             match reqwest::Client::builder()
                                 .no_proxy()
-                                .resolve(clean_th, pinned)
+                                .resolve_to_addrs(clean_th, &resolved)
                                 .danger_accept_invalid_certs(req.insecure_tls)
                                 .timeout(eff_timeout)
                                 .redirect(reqwest::redirect::Policy::none())
@@ -909,6 +915,7 @@ mod tests {
             mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
+            use_proxy_pool: None,
         })
         .await;
         assert_eq!(oversized_batch.len(), 1);
@@ -926,6 +933,7 @@ mod tests {
             mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
+            use_proxy_pool: None,
         })
         .await;
         assert_eq!(url_bomb.len(), 1);
@@ -944,6 +952,7 @@ mod tests {
             mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
+            use_proxy_pool: None,
         })
         .await;
         assert_eq!(hdr_bomb.len(), 1);
@@ -960,6 +969,7 @@ mod tests {
             mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
+            use_proxy_pool: None,
         })
         .await;
         assert_eq!(body_bomb.len(), 1);
@@ -977,6 +987,7 @@ mod tests {
             mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
+            use_proxy_pool: None,
         })
         .await;
         assert_eq!(scope_echo.len(), 1);
@@ -999,6 +1010,7 @@ mod tests {
                 mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
+                use_proxy_pool: None,
             },
             Some(cancelled_tok),
             None,

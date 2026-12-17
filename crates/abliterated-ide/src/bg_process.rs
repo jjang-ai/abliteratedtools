@@ -31,6 +31,8 @@ pub struct BgProcessStartRequest {
     pub scrub_secrets: bool,
     #[serde(default = "default_started_by")]
     pub started_by: String,
+    #[serde(default)]
+    pub extra_env: HashMap<String, String>,
 }
 
 fn default_started_by() -> String {
@@ -368,6 +370,12 @@ impl BgProcessManager {
             .filter(|s| !s.is_empty())
             .map(Path::new);
         let mut cmd = build_shell_command(cmd_trimmed, &canon_cwd, ws_root_opt, req.scrub_secrets)?;
+        for (k, v) in &req.extra_env {
+            let tk = k.trim();
+            if !tk.is_empty() && !tk.contains('\0') && !v.contains('\0') {
+                cmd.env(tk, v);
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -963,6 +971,7 @@ mod tests {
                 cwd: outside.to_string_lossy().to_string(),
                 scrub_secrets: true,
                 started_by: "agent".into(),
+                extra_env: HashMap::new(),
             },
             Some(&dir.to_string_lossy()),
         );
@@ -978,6 +987,7 @@ mod tests {
                     cwd: dir.to_string_lossy().to_string(),
                     scrub_secrets: true,
                     started_by: "agent".into(),
+                    extra_env: HashMap::new(),
                 },
                 Some(&dir.to_string_lossy()),
             )
@@ -1015,6 +1025,7 @@ mod tests {
                     cwd: dir.to_string_lossy().to_string(),
                     scrub_secrets: true,
                     started_by: "agent".into(),
+                    extra_env: HashMap::new(),
                 },
                 Some(&dir.to_string_lossy()),
             )

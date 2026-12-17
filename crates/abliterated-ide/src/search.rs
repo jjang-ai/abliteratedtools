@@ -467,6 +467,39 @@ pub fn search_workspace(query: &SearchQuery) -> Result<Vec<SearchMatch>, String>
     let mut matches = Vec::new();
     let mut visited_entries = 0usize;
 
+    // Fast-path when `root_path` is an explicit single regular file: avoid walking its parent
+    // directory or tripping `.gitignore`/50k-entry limits on large directories like `~/Downloads`.
+    if root.is_file() {
+        let path_str = normalize_path_for_compare(root).to_string_lossy().to_string();
+        let relative_path = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path_str)
+            .to_string();
+        if let Some(content) = read_regular_text_bounded(root, MAX_SEARCH_FILE_BYTES) {
+            for (idx, line) in content.lines().enumerate() {
+                if line.len() > MAX_SEARCH_LINE_BYTES {
+                    continue;
+                }
+                if let Some(m) = re.find(line) {
+                    let preview = safe_truncate_prefix(line.trim_start(), 220);
+                    let col_utf16 = line[..m.start()].encode_utf16().count() + 1;
+                    matches.push(SearchMatch {
+                        file_path: path_str.clone(),
+                        relative_path: relative_path.clone(),
+                        line_number: idx + 1,
+                        column: col_utf16,
+                        line_preview: preview,
+                    });
+                    if matches.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(matches);
+    }
+
     let root_buf = root.to_path_buf();
     let root_filter = root_buf.clone();
     let protected_filter = protected.clone();

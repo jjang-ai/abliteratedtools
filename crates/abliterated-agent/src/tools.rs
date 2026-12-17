@@ -28,6 +28,8 @@ use tokio::process::Command;
 struct HttpCookieEntry {
     value: String,
     secure: bool,
+    domain: Option<String>,
+    path: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -35,6 +37,20 @@ struct HttpRoleSessionJar {
     cookies: HashMap<String, HttpCookieEntry>,
     auth_header: Option<String>,
     auth_is_https: bool,
+    extra_headers: HashMap<String, String>,
+}
+
+pub(crate) struct HttpSessionCookieSnapshot {
+    pub name: String,
+    pub value: String,
+    pub secure: bool,
+    pub domain: Option<String>,
+    pub path: Option<String>,
+}
+
+pub(crate) struct HttpSessionJarSnapshot {
+    pub cookies: Vec<HttpSessionCookieSnapshot>,
+    pub extra_headers: HashMap<String, String>,
 }
 
 type ThreadHttpSessionsMap = HashMap<String, HashMap<(String, String), HttpRoleSessionJar>>;
@@ -377,6 +393,27 @@ fn effective_confining_root_for_path(workspace_root: &str, resolved_target: &str
     workspace_root.to_string()
 }
 
+/// Returns the confining root (`workspace_root` or any matched read-only/read-write mounted folder)
+/// for a pre-validated read target so read/scan/symbol/git/bg-process tools support mounted folders seamlessly.
+pub(crate) fn effective_confining_root_for_read_path(
+    workspace_root: &str,
+    resolved_target: &str,
+) -> String {
+    let target_norm = abliterated_platform::normalize_path_for_compare(Path::new(resolved_target));
+    if let Ok(canon_ws) = std::fs::canonicalize(workspace_root) {
+        let norm_ws = abliterated_platform::normalize_path_for_compare(&canon_ws);
+        if path_starts_with_platform(&target_norm, &norm_ws) {
+            return workspace_root.to_string();
+        }
+    }
+    for m in list_mounted_workspace_folders(workspace_root) {
+        if path_starts_with_platform(&target_norm, &m.path) {
+            return m.path.to_string_lossy().to_string();
+        }
+    }
+    workspace_root.to_string()
+}
+
 fn file_mutation_lock_for(path: &str) -> Arc<Mutex<()>> {
     let key = path.to_string();
     let map = FILE_MUTATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -442,15 +479,91 @@ fn load_thread_shell_cwd(thread_id: &str) -> Option<String> {
         .and_then(|g| g.get(thread_id).cloned())
 }
 
-fn apply_http_session_jar(
+fn cookie_matches_target(entry: &HttpCookieEntry, target_host: &str, target_path: &str, target_is_https: bool) -> bool {
+    if entry.secure && !target_is_https {
+        return false;
+    }
+    if let Some(ref raw_domain) = entry.domain {
+        let d = raw_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let h = target_host.to_ascii_lowercase();
+        if !d.is_empty() && h != d && !h.ends_with(&format!(".{d}")) {
+            return false;
+        }
+    }
+    if let Some(ref cpath) = entry.path {
+        let cp = cpath.trim();
+        if !cp.is_empty() && cp != "/" {
+            let trimmed_cp = cp.trim_end_matches('/');
+            if target_path != trimmed_cp && !target_path.starts_with(&format!("{trimmed_cp}/")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_persisted_session_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-auth-token")
+        || name.eq_ignore_ascii_case("x-csrf-token")
+        || name.eq_ignore_ascii_case("x-xsrf-token")
+}
+
+pub(crate) fn snapshot_http_session_jar(
+    thread_id: &str,
+    session_name: &str,
+    target_url: &str,
+) -> Option<HttpSessionJarSnapshot> {
+    let parsed = reqwest::Url::parse(target_url).ok()?;
+    let (origin, target_is_https) = canonical_http_origin_key(target_url)?;
+    let target_host = parsed.host_str().unwrap_or("");
+    let target_path = parsed.path();
+    let g = thread_http_sessions().lock().ok()?;
+    let jar = g
+        .get(thread_id)
+        .and_then(|m| m.get(&(session_name.to_string(), origin)))?;
+    let mut cookies = Vec::new();
+    for (k, entry) in &jar.cookies {
+        if cookie_matches_target(entry, target_host, target_path, target_is_https) {
+            cookies.push(HttpSessionCookieSnapshot {
+                name: k.clone(),
+                value: entry.value.clone(),
+                secure: entry.secure,
+                domain: entry.domain.clone(),
+                path: entry.path.clone(),
+            });
+        }
+    }
+    cookies.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut extra_headers = HashMap::new();
+    if target_is_https || !jar.auth_is_https {
+        if let Some(ref auth) = jar.auth_header {
+            extra_headers.insert("Authorization".to_string(), auth.clone());
+        }
+        for (hk, hv) in &jar.extra_headers {
+            extra_headers.insert(hk.clone(), hv.clone());
+        }
+    }
+    Some(HttpSessionJarSnapshot {
+        cookies,
+        extra_headers,
+    })
+}
+
+pub(crate) fn apply_http_session_jar(
     thread_id: &str,
     session_name: &str,
     target_url: &str,
     headers: &mut HashMap<String, String>,
 ) {
+    let Some(parsed) = reqwest::Url::parse(target_url).ok() else {
+        return;
+    };
     let Some((origin, target_is_https)) = canonical_http_origin_key(target_url) else {
         return;
     };
+    let target_host = parsed.host_str().unwrap_or("");
+    let target_path = parsed.path();
     let Ok(g) = thread_http_sessions().lock() else {
         return;
     };
@@ -460,17 +573,38 @@ fn apply_http_session_jar(
     else {
         return;
     };
-    let has_cookie = headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
-    if !has_cookie && !jar.cookies.is_empty() {
-        let mut pairs: Vec<String> = jar
-            .cookies
-            .iter()
-            .filter(|(_, entry)| target_is_https || !entry.secure)
-            .map(|(k, entry)| format!("{k}={}", entry.value))
-            .collect();
-        if !pairs.is_empty() {
+    if !jar.cookies.is_empty() {
+        let mut merged_cookies: HashMap<String, String> = HashMap::new();
+        for (k, entry) in &jar.cookies {
+            if cookie_matches_target(entry, target_host, target_path, target_is_https) {
+                merged_cookies.insert(k.clone(), entry.value.clone());
+            }
+        }
+        // Merge any explicit Cookie header on top so caller overrides win without discarding jar cookies
+        let existing_cookie_key = headers
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("cookie"))
+            .cloned();
+        if let Some(ref ck_hdr) = existing_cookie_key {
+            if let Some(raw) = headers.get(ck_hdr) {
+                for part in raw.split(';') {
+                    if let Some((ck, cv)) = part.trim().split_once('=') {
+                        let ck = ck.trim();
+                        if !ck.is_empty() {
+                            merged_cookies.insert(ck.to_string(), cv.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !merged_cookies.is_empty() {
+            let mut pairs: Vec<String> = merged_cookies
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
             pairs.sort();
-            headers.insert("Cookie".to_string(), pairs.join("; "));
+            let key_to_use = existing_cookie_key.unwrap_or_else(|| "Cookie".to_string());
+            headers.insert(key_to_use, pairs.join("; "));
         }
     }
     let has_auth = headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"));
@@ -479,9 +613,16 @@ fn apply_http_session_jar(
             headers.insert("Authorization".to_string(), auth.clone());
         }
     }
+    if target_is_https || !jar.auth_is_https {
+        for (hk, hv) in &jar.extra_headers {
+            if !headers.keys().any(|k| k.eq_ignore_ascii_case(hk)) {
+                headers.insert(hk.clone(), hv.clone());
+            }
+        }
+    }
 }
 
-fn record_http_session_jar(
+pub(crate) fn record_http_session_jar(
     thread_id: &str,
     session_name: &str,
     target_url: &str,
@@ -511,24 +652,68 @@ fn record_http_session_jar(
         if k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty() {
             jar.auth_header = Some(v.trim().to_string());
             jar.auth_is_https = target_is_https;
+        } else if is_persisted_session_header(k)
+            && !v.trim().is_empty()
+            && (jar.extra_headers.len() < 16 || jar.extra_headers.contains_key(k))
+        {
+            jar.extra_headers.insert(k.clone(), v.trim().to_string());
+            if target_is_https {
+                jar.auth_is_https = true;
+            }
         }
     }
     for (k, v) in resp_headers {
+        if (k.eq_ignore_ascii_case("x-csrf-token") || k.eq_ignore_ascii_case("x-xsrf-token"))
+            && !v.trim().is_empty()
+            && (jar.extra_headers.len() < 16 || jar.extra_headers.contains_key(k))
+        {
+            jar.extra_headers.insert(k.clone(), v.trim().to_string());
+        }
         if k.eq_ignore_ascii_case("set-cookie") {
             for line in v.split('\n') {
                 let mut attrs = line.split(';');
                 let first = attrs.next().unwrap_or("").trim();
-                let is_secure = attrs.any(|a| a.trim().eq_ignore_ascii_case("secure"));
+                let mut is_secure = false;
+                let mut domain: Option<String> = None;
+                let mut path: Option<String> = None;
+                let mut is_deleted = false;
+                for raw_attr in attrs {
+                    let attr = raw_attr.trim();
+                    let lower = attr.to_ascii_lowercase();
+                    if lower == "secure" {
+                        is_secure = true;
+                    } else if let Some(val) = lower.strip_prefix("max-age=") {
+                        if val.trim().parse::<i64>().is_ok_and(|secs| secs <= 0) {
+                            is_deleted = true;
+                        }
+                    } else if lower.starts_with("expires=") && lower.contains("1970") {
+                        is_deleted = true;
+                    } else if let Some((ak, av)) = attr.split_once('=') {
+                        let ak_l = ak.trim().to_ascii_lowercase();
+                        let av_t = av.trim();
+                        if ak_l == "domain" && !av_t.is_empty() {
+                            domain = Some(av_t.to_string());
+                        } else if ak_l == "path" && !av_t.is_empty() {
+                            path = Some(av_t.to_string());
+                        }
+                    }
+                }
                 if let Some((ck, cv)) = first.split_once('=') {
                     let ck = ck.trim();
-                    if !ck.is_empty() && (jar.cookies.len() < 64 || jar.cookies.contains_key(ck)) {
-                        jar.cookies.insert(
-                            ck.to_string(),
-                            HttpCookieEntry {
-                                value: cv.trim().to_string(),
-                                secure: is_secure,
-                            },
-                        );
+                    if !ck.is_empty() {
+                        if is_deleted {
+                            jar.cookies.remove(ck);
+                        } else if jar.cookies.len() < 64 || jar.cookies.contains_key(ck) {
+                            jar.cookies.insert(
+                                ck.to_string(),
+                                HttpCookieEntry {
+                                    value: cv.trim().to_string(),
+                                    secure: is_secure,
+                                    domain,
+                                    path,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -944,7 +1129,12 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
     if tool_name == "proxy_pool" && matches!(action.as_str(), "status" | "list" | "") {
         return false;
     }
-    if tool_name == "local_proxy_control" && matches!(action.as_str(), "status" | "ca_status" | "") {
+    if tool_name == "local_proxy_control"
+        && matches!(action.as_str(), "status" | "ca_status" | "list_intercepts" | "")
+    {
+        return false;
+    }
+    if tool_name == "http_role_session" && matches!(action.as_str(), "list" | "inspect" | "") {
         return false;
     }
     if tool_name == "scope_manage_rules" && matches!(action.as_str(), "list" | "") {
@@ -982,6 +1172,7 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
                 | "http_send_request"
                 | "http_fuzz_batch"
                 | "http_security_audit"
+                | "http_role_session"
                 | "proxy_pool"
                 | "local_proxy_control"
                 | "scope_manage_rules"
@@ -1091,6 +1282,7 @@ pub fn is_tool_allowed(tool_name: &str, enabled: &EnabledTools, read_only_only: 
         | "http_send_request"
         | "http_fuzz_batch"
         | "http_security_audit"
+        | "http_role_session"
         | "headless_browser"
         | "proxy_pool"
         | "local_proxy_control"
@@ -1234,6 +1426,7 @@ fn openai_tool_definitions_with_options(
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
+                        "path": { "type": "string", "description": "Optional subfolder or mounted folder" },
                         "limit": { "type": "integer", "description": "Default 40, max 100" }
                     },
                     "required": ["query"]
@@ -1249,6 +1442,7 @@ fn openai_tool_definitions_with_options(
                     "type": "object",
                     "properties": {
                         "symbol": { "type": "string" },
+                        "path": { "type": "string", "description": "Optional subfolder or mounted folder" },
                         "limit": { "type": "integer", "description": "Default 50, max 200" }
                     },
                     "required": ["symbol"]
@@ -1402,7 +1596,12 @@ fn openai_tool_definitions_with_options(
             "function": {
                 "name": "git_status",
                 "description": "Show git branch and changed/untracked files.",
-                "parameters": { "type": "object", "properties": {} }
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional subfolder or mounted git repo path" }
+                    }
+                }
             }
         }));
         defs.push(json!({
@@ -1414,6 +1613,7 @@ fn openai_tool_definitions_with_options(
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
+                        "repo_path": { "type": "string", "description": "Optional mounted git repository root" },
                         "scope": { "type": "string", "enum": ["all", "staged", "unstaged"] },
                         "stat_only": { "type": "boolean" }
                     }
@@ -1429,7 +1629,8 @@ fn openai_tool_definitions_with_options(
                     "type": "object",
                     "properties": {
                         "limit": { "type": "integer", "description": "Default 15, max 50" },
-                        "path": { "type": "string" }
+                        "path": { "type": "string" },
+                        "repo_path": { "type": "string", "description": "Optional mounted git repository root" }
                     }
                 }
             }
@@ -1443,7 +1644,8 @@ fn openai_tool_definitions_with_options(
                     "type": "object",
                     "properties": {
                         "hash": { "type": "string" },
-                        "path": { "type": "string" }
+                        "path": { "type": "string" },
+                        "repo_path": { "type": "string", "description": "Optional mounted git repository root" }
                     },
                     "required": ["hash"]
                 }
@@ -1454,7 +1656,12 @@ fn openai_tool_definitions_with_options(
             "function": {
                 "name": "git_branches",
                 "description": "List local git branches.",
-                "parameters": { "type": "object", "properties": {} }
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional mounted git repository root" }
+                    }
+                }
             }
         }));
     }
@@ -1485,6 +1692,7 @@ fn openai_tool_definitions_with_options(
                     "properties": {
                         "command": { "type": "string" },
                         "cwd": { "type": "string" },
+                        "use_local_proxy": { "type": "boolean", "description": "Inject HTTP_PROXY/HTTPS_PROXY + local CA env vars when Local MITM Proxy is running" },
                         "timeout_secs": { "type": "integer", "description": "5..=300, default 90" }
                     },
                     "required": ["command"]
@@ -1512,9 +1720,9 @@ fn openai_tool_definitions_with_options(
             "function": {
                 "name": "local_proxy_control",
                 "description": if read_only_only {
-                    "Inspect local MITM Proxy & Root CA status."
+                    "Inspect local MITM Proxy, Root CA, and pending intercept queue."
                 } else {
-                    "Inspect or control local HTTPQL MITM Proxy."
+                    "Start/stop/configure local HTTPQL MITM Proxy, Root CA, and Breakpoint Intercept queue."
                 },
                 "parameters": {
                     "type": "object",
@@ -1522,12 +1730,59 @@ fn openai_tool_definitions_with_options(
                         "action": {
                             "type": "string",
                             "enum": if read_only_only {
-                                json!(["status", "ca_status"])
+                                json!(["status", "ca_status", "list_intercepts"])
                             } else {
-                                json!(["status", "ca_status", "set_mitm", "set_intercept", "stop"])
+                                json!(["status", "ca_status", "start", "stop", "set_mitm", "set_intercept", "generate_ca", "export_ca", "list_intercepts", "resolve_intercept", "drop_all_intercepts"])
                             }
                         },
-                        "enabled": { "type": "boolean" }
+                        "enabled": { "type": "boolean" },
+                        "host": { "type": "string", "description": "Loopback bind host for action='start' (default 127.0.0.1)" },
+                        "port": { "type": "integer", "description": "Loopback bind port for action='start' (default 8080)" },
+                        "mitm_enabled": { "type": "boolean" },
+                        "allow_insecure_tls": { "type": "boolean" },
+                        "overwrite": { "type": "boolean", "description": "Overwrite existing CA for action='generate_ca'" },
+                        "path": { "type": "string", "description": "Workspace-relative destination file for action='export_ca'" },
+                        "intercept_id": { "type": "string", "description": "Pending intercept ID for action='resolve_intercept'" },
+                        "decision": { "type": "string", "enum": ["forward", "drop"], "description": "Resolution action for resolve_intercept" },
+                        "method": { "type": "string" },
+                        "url": { "type": "string" },
+                        "headers": { "type": "object" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "http_role_session",
+                "description": if read_only_only {
+                    "List or inspect named HTTP role session jars (cookies, Authorization, API/CSRF headers)."
+                } else {
+                    "Manage named HTTP role session jars and replay an endpoint across multiple roles (IDOR/BOLA diff_replay)."
+                },
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": if read_only_only {
+                                json!(["list", "inspect"])
+                            } else {
+                                json!(["list", "inspect", "set", "clear", "diff_replay"])
+                            }
+                        },
+                        "session_name": { "type": "string" },
+                        "origin": { "type": "string", "description": "Origin URL (e.g. https://target.local:8443)" },
+                        "url": { "type": "string", "description": "Target URL for action='diff_replay' or 'set'" },
+                        "method": { "type": "string", "description": "HTTP method for diff_replay (default GET)" },
+                        "headers": { "type": "object" },
+                        "cookies": { "type": "object", "description": "Cookie name->value map for action='set'" },
+                        "body": { "type": "string" },
+                        "compare_sessions": { "type": "array", "items": { "type": "string" }, "description": "2..=4 role session names (or 'anon') to compare on diff_replay" },
+                        "insecure_tls": { "type": "boolean" },
+                        "use_proxy_pool": { "type": "boolean" }
                     },
                     "required": ["action"]
                 }
@@ -1569,6 +1824,8 @@ fn openai_tool_definitions_with_options(
                             "headers": { "type": "object" },
                             "body_template": { "type": "string" },
                             "payloads": { "type": "array", "items": { "type": "string" } },
+                            "session_name": { "type": "string", "description": "Named HTTP role session jar to inject cookies/auth headers" },
+                            "use_proxy_pool": { "type": "boolean", "description": "Default true" },
                             "insecure_tls": { "type": "boolean" },
                             "timeout_secs": { "type": "integer", "description": "1..=90, default 20" }
                         },
@@ -1633,12 +1890,23 @@ fn openai_tool_definitions_with_options(
                 "type": "function",
                 "function": {
                     "name": "run_scanner",
-                    "description": "Run local CLI security scanner (semgrep, gitleaks, nmap, nuclei) with RoE enforcement.",
+                    "description": "Run local CLI security/Web3/recon scanner (semgrep, gitleaks, trivy, slither, aderyn, forge, nmap, nuclei, httpx, subfinder, katana) with RoE enforcement & partial-on-timeout capture.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "tool_id": { "type": "string", "enum": ["semgrep", "gitleaks", "nmap", "nuclei"] },
-                            "target": { "type": "string", "description": "Host/URL for nmap or nuclei" }
+                            "tool_id": {
+                                "type": "string",
+                                "enum": ["semgrep", "gitleaks", "trivy", "slither", "aderyn", "forge", "nmap", "nuclei", "httpx", "subfinder", "katana"]
+                            },
+                            "target": { "type": "string", "description": "Host/URL (network scanners) or subfolder/mounted path (local scanners)" },
+                            "config": { "type": "string", "description": "Semgrep config (e.g. 'p/security-audit')" },
+                            "tags": { "type": "string", "description": "Nuclei template tags (e.g. 'cve,misconfig')" },
+                            "ports": { "type": "string", "description": "Nmap port spec (e.g. '80,443,8080-8090')" },
+                            "service_version": { "type": "boolean", "description": "Enable nmap -sV service fingerprinting" },
+                            "scan_git": { "type": "boolean", "description": "Scan git history in gitleaks (default false)" },
+                            "timeout_secs": { "type": "integer", "description": "10..=300, default 120" },
+                            "max_rate": { "type": "integer", "description": "Requests/sec cap for nuclei/httpx/katana (1..=250)" },
+                            "proxy_url": { "type": "string", "description": "Loopback HTTP proxy URL for nuclei/httpx/katana" }
                         },
                         "required": ["tool_id"]
                     }
@@ -1668,6 +1936,7 @@ fn openai_tool_definitions_with_options(
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "path": { "type": "string", "description": "Optional subfolder or mounted folder" },
                         "ecosystem": { "type": "string", "enum": ["npm", "cargo", "pypi", "golang"] },
                         "flagged_only": { "type": "boolean" },
                         "query": { "type": "string" },
@@ -1722,7 +1991,7 @@ fn openai_tool_definitions_with_options(
                     "mode": { "type": "string", "enum": ["harness", "ide", "read_only", "read_write"], "description": "Shell mode (set_shell_mode) or access mode (mount_folder, default read_only)" },
                     "view": {
                         "type": "string",
-                        "enum": ["explorer", "search", "git", "engagement", "http", "repeater", "scanners", "graph", "swarm", "telemetry", "settings", "terminal", "proxy", "processes"]
+                        "enum": ["explorer", "search", "git", "engagement", "http", "repeater", "scanners", "graph", "swarm", "telemetry", "settings", "terminal", "proxy", "processes", "problems", "tool-runs", "audit-log", "workspaces"]
                     },
                     "settings_section": { "type": "string" },
                     "path": { "type": "string", "description": "File path (open_file) or external folder/file path (mount_folder)" },
@@ -2747,6 +3016,7 @@ pub async fn execute_tool(
         }
         "workspace_symbols" => {
             let query_owned = args.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+            let raw_sub = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -2754,16 +3024,20 @@ pub async fn execute_tool(
                 .clamp(1, 100) as usize;
             let root_owned = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&root_owned, "") {
-                    return blocked_res("local", reason, started);
-                }
-                match symbols::search_workspace_symbols(&root_owned, &query_owned, limit) {
+                let target_root = match resolve_confined_workspace_path(&root_owned, &raw_sub) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                match symbols::search_workspace_symbols(&target_root, &query_owned, limit) {
                     Ok(hits) => {
                         let body = if hits.is_empty() {
                             format!("No workspace symbols matched '{query_owned}'.")
                         } else {
                             hits.iter()
-                                .map(|s| format!("[{}] {} — {}:{}", s.kind, s.name, s.relative_path, s.line_number))
+                                .map(|s| {
+                                    let disp = rel_display(&root_owned, &s.file_path);
+                                    format!("[{}] {} — {}:{}", s.kind, s.name, disp, s.line_number)
+                                })
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
@@ -2786,6 +3060,7 @@ pub async fn execute_tool(
         }
         "find_references" => {
             let sym_owned = args.get("symbol").and_then(Value::as_str).unwrap_or("").to_string();
+            let raw_sub = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -2793,10 +3068,11 @@ pub async fn execute_tool(
                 .clamp(1, 200) as usize;
             let root_owned = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&root_owned, "") {
-                    return blocked_res("local", reason, started);
-                }
-                match symbols::find_symbol_references(&root_owned, &sym_owned, limit) {
+                let target_root = match resolve_confined_workspace_path(&root_owned, &raw_sub) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                match symbols::find_symbol_references(&target_root, &sym_owned, limit) {
                     Ok(refs) => {
                         let call_sites = refs.iter().filter(|r| r.is_call_site).count();
                         let body = if refs.is_empty() {
@@ -2805,7 +3081,8 @@ pub async fn execute_tool(
                             refs.iter()
                                 .map(|r| {
                                     let tag = if r.is_call_site { "CALL" } else { "REF" };
-                                    format!("[{tag}] {}:{} — {}", r.relative_path, r.line_number, r.line_text)
+                                    let disp = rel_display(&root_owned, &r.file_path);
+                                    format!("[{tag}] {}:{} — {}", disp, r.line_number, r.line_text)
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n")
@@ -3690,6 +3967,31 @@ pub async fn execute_tool(
             for (k, v) in worker_env {
                 cmd.env(k, v);
             }
+            if args.get("use_local_proxy").and_then(Value::as_bool).unwrap_or(false) {
+                let proxy_addr = match extras.live_proxy {
+                    Some(p) => p.running_bind_addr(),
+                    None => extras.active_proxy_addr.map(str::to_string),
+                };
+                if let Some(addr) = proxy_addr {
+                    let proxy_url = if addr.starts_with("http://") || addr.starts_with("https://") {
+                        addr
+                    } else {
+                        format!("http://{addr}")
+                    };
+                    cmd.env("HTTP_PROXY", &proxy_url)
+                        .env("HTTPS_PROXY", &proxy_url)
+                        .env("http_proxy", &proxy_url)
+                        .env("https_proxy", &proxy_url)
+                        .env("ALL_PROXY", &proxy_url);
+                    let ca = abliterated_security::ca::get_local_ca_status();
+                    if ca.exists && !ca.cert_path.is_empty() {
+                        cmd.env("SSL_CERT_FILE", &ca.cert_path)
+                            .env("REQUESTS_CA_BUNDLE", &ca.cert_path)
+                            .env("NODE_EXTRA_CA_CERTS", &ca.cert_path)
+                            .env("CURL_CA_BUNDLE", &ca.cert_path);
+                    }
+                }
+            }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => return err_res("local", format!("pty_exec failed to spawn: {e}"), started),
@@ -3885,26 +4187,13 @@ pub async fn execute_tool(
                     Ok(p) => p,
                     Err(reason) => return blocked_res("local", reason, started),
                 };
-                let (effective_root, effective_include) = if Path::new(&search_root).is_file() {
-                    let parent = Path::new(&search_root)
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| ws_root.clone());
-                    let fname = Path::new(&search_root)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(String::from);
-                    (parent, fname.or(include_glob))
-                } else {
-                    (search_root, include_glob)
-                };
                 let q = search::SearchQuery {
-                    root_path: effective_root,
+                    root_path: search_root,
                     pattern: pattern.clone(),
                     is_regex,
                     case_sensitive,
                     max_results: Some(limit.saturating_add(1)),
-                    include_glob: effective_include,
+                    include_glob,
                     exclude_glob,
                 };
                 match search::search_workspace(&q) {
@@ -3948,12 +4237,14 @@ pub async fn execute_tool(
             .await
         }
         "git_status" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&ws_root, "") {
-                    return blocked_res("local", reason, started);
-                }
-                let summary = git_ops::git_summary(&ws_root);
+                let target_root = match resolve_confined_workspace_path(&ws_root, &raw_path) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                let summary = git_ops::git_summary(&target_root);
                 let out = serde_json::to_string_pretty(&summary).unwrap_or_default();
                 let safe = wrap_quarantine("git_status", &out, quarantine_target_data);
                 ok_res(
@@ -3972,6 +4263,12 @@ pub async fn execute_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            let repo_path_raw = args
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let scope = args
                 .get("scope")
                 .and_then(Value::as_str)
@@ -3981,27 +4278,36 @@ pub async fn execute_tool(
             let stat_only = args.get("stat_only").and_then(Value::as_bool).unwrap_or(false);
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&ws_root, "") {
-                    return blocked_res("local", reason, started);
-                }
+                let mut effective_repo = match resolve_confined_workspace_path(&ws_root, &repo_path_raw) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
                 let normalized_rel = if let Some(ref p) = rel_path {
                     let full = match resolve_confined_workspace_path(&ws_root, p) {
                         Ok(f) => f,
                         Err(reason) => return blocked_res("local", reason, started),
                     };
+                    if repo_path_raw.is_empty() {
+                        effective_repo = effective_confining_root_for_read_path(&ws_root, &full);
+                    }
                     let canon_root = abliterated_platform::normalize_path_for_compare(
-                        &std::fs::canonicalize(&ws_root)
-                            .unwrap_or_else(|_| PathBuf::from(&ws_root)),
+                        &std::fs::canonicalize(&effective_repo)
+                            .unwrap_or_else(|_| PathBuf::from(&effective_repo)),
                     );
-                    Some(
-                        strip_prefix_platform(Path::new(&full), &canon_root)
-                            .map(|r| r.to_string_lossy().to_string())
-                            .unwrap_or_else(|| p.to_string()),
-                    )
+                    let norm_full = abliterated_platform::normalize_path_for_compare(Path::new(&full));
+                    if paths_equal_platform(&norm_full, &canon_root) {
+                        None
+                    } else {
+                        Some(
+                            strip_prefix_platform(&norm_full, &canon_root)
+                                .map(|r| r.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.to_string()),
+                        )
+                    }
                 } else {
                     None
                 };
-                match git_ops::git_diff_with_options(&ws_root, normalized_rel.as_deref(), &scope, stat_only) {
+                match git_ops::git_diff_with_options(&effective_repo, normalized_rel.as_deref(), &scope, stat_only) {
                     Ok(diff) => {
                         let summary = if diff.trim().is_empty() {
                             "No git diff changes".to_string()
@@ -4024,15 +4330,22 @@ pub async fn execute_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            let repo_path_raw = args
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&ws_root, "") {
-                    return blocked_res("local", reason, started);
-                }
+                let effective_repo = match resolve_confined_workspace_path(&ws_root, &repo_path_raw) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
                 let res = if let Some(ref p) = rel_path {
-                    git_ops::git_show_file_at_commit(&ws_root, &hash, p)
+                    git_ops::git_show_file_at_commit(&effective_repo, &hash, p)
                 } else {
-                    git_ops::git_show_commit_diff(&ws_root, &hash)
+                    git_ops::git_show_commit_diff(&effective_repo, &hash)
                 };
                 match res {
                     Ok(text) => {
@@ -4056,13 +4369,43 @@ pub async fn execute_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            let repo_path_raw = args
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&ws_root, "") {
-                    return blocked_res("local", reason, started);
-                }
-                let body_res: Result<(usize, String), String> = if let Some(ref p) = rel_path {
-                    git_ops::git_file_log(&ws_root, p, limit).map(|entries| {
+                let mut effective_repo = match resolve_confined_workspace_path(&ws_root, &repo_path_raw) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                let normalized_rel = if let Some(ref p) = rel_path {
+                    if let Ok(full) = resolve_confined_workspace_path(&ws_root, p) {
+                        if repo_path_raw.is_empty() {
+                            effective_repo = effective_confining_root_for_read_path(&ws_root, &full);
+                        }
+                        let canon_root = abliterated_platform::normalize_path_for_compare(
+                            &std::fs::canonicalize(&effective_repo)
+                                .unwrap_or_else(|_| PathBuf::from(&effective_repo)),
+                        );
+                        let norm_full = abliterated_platform::normalize_path_for_compare(Path::new(&full));
+                        if paths_equal_platform(&norm_full, &canon_root) {
+                            None
+                        } else {
+                            strip_prefix_platform(&norm_full, &canon_root)
+                                .map(|r| r.to_string_lossy().to_string())
+                                .or_else(|| Some(p.clone()))
+                        }
+                    } else {
+                        Some(p.clone())
+                    }
+                } else {
+                    None
+                };
+                let body_res: Result<(usize, String), String> = if let Some(ref p) = normalized_rel {
+                    git_ops::git_file_log(&effective_repo, p, limit).map(|entries| {
                         let b = entries
                             .iter()
                             .map(|c| format!("{} | {} | {} | {}", c.short_hash, c.relative_time, c.author, c.subject))
@@ -4071,7 +4414,7 @@ pub async fn execute_tool(
                         (entries.len(), b)
                     })
                 } else {
-                    git_ops::git_log(&ws_root, limit).map(|entries| {
+                    git_ops::git_log(&effective_repo, limit).map(|entries| {
                         let b = entries
                             .iter()
                             .map(|c| format!("{} | {} | {} | {}", c.short_hash, c.relative_time, c.author, c.subject))
@@ -4091,12 +4434,14 @@ pub async fn execute_tool(
             .await
         }
         "git_branches" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&ws_root, "") {
-                    return blocked_res("local", reason, started);
-                }
-                match git_ops::git_list_branches(&ws_root) {
+                let target_root = match resolve_confined_workspace_path(&ws_root, &raw_path) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                match git_ops::git_list_branches(&target_root) {
                     Ok(branches) => {
                         let body = branches
                             .iter()
@@ -4150,14 +4495,30 @@ pub async fn execute_tool(
                 if let Err(reason) = resolve_confined_workspace_path(&root_owned, "") {
                     return blocked_res("local", reason, started);
                 }
-                if let Some(sp) = subpath_owned.as_deref() {
-                    if let Err(reason) = resolve_confined_workspace_path(&root_owned, sp) {
-                        return blocked_res("local", reason, started);
-                    }
-                }
+                let (scan_root, scan_sub, scanned_path_opt) = if let Some(sp) = subpath_owned.as_deref() {
+                    let resolved = match resolve_confined_workspace_path(&root_owned, sp) {
+                        Ok(p) => p,
+                        Err(reason) => return blocked_res("local", reason, started),
+                    };
+                    let eff_root = effective_confining_root_for_read_path(&root_owned, &resolved);
+                    let norm_eff = abliterated_platform::normalize_path_for_compare(
+                        &std::fs::canonicalize(&eff_root).unwrap_or_else(|_| PathBuf::from(&eff_root)),
+                    );
+                    let norm_res = abliterated_platform::normalize_path_for_compare(Path::new(&resolved));
+                    let sub_rel = if paths_equal_platform(&norm_res, &norm_eff) {
+                        None
+                    } else {
+                        strip_prefix_platform(&norm_res, &norm_eff)
+                            .map(|r| r.to_string_lossy().to_string())
+                            .or_else(|| Some(sp.to_string()))
+                    };
+                    (eff_root, sub_rel, Some(resolved))
+                } else {
+                    (root_owned.clone(), None, None)
+                };
                 match sast::scan_workspace_sast_filtered(
-                    &root_owned,
-                    subpath_owned.as_deref(),
+                    &scan_root,
+                    scan_sub.as_deref(),
                     min_sev_owned.as_deref(),
                     max_f,
                 ) {
@@ -4168,6 +4529,7 @@ pub async fn execute_tool(
                                 crate::autonomous_tools::AutonomousUiNotification::SastDiagnosticsUpdated {
                                     source: "abliterated-sast".into(),
                                     replace_source,
+                                    scanned_path: scanned_path_opt,
                                     diagnostics: diags_val,
                                 },
                             );
@@ -4240,13 +4602,15 @@ pub async fn execute_tool(
                 .and_then(Value::as_u64)
                 .map(|n| n.clamp(1, 200) as usize)
                 .unwrap_or(60);
+            let raw_sub = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let root_owned = workspace_root.to_string();
             let tid_owned = thread_id.to_string();
             run_blocking_tool(started, move || {
-                if let Err(reason) = resolve_confined_workspace_path(&root_owned, "") {
-                    return blocked_res("local", reason, started);
-                }
-                match sbom::inventory_workspace_sbom(&root_owned) {
+                let target_root = match resolve_confined_workspace_path(&root_owned, &raw_sub) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                match sbom::inventory_workspace_sbom(&target_root) {
                     Ok(inv) => {
                         if let Ok(inv_val) = serde_json::to_value(&inv) {
                             crate::autonomous_tools::push_pending_ui_event(
@@ -4517,13 +4881,23 @@ pub async fn execute_tool(
                     Err(reason) => return blocked_res("local", reason, started),
                 };
                 let norm_root = abliterated_platform::normalize_path_for_compare(Path::new(&confined_root));
-                match database.list_checkpoints_for_workspace(limit, Some(&confined_root)) {
+                let mounted_roots = list_mounted_workspace_folders(&raw_root);
+                let fetch_limit = if mounted_roots.is_empty() { limit } else { (limit * 2).min(200) };
+                let list_res = if mounted_roots.is_empty() {
+                    database.list_checkpoints_for_workspace(fetch_limit, Some(&confined_root))
+                } else {
+                    database.list_checkpoints_for_workspace(fetch_limit, None)
+                };
+                match list_res {
                     Ok(records) => {
                         let scoped: Vec<String> = records
                             .into_iter()
                             .filter(|c| {
                                 let norm_p = abliterated_platform::normalize_path_for_compare(Path::new(&c.file_path));
                                 path_starts_with_platform(&norm_p, &norm_root)
+                                    || mounted_roots
+                                        .iter()
+                                        .any(|m| path_starts_with_platform(&norm_p, &m.path))
                             })
                             .take(limit)
                             .map(|c| {
@@ -4585,7 +4959,7 @@ pub async fn execute_tool(
                 .unwrap_or("status")
                 .trim()
                 .to_ascii_lowercase();
-            if read_only_only && !matches!(action.as_str(), "status" | "ca_status") {
+            if read_only_only && !matches!(action.as_str(), "status" | "ca_status" | "list_intercepts") {
                 return blocked_res(
                     "local",
                     format!("local_proxy_control action '{action}' is blocked in read-only mode"),
@@ -4594,12 +4968,73 @@ pub async fn execute_tool(
             }
             if action == "ca_status" {
                 let st = abliterated_security::ca::get_local_ca_status();
+                // Redact private key filesystem path from LLM tool output!
+                let safe_ca = json!({
+                    "exists": st.exists,
+                    "certPath": st.cert_path,
+                    "fingerprintSha256": st.fingerprint_sha256,
+                });
                 return ok_res(
                     "local",
                     if st.exists { "Local Root CA ready".into() } else { "Local Root CA not generated".into() },
-                    serde_json::to_string_pretty(&st).unwrap_or_default(),
+                    serde_json::to_string_pretty(&safe_ca).unwrap_or_default(),
                     started,
                 );
+            }
+            if action == "generate_ca" {
+                let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+                let res = tokio::task::spawn_blocking(move || {
+                    abliterated_security::ca::generate_local_ca(overwrite)
+                })
+                .await
+                .map_err(|e| format!("generate_ca task failed: {e}"))
+                .and_then(|r| r);
+                match res {
+                    Ok(st) => {
+                        if let Some(proxy) = extras.live_proxy {
+                            proxy.reload_ca_signer();
+                        }
+                        let safe_ca = json!({
+                            "exists": st.exists,
+                            "certPath": st.cert_path,
+                            "fingerprintSha256": st.fingerprint_sha256,
+                        });
+                        return ok_res(
+                            "local",
+                            "Generated Local Root CA certificate".into(),
+                            serde_json::to_string_pretty(&safe_ca).unwrap_or_default(),
+                            started,
+                        );
+                    }
+                    Err(e) => return err_res("local", format!("generate_ca failed: {e}"), started),
+                }
+            }
+            if action == "export_ca" {
+                let raw_dest = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("abliterated-ca.pem")
+                    .trim();
+                let confined_dest = match resolve_confined_workspace_write_path(workspace_root, raw_dest) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                let dest_clone = confined_dest.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    abliterated_security::ca::export_local_ca_cert_to(Path::new(&dest_clone))
+                })
+                .await
+                .map_err(|e| format!("export_ca task failed: {e}"))
+                .and_then(|r| r);
+                return match res {
+                    Ok(saved) => ok_res(
+                        "local",
+                        format!("Exported public Root CA cert to {}", rel_display(workspace_root, &saved)),
+                        json!({ "ok": true, "path": saved }).to_string(),
+                        started,
+                    ),
+                    Err(e) => err_res("local", format!("export_ca failed: {e}"), started),
+                };
             }
             let Some(proxy) = extras.live_proxy else {
                 if action == "status" {
@@ -4624,19 +5059,149 @@ pub async fn execute_tool(
             match action.as_str() {
                 "status" => {
                     let addr = proxy.running_bind_addr();
+                    let pending_count = proxy.list_pending_intercepts().len();
                     let payload = json!({
                         "running": addr.is_some(),
                         "bindAddr": addr,
                         "mitmEnabled": proxy.is_mitm_enabled(),
                         "interceptEnabled": proxy.is_intercept_enabled(),
+                        "pendingIntercepts": pending_count,
                     });
                     ok_res(
                         "local",
                         match &addr {
-                            Some(a) => format!("Local MITM proxy running on {a}"),
+                            Some(a) => format!("Local MITM proxy running on {a} ({pending_count} intercepted)"),
                             None => "Local MITM proxy stopped".into(),
                         },
                         serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                        started,
+                    )
+                }
+                "start" => {
+                    let host = args
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .unwrap_or("127.0.0.1")
+                        .trim()
+                        .to_string();
+                    let port = args
+                        .get("port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8080)
+                        .min(65535) as u16;
+                    let mitm_opt = args.get("mitm_enabled").and_then(Value::as_bool);
+                    let insecure_opt = args.get("allow_insecure_tls").and_then(Value::as_bool);
+                    proxy.set_mandatory_scope_attestation(extras.mandatory_scope_attestation);
+                    abliterated_security::proxy::set_active_proxy_workspace(Some(workspace_root));
+                    match proxy
+                        .start_with_default_hooks(
+                            host,
+                            port,
+                            scope_rules.to_vec(),
+                            mitm_opt,
+                            insecure_opt,
+                        )
+                        .await
+                    {
+                        Ok(bound) => {
+                            crate::autonomous_tools::push_pending_ui_event(
+                                thread_id,
+                                crate::autonomous_tools::AutonomousUiNotification::ProxyStateChanged {
+                                    running: true,
+                                    bind_addr: Some(bound.clone()),
+                                    mitm_enabled: proxy.is_mitm_enabled(),
+                                    intercept_enabled: proxy.is_intercept_enabled(),
+                                },
+                            );
+                            ok_res(
+                                "local",
+                                format!("Started local HTTPQL MITM Proxy on {bound}"),
+                                json!({
+                                    "running": true,
+                                    "bindAddr": bound,
+                                    "mitmEnabled": proxy.is_mitm_enabled(),
+                                    "interceptEnabled": proxy.is_intercept_enabled(),
+                                })
+                                .to_string(),
+                                started,
+                            )
+                        }
+                        Err(e) => err_res("local", format!("start proxy failed: {e}"), started),
+                    }
+                }
+                "list_intercepts" => {
+                    let items = proxy.list_pending_intercepts();
+                    let out = serde_json::to_string_pretty(&items).unwrap_or_default();
+                    let safe = wrap_quarantine("local_proxy_control", &out, quarantine_target_data);
+                    ok_res(
+                        "local",
+                        format!("{} pending intercepted request(s)", items.len()),
+                        safe,
+                        started,
+                    )
+                }
+                "resolve_intercept" => {
+                    let intercept_id = args
+                        .get("intercept_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if intercept_id.is_empty() {
+                        return err_res(
+                            "local",
+                            "local_proxy_control action='resolve_intercept' requires 'intercept_id'".into(),
+                            started,
+                        );
+                    }
+                    let decision = match args
+                        .get("decision")
+                        .and_then(Value::as_str)
+                        .unwrap_or("forward")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "drop" => "drop".to_string(),
+                        _ => "forward".to_string(),
+                    };
+                    let mod_headers = args.get("headers").and_then(Value::as_object).map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect::<HashMap<String, String>>()
+                    });
+                    let ok = proxy.resolve_intercept(
+                        intercept_id,
+                        abliterated_security::proxy::InterceptResolution {
+                            action: decision.clone(),
+                            method: args.get("method").and_then(Value::as_str).map(String::from),
+                            url: args.get("url").and_then(Value::as_str).map(String::from),
+                            headers: mod_headers,
+                            body: args.get("body").and_then(Value::as_str).map(String::from),
+                        },
+                    );
+                    if ok {
+                        ok_res(
+                            "local",
+                            format!("Resolved intercept '{intercept_id}' -> {decision}"),
+                            json!({ "ok": true, "interceptId": intercept_id, "decision": decision }).to_string(),
+                            started,
+                        )
+                    } else {
+                        err_res(
+                            "local",
+                            format!("Pending intercept '{intercept_id}' not found or already resolved"),
+                            started,
+                        )
+                    }
+                }
+                "drop_all_intercepts" => {
+                    let count = proxy.list_pending_intercepts().len();
+                    proxy.drop_all_pending_intercepts();
+                    ok_res(
+                        "local",
+                        format!("Dropped {count} pending intercepted request(s)"),
+                        json!({ "ok": true, "dropped": count }).to_string(),
                         started,
                     )
                 }
@@ -4706,6 +5271,349 @@ pub async fn execute_tool(
                 _ => err_res("local", format!("Unsupported local_proxy_control action '{action}'"), started),
             }
         }
+        "http_role_session" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            if read_only_only && !matches!(action.as_str(), "list" | "inspect") {
+                return blocked_res(
+                    "local",
+                    format!("http_role_session action '{action}' is blocked in read-only mode"),
+                    started,
+                );
+            }
+            match action.as_str() {
+                "list" => {
+                    let entries: Vec<Value> = thread_http_sessions()
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.get(thread_id).map(|m| {
+                                let mut rows: Vec<Value> = m
+                                    .iter()
+                                    .map(|((sname, origin), jar)| {
+                                        json!({
+                                            "sessionName": sname,
+                                            "origin": origin,
+                                            "cookieCount": jar.cookies.len(),
+                                            "cookieNames": jar.cookies.keys().cloned().collect::<Vec<_>>(),
+                                            "hasAuthorization": jar.auth_header.is_some(),
+                                            "extraHeaders": jar.extra_headers.keys().cloned().collect::<Vec<_>>(),
+                                        })
+                                    })
+                                    .collect();
+                                rows.sort_by(|a, b| {
+                                    a["sessionName"]
+                                        .as_str()
+                                        .cmp(&b["sessionName"].as_str())
+                                        .then_with(|| a["origin"].as_str().cmp(&b["origin"].as_str()))
+                                });
+                                rows
+                            })
+                        })
+                        .unwrap_or_default();
+                    ok_res(
+                        "local",
+                        format!("{} HTTP role session jar(s) active", entries.len()),
+                        serde_json::to_string_pretty(&entries).unwrap_or_default(),
+                        started,
+                    )
+                }
+                "inspect" => {
+                    let want_name = args
+                        .get("session_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let matches: Vec<Value> = thread_http_sessions()
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.get(thread_id).map(|m| {
+                                m.iter()
+                                    .filter(|((sname, _), _)| want_name.is_none_or(|w| sname == w))
+                                    .map(|((sname, origin), jar)| {
+                                        let cookies: Vec<Value> = jar
+                                            .cookies
+                                            .iter()
+                                            .map(|(k, c)| {
+                                                let preview = if c.value.chars().count() > 10 {
+                                                    format!("{}…({} chars)", safe_truncate_prefix(&c.value, 6), c.value.len())
+                                                } else {
+                                                    format!("({} chars)", c.value.len())
+                                                };
+                                                json!({
+                                                    "name": k,
+                                                    "valuePreview": preview,
+                                                    "secure": c.secure,
+                                                    "domain": c.domain,
+                                                    "path": c.path,
+                                                })
+                                            })
+                                            .collect();
+                                        let auth_scheme = jar.auth_header.as_deref().map(|a| {
+                                            a.split_whitespace().next().unwrap_or("set").to_string()
+                                        });
+                                        json!({
+                                            "sessionName": sname,
+                                            "origin": origin,
+                                            "authScheme": auth_scheme,
+                                            "authIsHttps": jar.auth_is_https,
+                                            "extraHeaderNames": jar.extra_headers.keys().cloned().collect::<Vec<_>>(),
+                                            "cookies": cookies,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .unwrap_or_default();
+                    ok_res(
+                        "local",
+                        format!("Inspected {} HTTP role session jar(s)", matches.len()),
+                        serde_json::to_string_pretty(&matches).unwrap_or_default(),
+                        started,
+                    )
+                }
+                "set" => {
+                    let Some(sname) = args
+                        .get("session_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return err_res("local", "http_role_session action='set' requires 'session_name'".into(), started);
+                    };
+                    let origin_url = args
+                        .get("origin")
+                        .or_else(|| args.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let Some((origin, is_https)) = canonical_http_origin_key(origin_url) else {
+                        return err_res(
+                            "local",
+                            "http_role_session action='set' requires valid 'origin' or 'url' (e.g. https://target.local)".into(),
+                            started,
+                        );
+                    };
+                    let mut req_h = HashMap::new();
+                    if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            if let Some(vs) = v.as_str() {
+                                req_h.insert(k.clone(), vs.to_string());
+                            }
+                        }
+                    }
+                    record_http_session_jar(thread_id, sname, origin_url, &req_h, &HashMap::new());
+                    if let Some(ck_obj) = args.get("cookies").and_then(Value::as_object) {
+                        if let Ok(mut g) = thread_http_sessions().lock() {
+                            let jar = g
+                                .entry(thread_id.to_string())
+                                .or_default()
+                                .entry((sname.to_string(), origin.clone()))
+                                .or_default();
+                            for (ck, cv) in ck_obj {
+                                if let Some(vs) = cv.as_str() {
+                                    if !ck.trim().is_empty() && (jar.cookies.len() < 64 || jar.cookies.contains_key(ck)) {
+                                        jar.cookies.insert(
+                                            ck.trim().to_string(),
+                                            HttpCookieEntry {
+                                                value: vs.to_string(),
+                                                secure: is_https,
+                                                domain: None,
+                                                path: Some("/".to_string()),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ok_res(
+                        "local",
+                        format!("Updated HTTP role session '{sname}' for {origin}"),
+                        json!({ "ok": true, "sessionName": sname, "origin": origin }).to_string(),
+                        started,
+                    )
+                }
+                "clear" => {
+                    let want_name = args
+                        .get("session_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let removed = if let Ok(mut g) = thread_http_sessions().lock() {
+                        if let Some(m) = g.get_mut(thread_id) {
+                            let before = m.len();
+                            if let Some(wn) = want_name {
+                                m.retain(|(sn, _), _| sn != wn);
+                            } else {
+                                m.clear();
+                            }
+                            before.saturating_sub(m.len())
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    ok_res(
+                        "local",
+                        format!("Cleared {removed} HTTP role session jar(s)"),
+                        json!({ "ok": true, "removed": removed }).to_string(),
+                        started,
+                    )
+                }
+                "diff_replay" => {
+                    let has_allow_rule = scope_rules.iter().any(|r| r.enabled && r.mode == "allow");
+                    if extras.mandatory_scope_attestation && !has_allow_rule {
+                        return blocked_res(
+                            "out-of-scope",
+                            "BLOCKED: Mandatory RoE Scope Attestation is enabled — add an ALLOW rule before running http_role_session diff_replay.".into(),
+                            started,
+                        );
+                    }
+                    let target_url = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let method = args
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("GET")
+                        .trim()
+                        .to_uppercase();
+                    if target_url.is_empty() {
+                        return err_res("local", "diff_replay requires 'url'".into(), started);
+                    }
+                    let pre_scope = evaluate_scope_with_policy(
+                        &target_url,
+                        scope_rules,
+                        extras.mandatory_scope_attestation,
+                    );
+                    if !pre_scope.allowed {
+                        return blocked_res(
+                            "out-of-scope",
+                            format!("BLOCKED diff_replay {method} {target_url} — {}", pre_scope.reason),
+                            started,
+                        );
+                    }
+                    let sessions: Vec<String> = args
+                        .get("compare_sessions")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .take(4)
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if sessions.len() < 2 {
+                        return err_res(
+                            "local",
+                            "diff_replay requires 'compare_sessions' array of 2..=4 role names (e.g. [\"admin\", \"user_b\", \"anon\"])".into(),
+                            started,
+                        );
+                    }
+                    let mut base_headers = HashMap::new();
+                    if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            if let Some(vs) = v.as_str() {
+                                base_headers.insert(k.clone(), vs.to_string());
+                            }
+                        }
+                    }
+                    let body = args.get("body").and_then(Value::as_str).map(String::from);
+                    let insecure_tls = args.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
+                    let use_proxy_pool = args.get("use_proxy_pool").and_then(Value::as_bool).unwrap_or(true);
+                    let mut rows = Vec::new();
+                    for role in &sessions {
+                        enforce_http_rate_limit(extras.max_agent_rps).await;
+                        let mut role_headers = base_headers.clone();
+                        let is_anon = matches!(role.to_ascii_lowercase().as_str(), "anon" | "anonymous" | "none");
+                        if !is_anon {
+                            apply_http_session_jar(thread_id, role, &target_url, &mut role_headers);
+                        }
+                        let resp = send_repeater_request_with_pool(
+                            RepeaterRequest {
+                                method: method.clone(),
+                                url: target_url.clone(),
+                                headers: role_headers.clone(),
+                                body: body.clone(),
+                                enforce_scope: true,
+                                scope_rules: scope_rules.to_vec(),
+                                mandatory_scope_attestation: extras.mandatory_scope_attestation,
+                                insecure_tls,
+                                timeout_secs: Some(20),
+                            },
+                            use_proxy_pool,
+                        )
+                        .await;
+                        if resp.blocked_by_scope {
+                            return blocked_res(
+                                "out-of-scope",
+                                format!("BLOCKED diff_replay {method} {target_url} — {}", resp.scope_reason),
+                                started,
+                            );
+                        }
+                        let record = crate::autonomous_tools::build_captured_http_record(
+                            &method,
+                            &target_url,
+                            &role_headers,
+                            body.as_deref().unwrap_or(""),
+                            &resp,
+                            &["agent", "diff-replay", role],
+                        );
+                        let record_id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        crate::autonomous_tools::record_agent_http_capture_for_thread(
+                            workspace_root,
+                            Some(thread_id),
+                            &record,
+                        );
+                        crate::autonomous_tools::push_pending_ui_event(
+                            thread_id,
+                            crate::autonomous_tools::AutonomousUiNotification::HttpExchangeRecorded { record },
+                        );
+                        rows.push(json!({
+                            "role": role,
+                            "ok": resp.ok,
+                            "status": resp.status,
+                            "sizeBytes": resp.size_bytes,
+                            "durationMs": resp.duration_ms,
+                            "recordId": record_id,
+                            "bodyPreview": safe_truncate_prefix(&resp.body, 600),
+                            "error": resp.error,
+                        }));
+                    }
+                    let out = serde_json::to_string_pretty(&json!({
+                        "method": method,
+                        "url": target_url,
+                        "results": rows,
+                    }))
+                    .unwrap_or_default();
+                    let safe = wrap_quarantine("http_role_session", &out, quarantine_target_data);
+                    ok_res(
+                        "in-scope",
+                        format!("Replayed {method} {target_url} across {} role(s)", sessions.len()),
+                        safe,
+                        started,
+                    )
+                }
+                other => err_res(
+                    "local",
+                    format!("Unsupported http_role_session action '{other}'. Use list | inspect | set | clear | diff_replay."),
+                    started,
+                ),
+            }
+        }
         "run_scanner" => {
             let tool_id = args
                 .get("tool_id")
@@ -4713,21 +5621,37 @@ pub async fn execute_tool(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if !matches!(tool_id.as_str(), "semgrep" | "gitleaks" | "nmap" | "nuclei") {
+            if !matches!(
+                tool_id.as_str(),
+                "semgrep"
+                    | "gitleaks"
+                    | "trivy"
+                    | "slither"
+                    | "aderyn"
+                    | "forge"
+                    | "nmap"
+                    | "nuclei"
+                    | "httpx"
+                    | "subfinder"
+                    | "katana"
+            ) {
                 return err_res(
                     "local",
-                    "run_scanner requires tool_id: semgrep | gitleaks | nmap | nuclei".into(),
+                    "run_scanner requires tool_id: semgrep | gitleaks | trivy | slither | aderyn | forge | nmap | nuclei | httpx | subfinder | katana".into(),
                     started,
                 );
             }
-            let target = args
+            let raw_target = args
                 .get("target")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-            let is_network = matches!(tool_id.as_str(), "nmap" | "nuclei");
-            if is_network {
+            let is_network = matches!(
+                tool_id.as_str(),
+                "nmap" | "nuclei" | "httpx" | "subfinder" | "katana"
+            );
+            let (effective_ws, effective_target) = if is_network {
                 let has_allow_rule = scope_rules.iter().any(|r| r.enabled && r.mode == "allow");
                 if extras.mandatory_scope_attestation && !has_allow_rule {
                     return blocked_res(
@@ -4737,15 +5661,36 @@ pub async fn execute_tool(
                     );
                 }
                 enforce_http_rate_limit(extras.max_agent_rps).await;
-            }
+                (workspace_root.to_string(), raw_target)
+            } else if let Some(ref sub) = raw_target {
+                match resolve_confined_workspace_path(workspace_root, sub) {
+                    Ok(resolved) => (resolved, None),
+                    Err(reason) => return blocked_res("local", reason, started),
+                }
+            } else {
+                (workspace_root.to_string(), None)
+            };
+            let max_rate = args
+                .get("max_rate")
+                .and_then(Value::as_u64)
+                .map(|r| r.clamp(1, 250) as u32)
+                .or(extras.max_agent_rps);
             let run = abliterated_security::scanner_runner::run_structured_scanner(
                 abliterated_security::scanner_runner::ScannerRunRequest {
                     tool_id: tool_id.clone(),
-                    workspace_root: workspace_root.to_string(),
-                    target,
+                    workspace_root: effective_ws,
+                    target: effective_target,
                     scope_rules: scope_rules.to_vec(),
                     scrub_env: scrub_worker_env,
                     mandatory_scope_attestation: extras.mandatory_scope_attestation,
+                    config: args.get("config").and_then(Value::as_str).map(String::from),
+                    tags: args.get("tags").and_then(Value::as_str).map(String::from),
+                    ports: args.get("ports").and_then(Value::as_str).map(String::from),
+                    service_version: args.get("service_version").and_then(Value::as_bool),
+                    scan_git: args.get("scan_git").and_then(Value::as_bool),
+                    timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
+                    max_rate,
+                    proxy_url: args.get("proxy_url").and_then(Value::as_str).map(String::from),
                 },
             )
             .await;
@@ -4756,7 +5701,7 @@ pub async fn execute_tool(
                     started,
                 );
             }
-            if !run.ok {
+            if !run.ok && run.rows.is_empty() {
                 return err_res(
                     if is_network { "in-scope" } else { "local" },
                     run.error.unwrap_or_else(|| format!("{tool_id} failed")),
@@ -4772,7 +5717,37 @@ pub async fn execute_tool(
                     },
                 );
             }
-            let mut lines = vec![format!("{} ({}ms) — {}", run.command_preview, run.duration_ms, run.raw_summary)];
+            // Enrich Dual-Graph Assets Map from network/recon scanners
+            if is_network {
+                let asset_kind = match tool_id.as_str() {
+                    "nmap" => "service",
+                    "subfinder" => "host",
+                    _ => "endpoint",
+                };
+                for row in run.rows.iter().take(24) {
+                    let label = if !row.target.trim().is_empty() {
+                        row.target.trim()
+                    } else {
+                        row.title.trim()
+                    };
+                    if !label.is_empty() {
+                        let detail = format!("[{tool_id}] {} — {}", row.title, safe_truncate_prefix(&row.detail, 140));
+                        let _ = crate::autonomous_tools::record_discovered_asset(
+                            workspace_root,
+                            Some(thread_id),
+                            asset_kind,
+                            label,
+                            &detail,
+                            None,
+                        );
+                    }
+                }
+            }
+            let partial_note = if run.partial { " [PARTIAL — timed out]" } else { "" };
+            let mut lines = vec![format!(
+                "{} ({}ms){} — {}",
+                run.command_preview, run.duration_ms, partial_note, run.raw_summary
+            )];
             for row in run.rows.iter().take(60) {
                 lines.push(format!(
                     "[{}] {} — {} ({})",
@@ -4785,7 +5760,7 @@ pub async fn execute_tool(
             let safe = wrap_quarantine(&tool_id, &lines.join("\n"), quarantine_target_data);
             ok_res(
                 if is_network { "in-scope" } else { "local" },
-                format!("{tool_id}: {} finding(s) ({}ms)", run.rows.len(), run.duration_ms),
+                format!("{tool_id}: {} finding(s) ({}ms){partial_note}", run.rows.len(), run.duration_ms),
                 safe,
                 started,
             )
@@ -4847,12 +5822,12 @@ pub async fn execute_tool(
                 .get("insecure_tls")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let initial_origin_key = canonical_http_origin_key(&url);
             let mut cur_method = method.clone();
             let mut cur_url = url.clone();
             let mut cur_body = body.clone();
             let mut hops: Vec<String> = Vec::new();
             let max_hops = if follow_redirects { 6 } else { 0 };
-            let mut cross_origin_redirected = false;
             let mut resp;
             let mut last_req_headers;
             let mut last_req_body;
@@ -4860,11 +5835,19 @@ pub async fn execute_tool(
                 if !hops.is_empty() {
                     enforce_http_rate_limit(extras.max_agent_rps).await;
                 }
+                let on_initial_origin = initial_origin_key.is_some()
+                    && canonical_http_origin_key(&cur_url) == initial_origin_key;
                 let mut hop_headers = headers.clone();
-                if !cross_origin_redirected {
-                    if let Some(ref sname) = session_name {
-                        apply_http_session_jar(thread_id, sname, &cur_url, &mut hop_headers);
-                    }
+                if !on_initial_origin {
+                    // Never send initial-origin sensitive credentials to a different origin during redirects
+                    hop_headers.retain(|k, _| {
+                        !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("proxy-authorization")
+                            && !k.eq_ignore_ascii_case("cookie")
+                            && !is_persisted_session_header(k)
+                    });
+                } else if let Some(ref sname) = session_name {
+                    apply_http_session_jar(thread_id, sname, &cur_url, &mut hop_headers);
                 }
                 last_req_headers = hop_headers.clone();
                 last_req_body = cur_body.clone().unwrap_or_default();
@@ -4883,7 +5866,7 @@ pub async fn execute_tool(
                     use_proxy_pool,
                 )
                 .await;
-                if !cross_origin_redirected {
+                if on_initial_origin {
                     if let Some(ref sname) = session_name {
                         if resp.ok {
                             record_http_session_jar(
@@ -4933,27 +5916,13 @@ pub async fn execute_tool(
                         file_path: None,
                     };
                 }
-                // Strip sensitive credentials (Authorization, Proxy-Authorization, Cookie) and stop
-                // applying the origin session jar whenever a redirect crosses scheme/host/port (Fixes F-M4).
-                let same_origin = parsed_cur.as_ref().is_some_and(|c| {
-                    c.scheme().eq_ignore_ascii_case(parsed_next.scheme())
-                        && c.host_str()
-                            .zip(parsed_next.host_str())
-                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                        && c.port_or_known_default() == parsed_next.port_or_known_default()
-                });
-                if !same_origin {
-                    cross_origin_redirected = true;
-                    headers.retain(|k, _| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("proxy-authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                    });
-                }
                 hops.push(format!("{} -> {} ({})", cur_url, next_url, resp.status));
                 if matches!(resp.status, 301..=303) && !cur_method.eq_ignore_ascii_case("HEAD") {
                     cur_method = "GET".to_string();
                     cur_body = None;
+                    headers.retain(|k, _| {
+                        !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+                    });
                 }
                 cur_url = next_url;
             }
@@ -5088,19 +6057,23 @@ pub async fn execute_tool(
                     started,
                 );
             }
-            let probe_url = url_template.replace("§FUZZ§", payloads.first().map(String::as_str).unwrap_or("test"));
-            let pre_scope = evaluate_scope_with_policy(
-                &probe_url,
-                scope_rules,
-                extras.mandatory_scope_attestation,
-            );
-            if !pre_scope.allowed {
+            let first_allowed_url = payloads.iter().find_map(|p| {
+                let cand = url_template.replace("§FUZZ§", p);
+                if evaluate_scope_with_policy(&cand, scope_rules, extras.mandatory_scope_attestation).allowed {
+                    Some(cand)
+                } else {
+                    None
+                }
+            });
+            let Some(sample_in_scope_url) = first_allowed_url else {
+                let first_probe = url_template.replace("§FUZZ§", payloads.first().map(String::as_str).unwrap_or("test"));
+                let reason = evaluate_scope_with_policy(&first_probe, scope_rules, extras.mandatory_scope_attestation).reason;
                 return blocked_res(
                     "out-of-scope",
-                    format!("BLOCKED http_fuzz_batch {probe_url} — {}", pre_scope.reason),
+                    format!("BLOCKED http_fuzz_batch {url_template} — all {} payload(s) out of scope ({reason})", payloads.len()),
                     started,
                 );
-            }
+            };
             enforce_http_rate_limit(extras.max_agent_rps).await;
             let mut headers = HashMap::new();
             if let Some(obj) = args.get("headers").and_then(Value::as_object) {
@@ -5110,9 +6083,26 @@ pub async fn execute_tool(
                     }
                 }
             }
+            if let Some(sname) = args
+                .get("session_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                apply_http_session_jar(thread_id, sname, &sample_in_scope_url, &mut headers);
+            }
             let body_template = args.get("body_template").and_then(Value::as_str).map(String::from);
             let insecure_tls = args.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
             let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+            let use_proxy_pool = args.get("use_proxy_pool").and_then(Value::as_bool).or(Some(true));
+            let batch_cancel = abliterated_security::repeater::BatchCancelToken::new();
+            struct BatchDropCancelGuard(Arc<abliterated_security::repeater::BatchCancelToken>);
+            impl Drop for BatchDropCancelGuard {
+                fn drop(&mut self) {
+                    self.0.cancel();
+                }
+            }
+            let _cancel_guard = BatchDropCancelGuard(Arc::clone(&batch_cancel));
             let rows = abliterated_security::repeater::run_repeater_batch_with_control(
                 BatchTestRequest {
                     method: method.clone(),
@@ -5125,8 +6115,9 @@ pub async fn execute_tool(
                     mandatory_scope_attestation: extras.mandatory_scope_attestation,
                     insecure_tls,
                     timeout_secs,
+                    use_proxy_pool,
                 },
-                None,
+                Some(batch_cancel),
                 extras.max_agent_rps,
             )
             .await;
@@ -5147,7 +6138,10 @@ pub async fn execute_tool(
                     r.payload, r.status, r.length, r.duration_ms, r.error, preview
                 ));
                 if !r.blocked_by_scope && recorded_samples < 16 {
-                    let resolved_url = url_template.replace("§FUZZ§", &r.payload);
+                    let resolved_url = r
+                        .full_url
+                        .clone()
+                        .unwrap_or_else(|| url_template.replace("§FUZZ§", &r.payload));
                     if let Ok(parsed) = url::Url::parse(&resolved_url) {
                         let host = parsed.host_str().unwrap_or("").to_string();
                         let path_q = if let Some(q) = parsed.query() {
@@ -5172,9 +6166,9 @@ pub async fn execute_tool(
                             "durationMs": r.duration_ms,
                             "tags": tags,
                             "timestamp": chrono::Utc::now().format("%H:%M:%S").to_string(),
-                            "reqHeaders": {},
-                            "reqBody": r.payload,
-                            "resHeaders": {},
+                            "reqHeaders": r.req_headers.as_ref().cloned().unwrap_or_default(),
+                            "reqBody": r.req_body.as_deref().unwrap_or(&r.payload),
+                            "resHeaders": r.res_headers.as_ref().cloned().unwrap_or_default(),
                             "resBody": r.response_preview.as_deref().unwrap_or(""),
                         });
                         crate::autonomous_tools::record_agent_http_capture_for_thread(workspace_root, Some(thread_id), &record);
@@ -5225,6 +6219,7 @@ pub async fn execute_tool(
                 other,
                 args,
                 workspace_root,
+                thread_id,
                 read_only_only,
                 scope_rules,
                 quarantine_target_data,
