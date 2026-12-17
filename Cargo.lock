@@ -34,9 +34,12 @@ version = "0.1.1-beta.4"
 dependencies = [
  "abliterated-platform",
  "chrono",
+ "hex",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
 ]
 

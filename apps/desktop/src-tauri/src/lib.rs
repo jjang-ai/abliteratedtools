@@ -18,7 +18,8 @@ use abliterated_agent::tools::EnabledTools;
 use abliterated_agent::secrets::{self, ProviderKeyStatus};
 use abliterated_agent::swarm::{plan_swarm_lanes, SwarmPlanRequest, SwarmPlanResponse};
 use abliterated_db::{
-    CheckpointRecord, Database, StorageStats, WorkspaceSessionSummary, WorkspaceSnapshot,
+    CheckpointRecord, Database, GlobalSearchHit, StorageStats, TurnCheckpointRecord,
+    WorkspaceSessionSummary, WorkspaceSnapshot,
 };
 use abliterated_ide::bg_process::{
     global_bg_process_manager, BgProcessInfo, BgProcessLogPayload, BgProcessManager,
@@ -135,6 +136,7 @@ pub struct AppState {
     pub bg_processes: Arc<BgProcessManager>,
     pub agent_runs: Arc<AgentRunRegistry>,
     pub db: Option<Arc<Database>>,
+    pub db_boot_error: Option<String>,
     pub proxy: Arc<ProxyManager>,
     pub mcp: Arc<McpRegistry>,
     pub watcher: Arc<WorkspaceWatcher>,
@@ -355,6 +357,8 @@ struct PersistedWindowState {
     width: u32,
     height: u32,
     maximized: bool,
+    #[serde(default)]
+    scale_factor: Option<f64>,
 }
 
 fn window_state_file_path() -> std::path::PathBuf {
@@ -362,37 +366,60 @@ fn window_state_file_path() -> std::path::PathBuf {
 }
 
 fn save_main_window_state(window: &tauri::Window) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
     let maximized = window.is_maximized().unwrap_or(false);
-    let Ok(pos) = window.outer_position() else {
-        return;
-    };
-    let Ok(size) = window.inner_size() else {
-        return;
-    };
-    if size.width < 640 || size.height < 420 {
-        return;
-    }
-    let state = PersistedWindowState {
-        x: pos.x,
-        y: pos.y,
-        width: size.width,
-        height: size.height,
-        maximized,
-    };
     let path = window_state_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = abliterated_platform::ensure_private_dir(parent, "window state dir");
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let prior = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PersistedWindowState>(&s).ok());
+    let scale_factor = window.scale_factor().ok();
+    let state = if maximized {
+        // Preserve the pre-maximized normal bounds so un-maximizing on next launch restores properly!
+        if let Some(mut prev) = prior {
+            prev.maximized = true;
+            if scale_factor.is_some() {
+                prev.scale_factor = scale_factor;
             }
-            let _ = std::fs::rename(&tmp, &path);
+            prev
+        } else {
+            let Ok(pos) = window.outer_position() else {
+                return;
+            };
+            let Ok(size) = window.inner_size() else {
+                return;
+            };
+            PersistedWindowState {
+                x: pos.x,
+                y: pos.y,
+                width: size.width.max(1060),
+                height: size.height.max(660),
+                maximized: true,
+                scale_factor,
+            }
         }
+    } else {
+        let Ok(pos) = window.outer_position() else {
+            return;
+        };
+        let Ok(size) = window.inner_size() else {
+            return;
+        };
+        if size.width < 640 || size.height < 420 {
+            return;
+        }
+        PersistedWindowState {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+            scale_factor,
+        }
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = abliterated_platform::write_private_file_atomically(&path, json.as_bytes());
     }
 }
 
@@ -413,32 +440,45 @@ fn restore_main_window_state(window: &tauri::WebviewWindow) {
     if monitors.is_empty() {
         return;
     }
-    // Verify saved position intersects at least one currently connected display; otherwise clamp onto primary.
     let target_monitor = monitors
         .iter()
         .find(|m| {
-            let mp = m.position();
-            let ms = m.size();
+            let wa = m.work_area();
+            let mp = wa.position;
+            let ms = wa.size;
             let rx = saved.x.saturating_add(saved.width as i32);
             let by = saved.y.saturating_add(saved.height as i32);
             let mrx = mp.x.saturating_add(ms.width as i32);
             let mby = mp.y.saturating_add(ms.height as i32);
-            saved.x < mrx - 80 && rx > mp.x + 80 && saved.y < mby - 80 && by > mp.y + 80
+            let margin = (80.0 * m.scale_factor()).round() as i32;
+            saved.x < mrx - margin && rx > mp.x + margin && saved.y < mby - margin && by > mp.y + margin
         })
         .or_else(|| monitors.first());
     if let Some(m) = target_monitor {
-        let mp = m.position();
-        let ms = m.size();
-        let max_w = ms.width.max(800);
-        let max_h = ms.height.max(600);
-        let w = saved.width.clamp(800, max_w);
-        let h = saved.height.clamp(600, max_h);
+        let wa = m.work_area();
+        let mp = wa.position;
+        let ms = wa.size;
+        let sf = m.scale_factor().clamp(1.0, 4.0);
+        // Scale logical minimum window size (1060x660) into target monitor physical pixels
+        let min_w = ((1060.0 * sf).round() as u32).min(ms.width);
+        let min_h = ((660.0 * sf).round() as u32).min(ms.height);
+        // If monitor scale factor changed since saving, preserve logical size smoothly
+        let ratio = saved
+            .scale_factor
+            .filter(|&old| (0.5..=4.0).contains(&old))
+            .map(|old| sf / old)
+            .unwrap_or(1.0);
+        let scaled_w = ((saved.width as f64) * ratio).round() as u32;
+        let scaled_h = ((saved.height as f64) * ratio).round() as u32;
+        let w = scaled_w.clamp(min_w, ms.width.max(min_w));
+        let h = scaled_h.clamp(min_h, ms.height.max(min_h));
         let max_x = mp.x.saturating_add((ms.width.saturating_sub(w)) as i32);
         let max_y = mp.y.saturating_add((ms.height.saturating_sub(h)) as i32);
         let x = saved.x.clamp(mp.x, max_x.max(mp.x));
         let y = saved.y.clamp(mp.y, max_y.max(mp.y));
-        let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+        // Position BEFORE sizing so mixed-DPI WM_DPICHANGED fires before the final size is applied!
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = window.set_size(tauri::PhysicalSize::new(w, h));
         if saved.maximized {
             let _ = window.maximize();
         }
@@ -500,10 +540,15 @@ async fn read_file_text(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn write_file_text(path: String, content: String) -> Result<(), String> {
+async fn write_file_text(
+    path: String,
+    content: String,
+    expected_sha256: Option<String>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&path)?;
-        fs_ops::write_file_text(&path, &content).map_err(|e| e.to_string())
+        fs_ops::write_file_text_cas(&path, &content, expected_sha256.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Write file task failed: {e}"))?
@@ -638,14 +683,24 @@ async fn launch_system_url(clean: String) -> Result<(), String> {
         };
 
         #[cfg(all(unix, not(target_os = "macos")))]
-        let status = {
+        {
             let xdg_bin = abliterated_platform::resolve_in_path("xdg-open")
                 .ok_or_else(|| "xdg-open executable was not found in trusted PATH".to_string())?;
-            std::process::Command::new(&xdg_bin)
+            let mut child = std::process::Command::new(&xdg_bin)
                 .arg(&clean)
-                .status()
-        };
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed launching xdg-open: {e}"))?;
+            // Reap detached browser launcher on a background thread so UI IPC never hangs on Linux
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(());
+        }
 
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
         match status {
             Ok(s) if s.success() => Ok(()),
             Ok(s) => Err(format!("System URL launcher exited with status {s}")),
@@ -1868,9 +1923,15 @@ async fn set_proxy_mitm(state: State<'_, AppState>, enabled: bool) -> Result<boo
 
 #[tauri::command]
 fn set_proxy_allow_insecure_tls(state: State<'_, AppState>, enabled: bool) -> bool {
+    // Pentest target TLS tolerance is strictly decoupled from LLM provider TLS verification!
     state.proxy.set_allow_insecure_upstream_tls(enabled);
-    abliterated_agent::runtime::set_custom_provider_allow_insecure_tls(enabled);
     state.proxy.is_allow_insecure_upstream_tls()
+}
+
+#[tauri::command]
+fn set_custom_provider_allow_insecure_tls(enabled: bool) -> bool {
+    abliterated_agent::runtime::set_custom_provider_allow_insecure_tls(enabled);
+    enabled
 }
 
 #[tauri::command]
@@ -2109,12 +2170,14 @@ async fn sign_in_with_lyber(app: AppHandle) -> Result<LyberSignInOutcome, String
     .initialization_script(&init_script)
     .on_navigation(move |nav_url| {
         let scheme = nav_url.scheme();
-        if scheme != "https" && scheme != "about" {
+        if scheme == "about" {
+            return true;
+        }
+        if scheme != "https" {
             return false;
         }
-        if nav_url.host_str() == Some(LYBER_CALLBACK_HOST)
-            && nav_url.path() == LYBER_CALLBACK_PATH
-        {
+        let host = nav_url.host_str().unwrap_or("").to_ascii_lowercase();
+        if host == LYBER_CALLBACK_HOST && nav_url.path() == LYBER_CALLBACK_PATH {
             let res = lyber_auth::extract_callback_token_with_nonce(nav_url, &nonce_for_nav);
             if let Ok(mut guard) = tx_nav.lock() {
                 if let Some(sender) = guard.take() {
@@ -2123,7 +2186,20 @@ async fn sign_in_with_lyber(app: AppHandle) -> Result<LyberSignInOutcome, String
             }
             return false;
         }
-        true
+        // Restrict Lyber OAuth window strictly to Lyber, Supabase, and standard OAuth/CAPTCHA IdPs
+        host == "lyber.ai"
+            || host.ends_with(".lyber.ai")
+            || host.ends_with(".supabase.co")
+            || host == "accounts.google.com"
+            || host.ends_with(".google.com")
+            || host.ends_with(".gstatic.com")
+            || host.ends_with(".googleapis.com")
+            || host == "github.com"
+            || host.ends_with(".github.com")
+            || host == "appleid.apple.com"
+            || host == "login.microsoftonline.com"
+            || host == "challenges.cloudflare.com"
+            || host.ends_with(".hcaptcha.com")
     })
     .build()
     .map_err(|e| format!("Failed opening Lyber.ai sign-in window: {e}"))?;
@@ -2404,12 +2480,17 @@ fn set_quit_guard_ready(ready: bool) {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn sync_native_menu_state(
     state: State<'_, AppState>,
     shell_mode: String,
     zen_mode: bool,
     theme: String,
     approval_policy: String,
+    left_open: Option<bool>,
+    bottom_open: Option<bool>,
+    right_open: Option<bool>,
+    proxy_running: Option<bool>,
 ) {
     let guard = match state.native_menu_checks.lock() {
         Ok(g) => g,
@@ -2423,6 +2504,18 @@ fn sync_native_menu_state(
     set_check("mode:ide", shell_mode != "harness");
     set_check("mode:harness", shell_mode == "harness");
     set_check("toggle-zen", zen_mode);
+    if let Some(v) = left_open {
+        set_check("toggle-left", v);
+    }
+    if let Some(v) = bottom_open {
+        set_check("toggle-bottom", v);
+    }
+    if let Some(v) = right_open {
+        set_check("toggle-right", v);
+    }
+    if let Some(v) = proxy_running {
+        set_check("sec:toggle-proxy", v);
+    }
     for t in [
         "carbon-obsidian",
         "carbon-polar",
@@ -2589,11 +2682,25 @@ async fn list_mounted_folders(workspace_root: String) -> Result<Vec<serde_json::
 
 #[tauri::command]
 async fn unmount_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
     workspace_root: String,
     folder_path: Option<String>,
 ) -> Result<usize, String> {
+    let watcher = Arc::clone(&state.watcher);
     tauri::async_runtime::spawn_blocking(move || {
-        abliterated_agent::tools::unmount_workspace_folder(&workspace_root, folder_path.as_deref())
+        let removed =
+            abliterated_agent::tools::unmount_workspace_folder(&workspace_root, folder_path.as_deref())?;
+        // Re-bind OS workspace watcher immediately so removed mount descriptors do not leak
+        let remaining_mounts: Vec<std::path::PathBuf> =
+            abliterated_agent::tools::list_mounted_workspace_folders(&workspace_root)
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+        let _ = watcher.watch_with_mounts(&workspace_root, &remaining_mounts, None, move |ev| {
+            let _ = app.emit("fs:changed", ev);
+        });
+        Ok(removed)
     })
     .await
     .map_err(|e| format!("Unmount folder task failed: {e}"))?
@@ -2617,34 +2724,59 @@ async fn sync_workspace_dag(workspace_root: String, nodes_json: String) -> Resul
     .map_err(|e| format!("Sync workspace DAG task failed: {e}"))?
 }
 
+fn teardown_workspace_runtime_resources(
+    workspace_root: &str,
+    thread_ids: &[String],
+    bg: &BgProcessManager,
+    pty: &PtyManager,
+    mcp: &McpRegistry,
+    agent_runs: &AgentRunRegistry,
+) {
+    let mounted_paths: Vec<String> =
+        abliterated_agent::tools::list_mounted_workspace_folders(workspace_root)
+            .into_iter()
+            .map(|m| m.path.to_string_lossy().to_string())
+            .collect();
+    bg.stop_for_workspace_and_mounts(workspace_root, &mounted_paths);
+    pty.kill_for_workspace(workspace_root, &mounted_paths);
+    mcp.evict_workspace_sessions(workspace_root);
+    agent_runs.clear_workspace_runtime_state(workspace_root);
+    if !thread_ids.is_empty() {
+        agent_runs.cleanup_thread_policies(thread_ids);
+    }
+    abliterated_security::proxy::clear_live_proxy_captures_for_workspace(workspace_root);
+    abliterated_agent::tools::clear_mounted_workspace_folders(workspace_root);
+    abliterated_agent::tools::clear_workspace_http_sessions(workspace_root);
+    abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(workspace_root);
+}
+
 #[tauri::command]
 async fn delete_workspace_snapshot(
     state: State<'_, AppState>,
     workspace_root: String,
 ) -> Result<bool, String> {
     let bg = Arc::clone(&state.bg_processes);
+    let pty = Arc::clone(&state.pty);
     let mcp = Arc::clone(&state.mcp);
     let agent_runs = Arc::clone(&state.agent_runs);
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            bg.stop_for_workspace(&workspace_root);
-            mcp.evict_workspace_sessions(&workspace_root);
-            agent_runs.clear_workspace_runtime_state(&workspace_root);
-            abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
-            abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
-            abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
+            teardown_workspace_runtime_resources(&workspace_root, &[], &bg, &pty, &mcp, &agent_runs);
         })
         .await;
         return Ok(false);
     };
     tauri::async_runtime::spawn_blocking(move || {
+        let thread_ids = db.extract_workspace_thread_ids(&workspace_root);
         let deleted = db.delete_workspace_snapshot(&workspace_root)?;
-        bg.stop_for_workspace(&workspace_root);
-        mcp.evict_workspace_sessions(&workspace_root);
-        agent_runs.clear_workspace_runtime_state(&workspace_root);
-        abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
-        abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
-        abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
+        teardown_workspace_runtime_resources(
+            &workspace_root,
+            &thread_ids,
+            &bg,
+            &pty,
+            &mcp,
+            &agent_runs,
+        );
         Ok(deleted)
     })
     .await
@@ -2678,16 +2810,29 @@ async fn import_workspace_bundle(
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         return Err("Local SQLite database unavailable".into());
     };
+    let bg = Arc::clone(&state.bg_processes);
+    let pty = Arc::clone(&state.pty);
+    let mcp = Arc::clone(&state.mcp);
+    let agent_runs = Arc::clone(&state.agent_runs);
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&target_workspace_root)?;
-        // Validate and commit the imported snapshot atomically FIRST; only purge old workspace
-        // sidecar artifacts & live captures AFTER the import commits (Fixes F-H1 & F-H4).
+        let target_path = std::path::Path::new(target_workspace_root.trim());
+        if !target_path.is_dir() {
+            return Err("Target workspace directory does not exist on disk".into());
+        }
+        let prior_thread_ids = db.extract_workspace_thread_ids(&target_workspace_root);
+        // Validate and commit the imported snapshot atomically FIRST; only tear down old workspace
+        // processes/sidecar artifacts AFTER the import commits cleanly.
         let (snap, bb_sidecar, mem_sidecar) =
             db.import_workspace_bundle_with_sidecars(&target_workspace_root, &bundle_json)?;
-        abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&target_workspace_root);
-        abliterated_agent::tools::clear_mounted_workspace_folders(&target_workspace_root);
-        abliterated_agent::tools::clear_workspace_http_sessions(&target_workspace_root);
-        abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&target_workspace_root);
+        teardown_workspace_runtime_resources(
+            &target_workspace_root,
+            &prior_thread_ids,
+            &bg,
+            &pty,
+            &mcp,
+            &agent_runs,
+        );
         if let Some(bb_raw) = bb_sidecar {
             abliterated_agent::autonomous_tools::import_workspace_blackboard_json(
                 &target_workspace_root,
@@ -2708,6 +2853,238 @@ async fn import_workspace_bundle(
     })
     .await
     .map_err(|e| format!("Import bundle task failed: {e}"))?
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseHealthStatus {
+    ok: bool,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn get_database_health(state: State<'_, AppState>) -> DatabaseHealthStatus {
+    DatabaseHealthStatus {
+        ok: state.db.is_some(),
+        error: state.db_boot_error.clone(),
+    }
+}
+
+#[tauri::command]
+fn acknowledge_finding_deleted(
+    state: State<'_, AppState>,
+    workspace_root: String,
+    finding_id: String,
+) {
+    if let Some(db) = state.db.as_ref() {
+        db.acknowledge_finding_deleted(&workspace_root, &finding_id);
+    }
+}
+
+#[tauri::command]
+async fn search_global_index(
+    state: State<'_, AppState>,
+    query: String,
+    workspace_root: Option<String>,
+    kind: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<GlobalSearchHit>, String> {
+    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+        return Ok(Vec::new());
+    };
+    let lim = limit.unwrap_or(40);
+    tauri::async_runtime::spawn_blocking(move || {
+        db.search_global_index(&query, workspace_root.as_deref(), kind.as_deref(), lim)
+    })
+    .await
+    .map_err(|e| format!("Global FTS5 search task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_turn_checkpoints(
+    state: State<'_, AppState>,
+    workspace_root: String,
+) -> Result<Vec<TurnCheckpointRecord>, String> {
+    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+        return Ok(Vec::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || db.list_turn_checkpoints_for_workspace(&workspace_root))
+        .await
+        .map_err(|e| format!("List turn checkpoints task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_turn_checkpoint(
+    state: State<'_, AppState>,
+    workspace_root: String,
+    thread_id: String,
+) -> Result<(), String> {
+    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    tauri::async_runtime::spawn_blocking(move || db.clear_turn_checkpoint(&workspace_root, &thread_id))
+        .await
+        .map_err(|e| format!("Clear turn checkpoint task failed: {e}"))?
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveRuntimeTelemetry {
+    active_pty_count: usize,
+    running_bg_count: usize,
+    proxy_running: bool,
+    proxy_bind_addr: Option<String>,
+    pending_intercept_count: usize,
+    mcp_server_count: usize,
+    temp_cdp_dir_count: usize,
+    temp_cdp_bytes: u64,
+    browser_shots_bytes: u64,
+}
+
+fn dir_size_bounded(root: &std::path::Path, max_files: usize) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > max_files {
+                return total;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+fn sweep_stale_cdp_temp_dirs(workspace_root: Option<&str>) -> (usize, u64) {
+    let mut removed_dirs = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let tmp = std::env::temp_dir();
+    if let Ok(rd) = std::fs::read_dir(&tmp) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("ablit-cdp-") {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_symlink() || !p.is_dir() {
+                continue;
+            }
+            // Skip if Chromium currently holds SingletonLock or directory was touched in last 60s
+            let lock = p.join("SingletonLock");
+            if lock.exists() || lock.is_symlink() {
+                continue;
+            }
+            if let Ok(meta) = p.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if modified.elapsed().map(|d| d.as_secs() < 60).unwrap_or(false) {
+                        continue;
+                    }
+                }
+            }
+            let sz = dir_size_bounded(&p, 2000);
+            if std::fs::remove_dir_all(&p).is_ok() {
+                removed_dirs += 1;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+            }
+        }
+    }
+    if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let shots = std::path::Path::new(ws).join(".abliterated").join("browser-shots");
+        if shots.is_dir() && !shots.is_symlink() {
+            if let Ok(rd) = std::fs::read_dir(&shots) {
+                for entry in rd.flatten() {
+                    let ep = entry.path();
+                    if ep.is_file() && !ep.is_symlink() {
+                        let sz = ep.metadata().map(|m| m.len()).unwrap_or(0);
+                        if std::fs::remove_file(&ep).is_ok() {
+                            removed_dirs += 1;
+                            reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (removed_dirs, reclaimed_bytes)
+}
+
+#[tauri::command]
+async fn get_live_runtime_telemetry(
+    state: State<'_, AppState>,
+    workspace_root: Option<String>,
+) -> Result<LiveRuntimeTelemetry, String> {
+    let pty = Arc::clone(&state.pty);
+    let bg = Arc::clone(&state.bg_processes);
+    let proxy = Arc::clone(&state.proxy);
+    let mcp = Arc::clone(&state.mcp);
+    tauri::async_runtime::spawn_blocking(move || {
+        let active_pty_count = pty.active_session_count();
+        let running_bg_count = bg
+            .list()
+            .map(|list| list.into_iter().filter(|p| p.status == "running").count())
+            .unwrap_or(0);
+        let proxy_bind_addr = proxy.running_bind_addr();
+        let proxy_running = proxy_bind_addr.is_some();
+        let pending_intercept_count = proxy.list_pending_intercepts().len();
+        let mcp_server_count = mcp.list_servers().into_iter().filter(|s| s.enabled).count();
+        let mut temp_cdp_dir_count = 0usize;
+        let mut temp_cdp_bytes = 0u64;
+        if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in rd.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("ablit-cdp-") {
+                    let p = entry.path();
+                    if p.is_dir() && !p.is_symlink() {
+                        temp_cdp_dir_count += 1;
+                        temp_cdp_bytes = temp_cdp_bytes.saturating_add(dir_size_bounded(&p, 500));
+                    }
+                }
+            }
+        }
+        let browser_shots_bytes = workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ws| {
+                let shots = std::path::Path::new(ws).join(".abliterated").join("browser-shots");
+                if shots.is_dir() && !shots.is_symlink() {
+                    dir_size_bounded(&shots, 500)
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        Ok(LiveRuntimeTelemetry {
+            active_pty_count,
+            running_bg_count,
+            proxy_running,
+            proxy_bind_addr,
+            pending_intercept_count,
+            mcp_server_count,
+            temp_cdp_dir_count,
+            temp_cdp_bytes,
+            browser_shots_bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("Live telemetry task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn sweep_temp_artifacts(workspace_root: Option<String>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (removed, bytes) = sweep_stale_cdp_temp_dirs(workspace_root.as_deref());
+        Ok(serde_json::json!({ "removedItems": removed, "reclaimedBytes": bytes }))
+    })
+    .await
+    .map_err(|e| format!("Sweep temp artifacts task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2783,13 +3160,25 @@ async fn delete_checkpoints_for_threads(
 async fn get_checkpoint(
     state: State<'_, AppState>,
     id: String,
+    workspace_root: Option<String>,
 ) -> Result<Option<CheckpointRecord>, String> {
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         return Ok(None);
     };
-    tauri::async_runtime::spawn_blocking(move || db.get_checkpoint(&id))
-        .await
-        .map_err(|e| format!("Get checkpoint task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let mounted: Vec<String> = workspace_root
+            .as_deref()
+            .map(|ws| {
+                abliterated_agent::tools::list_mounted_workspace_folders(ws)
+                    .into_iter()
+                    .map(|m| m.path.to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        db.get_checkpoint_for_workspace(&id, workspace_root.as_deref(), &mounted)
+    })
+    .await
+    .map_err(|e| format!("Get checkpoint task failed: {e}"))?
 }
 
 fn validate_checkpoint_revert_target(
@@ -3223,7 +3612,21 @@ async fn revert_checkpoint(
             return Ok(updated);
         }
 
-        if !force_overwrite {
+        if force_overwrite {
+            // Non-destructive safety: record a pre-revert shadow snapshot when force-overwriting manual edits
+            if let Ok(cur_disk) = fs_ops::read_file_text(&primary_target.to_string_lossy()) {
+                if cur_disk != chk.after_content {
+                    let _ = db.record_checkpoint_in_workspace(
+                        &chk.thread_id,
+                        workspace_root.as_deref().unwrap_or(""),
+                        &chk.file_path,
+                        "pre_revert_snapshot",
+                        Some(&cur_disk),
+                        chk.before_content.as_deref().unwrap_or(""),
+                    );
+                }
+            }
+        } else {
             let expect_missing =
                 chk.tool_name == "fs_delete_file" || chk.tool_name == "fs_move_file_src";
             check_checkpoint_external_modification(&primary_target, &chk, expect_missing)?;
@@ -3247,6 +3650,75 @@ async fn revert_checkpoint(
     .map_err(|e| format!("Revert checkpoint task failed: {e}"))?
 }
 
+/// Non-destructive Checkpoint Redo: reapplies a previously reverted checkpoint's `after_content`
+/// (with symmetric CAS check against `before_content` unless `force=true`).
+#[tauri::command]
+async fn reapply_checkpoint(
+    state: State<'_, AppState>,
+    id: String,
+    workspace_root: Option<String>,
+    force: Option<bool>,
+) -> Result<CheckpointRecord, String> {
+    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+        return Err("SQLite database unavailable".into());
+    };
+    let force_overwrite = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(chk) = db.get_checkpoint(&id)? else {
+            return Err(format!("Checkpoint '{id}' not found"));
+        };
+        if !chk.reverted {
+            return Err("Checkpoint is not reverted (already active)".into());
+        }
+        if chk.linked_checkpoint_id.is_some() {
+            return Err("Redo for linked move/rename checkpoints is not supported; re-run or edit manually.".into());
+        }
+        let primary_target =
+            validate_checkpoint_revert_target(&chk.file_path, workspace_root.as_deref())?;
+        if !force_overwrite {
+            let target_str = primary_target.to_string_lossy().to_string();
+            match chk.before_content.as_deref() {
+                Some(expected_before) => match fs_ops::read_file_text(&target_str) {
+                    Ok(cur) if cur == expected_before => {}
+                    _ => {
+                        return Err(format!(
+                            "EXTERNAL_MODIFICATION: '{}' changed since revert. Pass force=true to reapply.",
+                            chk.file_path
+                        ));
+                    }
+                },
+                None => {
+                    if primary_target.exists() {
+                        return Err(format!(
+                            "EXTERNAL_MODIFICATION: '{}' already exists on disk. Pass force=true to reapply.",
+                            chk.file_path
+                        ));
+                    }
+                }
+            }
+        }
+        if !db.claim_checkpoint_for_reapply(&id)? {
+            return Err("Checkpoint was already reapplied".into());
+        }
+        let is_delete = chk.tool_name == "fs_delete_file";
+        let disk_res = if is_delete {
+            execute_checkpoint_disk_revert(&primary_target, None)
+        } else {
+            execute_checkpoint_disk_revert(&primary_target, Some(&chk.after_content))
+        };
+        if let Err(err) = disk_res {
+            let _ = db.mark_checkpoint_reverted(&id);
+            return Err(err);
+        }
+        let mut updated = chk;
+        updated.reverted = false;
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("Reapply checkpoint task failed: {e}"))?
+}
+
+#[cfg(target_os = "macos")]
 fn build_native_app_menu(
     app: &AppHandle<tauri::Wry>,
 ) -> tauri::Result<(Menu<tauri::Wry>, NativeMenuCheckMap)> {
@@ -3474,27 +3946,9 @@ fn build_native_app_menu(
             &MenuItem::with_id(app, "drawer:proxy", "HTTP Proxy Stream", true, None::<&str>)?,
             &MenuItem::with_id(app, "drawer:tools", "Agent Tool Runs", true, None::<&str>)?,
             &sep()?,
-            &MenuItem::with_id(
-                app,
-                "toggle-left",
-                "Toggle Left Sidebar / Workspaces",
-                true,
-                None::<&str>,
-            )?,
-            &MenuItem::with_id(
-                app,
-                "toggle-bottom",
-                "Toggle Bottom Drawer",
-                true,
-                None::<&str>,
-            )?,
-            &MenuItem::with_id(
-                app,
-                "toggle-right",
-                "Toggle Right Panel / Inspector",
-                true,
-                None::<&str>,
-            )?,
+            &reg_check("toggle-left", "Show Left Sidebar / Workspaces", true)?,
+            &reg_check("toggle-bottom", "Show Bottom Drawer", true)?,
+            &reg_check("toggle-right", "Show Right Panel / Inspector", true)?,
             &MenuItem::with_id(
                 app,
                 "split-editor",
@@ -3598,16 +4052,10 @@ fn build_native_app_menu(
                 true,
                 None::<&str>,
             )?,
+            &reg_check("sec:toggle-proxy", "Local HTTP/TLS Proxy Running", false)?,
             &MenuItem::with_id(
                 app,
-                "sec:toggle-proxy",
-                "Toggle Local HTTP/TLS Proxy",
-                true,
-                None::<&str>,
-            )?,
-            &MenuItem::with_id(
-                app,
-                "drawer:processes",
+                "sec:processes",
                 "Manage Background Processes & Services…",
                 true,
                 None::<&str>,
@@ -3615,7 +4063,7 @@ fn build_native_app_menu(
             &sep()?,
             &MenuItem::with_id(
                 app,
-                "view:engagement",
+                "sec:engagement",
                 "Configure Rules of Engagement (RoE) Scope…",
                 true,
                 None::<&str>,
@@ -3651,15 +4099,23 @@ fn build_native_app_menu(
         &[
             &MenuItem::with_id(
                 app,
-                "open-about",
+                "help:open-about",
                 "About & Credits (Eric Jang · dealign.ai)",
                 true,
                 None::<&str>,
             )?,
             &MenuItem::with_id(
                 app,
-                "check-updates",
+                "help:check-updates",
                 "Check for Updates…",
+                true,
+                None::<&str>,
+            )?,
+            #[cfg(not(target_os = "macos"))]
+            &MenuItem::with_id(
+                app,
+                "open-permissions",
+                "System & Environment Diagnostics…",
                 true,
                 None::<&str>,
             )?,
@@ -3724,13 +4180,17 @@ fn build_native_app_menu(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     capture_cli_launch_workspace();
-    let db = match Database::open_default() {
-        Ok(d) => Some(Arc::new(d)),
+    let (db, db_boot_error) = match Database::open_default() {
+        Ok(d) => (Some(Arc::new(d)), None),
         Err(e) => {
             eprintln!("[abliterated-db] Failed to open SQLite database: {e}");
-            None
+            (None, Some(e))
         }
     };
+    // Best-effort startup GC of orphaned `/tmp/ablit-cdp-*` profiles from prior crashes/SIGKILL
+    std::thread::spawn(|| {
+        let _ = sweep_stale_cdp_temp_dirs(None);
+    });
     let pty = Arc::new(PtyManager::new());
     let proxy = Arc::new(ProxyManager::new());
     let agent_runs = Arc::new(AgentRunRegistry::new());
@@ -3744,14 +4204,24 @@ pub fn run() {
             bg_processes: Arc::clone(global_bg_process_manager()),
             agent_runs,
             db,
+            db_boot_error,
             proxy,
             mcp: Arc::new(McpRegistry::with_persistence(mcp_store_path)),
             watcher: Arc::new(WorkspaceWatcher::new()),
             native_menu_checks: Mutex::new(HashMap::new()),
         })
         .setup(|app| {
-            let (menu, checks) = build_native_app_menu(app.handle())?;
-            app.set_menu(menu)?;
+            // Attach native OS menu bar only on macOS (global top menu bar).
+            // On Windows/Linux, attaching a Win32/GTK window menu bar creates triple-stacked chrome
+            // and lets PredefinedMenuItem accelerators hijack Ctrl+C/Z/A/M/Q in the integrated terminal.
+            #[cfg(target_os = "macos")]
+            let checks = {
+                let (menu, checks) = build_native_app_menu(app.handle())?;
+                app.set_menu(menu)?;
+                checks
+            };
+            #[cfg(not(target_os = "macos"))]
+            let checks: NativeMenuCheckMap = HashMap::new();
             let state = app.state::<AppState>();
             let app_cap = app.handle().clone();
             let app_int = app.handle().clone();
@@ -3918,6 +4388,7 @@ pub fn run() {
             set_proxy_intercept,
             set_proxy_mitm,
             set_proxy_allow_insecure_tls,
+            set_custom_provider_allow_insecure_tls,
             set_active_proxy_workspace,
             list_pending_intercepts,
             resolve_proxy_intercept,
@@ -3970,6 +4441,14 @@ pub fn run() {
             delete_checkpoints_for_threads,
             get_checkpoint,
             revert_checkpoint,
+            reapply_checkpoint,
+            get_database_health,
+            acknowledge_finding_deleted,
+            search_global_index,
+            list_turn_checkpoints,
+            clear_turn_checkpoint,
+            get_live_runtime_telemetry,
+            sweep_temp_artifacts,
         ])
         .build(tauri::generate_context!())
         .expect("error while building abliterated.tools desktop")
@@ -3983,11 +4462,22 @@ pub fn run() {
                                 *slot = Some(ws.clone());
                             }
                             if let Some(main_win) = app_handle.get_webview_window("main") {
+                                let _ = main_win.unminimize();
+                                let _ = main_win.show();
+                                let _ = main_win.set_focus();
                                 let _ = main_win.emit("workspace:open-request", ws);
                             }
                             break;
                         }
                     }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                if let Some(main_win) = app_handle.get_webview_window("main") {
+                    let _ = main_win.unminimize();
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
                 }
             }
             tauri::RunEvent::ExitRequested { api, .. } => {
