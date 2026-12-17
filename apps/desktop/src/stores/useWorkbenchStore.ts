@@ -554,6 +554,7 @@ let confirmCloseInFlight = false;
 let confirmCloseCancelled = false;
 let checkpointRedoInFlight = false;
 let fuzzBatchSeq = 0;
+let turnCheckpointsRefreshSeq = 0;
 
 function hasPendingNonEditorBlockers(
   pending: NonNullable<WorkbenchState["pendingCloseConfirm"]>
@@ -4556,7 +4557,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const remainingQueue = s.interceptQueue.filter((item) => !resolvedIds.has(item.id));
       const updatedPending = s.pendingCloseConfirm
         ? prunePendingCloseConfirm(
-            { ...s.pendingCloseConfirm, heldInterceptCount: remainingQueue.length },
+            s.pendingCloseConfirm.mode === "switch-workspace" ||
+              s.pendingCloseConfirm.mode === "quit-app"
+              ? { ...s.pendingCloseConfirm, heldInterceptCount: remainingQueue.length }
+              : s.pendingCloseConfirm,
             s.openTabs
           )
         : null;
@@ -11879,6 +11883,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const nextTurnChks =
           ev.threadId in s.turnCheckpointsByThread
             ? (() => {
+                turnCheckpointsRefreshSeq += 1;
                 const copy = { ...s.turnCheckpointsByThread };
                 delete copy[ev.threadId];
                 return copy;
@@ -14496,6 +14501,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   refreshTurnCheckpoints: async () => {
+    const seq = ++turnCheckpointsRefreshSeq;
     const root = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     if (!root || !isTauriRuntime()) {
@@ -14504,9 +14510,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     try {
       const list = await ipc.listTurnCheckpoints(root);
-      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) return;
+      if (
+        turnCheckpointsRefreshSeq !== seq ||
+        workspaceLifecycleSeq !== startEpoch ||
+        get().workspaceRoot !== root
+      ) {
+        return;
+      }
+      const st = get();
       const map: Record<string, TurnCheckpointRecord> = {};
       for (const rec of list) {
+        // Never surface a Resume checkpoint for a thread that is still actively running or compacting.
+        if (st.activeRunIdsByThread[rec.threadId] || st.compactingThreads[rec.threadId]) {
+          continue;
+        }
         map[rec.threadId] = rec;
       }
       set({ turnCheckpointsByThread: map });
@@ -14516,6 +14533,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   dismissTurnCheckpoint: async (threadId) => {
+    turnCheckpointsRefreshSeq += 1;
     const root = get().workspaceRoot;
     set((s) => {
       if (!(threadId in s.turnCheckpointsByThread)) return s;
@@ -14529,9 +14547,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   resumeTurnFromCheckpoint: async (threadId) => {
+    const st = get();
+    if (st.activeRunIdsByThread[threadId] || st.compactingThreads[threadId]) {
+      return;
+    }
     const startEpoch = workspaceLifecycleSeq;
-    const startRoot = get().workspaceRoot;
-    const rec = get().turnCheckpointsByThread[threadId];
+    const startRoot = st.workspaceRoot;
+    const rec = st.turnCheckpointsByThread[threadId];
     if (!rec) return;
     await get().dismissTurnCheckpoint(threadId);
     if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;

@@ -1170,10 +1170,28 @@ pub async fn send_repeater_request_with_pool(
 }
 
 fn extract_raw_request_target(raw_url: &str) -> Result<String, String> {
-    let Some(after_scheme) = raw_url.split_once("://").map(|(_, rest)| rest) else {
-        return Err("Missing URL scheme for raw-wire request".to_string());
+    // Require an exact ASCII http:// or https:// prefix rather than `split_once("://")` so
+    // WHATWG single-slash (`https:/host?x=://...`) or extra-slash (`https:///host/path`) URLs
+    // can never desync authority/path between `url::Url` RoE checks and the raw HTTP/1.1 wire target.
+    let after_scheme = if raw_url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
+        &raw_url[8..]
+    } else if raw_url
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
+        &raw_url[7..]
+    } else {
+        return Err("Raw-wire URL must begin with http:// or https://".to_string());
     };
     let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    if no_frag.is_empty() || no_frag.starts_with(['/', '?', '\\']) {
+        return Err("Raw-wire URL authority cannot be empty or start with extra delimiters".to_string());
+    }
     // Find the EARLIEST delimiter among '/', '?', and '\\' so `https://host?x=/admin` resolves to `/?x=/admin`
     // and `https://host\public/admin` fails closed (preventing WHATWG '\' vs raw-wire '/' RoE desync).
     let target: String = match no_frag.find(['/', '?', '\\']) {
@@ -1951,6 +1969,14 @@ mod tests {
         assert!(
             extract_raw_request_target(r"https://api.target.com\public/admin").is_err(),
             "backslash before '/' in authority must fail closed"
+        );
+        assert!(
+            extract_raw_request_target("https:/api.target.com/public?x=://x/admin/delete").is_err(),
+            "single-slash scheme with embedded '://' in query must fail closed"
+        );
+        assert!(
+            extract_raw_request_target("https:///api.target.com/public").is_err(),
+            "triple-slash scheme authority must fail closed"
         );
 
         // M2: 100 Continue + keep-alive server (does not close socket) returns immediately on Content-Length

@@ -3720,7 +3720,9 @@ where
             if let Some(raw_err_msg) = stream_err {
                 let err_msg = if let Some(ref sel) = active_proxy {
                     let clean = sanitize_proxy_error(&raw_err_msg, sel);
-                    global_proxy_pool().record_outcome(&sel.id, false, None, Some(clean.clone()));
+                    if !local_shutdown {
+                        global_proxy_pool().record_outcome(&sel.id, false, None, Some(clean.clone()));
+                    }
                     clean
                 } else {
                     raw_err_msg

@@ -2053,7 +2053,10 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       ...(() => {
         const stNow = useWorkbenchStore.getState();
         const activeTid = stNow.activeThreadId;
-        const turnChk = activeTid ? stNow.turnCheckpointsByThread[activeTid] : undefined;
+        const activeThreadBusy = Boolean(
+          activeTid && (stNow.activeRunIdsByThread[activeTid] || stNow.compactingThreads[activeTid])
+        );
+        const turnChk = activeTid && !activeThreadBusy ? stNow.turnCheckpointsByThread[activeTid] : undefined;
         const out: PaletteItem[] = [];
         if (turnChk) {
           out.push({

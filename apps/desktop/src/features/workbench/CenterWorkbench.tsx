@@ -8577,13 +8577,13 @@ export const CenterWorkbench: React.FC = () => {
         const dirtyTabs = pendingCloseConfirm.tabIds
           .map((id) => openTabs.find((t) => t.id === id))
           .filter((t): t is NonNullable<typeof t> => !!t && !!t.dirty);
-        const activeRunCount = pendingCloseConfirm.activeRunCount ?? 0;
-        const heldInterceptCount = pendingCloseConfirm.heldInterceptCount ?? 0;
-        const activeScannerCount = pendingCloseConfirm.activeScannerCount ?? 0;
-        const fuzzRunningFlag = Boolean(pendingCloseConfirm.fuzzRunning);
-        const runningBgCount = pendingCloseConfirm.runningBgCount ?? 0;
         const isWorkspaceSwitch = pendingCloseConfirm.mode === "switch-workspace";
         const isQuitApp = pendingCloseConfirm.mode === "quit-app";
+        const activeRunCount = isWorkspaceSwitch || isQuitApp ? (pendingCloseConfirm.activeRunCount ?? 0) : 0;
+        const heldInterceptCount = isWorkspaceSwitch || isQuitApp ? (pendingCloseConfirm.heldInterceptCount ?? 0) : 0;
+        const activeScannerCount = isWorkspaceSwitch || isQuitApp ? (pendingCloseConfirm.activeScannerCount ?? 0) : 0;
+        const fuzzRunningFlag = (isWorkspaceSwitch || isQuitApp) && Boolean(pendingCloseConfirm.fuzzRunning);
+        const runningBgCount = isQuitApp ? (pendingCloseConfirm.runningBgCount ?? 0) : 0;
         const hasNonEditorBlockers =
           (isWorkspaceSwitch || isQuitApp) &&
           (activeRunCount > 0 ||
