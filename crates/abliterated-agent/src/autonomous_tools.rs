@@ -259,9 +259,14 @@ pub fn sync_peer_stream_directory_with_seq(
         for id in &incoming_ids {
             bus_ref.deleted_thread_ids.remove(id);
         }
-        for (tid, running_ws) in &bus_ref.running_threads {
-            if running_ws == &ws_key && !tid.contains("-sub-") && !incoming_ids.contains(tid) {
-                bus_ref.deleted_thread_ids.insert(tid.clone());
+        // Only infer deletion of running threads when the frontend sent the COMPLETE thread directory
+        // (below the 64-entry slice cap); workspaces with >64 threads must NEVER falsely tombstone live runs!
+        let directory_is_truncated = incoming.len() >= 64;
+        if !directory_is_truncated {
+            for (tid, running_ws) in &bus_ref.running_threads {
+                if running_ws == &ws_key && !tid.contains("-sub-") && !incoming_ids.contains(tid) {
+                    bus_ref.deleted_thread_ids.insert(tid.clone());
+                }
             }
         }
         let running_threads = &bus_ref.running_threads;
@@ -608,7 +613,7 @@ pub fn mark_peer_stream_idle(thread_id: &str) {
     bus.direct_send_counts.retain(|(from, _), _| from != tid);
     bus.broadcast_counts.remove(tid);
     let was_deleted = bus.deleted_thread_ids.remove(tid);
-    if tid.contains("-sub-") || was_deleted {
+    if was_deleted {
         bus.streams.remove(tid);
     } else if let Some(desc) = bus.streams.get_mut(tid) {
         desc.status = "idle".to_string();
@@ -890,19 +895,63 @@ pub fn deliver_peer_message(
         }
     };
 
-    // Always persist durably to workspace blackboard so idle targets & compacted sessions retain context
-    let bb_target = if is_broadcast { None } else { Some(target) };
-    let entry = post_workspace_blackboard(
-        workspace_root,
-        sender_tid,
-        &resolved_from_label,
-        topic,
-        title,
-        content,
-        bb_target,
-        file_refs,
-        severity,
-    )?;
+    // Persist durably to workspace blackboard:
+    // - For scoped Swarm broadcasts (`scoped_allowlist.is_some()`), NEVER post with `target = None`
+    //   (which would leak Swarm-only chatter into unrelated workspace threads!). Instead, post a
+    //   targeted entry ONLY for each IDLE Swarm lane in `scoped_allowlist`, while live Swarm lanes
+    //   receive direct inbox delivery without double-delivery.
+    let entry = if let (true, Some(allow)) = (is_broadcast, scoped_allowlist.as_ref()) {
+        let live_set: std::collections::HashSet<&str> =
+            live_targets.iter().map(String::as_str).collect();
+        let idle_scoped: Vec<String> = allow
+            .iter()
+            .filter(|tid| tid.as_str() != sender_tid && !live_set.contains(tid.as_str()))
+            .cloned()
+            .collect();
+        let mut first_entry: Option<BlackboardEntry> = None;
+        for idle_tid in &idle_scoped {
+            let posted = post_workspace_blackboard(
+                workspace_root,
+                sender_tid,
+                &resolved_from_label,
+                topic,
+                title,
+                content,
+                Some(idle_tid.as_str()),
+                file_refs.clone(),
+                severity,
+            )?;
+            if first_entry.is_none() {
+                first_entry = Some(posted);
+            }
+        }
+        first_entry.unwrap_or_else(|| BlackboardEntry {
+            id: format!("bb-{}", Uuid::new_v4()),
+            author_thread_id: sender_tid.to_string(),
+            author_label: resolved_from_label.clone(),
+            topic: topic.to_string(),
+            title: safe_truncate_prefix(title.trim(), 160),
+            content: safe_truncate_prefix(content.trim(), 4_000),
+            target_thread_id: None,
+            file_refs: file_refs.clone(),
+            severity: severity.map(String::from),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            consumed_by_target: false,
+        })
+    } else {
+        let bb_target = if is_broadcast { None } else { Some(target) };
+        post_workspace_blackboard(
+            workspace_root,
+            sender_tid,
+            &resolved_from_label,
+            topic,
+            title,
+            content,
+            bb_target,
+            file_refs,
+            severity,
+        )?
+    };
 
     let mut actually_delivered_live: Vec<String> = Vec::new();
     if !live_targets.is_empty() {
@@ -2155,27 +2204,81 @@ pub fn cleanup_workspace_disk_artifacts(workspace_root: &str) {
         }
     }
     let drop_tids: Vec<String> = {
-        let bus = match peer_stream_bus().lock() {
+        let mut bus = match peer_stream_bus().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        bus.streams
+        let matches_ws = |ws_str: &str| {
+            let norm_desc = normalize_path_for_compare(Path::new(ws_str));
+            path_variants
+                .iter()
+                .any(|v| abliterated_platform::paths_equal_platform(&norm_desc, v))
+        };
+        let mut tids: Vec<String> = bus
+            .streams
             .iter()
-            .filter_map(|(tid, desc)| {
-                let norm_desc = normalize_path_for_compare(Path::new(&desc.workspace_root));
-                if path_variants
-                    .iter()
-                    .any(|v| abliterated_platform::paths_equal_platform(&norm_desc, v))
-                {
-                    Some(tid.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
+            .filter(|(_, desc)| matches_ws(&desc.workspace_root))
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for (tid, run_ws) in &bus.running_threads {
+            if matches_ws(run_ws) && !tids.contains(tid) {
+                tids.push(tid.clone());
+            }
+        }
+        bus.running_threads.retain(|_, run_ws| !matches_ws(run_ws));
+        bus.sync_seq_by_workspace.retain(|ws, _| !matches_ws(ws));
+        tids
     };
     if !drop_tids.is_empty() {
         cleanup_thread_tool_state(&drop_tids);
+    }
+}
+
+/// Exports workspace blackboard entries as a JSON array string for `WorkspaceBundle` export.
+pub fn export_workspace_blackboard_json(workspace_root: &str) -> Option<String> {
+    let entries = list_workspace_blackboard(workspace_root, None, MAX_BLACKBOARD_ENTRIES).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&entries).ok()
+}
+
+/// Exports workspace memories as a JSON array string for `WorkspaceBundle` export.
+pub fn export_workspace_memories_json(workspace_root: &str) -> Option<String> {
+    let items = list_workspace_memories(workspace_root).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&items).ok()
+}
+
+/// Imports validated blackboard entries from a `WorkspaceBundle` into `workspace_root`.
+pub fn import_workspace_blackboard_json(workspace_root: &str, raw_json: &str) {
+    let Ok(entries) = serde_json::from_str::<Vec<BlackboardEntry>>(raw_json) else {
+        return;
+    };
+    for e in entries.into_iter().take(MAX_BLACKBOARD_ENTRIES) {
+        let _ = post_workspace_blackboard(
+            workspace_root,
+            &e.author_thread_id,
+            &e.author_label,
+            &e.topic,
+            &e.title,
+            &e.content,
+            e.target_thread_id.as_deref(),
+            e.file_refs,
+            e.severity.as_deref(),
+        );
+    }
+}
+
+/// Imports validated agent memories from a `WorkspaceBundle` into `workspace_root`.
+pub fn import_workspace_memories_json(workspace_root: &str, raw_json: &str) {
+    let Ok(items) = serde_json::from_str::<Vec<WorkspaceMemoryEntry>>(raw_json) else {
+        return;
+    };
+    for m in items.into_iter().take(64) {
+        let _ = upsert_workspace_memory(workspace_root, &m.key, &m.content);
     }
 }
 

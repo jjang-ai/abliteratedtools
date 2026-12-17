@@ -2652,7 +2652,9 @@ async fn export_workspace_bundle(
     };
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&workspace_root)?;
-        db.export_workspace_bundle(&workspace_root)
+        let bb = abliterated_agent::autonomous_tools::export_workspace_blackboard_json(&workspace_root);
+        let mem = abliterated_agent::autonomous_tools::export_workspace_memories_json(&workspace_root);
+        db.export_workspace_bundle_with_sidecars(&workspace_root, bb, mem)
     })
     .await
     .map_err(|e| format!("Export bundle task failed: {e}"))?
@@ -2672,9 +2674,22 @@ async fn import_workspace_bundle(
         // Validate and commit the imported snapshot atomically FIRST; only purge old workspace
         // sidecar artifacts & live captures AFTER the import commits (Fixes F-H1 & F-H4).
         let snap = db.import_workspace_bundle(&target_workspace_root, &bundle_json)?;
+        let (bb_sidecar, mem_sidecar) = Database::extract_bundle_sidecars(&bundle_json);
         abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&target_workspace_root);
         abliterated_agent::tools::clear_mounted_workspace_folders(&target_workspace_root);
         abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&target_workspace_root);
+        if let Some(bb_raw) = bb_sidecar {
+            abliterated_agent::autonomous_tools::import_workspace_blackboard_json(
+                &target_workspace_root,
+                &bb_raw,
+            );
+        }
+        if let Some(mem_raw) = mem_sidecar {
+            abliterated_agent::autonomous_tools::import_workspace_memories_json(
+                &target_workspace_root,
+                &mem_raw,
+            );
+        }
         let _ = abliterated_agent::autonomous_tools::sync_workspace_dag_nodes(
             &target_workspace_root,
             &snap.intent_nodes_json,
@@ -2992,15 +3007,35 @@ fn execute_checkpoint_disk_revert(
     }
 }
 
+fn check_checkpoint_external_modification(
+    target: &std::path::Path,
+    chk: &CheckpointRecord,
+) -> Result<(), String> {
+    // Only check when the checkpoint recorded non-empty `after_content` (created/modified file)
+    if chk.after_content.is_empty() || chk.tool_name == "fs_delete_file" {
+        return Ok(());
+    }
+    let target_str = target.to_string_lossy().to_string();
+    match fs_ops::read_file_text(&target_str) {
+        Ok(cur) if cur != chk.after_content => Err(format!(
+            "EXTERNAL_MODIFICATION: '{}' has been modified on disk since checkpoint {} was recorded. Pass force=true to overwrite current changes.",
+            chk.file_path, chk.id
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 async fn revert_checkpoint(
     state: State<'_, AppState>,
     id: String,
     workspace_root: Option<String>,
+    force: Option<bool>,
 ) -> Result<CheckpointRecord, String> {
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         return Err("SQLite database unavailable".into());
     };
+    let force_overwrite = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let Some(chk) = db.get_checkpoint(&id)? else {
             return Err(format!("Checkpoint '{id}' not found"));
@@ -3011,84 +3046,97 @@ async fn revert_checkpoint(
         let primary_target = validate_checkpoint_revert_target(&chk.file_path, workspace_root.as_deref())?;
 
         // If this checkpoint belongs to an atomic `fs_move_file` pair, revert BOTH halves together
-        // (restoring the source file BEFORE deleting/reverting the destination) so a partial revert
-        // can never strand data or leave a half-reverted pair!
+        // (restoring the source file BEFORE deleting/reverting the destination). NEVER fall through
+        // to single-checkpoint revert if the linked partner is missing (would delete destination
+        // without restoring the source!).
         if let Some(ref linked_id) = chk.linked_checkpoint_id {
-            if let Some(linked_chk) = db.get_checkpoint(linked_id)? {
-                if !linked_chk.reverted {
-                    let linked_target =
-                        validate_checkpoint_revert_target(&linked_chk.file_path, workspace_root.as_deref())?;
-                    // Order so the file being restored (before_content.is_some()) executes FIRST,
-                    // before any destination deletion (before_content.is_none()).
-                    let (first_chk, first_target, second_chk, second_target) =
-                        if chk.before_content.is_some() || linked_chk.before_content.is_none() {
-                            (&chk, &primary_target, &linked_chk, &linked_target)
-                        } else {
-                            (&linked_chk, &linked_target, &chk, &primary_target)
-                        };
+            let Some(linked_chk) = db.get_checkpoint(linked_id)? else {
+                return Err(format!(
+                    "Cannot safely revert move checkpoint '{id}': linked partner checkpoint '{linked_id}' is missing from history."
+                ));
+            };
+            if linked_chk.reverted {
+                return Err("Linked move checkpoint was already reverted".into());
+            }
+            let linked_target =
+                validate_checkpoint_revert_target(&linked_chk.file_path, workspace_root.as_deref())?;
+            if !force_overwrite {
+                check_checkpoint_external_modification(&primary_target, &chk)?;
+                check_checkpoint_external_modification(&linked_target, &linked_chk)?;
+            }
+            // Order so the file being restored (before_content.is_some()) executes FIRST,
+            // before any destination deletion (before_content.is_none()).
+            let (first_chk, first_target, second_chk, second_target) =
+                if chk.before_content.is_some() || linked_chk.before_content.is_none() {
+                    (&chk, &primary_target, &linked_chk, &linked_target)
+                } else {
+                    (&linked_chk, &linked_target, &chk, &primary_target)
+                };
 
-                    if !db.claim_checkpoint_for_revert(&first_chk.id)? {
-                        return Err("Checkpoint was already reverted".into());
-                    }
-                    if !db.claim_checkpoint_for_revert(&second_chk.id)? {
+            if !db.claim_checkpoint_for_revert(&first_chk.id)? {
+                return Err("Checkpoint was already reverted".into());
+            }
+            if !db.claim_checkpoint_for_revert(&second_chk.id)? {
+                let _ = db.unmark_checkpoint_reverted(&first_chk.id);
+                return Err("Linked checkpoint was already reverted".into());
+            }
+
+            // Snapshot first_target's exact pre-revert bytes (distinguishing NotFound from existing binary/non-UTF-8 files).
+            let first_rollback_bytes: Option<Vec<u8>> = match std::fs::symlink_metadata(first_target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
                         let _ = db.unmark_checkpoint_reverted(&first_chk.id);
-                        return Err("Linked checkpoint was already reverted".into());
+                        let _ = db.unmark_checkpoint_reverted(&second_chk.id);
+                        return Err("Refusing linked checkpoint revert on symlink or non-file target".into());
                     }
-
-                    // Snapshot first_target's exact pre-revert bytes (distinguishing NotFound from existing binary/non-UTF-8 files).
-                    let first_rollback_bytes: Option<Vec<u8>> = match std::fs::symlink_metadata(first_target) {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink() || !meta.is_file() {
-                                let _ = db.unmark_checkpoint_reverted(&first_chk.id);
-                                let _ = db.unmark_checkpoint_reverted(&second_chk.id);
-                                return Err("Refusing linked checkpoint revert on symlink or non-file target".into());
-                            }
-                            match std::fs::read(first_target) {
-                                Ok(bytes) => Some(bytes),
-                                Err(e) => {
-                                    let _ = db.unmark_checkpoint_reverted(&first_chk.id);
-                                    let _ = db.unmark_checkpoint_reverted(&second_chk.id);
-                                    return Err(format!("Failed reading pre-revert snapshot for rollback safety: {e}"));
-                                }
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    match std::fs::read(first_target) {
+                        Ok(bytes) => Some(bytes),
                         Err(e) => {
                             let _ = db.unmark_checkpoint_reverted(&first_chk.id);
                             let _ = db.unmark_checkpoint_reverted(&second_chk.id);
-                            return Err(format!("Failed inspecting pre-revert target: {e}"));
+                            return Err(format!("Failed reading pre-revert snapshot for rollback safety: {e}"));
                         }
-                    };
-                    if let Err(err) =
-                        execute_checkpoint_disk_revert(first_target, first_chk.before_content.as_deref())
-                    {
-                        let _ = db.unmark_checkpoint_reverted(&first_chk.id);
-                        let _ = db.unmark_checkpoint_reverted(&second_chk.id);
-                        return Err(err);
                     }
-                    if let Err(err) =
-                        execute_checkpoint_disk_revert(second_target, second_chk.before_content.as_deref())
-                    {
-                        match first_rollback_bytes {
-                            Some(ref raw_bytes) => {
-                                if let Some(parent) = first_target.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                let _ = std::fs::write(first_target, raw_bytes);
-                            }
-                            None => {
-                                let _ = execute_checkpoint_disk_revert(first_target, None);
-                            }
-                        }
-                        let _ = db.unmark_checkpoint_reverted(&first_chk.id);
-                        let _ = db.unmark_checkpoint_reverted(&second_chk.id);
-                        return Err(format!("Linked checkpoint revert failed: {err}"));
-                    }
-                    let mut updated = chk;
-                    updated.reverted = true;
-                    return Ok(updated);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    let _ = db.unmark_checkpoint_reverted(&first_chk.id);
+                    let _ = db.unmark_checkpoint_reverted(&second_chk.id);
+                    return Err(format!("Failed inspecting pre-revert target: {e}"));
+                }
+            };
+            if let Err(err) =
+                execute_checkpoint_disk_revert(first_target, first_chk.before_content.as_deref())
+            {
+                let _ = db.unmark_checkpoint_reverted(&first_chk.id);
+                let _ = db.unmark_checkpoint_reverted(&second_chk.id);
+                return Err(err);
             }
+            if let Err(err) =
+                execute_checkpoint_disk_revert(second_target, second_chk.before_content.as_deref())
+            {
+                match first_rollback_bytes {
+                    Some(ref raw_bytes) => {
+                        if let Some(parent) = first_target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(first_target, raw_bytes);
+                    }
+                    None => {
+                        let _ = execute_checkpoint_disk_revert(first_target, None);
+                    }
+                }
+                let _ = db.unmark_checkpoint_reverted(&first_chk.id);
+                let _ = db.unmark_checkpoint_reverted(&second_chk.id);
+                return Err(format!("Linked checkpoint revert failed: {err}"));
+            }
+            let mut updated = chk;
+            updated.reverted = true;
+            return Ok(updated);
+        }
+
+        if !force_overwrite {
+            check_checkpoint_external_modification(&primary_target, &chk)?;
         }
 
         // Atomically claim the revert in SQLite before mutating disk so concurrent callers cannot race

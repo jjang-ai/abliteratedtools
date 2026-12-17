@@ -296,15 +296,20 @@ fn extract_manifest_entry(
         .map(String::from)
         .or_else(|| Some("https://abliterated.tools/#platforms".to_string()));
 
-    #[cfg(target_os = "macos")]
-    let platform_dl_key = "macosDmgUrl";
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("macosArm64DmgUrl", "macosDmgUrl", "macosArm64Sha256");
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("macosX64DmgUrl", "macosDmgUrl", "macosX64Sha256");
+    #[cfg(all(target_os = "macos", not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("macosDmgUrl", "macosDmgUrl", "sha256");
     #[cfg(target_os = "windows")]
-    let platform_dl_key = "windowsUrl";
+    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("windowsX64Url", "windowsUrl", "windowsX64Sha256");
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let platform_dl_key = "downloadUrl";
+    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("linuxUrl", "downloadUrl", "linuxSha256");
 
     let download_url = entry
-        .get(platform_dl_key)
+        .get(arch_dl_key)
+        .or_else(|| entry.get(platform_dl_key))
         .or_else(|| entry.get("downloadUrl"))
         .or_else(|| entry.get("download_url"))
         .and_then(Value::as_str)
@@ -325,7 +330,12 @@ fn extract_manifest_entry(
         .and_then(Value::as_str)
         .and_then(|s| sanitize_update_text(s, 48));
 
-    let sha256 = sanitize_sha256(entry.get("sha256").and_then(Value::as_str));
+    let sha256 = sanitize_sha256(
+        entry
+            .get(arch_sha_key)
+            .or_else(|| entry.get("sha256"))
+            .and_then(Value::as_str),
+    );
 
     Ok(AppUpdateCheckResult {
         current_version: current_version.to_string(),
@@ -408,11 +418,11 @@ fn parse_github_release_obj(
         .map(String::from)
         .or_else(|| Some("https://github.com/jjang-ai/abliteratedtools/releases".to_string()));
 
-    let asset_dl = val
+    let (asset_dl, asset_sha256) = val
         .get("assets")
         .and_then(Value::as_array)
         .and_then(|assets| {
-            let mut fallback: Option<String> = None;
+            let mut fallback: Option<(String, Option<String>)> = None;
             for a in assets {
                 let Some(name) = a.get("name").and_then(Value::as_str).map(str::to_ascii_lowercase) else {
                     continue;
@@ -432,6 +442,11 @@ fn parse_github_release_obj(
                 if !is_safe_update_url(dl) {
                     continue;
                 }
+                let digest_sha = a
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .and_then(|d| d.trim().strip_prefix("sha256:"))
+                    .and_then(|hex_str| sanitize_sha256(Some(hex_str)));
                 #[cfg(target_arch = "aarch64")]
                 let matches_arch = name.contains("arm64") || name.contains("aarch64");
                 #[cfg(target_arch = "x86_64")]
@@ -439,14 +454,16 @@ fn parse_github_release_obj(
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let matches_arch = false;
                 if matches_arch {
-                    return Some(dl.to_string());
+                    return Some((dl.to_string(), digest_sha));
                 }
                 if fallback.is_none() {
-                    fallback = Some(dl.to_string());
+                    fallback = Some((dl.to_string(), digest_sha));
                 }
             }
             fallback
-        });
+        })
+        .map(|(u, s)| (Some(u), s))
+        .unwrap_or((None, None));
 
     let release_notes = val
         .get("body")
@@ -466,7 +483,7 @@ fn parse_github_release_obj(
         download_url: asset_dl.or(release_url),
         release_notes,
         published_at,
-        sha256: None,
+        sha256: asset_sha256,
         source: "github".to_string(),
         checked_at,
         is_prerelease: is_pre,
@@ -542,7 +559,9 @@ async fn fetch_bounded_json(
 pub async fn check_for_app_update(include_prereleases: bool) -> AppUpdateCheckResult {
     let checked_at = chrono::Utc::now().to_rfc3339();
     let current = normalize_semver(CURRENT_APP_VERSION).unwrap_or_else(|| CURRENT_APP_VERSION.to_string());
-    let effective_beta = include_prereleases || is_prerelease_semver(&current);
+    // Honor the operator's explicit `include_prereleases` preference so users running a beta
+    // build can opt out of future betas and graduate cleanly to the next stable GA release.
+    let effective_beta = include_prereleases;
     let default_channel = if effective_beta { "beta" } else { "stable" }.to_string();
 
     let client = match reqwest::Client::builder()

@@ -1655,6 +1655,8 @@ pub struct AgentRunRequest {
     pub images: Vec<AttachedImage>,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+    #[serde(default)]
+    pub provider_base_urls: HashMap<String, String>,
 }
 
 fn format_user_prompt_with_context(req: &AgentRunRequest) -> String {
@@ -9993,8 +9995,13 @@ async fn execute_subagent_delegation(
             ));
         } else if let Some((default_url, default_wire)) = default_provider_endpoint_and_wire(&req_provider) {
             if req_provider == "ollama" || get_provider_key_async(&req_provider).await.is_some() {
+                let custom_url = parent_req
+                    .provider_base_urls
+                    .get(&req_provider)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 sub_provider_id = req_provider;
-                sub_base_url = default_url.to_string();
+                sub_base_url = custom_url.unwrap_or_else(|| default_url.to_string());
                 sub_wire_format = default_wire.to_string();
             } else {
                 model_fallback_note = Some(format!(
@@ -10171,14 +10178,19 @@ async fn execute_subagent_delegation(
     if sub_provider_id != parent_req.provider_id
         || !sub_model_id.eq_ignore_ascii_case(&parent_req.model_id)
     {
-        // Reset model-specific token/thinking limits to Auto (`None`) when delegating across models
-        // or providers so the sub-agent adapts cleanly without inheriting incompatible caps.
+        // Reset model-specific token/sampling/thinking limits to Auto (`None`) when delegating across models
+        // or providers so the sub-agent adapts cleanly without inheriting incompatible caps/sampling.
         sub_req.max_context_tokens = None;
         sub_req.max_output_tokens_limit = None;
         sub_req.default_output_tokens = None;
         sub_req.supported_parameters = Vec::new();
         sub_req.thinking_token_budget = None;
         sub_req.max_tokens = None;
+        sub_req.temperature = None;
+        sub_req.top_p = None;
+        sub_req.top_k = None;
+        sub_req.max_cost_micro_usdc = None;
+        sub_req.send_store_false = None;
         sub_req.chat_template_kwargs_json = None;
         sub_req.response_format = None;
     }
@@ -17433,6 +17445,7 @@ mod unit_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
         let prompt = system_prompt_for(&req);
         assert!(prompt.contains("<workspace_rules path=\".abliteratedrules\">"));
@@ -17736,6 +17749,7 @@ mod unit_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
 
         let (_tx, mut cancel_rx) = watch::channel(false);
@@ -18078,6 +18092,9 @@ mod live_tests {
             desired_lanes: Some(2),
             read_only_lanes: true,
             run_id: None,
+            zdr_enabled: false,
+            max_output_tokens_limit: None,
+            allow_insecure_tls: false,
         })
         .await
         .expect("plan_swarm_lanes should succeed live");
@@ -18153,6 +18170,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
 
         let run_lane = |tid: String, req: AgentRunRequest| {
@@ -18513,6 +18531,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
         let prompt = format_user_prompt_with_context(&req);
         assert!(prompt.contains("<untrusted_target_data source=\"attached_context\""));
@@ -18824,6 +18843,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
         assert!(check_tool_authorization("pty_exec", &req, None).is_err());
         assert!(check_tool_authorization("fs_read_file", &req, None).is_ok());
@@ -19297,6 +19317,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
             };
 
             let _ = run_agent_turn(
@@ -19678,6 +19699,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
             };
 
             let _ = run_agent_turn(
@@ -19932,6 +19954,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
         let sys_before = system_prompt_for(&req);
         let _ = crate::autonomous_tools::upsert_workspace_memory(&ws_str, "k1", "volatile value");
@@ -21089,6 +21112,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
 
         let prompt_a = format!(
@@ -21322,6 +21346,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
         let mut gate_cache = TurnToolCache::default();
         gate_cache.on_confirmed_workspace_mutation();
@@ -21813,6 +21838,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
 
         let spawned_info: Arc<Mutex<Option<(String, String, String)>>> = Arc::new(Mutex::new(None));
@@ -21995,6 +22021,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
         let (mand, rps, quar, scrub, sb) = reg.effective_safety(&req);
         assert!(mand);
@@ -22459,6 +22486,7 @@ mod live_tests {
             subagent_depth: 0,
             images: Vec::new(),
             allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
         };
 
         let add_res = execute_scope_manage_rules(

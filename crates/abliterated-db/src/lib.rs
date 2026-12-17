@@ -219,6 +219,10 @@ pub struct WorkspaceBundle {
     pub intent_nodes_json: String,
     #[serde(default = "default_empty_json_array")]
     pub swarm_sessions_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackboard_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memories_json: Option<String>,
 }
 
 fn validate_scope_rules_json(raw: &str) -> Result<String, String> {
@@ -1467,6 +1471,16 @@ impl Database {
 
     /// Exports a sanitized JSON workspace bundle (excludes API keys & raw HTTP captures/cookies).
     pub fn export_workspace_bundle(&self, workspace_root: &str) -> Result<String, String> {
+        self.export_workspace_bundle_with_sidecars(workspace_root, None, None)
+    }
+
+    /// Exports a sanitized JSON workspace bundle including optional workspace blackboard & memories.
+    pub fn export_workspace_bundle_with_sidecars(
+        &self,
+        workspace_root: &str,
+        blackboard_json: Option<String>,
+        memories_json: Option<String>,
+    ) -> Result<String, String> {
         let snap = self
             .load_workspace_snapshot(workspace_root)?
             .ok_or_else(|| format!("No saved session found for workspace '{workspace_root}'"))?;
@@ -1480,9 +1494,19 @@ impl Database {
             threads_json: snap.threads_json,
             intent_nodes_json: snap.intent_nodes_json,
             swarm_sessions_json: snap.swarm_sessions_json,
+            blackboard_json,
+            memories_json,
         };
         serde_json::to_string_pretty(&bundle)
             .map_err(|e| format!("Failed serializing workspace bundle: {e}"))
+    }
+
+    /// Extracts optional `blackboardJson` and `memoriesJson` sidecars from a validated bundle.
+    pub fn extract_bundle_sidecars(bundle_json: &str) -> (Option<String>, Option<String>) {
+        let Ok(bundle) = serde_json::from_str::<WorkspaceBundle>(bundle_json) else {
+            return (None, None);
+        };
+        (bundle.blackboard_json, bundle.memories_json)
     }
 
     /// Imports a validated JSON workspace bundle into `target_workspace_root` cleanly.
@@ -1514,20 +1538,49 @@ impl Database {
         let intent_nodes_json_raw = validate_intent_nodes_json(&bundle.intent_nodes_json)?;
         let swarm_sessions_json_raw = validate_swarm_sessions_json(&bundle.swarm_sessions_json)?;
 
-        // Remap imported thread IDs (and cross-references across parentThreadId, swarmSessions,
-        // and intentNodes.linkedThreadId) so importing a bundle into another workspace never
-        // collides with the source workspace's live or recently-stopped thread IDs.
+        // Remap imported thread IDs (preserving `{parent}-sub-*` subagent hierarchy and remapping
+        // parentThreadId, toolCalls[].subThreadId, timeline[] peer IDs, swarmSessions, and
+        // intentNodes.linkedThreadId; also stripping stale checkpointIds from source workspace).
         let (threads_json, intent_nodes_json, swarm_sessions_json) = {
             let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             let mut threads_val: serde_json::Value =
                 serde_json::from_str(&threads_json_raw).unwrap_or_else(|_| serde_json::json!([]));
             if let Some(arr) = threads_val.as_array_mut() {
+                // Pass 1: allocate IDs for non-subagent root threads first
                 for item in arr.iter() {
                     if let Some(old_id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        let new_id = if old_id.contains("-sub-") {
-                            format!("imp-sub-{}", &Uuid::new_v4().to_string()[..12])
-                        } else {
-                            format!("imp-{}", &Uuid::new_v4().to_string()[..12])
+                        let is_sub = old_id.contains("-sub-")
+                            || item
+                                .get("parentThreadId")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|p| !p.trim().is_empty());
+                        if !is_sub {
+                            id_map.insert(
+                                old_id.to_string(),
+                                format!("imp-{}", &Uuid::new_v4().to_string()[..12]),
+                            );
+                        }
+                    }
+                }
+                // Pass 2: allocate `{new_parent}-sub-{uuid}` IDs for subagents so parent prefix cleanup holds
+                for item in arr.iter() {
+                    if let Some(old_id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        if id_map.contains_key(old_id) {
+                            continue;
+                        }
+                        let new_parent = item
+                            .get("parentThreadId")
+                            .and_then(|v| v.as_str())
+                            .and_then(|p| id_map.get(p))
+                            .cloned()
+                            .or_else(|| {
+                                old_id
+                                    .split_once("-sub-")
+                                    .and_then(|(prefix, _)| id_map.get(prefix).cloned())
+                            });
+                        let new_id = match new_parent {
+                            Some(np) => format!("{np}-sub-{}", &Uuid::new_v4().to_string()[..8]),
+                            None => format!("imp-sub-{}", &Uuid::new_v4().to_string()[..12]),
                         };
                         id_map.insert(old_id.to_string(), new_id);
                     }
@@ -1542,6 +1595,52 @@ impl Database {
                         if let Some(old_p) = obj.get("parentThreadId").and_then(|v| v.as_str()).map(str::to_string) {
                             if let Some(new_p) = id_map.get(&old_p) {
                                 obj.insert("parentThreadId".into(), serde_json::Value::String(new_p.clone()));
+                            }
+                        }
+                        if let Some(msgs) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) {
+                            for m in msgs.iter_mut() {
+                                if let Some(mobj) = m.as_object_mut() {
+                                    if let Some(tcs) = mobj.get_mut("toolCalls").and_then(|v| v.as_array_mut()) {
+                                        for tc in tcs.iter_mut() {
+                                            if let Some(tc_obj) = tc.as_object_mut() {
+                                                // Strip source-workspace checkpoint IDs (never exist in target DB)
+                                                tc_obj.remove("checkpointId");
+                                                if let Some(old_sub) = tc_obj
+                                                    .get("subThreadId")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::to_string)
+                                                {
+                                                    if let Some(new_sub) = id_map.get(&old_sub) {
+                                                        tc_obj.insert(
+                                                            "subThreadId".into(),
+                                                            serde_json::Value::String(new_sub.clone()),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(tl) = mobj.get_mut("timeline").and_then(|v| v.as_array_mut()) {
+                                        for blk in tl.iter_mut() {
+                                            if let Some(bobj) = blk.as_object_mut() {
+                                                for k in ["peerThreadId", "fromThreadId", "toThreadId", "subThreadId"] {
+                                                    if let Some(old_ref) = bobj
+                                                        .get(k)
+                                                        .and_then(|v| v.as_str())
+                                                        .map(str::to_string)
+                                                    {
+                                                        if let Some(new_ref) = id_map.get(&old_ref) {
+                                                            bobj.insert(
+                                                                k.into(),
+                                                                serde_json::Value::String(new_ref.clone()),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2147,88 +2246,128 @@ impl Database {
     ) -> Result<usize, String> {
         let ws_filter = workspace_root.map(str::trim).filter(|s| !s.is_empty());
         let variants = ws_filter.map(workspace_root_variants);
+        let keep = keep_latest.min(10_000);
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        if let Some(ref target_variants) = variants {
-            let keep = keep_latest.min(10_000);
+        // Scan checkpoints with `id` and `linked_checkpoint_id` so linked `fs_move_file` pairs
+        // are NEVER split across the prune boundary (which would cause single-half revert to
+        // permanently delete the destination without restoring the source!).
+        let rows: Vec<(i64, String, Option<String>, String, String, bool)> = {
             let mut stmt = conn
-                .prepare("SELECT rowid, workspace_root, file_path, reverted FROM checkpoints ORDER BY rowid DESC")
-                .map_err(|e| format!("Failed scanning checkpoints for workspace prune: {e}"))?;
-            let rows = stmt
+                .prepare(
+                    "SELECT rowid, id, linked_checkpoint_id, workspace_root, file_path, reverted
+                     FROM checkpoints ORDER BY rowid DESC",
+                )
+                .map_err(|e| format!("Failed scanning checkpoints for prune: {e}"))?;
+            let collected = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
                     ))
                 })
-                .map_err(|e| format!("Failed reading checkpoints for workspace prune: {e}"))?;
-            let mut seen_ws = 0usize;
-            let mut to_delete: Vec<i64> = Vec::new();
-            for (rid, row_ws, fp, reverted) in rows.flatten() {
-                let matches = if !row_ws.trim().is_empty() {
-                    workspace_root_matches_variants(&row_ws, target_variants)
-                } else {
-                    is_path_under_workspace_variants(&fp, target_variants)
-                };
-                if !matches {
-                    continue;
+                .map_err(|e| format!("Failed reading checkpoints for prune: {e}"))?
+                .flatten()
+                .collect();
+            collected
+        };
+
+        let mut reverted_by_id: std::collections::HashMap<&str, bool> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for (_, id, _, _, _, reverted) in &rows {
+            reverted_by_id.insert(id.as_str(), *reverted);
+        }
+
+        let mut keep_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut eligible_delete: Vec<(i64, String, Option<String>)> = Vec::new();
+        let mut seen_matching = 0usize;
+
+        for (rid, id, linked_id, row_ws, fp, reverted) in &rows {
+            let matches = match variants {
+                Some(ref target_variants) => {
+                    if !row_ws.trim().is_empty() {
+                        workspace_root_matches_variants(row_ws, target_variants)
+                    } else {
+                        is_path_under_workspace_variants(fp, target_variants)
+                    }
                 }
-                if only_reverted {
-                    if reverted {
-                        to_delete.push(rid);
+                None => true,
+            };
+            if !matches {
+                keep_ids.insert(id.clone());
+                if let Some(ref lid) = linked_id {
+                    keep_ids.insert(lid.clone());
+                }
+                continue;
+            }
+            if only_reverted {
+                // Only prune a linked move pair if BOTH halves are reverted (or partner doesn't exist)
+                let partner_unreverted = linked_id
+                    .as_deref()
+                    .and_then(|lid| reverted_by_id.get(lid).copied())
+                    .is_some_and(|r| !r);
+                if *reverted && !partner_unreverted {
+                    eligible_delete.push((*rid, id.clone(), linked_id.clone()));
+                } else {
+                    keep_ids.insert(id.clone());
+                    if let Some(ref lid) = linked_id {
+                        keep_ids.insert(lid.clone());
+                    }
+                }
+            } else {
+                seen_matching += 1;
+                if seen_matching <= keep {
+                    keep_ids.insert(id.clone());
+                    if let Some(ref lid) = linked_id {
+                        keep_ids.insert(lid.clone());
                     }
                 } else {
-                    seen_ws += 1;
-                    if seen_ws > keep {
-                        to_delete.push(rid);
-                    }
+                    eligible_delete.push((*rid, id.clone(), linked_id.clone()));
                 }
             }
-            drop(stmt);
-            if to_delete.is_empty() {
-                return Ok(0);
+        }
+
+        let to_delete: Vec<i64> = eligible_delete
+            .into_iter()
+            .filter(|(_, id, linked_id)| {
+                !keep_ids.contains(id)
+                    && linked_id
+                        .as_deref()
+                        .is_none_or(|lid| !keep_ids.contains(lid))
+            })
+            .map(|(rid, _, _)| rid)
+            .collect();
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed starting checkpoint prune tx: {e}"))?;
+        let tx_res: Result<usize, String> = (|| {
+            let mut deleted = 0usize;
+            for rid in to_delete {
+                deleted = deleted.saturating_add(
+                    conn.execute("DELETE FROM checkpoints WHERE rowid = ?1", params![rid])
+                        .map_err(|e| format!("Failed deleting pruned checkpoint: {e}"))?,
+                );
             }
-            conn.execute_batch("BEGIN IMMEDIATE")
-                .map_err(|e| format!("Failed starting workspace prune tx: {e}"))?;
-            let tx_res: Result<usize, String> = (|| {
-                let mut deleted = 0usize;
-                for rid in to_delete {
-                    deleted = deleted.saturating_add(
-                        conn.execute("DELETE FROM checkpoints WHERE rowid = ?1", params![rid])
-                            .map_err(|e| format!("Failed deleting pruned checkpoint: {e}"))?,
-                    );
+            Ok(deleted)
+        })();
+        match tx_res {
+            Ok(deleted) => {
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(format!("Failed committing checkpoint prune tx: {e}"));
                 }
                 Ok(deleted)
-            })();
-            return match tx_res {
-                Ok(deleted) => {
-                    if let Err(e) = conn.execute_batch("COMMIT") {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(format!("Failed committing workspace prune tx: {e}"));
-                    }
-                    Ok(deleted)
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e)
-                }
-            };
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-        let deleted = if only_reverted {
-            conn.execute("DELETE FROM checkpoints WHERE reverted != 0", [])
-                .map_err(|e| format!("Failed pruning reverted checkpoints: {e}"))?
-        } else {
-            let keep = keep_latest.min(10_000) as i64;
-            conn.execute(
-                "DELETE FROM checkpoints WHERE rowid NOT IN (
-                    SELECT rowid FROM checkpoints ORDER BY rowid DESC LIMIT ?1
-                 )",
-                params![keep],
-            )
-            .map_err(|e| format!("Failed pruning old checkpoints: {e}"))?
-        };
-        Ok(deleted)
     }
 
     pub fn compact_storage(&self) -> Result<StorageStats, String> {

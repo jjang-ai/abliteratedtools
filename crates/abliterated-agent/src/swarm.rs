@@ -49,6 +49,12 @@ pub struct SwarmPlanRequest {
     pub read_only_lanes: bool,
     #[serde(default)]
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub zdr_enabled: bool,
+    #[serde(default)]
+    pub max_output_tokens_limit: Option<u64>,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
 }
 
 fn default_plan_true() -> bool {
@@ -173,7 +179,12 @@ pub async fn plan_swarm_lanes_cancellable(
         temperature: None,
         top_p: None,
         top_k: None,
-        max_tokens: Some(6144),
+        max_tokens: Some(
+            req.max_output_tokens_limit
+                .filter(|&v| v > 0)
+                .map(|v| (v as u32).min(6144))
+                .unwrap_or(6144),
+        ),
         default_output_tokens: None,
         supported_parameters: Vec::new(),
         auto_compact_enabled: None,
@@ -185,7 +196,7 @@ pub async fn plan_swarm_lanes_cancellable(
         preserve_reasoning_in_history: None,
         max_cost_micro_usdc: None,
         chat_template_kwargs_json: None,
-        zdr_enabled: true,
+        zdr_enabled: req.zdr_enabled,
         scrub_worker_env: true,
         quarantine_target_data: true,
         enabled_tools: EnabledTools {
@@ -202,7 +213,7 @@ pub async fn plan_swarm_lanes_cancellable(
         prompt: objective.to_string(),
         context_summary: None,
         max_context_tokens: None,
-        max_output_tokens_limit: Some(6144),
+        max_output_tokens_limit: req.max_output_tokens_limit,
         max_tool_rounds: Some(1),
         active_mcp_servers: None,
         terminal_snapshots: Vec::new(),
@@ -216,7 +227,8 @@ pub async fn plan_swarm_lanes_cancellable(
         available_ready_models: Vec::new(),
         subagent_depth: 0,
         images: Vec::new(),
-        allow_insecure_tls: false,
+        allow_insecure_tls: req.allow_insecure_tls,
+        provider_base_urls: std::collections::HashMap::new(),
     };
 
     if *cancel_rx.borrow() {
@@ -557,7 +569,7 @@ where
 
     // 2. Ask Planner LLM for structured JSON intents informed by the live Dual-Graph (Assets Map + Exploration)
     let ws_for_graph = req.workspace_root.clone();
-    let quar_flag = req.quarantine_target_data;
+    let (_, _, quar_flag, _, _) = registry.effective_safety(req);
     let dual_graph_ctx = tokio::task::spawn_blocking(move || {
         crate::autonomous_tools::format_dual_graph_summary(&ws_for_graph, quar_flag)
     })
@@ -1519,9 +1531,11 @@ where
                 None,
                 supports_cache,
             );
-            if !allow_sandbox {
-                defs.retain(|d| d.get("name").and_then(Value::as_str) != Some("sandbox_exec"));
-            }
+            // `workbench_control` is only dispatched in `runtime.rs`, not in read-only Swarm workers
+            defs.retain(|d| {
+                let n = d.get("name").and_then(Value::as_str);
+                n != Some("workbench_control") && (allow_sandbox || n != Some("sandbox_exec"))
+            });
             let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
             let known_tools: std::collections::HashSet<String> =
                 param_schemas.keys().cloned().collect();
@@ -1559,15 +1573,19 @@ where
                 let _ = prune_old_anthropic_tool_outputs(&mut msgs, 4);
             }
             if let Some(max_ctx) = req.max_context_tokens {
-                let est_chars: usize = msgs.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
-                if (est_chars as u64 / 4) > (max_ctx.saturating_mul(82)) / 100 {
-                    let _ = compact_anthropic_trajectory_with_projection(
-                        &mut msgs,
-                        worker_thread_id,
-                        &req.workspace_root,
-                        req.quarantine_target_data,
-                        round_idx,
-                    );
+                if req.auto_compact_enabled.unwrap_or(true) {
+                    let threshold = req.auto_compact_threshold_pct.unwrap_or(82).clamp(50, 95) as u64;
+                    let est_chars: usize = msgs.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
+                    if (est_chars as u64 / 4) > (max_ctx.saturating_mul(threshold)) / 100 {
+                        let (_, _, live_q, _, _) = registry.effective_safety(req);
+                        let _ = compact_anthropic_trajectory_with_projection(
+                            &mut msgs,
+                            worker_thread_id,
+                            &req.workspace_root,
+                            live_q,
+                            round_idx,
+                        );
+                    }
                 }
             }
             if supports_cache {
@@ -1584,12 +1602,23 @@ where
                 "messages": msgs,
                 "max_tokens": worker_max_tokens,
             });
-            if let Some(t) = safe_temp {
-                payload["temperature"] = json!(t);
+            if req.provider_id == "lyber" {
+                if let Some(cost_cap) = req.max_cost_micro_usdc.filter(|&c| c > 0) {
+                    payload["max_cost_micro_usdc"] = json!(cost_cap);
+                }
             }
-            if !defs.is_empty() {
+            crate::runtime::apply_anthropic_sampling_params(
+                &mut payload,
+                safe_temp,
+                req.top_p
+                    .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_p")),
+                req.top_k
+                    .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_k")),
+            );
+            if !defs.is_empty() && req.tool_choice.as_deref() != Some("none") {
                 payload["tools"] = Value::Array(defs.clone());
-                payload["tool_choice"] = json!({ "type": "auto" });
+                payload["tool_choice"] =
+                    crate::runtime::resolve_anthropic_tool_choice(req.tool_choice.as_deref(), false);
             }
             let mut overflow_retries = 0u8;
             let body = loop {
@@ -1801,9 +1830,10 @@ where
                 &None,
                 None,
             );
-            if !allow_sandbox {
-                defs.retain(|d| d.get("name").and_then(Value::as_str) != Some("sandbox_exec"));
-            }
+            defs.retain(|d| {
+                let n = d.get("name").and_then(Value::as_str);
+                n != Some("workbench_control") && (allow_sandbox || n != Some("sandbox_exec"))
+            });
             let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
             let known_tools: std::collections::HashSet<String> =
                 param_schemas.keys().cloned().collect();
@@ -1822,15 +1852,19 @@ where
                 let _ = prune_old_responses_tool_outputs(&mut input_items, 4);
             }
             if let Some(max_ctx) = req.max_context_tokens {
-                let est_chars: usize = input_items.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
-                if (est_chars as u64 / 4) > (max_ctx.saturating_mul(82)) / 100 {
-                    let _ = compact_responses_trajectory_with_projection(
-                        &mut input_items,
-                        worker_thread_id,
-                        &req.workspace_root,
-                        req.quarantine_target_data,
-                        round_idx,
-                    );
+                if req.auto_compact_enabled.unwrap_or(true) {
+                    let threshold = req.auto_compact_threshold_pct.unwrap_or(82).clamp(50, 95) as u64;
+                    let est_chars: usize = input_items.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
+                    if (est_chars as u64 / 4) > (max_ctx.saturating_mul(threshold)) / 100 {
+                        let (_, _, live_q, _, _) = registry.effective_safety(req);
+                        let _ = compact_responses_trajectory_with_projection(
+                            &mut input_items,
+                            worker_thread_id,
+                            &req.workspace_root,
+                            live_q,
+                            round_idx,
+                        );
+                    }
                 }
             }
             let store_false = req.send_store_false.unwrap_or(false) || req.zdr_enabled;
@@ -1870,10 +1904,20 @@ where
                 if let Some(t) = safe_temp {
                     payload["temperature"] = json!(t);
                 }
+                if let Some(p) = req
+                    .top_p
+                    .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_p"))
+                {
+                    payload["top_p"] = json!(p);
+                }
             }
-            if !defs.is_empty() {
+            if !defs.is_empty() && req.tool_choice.as_deref() != Some("none") {
                 payload["tools"] = Value::Array(defs.clone());
-                payload["tool_choice"] = json!("auto");
+                let tc = match req.tool_choice.as_deref() {
+                    Some("required") => "required",
+                    _ => "auto",
+                };
+                payload["tool_choice"] = json!(tc);
             }
             let mut overflow_retries = 0u8;
             let body = loop {
@@ -2131,14 +2175,13 @@ where
             true,
             include_web3,
         );
-        if !allow_sandbox {
-            defs.retain(|d| {
-                d.get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(Value::as_str)
-                    != Some("sandbox_exec")
-            });
-        }
+        defs.retain(|d| {
+            let n = d
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str);
+            n != Some("workbench_control") && (allow_sandbox || n != Some("sandbox_exec"))
+        });
         let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
         let known_tools: std::collections::HashSet<String> =
             param_schemas.keys().cloned().collect();
@@ -2157,15 +2200,19 @@ where
             let _ = prune_old_openai_tool_outputs(&mut messages, 4);
         }
         if let Some(max_ctx) = req.max_context_tokens {
-            let est_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
-            if (est_chars as u64 / 4) > (max_ctx.saturating_mul(82)) / 100 {
-                let _ = compact_openai_trajectory_with_projection(
-                    &mut messages,
-                    worker_thread_id,
-                    &req.workspace_root,
-                    req.quarantine_target_data,
-                    round_idx,
-                );
+            if req.auto_compact_enabled.unwrap_or(true) {
+                let threshold = req.auto_compact_threshold_pct.unwrap_or(82).clamp(50, 95) as u64;
+                let est_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
+                if (est_chars as u64 / 4) > (max_ctx.saturating_mul(threshold)) / 100 {
+                    let (_, _, live_q, _, _) = registry.effective_safety(req);
+                    let _ = compact_openai_trajectory_with_projection(
+                        &mut messages,
+                        worker_thread_id,
+                        &req.workspace_root,
+                        live_q,
+                        round_idx,
+                    );
+                }
             }
         }
         let openai_reasoning = is_openai_reasoning_model(&req.model_id);
@@ -2180,24 +2227,65 @@ where
             if let Some(t) = safe_temp {
                 payload["temperature"] = json!(t);
             }
+            if let Some(p) = req
+                .top_p
+                .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_p"))
+            {
+                payload["top_p"] = json!(p);
+            }
         }
-        if !defs.is_empty() {
+        if !defs.is_empty() && req.tool_choice.as_deref() != Some("none") {
             payload["tools"] = Value::Array(defs.clone());
+            if let Some(tc) = req.tool_choice.as_deref() {
+                if tc == "auto" || tc == "required" {
+                    payload["tool_choice"] = json!(tc);
+                }
+            }
         }
         if crate::runtime::provider_supports_store_flag(&req.provider_id, req.send_store_false)
-            && (req.send_store_false.unwrap_or(false) || (req.zdr_enabled && req.provider_id == "openai"))
+            && (req.send_store_false.unwrap_or(false)
+                || (req.zdr_enabled && (req.provider_id == "openai" || req.provider_id == "lyber")))
         {
             payload["store"] = Value::Bool(false);
         }
         if req.zdr_enabled && req.provider_id == "openrouter" {
             payload["provider"] = json!({ "zdr": true, "data_collection": "deny" });
         }
+        crate::runtime::apply_openai_compat_extensions(
+            &mut payload,
+            &req.provider_id,
+            req.top_k
+                .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_k")),
+            req.thinking_token_budget,
+            req.max_cost_micro_usdc,
+        );
+        if let Some(raw_kwargs) = &req.chat_template_kwargs_json {
+            let trimmed = raw_kwargs.trim();
+            if !trimmed.is_empty() && trimmed != "{}" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    if parsed.is_object() {
+                        payload["chat_template_kwargs"] = parsed;
+                    }
+                }
+            }
+        }
         if let Some(norm_effort) = normalize_reasoning_effort_for_provider(
             &req.provider_id,
             &req.model_id,
             &req.reasoning_effort,
         ) {
-            payload["reasoning_effort"] = Value::String(norm_effort);
+            if req.provider_id == "openrouter" {
+                let supports_reasoning = req.supported_parameters.is_empty()
+                    || req
+                        .supported_parameters
+                        .iter()
+                        .any(|p| p == "reasoning" || p == "include_reasoning" || p == "reasoning_effort");
+                if supports_reasoning {
+                    payload["reasoning"] = json!({ "effort": norm_effort });
+                }
+            } else {
+                payload["reasoning_effort"] = Value::String(norm_effort);
+            }
         }
         let mut overflow_retries = 0u8;
         let body = loop {

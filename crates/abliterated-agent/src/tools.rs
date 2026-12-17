@@ -294,7 +294,7 @@ pub fn mount_workspace_folder(
         path: norm_dir,
         writable,
     };
-    let map = MOUNTED_WORKSPACE_FOLDERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = mounted_folders_store();
     let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
     if !guard.contains_key(&ws_key) && guard.len() >= MAX_MOUNTED_WORKSPACES {
         if let Some(evict_k) = guard.keys().next().cloned() {
@@ -313,7 +313,98 @@ pub fn mount_workspace_folder(
         }
         list.push(entry.clone());
     }
+    persist_mounted_folders_locked(&guard);
     Ok(entry)
+}
+
+#[cfg(not(test))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedMountedFolder {
+    path: String,
+    writable: bool,
+}
+
+#[cfg(not(test))]
+fn mounted_folders_persist_path() -> PathBuf {
+    PathBuf::from(abliterated_platform::platform_info().app_data_dir).join("mounted_folders.json")
+}
+
+fn mounted_folders_store() -> &'static Mutex<HashMap<PathBuf, Vec<MountedWorkspaceFolder>>> {
+    MOUNTED_WORKSPACE_FOLDERS.get_or_init(|| {
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut loaded: HashMap<PathBuf, Vec<MountedWorkspaceFolder>> = HashMap::new();
+        #[cfg(not(test))]
+        {
+            let path = mounted_folders_persist_path();
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) =
+                    serde_json::from_str::<HashMap<String, Vec<PersistedMountedFolder>>>(&raw)
+                {
+                    let protected = abliterated_platform::protected_credential_dirs();
+                    for (ws_str, entries) in parsed.into_iter().take(MAX_MOUNTED_WORKSPACES) {
+                        let ws_key = PathBuf::from(&ws_str);
+                        let mut valid: Vec<MountedWorkspaceFolder> = Vec::new();
+                        for e in entries.into_iter().take(MAX_MOUNTED_FOLDERS_PER_WORKSPACE) {
+                            let p = PathBuf::from(&e.path);
+                            if p.is_dir()
+                                && !abliterated_platform::is_protected_credential_path(&p)
+                                && !abliterated_platform::is_ancestor_of_any_dir(&p, &protected)
+                                && !is_forbidden_mount_root(&p)
+                            {
+                                valid.push(MountedWorkspaceFolder {
+                                    path: p,
+                                    writable: e.writable,
+                                });
+                            }
+                        }
+                        if !valid.is_empty() {
+                            loaded.insert(ws_key, valid);
+                        }
+                    }
+                }
+            }
+        }
+        Mutex::new(loaded)
+    })
+}
+
+fn persist_mounted_folders_locked(map: &HashMap<PathBuf, Vec<MountedWorkspaceFolder>>) {
+    #[cfg(test)]
+    {
+        let _ = map;
+    }
+    #[cfg(not(test))]
+    {
+        let path = mounted_folders_persist_path();
+        if let Some(parent) = path.parent() {
+            let _ = abliterated_platform::ensure_private_dir(parent, "mounted folders dir");
+        }
+        let mut out: HashMap<String, Vec<PersistedMountedFolder>> = HashMap::new();
+        for (ws_k, list) in map {
+            if !list.is_empty() {
+                out.insert(
+                    ws_k.to_string_lossy().to_string(),
+                    list.iter()
+                        .map(|m| PersistedMountedFolder {
+                            path: m.path.to_string_lossy().to_string(),
+                            writable: m.writable,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&out) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
 }
 
 /// Unmounts one mounted folder (by path or child file path) or clears all mounted folders
@@ -325,11 +416,14 @@ pub fn unmount_workspace_folder(
     let Some(ws_key) = canonical_workspace_mount_key(workspace_root) else {
         return Err(format!("Invalid active workspace root '{workspace_root}'"));
     };
-    let map = MOUNTED_WORKSPACE_FOLDERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = mounted_folders_store();
     let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
     let target_trimmed = raw_target.map(str::trim).unwrap_or("");
     if target_trimmed.is_empty() || target_trimmed == "*" || target_trimmed.eq_ignore_ascii_case("all") {
         let removed = guard.remove(&ws_key).map(|v| v.len()).unwrap_or(0);
+        if removed > 0 {
+            persist_mounted_folders_locked(&guard);
+        }
         return Ok(removed);
     }
     let expanded = expand_home_tilde(target_trimmed);
@@ -352,6 +446,9 @@ pub fn unmount_workspace_folder(
     if list.is_empty() {
         guard.remove(&ws_key);
     }
+    if removed > 0 {
+        persist_mounted_folders_locked(&guard);
+    }
     Ok(removed)
 }
 
@@ -359,7 +456,7 @@ pub fn list_mounted_workspace_folders(workspace_root: &str) -> Vec<MountedWorksp
     let Some(ws_key) = canonical_workspace_mount_key(workspace_root) else {
         return Vec::new();
     };
-    let map = MOUNTED_WORKSPACE_FOLDERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = mounted_folders_store();
     let guard = map.lock().unwrap_or_else(|p| p.into_inner());
     guard.get(&ws_key).cloned().unwrap_or_default()
 }
@@ -368,9 +465,10 @@ pub fn clear_mounted_workspace_folders(workspace_root: &str) {
     let Some(ws_key) = canonical_workspace_mount_key(workspace_root) else {
         return;
     };
-    if let Some(map) = MOUNTED_WORKSPACE_FOLDERS.get() {
-        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&ws_key);
+    let map = mounted_folders_store();
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.remove(&ws_key).is_some() {
+        persist_mounted_folders_locked(&guard);
     }
 }
 
@@ -4161,6 +4259,16 @@ pub async fn execute_tool(
                     },
                     _ => None,
                 };
+                if src_before.is_none() && dst_before.is_some() {
+                    return err_res(
+                        "local",
+                        format!(
+                            "Refusing to overwrite existing text file '{}' with a binary or >4 MiB source because no reversible checkpoint can be recorded",
+                            rel_display(&ws_root, &full_to)
+                        ),
+                        started,
+                    );
+                }
                 let eff_from_root = effective_confining_root_for_path(&ws_root, &full_from);
                 let eff_to_root = effective_confining_root_for_path(&ws_root, &full_to);
                 if !paths_equal_platform(Path::new(&eff_from_root), Path::new(&eff_to_root)) {
