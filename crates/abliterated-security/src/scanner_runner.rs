@@ -887,6 +887,9 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "-d".into(),
                 "2".into(),
             ];
+            if req.follow_redirects == Some(false) {
+                k_args.push("-dr".into());
+            }
             for (hk, hv) in sanitize_scanner_headers(req.headers.as_ref()) {
                 k_args.push("-H".into());
                 let pair = format!("{hk}: {hv}");

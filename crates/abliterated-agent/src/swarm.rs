@@ -10,7 +10,7 @@ use crate::runtime::{
     extract_openai_reasoning_field, extract_responses_output_text, extract_sse_stream_error,
     is_context_length_error, is_open_weight_thinking_model_id, is_openai_reasoning_model,
     is_retryable_mid_stream_error, is_retryable_status, normalize_provider_openai_base_url,
-    normalize_reasoning_effort_for_provider, param_cache_key, parse_retry_after_ms,
+    parse_retry_after_ms,
     prune_old_anthropic_tool_outputs, prune_old_openai_tool_outputs,
     prune_old_responses_tool_outputs, read_response_text_capped, read_response_text_capped_strict,
     retry_backoff_with_jitter_ms, run_openai_compat_single_text, should_emit_responses_reasoning,
@@ -57,6 +57,14 @@ pub struct SwarmPlanRequest {
     pub max_output_tokens_limit: Option<u64>,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+    #[serde(default)]
+    pub send_store_false: Option<bool>,
+    #[serde(default)]
+    pub max_cost_micro_usdc: Option<u64>,
+    #[serde(default)]
+    pub chat_template_kwargs_json: Option<String>,
+    #[serde(default)]
+    pub thinking_token_budget: Option<u32>,
 }
 
 fn default_plan_true() -> bool {
@@ -174,7 +182,7 @@ pub async fn plan_swarm_lanes_cancellable(
         } else {
             req.reasoning_effort.clone()
         },
-        thinking_token_budget: None,
+        thinking_token_budget: req.thinking_token_budget,
         persona: "software-engineer".into(),
         policy: "ask".into(),
         orchestration_mode: "direct".into(),
@@ -194,10 +202,10 @@ pub async fn plan_swarm_lanes_cancellable(
         tool_choice: None,
         response_format: None,
         include_stream_usage: Some(false),
-        send_store_false: Some(false),
+        send_store_false: req.send_store_false.or(if req.zdr_enabled { Some(true) } else { None }),
         preserve_reasoning_in_history: None,
-        max_cost_micro_usdc: None,
-        chat_template_kwargs_json: None,
+        max_cost_micro_usdc: req.max_cost_micro_usdc,
+        chat_template_kwargs_json: req.chat_template_kwargs_json.clone(),
         zdr_enabled: req.zdr_enabled,
         scrub_worker_env: true,
         quarantine_target_data: true,
@@ -1532,7 +1540,7 @@ where
                     let v = serde_json::from_str(&body_text)
                         .map_err(|e| format!("Invalid worker JSON: {e}"))?;
                     if let Some(err_msg) = extract_sse_stream_error(&v) {
-                        if is_context_length_error(200, &err_msg) {
+                        if is_context_length_error(400, &err_msg) {
                             return Ok(WorkerSendOutcome::ContextExceeded(err_msg));
                         }
                         if is_retryable_mid_stream_error(&err_msg) && transient_attempt + 1 < MAX_ATTEMPTS {
@@ -1559,6 +1567,12 @@ where
                 {
                     param_strip_retries += 1;
                     continue;
+                }
+                if crate::runtime::is_non_retryable_billing_unknown_502(code, &txt) {
+                    return Err(
+                        "Upstream gateway returned HTTP 502 (request_outcome_unknown) — retry suppressed to prevent duplicate billing."
+                            .to_string(),
+                    );
                 }
                 if is_retryable_status(code) && transient_attempt + 1 < MAX_ATTEMPTS {
                     transient_attempt += 1;
@@ -1612,7 +1626,19 @@ where
 {
     let client = streaming_http_client_for(&req.provider_id, req.allow_insecure_tls)?;
     let validated_base = validate_provider_base_url(&req.base_url)?;
-    let cache_key = param_cache_key(&req.provider_id, &validated_base, &req.model_id);
+    let effective_wire = crate::runtime::resolve_effective_wire_format(
+        &req.provider_id,
+        &validated_base,
+        &req.wire_format,
+        &req.model_id,
+    );
+    let cache_key = crate::runtime::param_cache_key_for_wire(
+        &req.provider_id,
+        &validated_base,
+        effective_wire,
+        &req.model_id,
+    );
+    let custom_headers = crate::secrets::get_provider_custom_headers_async(&req.provider_id).await;
     let safe_temp = req
         .temperature
         .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "temperature"))
@@ -1650,10 +1676,10 @@ where
         .map(|lim| base_worker_tokens.min(lim.clamp(512, u32::MAX as u64) as u32))
         .unwrap_or(base_worker_tokens);
 
-    if req.wire_format == "anthropic-messages" || req.provider_id == "anthropic" {
-        let endpoint = format!(
-            "{}/messages",
-            crate::runtime::canonicalize_anthropic_base_url(&validated_base)
+    if effective_wire == "anthropic-messages" {
+        let endpoint = crate::runtime::join_endpoint_preserving_query(
+            &crate::runtime::canonicalize_anthropic_base_url(&validated_base),
+            "/messages",
         );
         let supports_cache = anthropic_supports_ephemeral_cache(&req.provider_id);
         let mut msgs = vec![json!({ "role": "user", "content": user_task })];
@@ -1765,23 +1791,30 @@ where
                 "messages": msgs,
                 "max_tokens": worker_max_tokens,
             });
+            let (_eff_max, think_active, needs_interleaved_beta) =
+                crate::runtime::apply_anthropic_thinking_and_sampling(
+                    &mut payload,
+                    &req.provider_id,
+                    &req.model_id,
+                    worker_max_tokens,
+                    &req.reasoning_effort,
+                    req.thinking_token_budget,
+                    req.max_output_tokens_limit,
+                    safe_temp,
+                    req.top_p
+                        .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_p")),
+                    req.top_k
+                        .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_k")),
+                );
             if req.provider_id == "lyber" {
                 if let Some(cost_cap) = req.max_cost_micro_usdc.filter(|&c| c > 0) {
                     payload["max_cost_micro_usdc"] = json!(cost_cap);
                 }
             }
-            crate::runtime::apply_anthropic_sampling_params(
-                &mut payload,
-                safe_temp,
-                req.top_p
-                    .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_p")),
-                req.top_k
-                    .filter(|_| crate::runtime::param_is_supported(&req.supported_parameters, "top_k")),
-            );
             if !defs.is_empty() && req.tool_choice.as_deref() != Some("none") {
                 payload["tools"] = Value::Array(defs.clone());
                 payload["tool_choice"] =
-                    crate::runtime::resolve_anthropic_tool_choice(req.tool_choice.as_deref(), false);
+                    crate::runtime::resolve_anthropic_tool_choice(req.tool_choice.as_deref(), think_active);
             }
             let mut overflow_retries = 0u8;
             let body = loop {
@@ -1792,14 +1825,17 @@ where
                     |p| {
                         let mut hreq = client
                             .post(&endpoint)
-                            .header("Content-Type", "application/json")
-                            .header("anthropic-version", "2023-06-01");
-                        if let Some(k) = api_key {
-                            hreq = hreq.header("x-api-key", k);
-                            if req.provider_id == "lyber" {
-                                hreq = hreq.bearer_auth(k);
-                            }
+                            .header("Content-Type", "application/json");
+                        if needs_interleaved_beta && p.get("thinking").is_some() {
+                            hreq = hreq.header("anthropic-beta", "interleaved-thinking-2025-05-14");
                         }
+                        let hreq = crate::runtime::apply_anthropic_auth_headers(
+                            hreq,
+                            &req.provider_id,
+                            &validated_base,
+                            api_key,
+                            &custom_headers,
+                        );
                         hreq.json(p)
                     },
                 )
@@ -1844,7 +1880,8 @@ where
                 token_totals.add(in_tok, out_tok, read_tok);
             }
             let blocks = body.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
-            let (mut clean_blocks, mut tool_uses) = normalize_anthropic_worker_blocks(blocks);
+            let (mut clean_blocks, mut tool_uses) =
+                normalize_anthropic_worker_blocks(blocks, &req.provider_id);
             for tu in &mut tool_uses {
                 if let Some(resolved) = crate::open_weight_parser::resolve_tool_alias(&tu.name, &known_tools) {
                     tu.name = resolved;
@@ -1967,9 +2004,9 @@ where
         });
     }
 
-    if req.wire_format == "openai-responses" {
-        let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
-        let endpoint = format!("{base}/responses");
+    if effective_wire == "openai-responses" {
+        let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, effective_wire);
+        let endpoint = crate::runtime::join_endpoint_preserving_query(&base, "/responses");
         let mut input_items = vec![json!({ "role": "user", "content": user_task })];
         let mut last_narrative = String::new();
         let mut carried_peer_guards: Vec<MidTurnPeerCommitGuard> = Vec::new();
@@ -2032,18 +2069,29 @@ where
                     }
                 }
             }
-            let store_false = req.send_store_false.unwrap_or(false) || req.zdr_enabled;
+            let store_false =
+                req.send_store_false.unwrap_or(false) || req.zdr_enabled || req.provider_id == "lyber";
             let mut payload = json!({
                 "model": req.model_id,
                 "instructions": sys_prompt,
                 "input": input_items,
                 "max_output_tokens": worker_max_tokens,
             });
-            if crate::runtime::provider_supports_store_flag(&req.provider_id, req.send_store_false) {
-                payload["store"] = Value::Bool(!store_false);
+            if store_false
+                && crate::runtime::provider_supports_store_flag(&req.provider_id, req.send_store_false)
+            {
+                payload["store"] = Value::Bool(false);
             }
             if req.zdr_enabled && req.provider_id == "openrouter" {
                 payload["provider"] = json!({ "zdr": true, "data_collection": "deny" });
+            }
+            if req.provider_id == "lyber" {
+                if let Some(cost_cap) = req.max_cost_micro_usdc.filter(|&c| c > 0) {
+                    payload["max_cost_micro_usdc"] = json!(cost_cap);
+                }
+                if let Some(budget) = req.thinking_token_budget.filter(|&b| b > 0) {
+                    payload["thinking_token_budget"] = json!(budget);
+                }
             }
             let (emit_responses_reasoning, omit_sampling) = should_emit_responses_reasoning(
                 &req.provider_id,
@@ -2051,16 +2099,19 @@ where
                 &req.reasoning_effort,
             );
             if emit_responses_reasoning {
-                if let Some(norm_effort) = normalize_reasoning_effort_for_provider(
+                if let Some(norm_effort) = crate::runtime::resolve_reasoning_effort_for_request(
                     &req.provider_id,
                     &req.model_id,
                     &req.reasoning_effort,
+                    "openai-responses",
+                    &req.reasoning_effort_options,
+                    &req.reasoning_effort_aliases,
                 ) {
                     payload["reasoning"] = json!({ "effort": norm_effort });
                 }
             }
             if store_false
-                && req.provider_id == "openai"
+                && matches!(req.provider_id.as_str(), "openai" | "lyber" | "openrouter" | "custom")
                 && (emit_responses_reasoning || is_openai_reasoning_model(&req.model_id))
             {
                 payload["include"] = json!(["reasoning.encrypted_content"]);
@@ -2091,10 +2142,12 @@ where
                     &cache_key,
                     req.zdr_enabled,
                     |p| {
-                        let mut hreq = client.post(&endpoint).header("Content-Type", "application/json");
-                        if let Some(k) = api_key {
-                            hreq = hreq.bearer_auth(k);
-                        }
+                        let hreq = client.post(&endpoint).header("Content-Type", "application/json");
+                        let hreq = crate::runtime::apply_bearer_and_custom_headers(
+                            hreq,
+                            api_key,
+                            &custom_headers,
+                        );
                         hreq.json(p)
                     },
                 )
@@ -2255,9 +2308,10 @@ where
             if !round_resp_text.trim().is_empty() {
                 last_narrative = round_resp_text.trim().to_string();
             }
+            let stateless_responses = store_false || req.provider_id != "openai";
             for r_item in &reasoning_items {
                 if let Some(clean_r) =
-                    crate::runtime::sanitize_responses_reasoning_item_for_replay(r_item, store_false)
+                    crate::runtime::sanitize_responses_reasoning_item_for_replay(r_item, stateless_responses)
                 {
                     input_items.push(clean_r);
                 }
@@ -2313,8 +2367,8 @@ where
         });
     }
 
-    let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
-    let endpoint = format!("{base}/chat/completions");
+    let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, effective_wire);
+    let endpoint = crate::runtime::join_endpoint_preserving_query(&base, "/chat/completions");
     let preserve_reasoning = req.preserve_reasoning_in_history.unwrap_or(true);
     let mut worker_saw_reasoning = false;
     let mut messages = vec![
@@ -2385,14 +2439,30 @@ where
             }
         }
         let openai_reasoning = is_openai_reasoning_model(&req.model_id);
+        let use_max_completion =
+            openai_reasoning && matches!(req.provider_id.as_str(), "openai" | "custom");
+        let resolved_worker_effort = crate::runtime::resolve_reasoning_effort_for_request(
+            &req.provider_id,
+            &req.model_id,
+            &req.reasoning_effort,
+            "openai-chat",
+            &req.reasoning_effort_options,
+            &req.reasoning_effort_aliases,
+        );
+        let allow_sampling = !openai_reasoning
+            || (req.provider_id != "openai" && req.provider_id != "custom")
+            || (resolved_worker_effort.as_deref() == Some("none")
+                && crate::runtime::openai_supported_reasoning_efforts(&req.model_id).contains(&"none"));
         let mut payload = json!({
             "model": req.model_id,
             "messages": messages,
         });
-        if openai_reasoning {
+        if use_max_completion {
             payload["max_completion_tokens"] = json!(worker_max_tokens);
         } else {
             payload["max_tokens"] = json!(worker_max_tokens);
+        }
+        if allow_sampling {
             if let Some(t) = safe_temp {
                 payload["temperature"] = json!(t);
             }
@@ -2438,23 +2508,25 @@ where
                 }
             }
         }
-        if let Some(norm_effort) = normalize_reasoning_effort_for_provider(
-            &req.provider_id,
-            &req.model_id,
-            &req.reasoning_effort,
-        ) {
-            if req.provider_id == "openrouter" {
-                let supports_reasoning = req.supported_parameters.is_empty()
-                    || req
-                        .supported_parameters
-                        .iter()
-                        .any(|p| p == "reasoning" || p == "include_reasoning" || p == "reasoning_effort");
-                if supports_reasoning {
+        if req.provider_id == "openrouter" {
+            let supports_reasoning = req.supported_parameters.is_empty()
+                || req
+                    .supported_parameters
+                    .iter()
+                    .any(|p| p == "reasoning" || p == "include_reasoning" || p == "reasoning_effort");
+            if supports_reasoning {
+                if let Some(b) = req.thinking_token_budget.filter(|&b| b > 0) {
+                    payload["reasoning"] = json!({ "max_tokens": b });
+                } else if let Some(norm_effort) = resolved_worker_effort {
                     payload["reasoning"] = json!({ "effort": norm_effort });
                 }
-            } else {
-                payload["reasoning_effort"] = Value::String(norm_effort);
             }
+        } else if req.provider_id == "deepseek" {
+            if let Some(eff) = resolved_worker_effort.as_deref() {
+                payload["thinking"] = json!({ "type": if eff == "none" { "disabled" } else { "enabled" } });
+            }
+        } else if let Some(norm_effort) = resolved_worker_effort {
+            payload["reasoning_effort"] = Value::String(norm_effort);
         }
         let mut overflow_retries = 0u8;
         let body = loop {
@@ -2463,10 +2535,12 @@ where
                 &cache_key,
                 req.zdr_enabled,
                 |p| {
-                    let mut hreq = client.post(&endpoint).header("Content-Type", "application/json");
-                    if let Some(k) = api_key {
-                        hreq = hreq.bearer_auth(k);
-                    }
+                    let hreq = client.post(&endpoint).header("Content-Type", "application/json");
+                    let hreq = crate::runtime::apply_bearer_and_custom_headers(
+                        hreq,
+                        api_key,
+                        &custom_headers,
+                    );
                     hreq.json(p)
                 },
             )
@@ -2638,16 +2712,17 @@ where
             "content": if msg_content.is_empty() && req.provider_id == "openai" { Value::Null } else { Value::String(msg_content) },
             "tool_calls": assistant_tool_calls,
         });
-        if preserve_reasoning
-            && req.provider_id != "openai"
-            && req.provider_id != "gemini"
-            && (!structured_reasoning.is_empty()
-                || worker_saw_reasoning
-                || is_open_weight_thinking_model)
-        {
-            assistant_msg["reasoning_content"] = Value::String(structured_reasoning);
-            if !reasoning_details.is_empty() {
+        if preserve_reasoning && req.provider_id != "openai" && req.provider_id != "gemini" {
+            let emit_details = !reasoning_details.is_empty();
+            if emit_details {
                 assistant_msg["reasoning_details"] = Value::Array(reasoning_details);
+            }
+            if !emit_details
+                && (!structured_reasoning.is_empty()
+                    || worker_saw_reasoning
+                    || is_open_weight_thinking_model)
+            {
+                assistant_msg["reasoning_content"] = Value::String(structured_reasoning);
             }
         }
         messages.push(assistant_msg);
@@ -2686,6 +2761,7 @@ struct NormalizedAnthropicToolUse {
 
 fn normalize_anthropic_worker_blocks(
     blocks: Vec<Value>,
+    provider_id: &str,
 ) -> (Vec<Value>, Vec<NormalizedAnthropicToolUse>) {
     let mut clean_blocks = Vec::with_capacity(blocks.len());
     let mut tool_calls = Vec::new();
@@ -2703,12 +2779,15 @@ fn normalize_anthropic_worker_blocks(
                 }
             }
             Some("thinking") => {
-                // Anthropic rejects unsigned `thinking` blocks in assistant history with HTTP 400.
-                if block
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .is_empty()
+                // Official Anthropic rejects unsigned `thinking` blocks in assistant history with HTTP 400,
+                // whereas non-Anthropic Anthropic-compat gateways (DeepSeek/MiniMax/Kimi/Lyber/vLLM)
+                // emit unsigned `thinking` blocks that should be preserved intra-turn!
+                if provider_id == "anthropic"
+                    && block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
                 {
                     continue;
                 }
@@ -2955,13 +3034,16 @@ mod tests {
 
     #[test]
     fn guard_17_backfills_unique_synthetic_tool_call_ids_into_assistant_history() {
-        let (anth_blocks, anth_calls) = normalize_anthropic_worker_blocks(vec![
-            json!({ "type": "text", "text": "Checking files." }),
-            json!({ "type": "tool_use", "name": "fs_read_file", "input": { "path": "a.rs" } }),
-            json!({ "type": "tool_use", "id": "", "name": "fs_read_file", "input": { "path": "b.rs" } }),
-            json!({ "type": "tool_use", "id": "explicit_1", "name": "git_log", "input": {} }),
-            json!({ "type": "tool_use", "name": "   ", "input": {} }),
-        ]);
+        let (anth_blocks, anth_calls) = normalize_anthropic_worker_blocks(
+            vec![
+                json!({ "type": "text", "text": "Checking files." }),
+                json!({ "type": "tool_use", "name": "fs_read_file", "input": { "path": "a.rs" } }),
+                json!({ "type": "tool_use", "id": "", "name": "fs_read_file", "input": { "path": "b.rs" } }),
+                json!({ "type": "tool_use", "id": "explicit_1", "name": "git_log", "input": {} }),
+                json!({ "type": "tool_use", "name": "   ", "input": {} }),
+            ],
+            "anthropic",
+        );
         assert_eq!(anth_calls.len(), 3);
         assert_eq!(anth_blocks.len(), 4);
         assert_ne!(anth_calls[0].id, anth_calls[1].id);
@@ -3012,12 +3094,15 @@ mod tests {
 
     #[test]
     fn guard_32_anthropic_worker_tool_use_normalizes_non_object_input_in_history() {
-        let (clean_blocks, calls) = normalize_anthropic_worker_blocks(vec![
-            json!({ "type": "tool_use", "id": "tu_str", "name": "find_files", "input": "bad" }),
-            json!({ "type": "tool_use", "id": "tu_arr", "name": "git_log", "input": [1, 2] }),
-            json!({ "type": "tool_use", "id": "tu_missing", "name": "git_status" }),
-            json!({ "type": "tool_use", "id": "tu_ok", "name": "fs_stat", "input": { "path": "Cargo.toml" } }),
-        ]);
+        let (clean_blocks, calls) = normalize_anthropic_worker_blocks(
+            vec![
+                json!({ "type": "tool_use", "id": "tu_str", "name": "find_files", "input": "bad" }),
+                json!({ "type": "tool_use", "id": "tu_arr", "name": "git_log", "input": [1, 2] }),
+                json!({ "type": "tool_use", "id": "tu_missing", "name": "git_status" }),
+                json!({ "type": "tool_use", "id": "tu_ok", "name": "fs_stat", "input": { "path": "Cargo.toml" } }),
+            ],
+            "anthropic",
+        );
         assert_eq!(calls.len(), 4);
         assert_eq!(clean_blocks.len(), 4);
         // History blocks must ALWAYS carry a JSON object for `input` so Anthropic never returns HTTP 400

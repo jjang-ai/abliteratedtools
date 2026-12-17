@@ -613,6 +613,9 @@ const RepeaterAndDecoderView: React.FC = () => {
 
   const [enforceScope, setEnforceScope] = useState(true);
   const [allowInsecureTls, setAllowInsecureTls] = useState(Boolean(settings.proxyAllowInsecureTls));
+  useEffect(() => {
+    setAllowInsecureTls(Boolean(settings.proxyAllowInsecureTls));
+  }, [settings.proxyAllowInsecureTls]);
   const [followRedirects, setFollowRedirects] = useState(false);
   const [preserveRawPath, setPreserveRawPath] = useState(false);
   const [http1Only, setHttp1Only] = useState(false);

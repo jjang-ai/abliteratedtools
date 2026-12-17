@@ -73,6 +73,7 @@ import {
 const ALL_EFFORT_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
   { value: "default", label: "Default" },
   { value: "none", label: "None" },
+  { value: "minimal", label: "Minimal" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
@@ -3799,7 +3800,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       const allowedBase: ReasoningEffort[] =
                         liveMeta && liveMeta.reasoningEffortOptions.length > 0
                           ? (["default", ...liveMeta.reasoningEffortOptions] as ReasoningEffort[])
-                          : ["default", "none", "low", "medium", "high", "xhigh", "max"];
+                          : ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
                       const effortLabelMap = new Map<string, string>(
                         ALL_EFFORT_OPTIONS.map((o) => [o.value, o.label])
                       );
@@ -4130,7 +4131,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                               ) : (
                                 (timelineBlocks ?? []).map((blk) => {
                                   if (blk.kind === "reasoning") {
-                                    if (!blk.text.trim()) return null;
+                                    if (!inspectedThread.config.showReasoningTrace || !blk.text.trim()) return null;
                                     const rKey = `${msg.id}:${blk.id}`;
                                     const rOpen = Boolean(expandedTimelineKeys[rKey]);
                                     const rDomId = `swarm-think-${rKey.replace(/[^a-zA-Z0-9_-]/g, "-")}`;

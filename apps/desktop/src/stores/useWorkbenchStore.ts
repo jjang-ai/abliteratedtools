@@ -871,6 +871,7 @@ interface TurnRecoveryState {
   readOnlyOverride?: boolean;
   skipContextChips?: boolean;
   swarmSynthesisId?: string;
+  orchestrationModeOverride?: OrchestrationMode;
   alreadyRetried: boolean;
 }
 const activeTurnRecoveryByThread = new Map<string, TurnRecoveryState>();
@@ -1195,6 +1196,51 @@ export function resolveProviderBaseUrl(
   if (custom) return custom;
   const preset = PROVIDER_PRESETS.find((p) => p.id === providerId);
   return preset?.baseUrl?.trim() ?? "";
+}
+
+export function inferRecommendedWireFormat(
+  providerId: ProviderId,
+  baseUrl: string,
+  modelId: string,
+  fallbackWire: AgentConfig["wireFormat"]
+): AgentConfig["wireFormat"] {
+  if (providerId === "anthropic") return "anthropic-messages";
+  const lower = modelId.trim().toLowerCase();
+  const tail = lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
+  if (providerId === "openai" && tail) {
+    if (
+      tail.startsWith("o1-pro") ||
+      tail.startsWith("o3-pro") ||
+      tail.includes("deep-research") ||
+      tail.startsWith("codex-mini") ||
+      tail.startsWith("computer-use-preview") ||
+      (tail.startsWith("gpt-5") && (tail.includes("-pro") || tail.includes("-codex")))
+    ) {
+      return "openai-responses";
+    }
+    if (
+      tail.startsWith("o1-mini") ||
+      tail.startsWith("o1-preview") ||
+      tail.startsWith("gpt-3.5") ||
+      tail === "gpt-4" ||
+      tail.startsWith("gpt-4-0613") ||
+      tail.startsWith("gpt-4-32k") ||
+      tail.includes("-search-preview")
+    ) {
+      return "openai-chat";
+    }
+  }
+  if (providerId === "custom") {
+    const cleanUrl = baseUrl.trim().toLowerCase().replace(/\/+$/, "");
+    if (
+      cleanUrl.includes("api.anthropic.com") ||
+      cleanUrl.endsWith("/anthropic") ||
+      cleanUrl.endsWith("/anthropic/v1")
+    ) {
+      return "anthropic-messages";
+    }
+  }
+  return fallbackWire;
 }
 
 export function applyDiscoveredModelToConfig(
@@ -5953,7 +5999,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           orchestrationMode: stSettings.defaultOrchestrationMode ?? active.config.orchestrationMode,
           policy: stSettings.defaultExecutionPolicy ?? "full-auto-lab",
           maxToolRounds: sanitizeMaxToolRounds(stSettings.defaultMaxToolRounds, 0),
-          maxCostMicroUsdc: stSettings.defaultMaxCostMicroUsdc ?? active.config.maxCostMicroUsdc,
+          maxCostMicroUsdc:
+            stSettings.defaultMaxCostMicroUsdc !== undefined
+              ? stSettings.defaultMaxCostMicroUsdc
+              : active.config.maxCostMicroUsdc,
           scrubWorkerEnv: stSettings.defaultScrubWorkerEnv,
           quarantineTargetData: stSettings.defaultQuarantineUntrusted,
           zdrEnabled: stSettings.defaultZdrEnabled ?? active.config.zdrEnabled,
@@ -7035,6 +7084,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             nextMaxCtx = matched.contextLength > 0 ? matched.contextLength : 131072;
             nextMaxOut = matched.maxOutputTokens > 0 ? matched.maxOutputTokens : undefined;
           } else {
+            if (patch.wireFormat === undefined && lookupId) {
+              const inferred = inferRecommendedWireFormat(
+                nextConfig.provider,
+                s.providerBaseUrls[nextConfig.provider] ?? "",
+                lookupId,
+                nextConfig.wireFormat
+              );
+              const pr = PROVIDER_PRESETS.find((p) => p.id === nextConfig.provider);
+              if (!pr || pr.supportedWireFormats.includes(inferred)) {
+                nextConfig.wireFormat = inferred;
+              }
+            }
             nextMaxCtx = 131072;
             nextMaxOut = undefined;
           }
@@ -7229,21 +7290,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   updateActiveAgentTools: (patch) => {
-    const tid = get().activeThreadId;
-    set((s) => ({
-      threads: s.threads.map((t) =>
-        t.id === s.activeThreadId
-          ? { ...t, config: { ...t.config, enabledTools: { ...t.config.enabledTools, ...patch } } }
-          : t
-      ),
-    }));
-    const updated = get().threads.find((t) => t.id === tid);
-    if (updated) {
-      ipc
-        .updateThreadLiveTools(tid, updated.config.enabledTools, updated.config.activeMcpServers)
-        .catch(() => {});
-    }
-    void get().persistToSqlite();
+    const active = get().threads.find((t) => t.id === get().activeThreadId);
+    if (!active) return;
+    get().updateActiveAgentConfig({
+      enabledTools: { ...active.config.enabledTools, ...patch },
+    });
   },
 
   attachContextChip: (chip) => {
@@ -7451,10 +7502,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           };
         }
         if (exactReady) {
+          const updatedCustomWire = t.config.customModelOverride.trim()
+            ? inferRecommendedWireFormat(
+                t.config.provider,
+                s.providerBaseUrls[t.config.provider] ?? "",
+                t.config.customModelOverride.trim(),
+                exactReady.recommendedWireFormat ?? t.config.wireFormat
+              )
+            : t.config.wireFormat;
           return {
             ...t,
             config: t.config.customModelOverride.trim()
-              ? t.config
+              ? { ...t.config, wireFormat: updatedCustomWire }
               : applyDiscoveredModelToConfig(t.config, exactReady, false),
             maxContextTokens: exactReady.contextLength || t.maxContextTokens,
             maxOutputTokens: exactReady.maxOutputTokens || t.maxOutputTokens,
@@ -8200,6 +8259,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         readOnlyLanes,
         runId: planRunId,
         zdrEnabled: latestThread.config.zdrEnabled,
+        sendStoreFalse: latestThread.config.sendStoreFalse,
+        maxCostMicroUsdc: clampMaxCostMicroUsdc(latestThread.config.maxCostMicroUsdc),
+        chatTemplateKwargsJson: latestThread.config.chatTemplateKwargsJson || null,
+        thinkingTokenBudget: clampThinkingTokenBudget(latestThread.config.thinkingTokenBudget),
         maxOutputTokensLimit: maxOutput ?? null,
         allowInsecureTls: Boolean(get().settings.customProviderAllowInsecureTls),
       });
@@ -11392,6 +11455,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 skipContextChips: recovery.skipContextChips,
                 chipsOverride: recovery.skipContextChips ? [] : recovery.chips,
                 swarmSynthesisId: recovery.swarmSynthesisId,
+                orchestrationModeOverride: recovery.orchestrationModeOverride,
               });
             } else {
               // Restore user prompt + failed stub and settle any owning Swarm lane so nothing is lost or wedged
@@ -12314,6 +12378,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               skipContextChips: opts?.skipContextChips,
               chipsOverride: chips,
               swarmSynthesisId: opts?.swarmSynthesisId,
+              orchestrationModeOverride: opts?.orchestrationModeOverride,
             });
           });
         return true;
@@ -12378,6 +12443,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         readOnlyOverride: effectiveReadOnly,
         skipContextChips: opts?.skipContextChips,
         swarmSynthesisId: opts?.swarmSynthesisId,
+        orchestrationModeOverride: opts?.orchestrationModeOverride,
         alreadyRetried: opts?.isOverflowRetry === true,
       });
 

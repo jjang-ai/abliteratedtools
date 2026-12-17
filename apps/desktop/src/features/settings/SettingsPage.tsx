@@ -413,6 +413,74 @@ export const SettingsPage: React.FC = () => {
   const [syncingCatalog, setSyncingCatalog] = useState<string | null>(null);
   const [catalogMsg, setCatalogMsg] = useState<string | null>(null);
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
+  const [customHeaderSummaries, setCustomHeaderSummaries] = useState<
+    Record<string, Array<{ name: string; maskedHint: string }>>
+  >({});
+  const [openHeaderEditorProvider, setOpenHeaderEditorProvider] = useState<string | null>(null);
+  const [headerDraftsByProvider, setHeaderDraftsByProvider] = useState<Record<string, string>>({});
+  const [savingHeadersProvider, setSavingHeadersProvider] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void ipc
+      .listProviderCustomHeaders()
+      .then((res) => {
+        if (active && res) setCustomHeaderSummaries(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveCustomHeaders = async (providerId: string, providerName: string) => {
+    if (savingHeadersProvider === providerId) return;
+    const raw = headerDraftsByProvider[providerId] ?? "";
+    const parsed: Array<{ name: string; value: string }> = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const idx = trimmed.indexOf(":");
+      if (idx <= 0) {
+        pushToast("error", `Invalid header line (expected "Header-Name: value"): ${trimmed.slice(0, 60)}`);
+        return;
+      }
+      const k = trimmed.slice(0, idx).trim();
+      const v = trimmed.slice(idx + 1).trim();
+      if (!k || !v) {
+        pushToast("error", `Header name and value must both be non-empty on: ${trimmed.slice(0, 60)}`);
+        return;
+      }
+      parsed.push({ name: k, value: v });
+    }
+    setSavingHeadersProvider(providerId);
+    try {
+      const updated = await ipc.setProviderCustomHeaders(providerId, parsed);
+      if (!mountedRef.current) return;
+      setCustomHeaderSummaries((prev) => ({ ...prev, [providerId]: updated }));
+      setHeaderDraftsByProvider((prev) => {
+        const copy = { ...prev };
+        delete copy[providerId];
+        return copy;
+      });
+      setOpenHeaderEditorProvider(null);
+      pushToast(
+        "success",
+        updated.length > 0
+          ? `Saved ${updated.length} custom header${updated.length === 1 ? "" : "s"} for ${providerName}`
+          : `Cleared custom headers for ${providerName}`
+      );
+      announce(`Updated custom HTTP headers for ${providerName}`);
+    } catch (err) {
+      if (mountedRef.current) {
+        pushToast("error", `Failed saving headers for ${providerName}: ${String(err)}`);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSavingHeadersProvider((cur) => (cur === providerId ? null : cur));
+      }
+    }
+  };
 
   // Protocol & Parser Live Test Bench State (auto-populated from live model discovery)
   const [labProvider, setLabProvider] = useState<ProviderId>("lyber");
@@ -3968,6 +4036,22 @@ export const SettingsPage: React.FC = () => {
                           <span>{savingProvider === p.id ? "Saving…" : "Save"}</span>
                         </button>
                       )}
+                        <button
+                          type="button"
+                          className={`pill-btn ${openHeaderEditorProvider === p.id ? "active" : ""}`}
+                          aria-expanded={openHeaderEditorProvider === p.id}
+                          title={`Configure extra HTTP headers sent to ${p.name} (e.g. api-key, HTTP-Referer, X-Title, gateway auth)`}
+                          onClick={() =>
+                            setOpenHeaderEditorProvider((cur) => (cur === p.id ? null : p.id))
+                          }
+                        >
+                          <span>
+                            Headers
+                            {(customHeaderSummaries[p.id]?.length ?? 0) > 0
+                              ? ` (${customHeaderSummaries[p.id].length})`
+                              : ""}
+                          </span>
+                        </button>
                       <button
                         ref={(el) => {
                           providerSyncBtnRefs.current[p.id] = el;
@@ -4008,6 +4092,69 @@ export const SettingsPage: React.FC = () => {
                       )}
                     </div>
                   </div>
+                  {openHeaderEditorProvider === p.id && (
+                    <div
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 5,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        fontSize: "var(--fs-xs)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <span className="eyebrow">Custom HTTP Headers ({p.name})</span>
+                        <span style={{ color: "var(--ink-muted)" }}>
+                          Stored locally (0600) · one <code>Header-Name: value</code> per line
+                        </span>
+                      </div>
+                      {(customHeaderSummaries[p.id]?.length ?? 0) > 0 && (
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          {customHeaderSummaries[p.id].map((h) => (
+                            <span key={h.name} className="tag-pill" title={`${h.name}: ${h.maskedHint}`}>
+                              {h.name}: {h.maskedHint}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <textarea
+                        rows={3}
+                        className="field-input"
+                        style={{ fontFamily: "var(--font-mono)", fontSize: "var(--fs-xs)", resize: "vertical" }}
+                        placeholder={"HTTP-Referer: https://abliterated.tools\nX-Title: abliterated.tools\napi-key: <azure-or-gateway-token>"}
+                        aria-label={`${p.name} custom HTTP headers`}
+                        value={headerDraftsByProvider[p.id] ?? ""}
+                        onChange={(e) =>
+                          setHeaderDraftsByProvider((prev) => ({ ...prev, [p.id]: e.target.value }))
+                        }
+                      />
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ color: "var(--ink-muted)" }}>
+                          Leave empty and click Save to clear all saved headers for {p.name}.
+                        </span>
+                        <div style={{ display: "inline-flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={() => setOpenHeaderEditorProvider(null)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn gold-outline"
+                            disabled={savingHeadersProvider === p.id}
+                            onClick={() => void handleSaveCustomHeaders(p.id, p.name)}
+                          >
+                            {savingHeadersProvider === p.id ? "Saving…" : "Save Headers"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   {pendingDeleteKeyProvider?.id === p.id && st?.hasKey && (
                     <div
                       id={`settings-del-key-${p.id}`}
@@ -8219,6 +8366,7 @@ export const SettingsPage: React.FC = () => {
                     options={[
                       { value: "default", label: "Route Default (Omit)" },
                       { value: "none", label: "none" },
+                      { value: "minimal", label: "minimal" },
                       { value: "low", label: "low" },
                       { value: "medium", label: "medium" },
                       { value: "high", label: "high" },

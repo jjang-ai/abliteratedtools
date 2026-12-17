@@ -126,6 +126,7 @@ import { RichMarkdown, renderInlineMarkdown } from "@/components/ui/RichMarkdown
 const DEFAULT_REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
   { value: "default", label: "Route Default" },
   { value: "none", label: "None (No Think)" },
+  { value: "minimal", label: "Minimal" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
@@ -1439,7 +1440,7 @@ export const AgentDock: React.FC<{
   const allowedEfforts: ReasoningEffort[] =
     liveModelMeta && liveModelMeta.reasoningEffortOptions.length > 0
       ? (["default", ...liveModelMeta.reasoningEffortOptions] as ReasoningEffort[])
-      : ["default", "none", "low", "medium", "high", "xhigh", "max"];
+      : ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
   const effortLabelLookup = new Map<string, string>(
     DEFAULT_REASONING_OPTIONS.map((o) => [o.value, o.label])
   );
@@ -4487,8 +4488,12 @@ export const AgentDock: React.FC<{
                 type="number"
                 className="field-input"
                 min={0}
-                max={MAX_THINKING_TOKEN_BUDGET}
-                placeholder="auto"
+                max={liveModelMeta?.thinkingTokenBudgetMax ?? MAX_THINKING_TOKEN_BUDGET}
+                placeholder={
+                  liveModelMeta?.thinkingTokenBudgetMax
+                    ? `auto (max ${liveModelMeta.thinkingTokenBudgetMax})`
+                    : "auto"
+                }
                 value={thinkBudgetDraft}
                 onChange={(e) => {
                   const v = e.target.value;
@@ -4540,7 +4545,11 @@ export const AgentDock: React.FC<{
                 className="field-input"
                 min={1}
                 max={MAX_TOP_K}
-                placeholder="default"
+                placeholder={
+                  liveModelMeta?.defaultTopK !== undefined && liveModelMeta?.defaultTopK !== null
+                    ? `default (${liveModelMeta.defaultTopK})`
+                    : "default"
+                }
                 value={topKDraft}
                 onChange={(e) => {
                   const v = e.target.value;

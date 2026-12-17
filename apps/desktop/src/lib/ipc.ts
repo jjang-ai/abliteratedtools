@@ -1385,6 +1385,10 @@ export const ipc = {
     readOnlyLanes: boolean;
     runId?: string;
     zdrEnabled?: boolean;
+    sendStoreFalse?: boolean;
+    maxCostMicroUsdc?: number | null;
+    chatTemplateKwargsJson?: string | null;
+    thinkingTokenBudget?: number | null;
     maxOutputTokensLimit?: number | null;
     allowInsecureTls?: boolean;
   }): Promise<SwarmPlanResponseDto> {
@@ -1806,6 +1810,9 @@ export const ipc = {
     timeoutSecs?: number | null;
     maxRate?: number | null;
     proxyUrl?: string | null;
+    includeInfo?: boolean | null;
+    followRedirects?: boolean | null;
+    headers?: Record<string, string> | null;
   }): Promise<ScannerRunResult> {
     if (!isTauriRuntime()) {
       return {

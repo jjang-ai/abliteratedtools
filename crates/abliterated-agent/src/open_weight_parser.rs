@@ -123,7 +123,12 @@ const DSML_PARAM_CLOSES: &[&str] = &[
 
 const EXPLICIT_REASONING_TAG_PAIRS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
+    ("<THINK>", "</THINK>"),
+    ("<|think|>", "</|think|>"),
+    ("<|think|>", "<|/think|>"),
     ("<thinking>", "</thinking>"),
+    ("<|thinking|>", "</|thinking|>"),
+    ("<|thinking|>", "<|/thinking|>"),
     ("[THINK]", "[/THINK]"),
     ("<thought>", "</thought>"),
     ("<|thought|>", "<|/thought|>"),
@@ -142,7 +147,12 @@ const EXPLICIT_REASONING_TAG_PAIRS: &[(&str, &str)] = &[
 /// generated completion stream begins directly with thinking text and closes with `</think>`.
 const PREFILLED_REASONING_TAG_PAIRS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
+    ("<THINK>", "</THINK>"),
+    ("<|think|>", "</|think|>"),
+    ("<|think|>", "<|/think|>"),
     ("<thinking>", "</thinking>"),
+    ("<|thinking|>", "</|thinking|>"),
+    ("<|thinking|>", "<|/thinking|>"),
     ("[THINK]", "[/THINK]"),
     ("<seed:think>", "</seed:think>"),
     ("<thought>", "</thought>"),
@@ -262,6 +272,7 @@ const UNCLOSED_TOOL_MARKUP_MARKERS: &[&str] = &[
     "<｜tool▁call▁begin｜>",
     "<｜tool▁calls▁begin｜>",
     "<|tool_calls_begin|>",
+    "<|tool_call>call:",
     "<|call:",
     "<|channel|>commentary",
     "[TOOL_CALLS]",
@@ -539,6 +550,7 @@ const INLINE_TOOL_OPEN_MARKERS: &[&str] = &[
     "<｜tool▁call▁begin｜>",
     "<｜tool▁calls▁begin｜>",
     "<|tool_calls_begin|>",
+    "<|tool_call>call:",
     "<|call:",
     "<|channel|>commentary",
     "[TOOL_CALLS]",
@@ -649,15 +661,17 @@ fn compute_inline_tool_envelope_ranges(
             }
         }
     }
-    // Gemma 4 `<|call:tool{...}<call|>` / `<|call:tool{...}|>` spans require string-aware scanning because `<|"|>` ends with `|>`.
+    // Gemma 4 `<|tool_call>call:tool{...}<tool_call|>` and `<|call:tool{...}<call|>` / `<|call:tool{...}|>`
+    // spans require string-aware scanning because `<|"|>` ends with `|>`.
     {
+        const GEMMA4_OPENS: &[&str] = &["<|tool_call>call:", "<|call:"];
         let mut cursor = 0usize;
         while cursor < text.len() {
-            let Some(rel) = text[cursor..].find("<|call:") else {
+            let Some((rel, open_tok)) = find_first_any(&text[cursor..], GEMMA4_OPENS) else {
                 break;
             };
             let start = cursor + rel;
-            let body_start = start + "<|call:".len();
+            let body_start = start + open_tok.len();
             if is_in_ranges(code_ranges, start) {
                 cursor = body_start;
                 continue;
@@ -668,7 +682,9 @@ fn compute_inline_tool_envelope_ranges(
                 if is_valid_gemma4_tool_header(header) {
                     if let Some((_, after_obj)) = parse_gemma4_object(text, brace_pos, 0) {
                         let close_pos = skip_ws_idx(text, after_obj);
-                        let close_len = if text[close_pos..].starts_with("<call|>") {
+                        let close_len = if text[close_pos..].starts_with("<tool_call|>") {
+                            Some("<tool_call|>".len())
+                        } else if text[close_pos..].starts_with("<call|>") {
                             Some("<call|>".len())
                         } else if text[close_pos..].starts_with("|>") {
                             Some("|>".len())
@@ -684,7 +700,7 @@ fn compute_inline_tool_envelope_ranges(
                     }
                 }
             }
-            // Fallback for truncated or unclosed Gemma 4 call: skip paired `<|"|>` literals until `<call|>`/`|>` or EOF.
+            // Fallback for truncated or unclosed Gemma 4 call: skip paired `<|"|>` literals until close token or EOF.
             let mut i = body_start;
             let mut in_gemma_str = false;
             let mut found_end = None;
@@ -695,6 +711,10 @@ fn compute_inline_tool_envelope_ranges(
                     continue;
                 }
                 if !in_gemma_str {
+                    if text[i..].starts_with("<tool_call|>") {
+                        found_end = Some(i + "<tool_call|>".len());
+                        break;
+                    }
                     if text[i..].starts_with("<call|>") {
                         found_end = Some(i + "<call|>".len());
                         break;
@@ -906,7 +926,12 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
         let mut best_open: Option<(usize, &str, &str)> = None;
         for &(open_tag, close_tag) in &[
             ("<think>", "</think>"),
+            ("<THINK>", "</THINK>"),
+            ("<|think|>", "</|think|>"),
+            ("<|think|>", "<|/think|>"),
             ("<thinking>", "</thinking>"),
+            ("<|thinking|>", "</|thinking|>"),
+            ("<|thinking|>", "<|/thinking|>"),
             ("[THINK]", "[/THINK]"),
             ("<thought>", "</thought>"),
             ("<reasoning>", "</reasoning>"),
@@ -1390,6 +1415,7 @@ fn try_extract_dsml_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -1571,7 +1597,12 @@ fn try_extract_kimi_token_calls(
         "<｜tool▁call▁end｜>",
     ];
 
-    find_first_any(text, KIMI_ARG_OPEN)?;
+    if find_first_any(text, KIMI_ARG_OPEN).is_none()
+        && find_first_any(text, KIMI_SEC_OPEN).is_none()
+        && find_first_any(text, KIMI_CALL_OPEN).is_none()
+    {
+        return None;
+    }
 
     let mut calls = Vec::new();
     let mut removed_spans: Vec<(usize, usize)> = Vec::new();
@@ -1640,6 +1671,7 @@ fn try_extract_kimi_token_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -1675,17 +1707,22 @@ fn parse_single_kimi_call_body(
     known_tools: &HashSet<String>,
     arg_open: &[&str],
 ) -> Option<RecoveredInlineToolCall> {
-    let (arg_pos, arg_tag) = find_first_any(call_body, arg_open)?;
-    let raw_header = call_body[..arg_pos].trim();
+    let (raw_header, raw_args) = if let Some((arg_pos, arg_tag)) = find_first_any(call_body, arg_open) {
+        (
+            call_body[..arg_pos].trim(),
+            strip_optional_json_code_fence(call_body[arg_pos + arg_tag.len()..].trim()),
+        )
+    } else {
+        // Zero-argument Kimi call without `<|tool_call_argument_begin|>`
+        (call_body.trim(), "")
+    };
     let tool_name = resolve_kimi_tool_name(raw_header, known_tools)?;
-    let raw_args = strip_optional_json_code_fence(call_body[arg_pos + arg_tag.len()..].trim());
     let args_obj = if raw_args.is_empty() {
         json!({})
     } else {
-        match serde_json::from_str::<Value>(raw_args)
-            .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(raw_args)))
-        {
+        match parse_lenient_json_value(raw_args) {
             Ok(v) if v.is_object() => v,
+            Ok(Value::Null) => json!({}),
             _ => return None,
         }
     };
@@ -1753,10 +1790,9 @@ fn try_extract_deepseek_v3_token_calls(
         let parsed_obj = if json_str.is_empty() {
             json!({})
         } else {
-            match serde_json::from_str::<Value>(json_str)
-                .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(json_str)))
-            {
+            match parse_lenient_json_value(json_str) {
                 Ok(v) if v.is_object() => v,
+                Ok(Value::Null) => json!({}),
                 _ => return None,
             }
         };
@@ -1839,6 +1875,7 @@ fn try_extract_deepseek_v3_token_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -1962,7 +1999,22 @@ fn try_extract_minimax_calls(
                     break;
                 };
                 let header = &text[header_start..header_start + rel_gt];
+                let self_closing = header.trim_end().ends_with('/');
                 let body_start = header_start + rel_gt + 1;
+                if self_closing {
+                    cursor = body_start;
+                    let Some(name) = extract_xml_attr(header, "name") else {
+                        continue;
+                    };
+                    if let Some(resolved_name) = resolve_tool_alias(name.trim(), known_tools) {
+                        calls.push(RecoveredInlineToolCall {
+                            name: resolved_name,
+                            arguments_json: "{}".to_string(),
+                        });
+                        removed_spans.push((inv_start, body_start));
+                    }
+                    continue;
+                }
                 let Some((body_end, inv_end)) =
                     find_matching_block_end(text, body_start, &["<invoke "], &["</invoke>"])
                 else {
@@ -2012,7 +2064,21 @@ fn parse_xml_invokes_in_slice(
             break;
         };
         let header = &inner[header_start..header_start + rel_gt];
+        let self_closing = header.trim_end().ends_with('/');
         let body_start = header_start + rel_gt + 1;
+        if self_closing {
+            cursor = body_start;
+            let Some(name) = extract_xml_attr(header, "name") else {
+                continue;
+            };
+            if let Some(resolved_name) = resolve_tool_alias(name.trim(), known_tools) {
+                out.push(RecoveredInlineToolCall {
+                    name: resolved_name,
+                    arguments_json: "{}".to_string(),
+                });
+            }
+            continue;
+        }
         let Some((body_end, next_cursor)) =
             find_matching_block_end(inner, body_start, &["<invoke "], &["</invoke>"])
         else {
@@ -2209,6 +2275,7 @@ fn try_extract_qwen_xml_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -2281,9 +2348,7 @@ fn parse_qwen_function_body(
     if trimmed.is_empty() {
         return Some("{}".to_string());
     }
-    match serde_json::from_str::<Value>(trimmed)
-        .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(trimmed)))
-    {
+    match parse_lenient_json_value(trimmed) {
         Ok(v) if v.is_object() => Some(v.to_string()),
         Ok(Value::Null) => Some("{}".to_string()),
         _ => None,
@@ -2357,6 +2422,7 @@ fn try_extract_glm_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -2477,9 +2543,7 @@ fn try_extract_mistral_calls(
                 let json_start_slice = &args_rest[args_ws..];
                 if let Some(obj_len) = find_balanced_json_span(json_start_slice, '{', '}') {
                     let obj_str = &json_start_slice[..obj_len];
-                    if let Ok(parsed_obj) = serde_json::from_str::<Value>(obj_str)
-                        .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(obj_str)))
-                    {
+                    if let Ok(parsed_obj) = parse_lenient_json_value(obj_str) {
                         if parsed_obj.is_object() {
                             let end_pos = after_args_pos + args_ws + obj_len;
                             calls.push(RecoveredInlineToolCall {
@@ -2507,9 +2571,7 @@ fn try_extract_mistral_calls(
                     let json_start_slice = &text[after_marker + brace_rel..];
                     if let Some(obj_len) = find_balanced_json_span(json_start_slice, '{', '}') {
                         let obj_str = &json_start_slice[..obj_len];
-                        if let Ok(parsed_obj) = serde_json::from_str::<Value>(obj_str)
-                            .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(obj_str)))
-                        {
+                        if let Ok(parsed_obj) = parse_lenient_json_value(obj_str) {
                             if parsed_obj.is_object() {
                                 let end_pos = after_marker + brace_rel + obj_len;
                                 calls.push(RecoveredInlineToolCall {
@@ -2532,6 +2594,7 @@ fn try_extract_mistral_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -2635,6 +2698,7 @@ fn try_extract_llama_python_tag_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -2775,7 +2839,11 @@ fn parse_pythonic_kwargs(
         }
         let (k_raw, v_raw) = item.split_once('=')?;
         let key = k_raw.trim();
-        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             return None;
         }
         let val_trimmed = v_raw.trim();
@@ -2983,6 +3051,7 @@ fn try_extract_xml_json_tool_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -2997,9 +3066,7 @@ fn parse_json_tool_objects_or_lines(
     }
     let mut out = Vec::new();
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(trimmed)))
-    {
+    if let Ok(val) = parse_lenient_json_value(trimmed) {
         collect_tool_calls_from_json_value(&val, known_tools, &mut out, limit);
         if !out.is_empty() {
             return out;
@@ -3025,9 +3092,7 @@ fn parse_json_tool_objects_or_lines(
         };
         if let Some(len) = span_len {
             let slice = &rest[..len];
-            let parsed_v = serde_json::from_str::<Value>(slice)
-                .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(slice)));
-            if let Ok(v) = parsed_v {
+            if let Ok(v) = parse_lenient_json_value(slice) {
                 collect_tool_calls_from_json_value(&v, known_tools, &mut out, limit);
             }
             cursor += len;
@@ -3087,9 +3152,7 @@ fn collect_tool_calls_from_json_value(
                     if s_trim.is_empty() || s_trim.eq_ignore_ascii_case("null") {
                         json!({})
                     } else {
-                        match serde_json::from_str::<Value>(s_trim)
-                            .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(s_trim)))
-                        {
+                        match parse_lenient_json_value(s_trim) {
                             Ok(v) if v.is_object() => v,
                             Ok(Value::Null) => json!({}),
                             _ => return,
@@ -3129,7 +3192,8 @@ fn try_extract_gemma4_calls(
     code_ranges: &[(usize, usize)],
     known_tools: &HashSet<String>,
 ) -> Option<(String, Vec<RecoveredInlineToolCall>)> {
-    if !text.contains("<|call:") {
+    const GEMMA4_OPENS: &[&str] = &["<|tool_call>call:", "<|call:"];
+    if find_first_any(text, GEMMA4_OPENS).is_none() {
         return None;
     }
     let mut calls = Vec::new();
@@ -3137,11 +3201,11 @@ fn try_extract_gemma4_calls(
     let mut cursor = 0usize;
 
     while cursor < text.len() && calls.len() < MAX_RECOVERED_CALLS_PER_ROUND {
-        let Some(rel_open) = text[cursor..].find("<|call:") else {
+        let Some((rel_open, open_tok)) = find_first_any(&text[cursor..], GEMMA4_OPENS) else {
             break;
         };
         let call_start = cursor + rel_open;
-        let name_start = call_start + "<|call:".len();
+        let name_start = call_start + open_tok.len();
         if is_in_ranges(code_ranges, call_start) {
             cursor = name_start;
             continue;
@@ -3155,14 +3219,6 @@ fn try_extract_gemma4_calls(
             cursor = name_start;
             continue;
         }
-        let clean_name = raw_header
-            .rsplit(':')
-            .next()
-            .unwrap_or(raw_header)
-            .rsplit('.')
-            .next()
-            .unwrap_or(raw_header)
-            .trim();
 
         let Some((args_val, after_obj)) = parse_gemma4_object(text, brace_pos, 0) else {
             cursor = brace_pos + 1;
@@ -3172,7 +3228,8 @@ fn try_extract_gemma4_calls(
         let trimmed_ws_len = rest_after.len() - rest_after.trim_start().len();
         let close_pos = after_obj + trimmed_ws_len;
         let Some(after_close) = text[close_pos..]
-            .strip_prefix("<call|>")
+            .strip_prefix("<tool_call|>")
+            .or_else(|| text[close_pos..].strip_prefix("<call|>"))
             .or_else(|| text[close_pos..].strip_prefix("|>"))
         else {
             cursor = after_obj;
@@ -3181,7 +3238,15 @@ fn try_extract_gemma4_calls(
         let call_end = text.len() - after_close.len();
         cursor = call_end;
 
-        let Some(resolved_name) = resolve_tool_alias(clean_name, known_tools) else {
+        // Resolve full header first (preserves dotted MCP / namespaced tools) before splitting on `:` / `.`
+        let resolved_name = resolve_tool_alias(raw_header, known_tools).or_else(|| {
+            let after_colon = raw_header.rsplit(':').next().unwrap_or(raw_header).trim();
+            resolve_tool_alias(after_colon, known_tools).or_else(|| {
+                let tail = after_colon.rsplit('.').next().unwrap_or(after_colon).trim();
+                resolve_tool_alias(tail, known_tools)
+            })
+        });
+        let Some(resolved_name) = resolved_name else {
             continue;
         };
         calls.push(RecoveredInlineToolCall {
@@ -3194,6 +3259,7 @@ fn try_extract_gemma4_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -3256,10 +3322,9 @@ fn try_extract_harmony_calls(
         let parsed_obj = if body.is_empty() {
             json!({})
         } else {
-            match serde_json::from_str::<Value>(body)
-                .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(body)))
-            {
+            match parse_lenient_json_value(body) {
                 Ok(v) if v.is_object() => v,
+                Ok(Value::Null) => json!({}),
                 _ => continue,
             }
         };
@@ -3272,6 +3337,7 @@ fn try_extract_harmony_calls(
     if calls.is_empty() {
         return None;
     }
+    removed_spans.sort_by_key(|s| s.0);
     Some((splice_out_spans(text, &removed_spans), calls))
 }
 
@@ -3322,6 +3388,12 @@ pub fn strip_harmony_and_leaked_eos_tokens(text: &str) -> String {
         "<|start|>assistant<|channel|>final<|message|>",
         "<|channel|>final<|message|>",
         "<|start|>assistant",
+        "<|turn>model\r\n",
+        "<|turn>model\n",
+        "<|turn>model",
+        "<|turn>assistant\r\n",
+        "<|turn>assistant\n",
+        "<|turn>assistant",
     ];
     const TRAILING_EOS_TOKENS: &[&str] = &[
         "<|im_end|>",
@@ -3390,12 +3462,18 @@ pub fn strip_harmony_and_leaked_eos_tokens(text: &str) -> String {
 pub struct InlineStreamTagFilter {
     pending: String,
     active_reasoning_close: Option<&'static str>,
-    suppress_tool_markup: bool,
+    /// Bounded suppression close tags while skipping an inline tool block (`Some(&[])` means
+    /// suppress until end-of-turn for open-ended markers like `[TOOL_CALLS]`).
+    active_tool_close: Option<&'static [&'static str]>,
     emitted_live_reasoning: bool,
     live_emitted_reasoning: String,
-    in_code_fence: bool,
-    in_inline_code: bool,
+    /// Active CommonMark fenced code block: `(fence_byte, open_len)` for ```` ``` ```` or `~~~`.
+    active_fence: Option<(u8, usize)>,
+    /// Active inline backtick code span exact tick count (`0` when not inside inline code).
+    inline_code_ticks: usize,
     at_line_start: bool,
+    /// Last non-whitespace/character emitted into visible text to detect quoted mentions (`"<tool_call>"`).
+    last_visible_char: Option<char>,
 }
 
 impl Default for InlineStreamTagFilter {
@@ -3409,12 +3487,13 @@ impl InlineStreamTagFilter {
         Self {
             pending: String::new(),
             active_reasoning_close: None,
-            suppress_tool_markup: false,
+            active_tool_close: None,
             emitted_live_reasoning: false,
             live_emitted_reasoning: String::new(),
-            in_code_fence: false,
-            in_inline_code: false,
+            active_fence: None,
+            inline_code_ticks: 0,
             at_line_start: true,
+            last_visible_char: None,
         }
     }
 
@@ -3426,24 +3505,49 @@ impl InlineStreamTagFilter {
         &self.live_emitted_reasoning
     }
 
-    /// Scans `text` to advance `in_code_fence` / `in_inline_code` / `at_line_start` state cleanly
-    /// across chunk boundaries (so Markdown fenced code blocks AND inline backtick spans like
-    /// `` `<think>` `` never suppress live text or get falsely routed into the Thinking drawer).
+    /// Scans `text` to advance CommonMark fenced code blocks (```` ``` ```` / `~~~` with `len >= 3`),
+    /// exact-length inline backtick spans, and `at_line_start` state cleanly across SSE chunk boundaries.
     fn advance_fence_state(&mut self, text: &str) {
+        if let Some(ch) = text.chars().next_back() {
+            self.last_visible_char = Some(ch);
+        }
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if self.at_line_start {
                 let mut j = i;
-                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                while j < bytes.len() && j - i < 3 && bytes[j] == b' ' {
                     j += 1;
                 }
-                if j + 2 < bytes.len() && bytes[j] == b'`' && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
-                    self.in_code_fence = !self.in_code_fence;
-                    self.in_inline_code = false;
-                    self.at_line_start = false;
-                    i = j + 3;
-                    continue;
+                if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                    let fch = bytes[j];
+                    let mut run = 0usize;
+                    while j + run < bytes.len() && bytes[j + run] == fch {
+                        run += 1;
+                    }
+                    if run >= 3 {
+                        let line_end = bytes[j + run..]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|r| j + run + r)
+                            .unwrap_or(bytes.len());
+                        let rest = &bytes[j + run..line_end];
+                        if let Some((active_ch, open_len)) = self.active_fence {
+                            if fch == active_ch
+                                && run >= open_len
+                                && rest.iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+                            {
+                                self.active_fence = None;
+                                self.inline_code_ticks = 0;
+                            }
+                        } else if fch == b'~' || !rest.contains(&b'`') {
+                            self.active_fence = Some((fch, run));
+                            self.inline_code_ticks = 0;
+                        }
+                        self.at_line_start = false;
+                        i = j + run;
+                        continue;
+                    }
                 }
                 if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
                     self.at_line_start = false;
@@ -3453,12 +3557,22 @@ impl InlineStreamTagFilter {
                     break;
                 }
             }
-            if !self.in_code_fence && bytes[i] == b'`' {
-                self.in_inline_code = !self.in_inline_code;
+            if self.active_fence.is_none() && bytes[i] == b'`' {
+                let mut run = 0usize;
+                while i + run < bytes.len() && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                if self.inline_code_ticks == 0 {
+                    self.inline_code_ticks = run;
+                } else if self.inline_code_ticks == run {
+                    self.inline_code_ticks = 0;
+                }
+                i += run;
+                continue;
             }
             if bytes[i] == b'\n' {
                 self.at_line_start = true;
-                self.in_inline_code = false;
+                self.inline_code_ticks = 0;
             }
             i += 1;
         }
@@ -3466,16 +3580,18 @@ impl InlineStreamTagFilter {
 
     /// Consumes a raw streaming text chunk and returns `(visible_text_delta, reasoning_delta)`.
     pub fn push(&mut self, chunk: &str) -> (String, String) {
-        if self.suppress_tool_markup {
-            return (String::new(), String::new());
-        }
         self.pending.push_str(chunk);
         let mut out_text = String::new();
         let mut out_reasoning = String::new();
 
         const LIVE_REASONING_PAIRS: &[(&str, &str)] = &[
             ("<think>", "</think>"),
+            ("<THINK>", "</THINK>"),
+            ("<|think|>", "</|think|>"),
+            ("<|think|>", "<|/think|>"),
             ("<thinking>", "</thinking>"),
+            ("<|thinking|>", "</|thinking|>"),
+            ("<|thinking|>", "<|/thinking|>"),
             ("[THINK]", "[/THINK]"),
             ("<thought>", "</thought>"),
             ("<|thought|>", "<|/thought|>"),
@@ -3488,6 +3604,43 @@ impl InlineStreamTagFilter {
             ("<reasoning>", "</reasoning>"),
             ("<｜begin▁of▁thought｜>", "<｜end▁of▁thought｜>"),
             ("<|begin_of_thought|>", "<|end_of_thought|>"),
+        ];
+        // Each inline tool opener is paired with its matching close tags so bounded blocks resume
+        // live streaming cleanly once closed (preventing one-way permanent stream freezes!).
+        const LIVE_TOOL_BLOCKS: &[(&str, &[&str])] = &[
+            ("<tool_call>", &["</tool_call>"]),
+            ("<tool_calls>", &["</tool_calls>"]),
+            ("<seed:tool_call>", &["</seed:tool_call>"]),
+            ("<function_call>", &["</function_call>"]),
+            ("<minimax:tool_call>", &["</minimax:tool_call>"]),
+            ("<minimax:tool_calls>", &["</minimax:tool_calls>"]),
+            ("<｜DSML｜tool_calls>", &["</｜DSML｜tool_calls>"]),
+            ("<|DSML|tool_calls>", &["</|DSML|tool_calls>"]),
+            ("<||DSML||tool_calls>", &["</||DSML||tool_calls>"]),
+            ("<｜DSML｜function_calls>", &["</｜DSML｜function_calls>"]),
+            ("<|DSML|function_calls>", &["</|DSML|function_calls>"]),
+            ("<||DSML||function_calls>", &["</||DSML||function_calls>"]),
+            ("<｜DSML｜invoke ", &["</｜DSML｜invoke>"]),
+            ("<|DSML|invoke ", &["</|DSML|invoke>"]),
+            ("<||DSML||invoke ", &["</||DSML||invoke>"]),
+            ("<|tool_calls_section_begin|>", &["<|tool_calls_section_end|>"]),
+            ("<｜tool_calls_section_begin｜>", &["<｜tool_calls_section_end｜>"]),
+            ("<｜tool▁calls▁section▁begin｜>", &["<｜tool▁calls▁section▁end｜>"]),
+            ("<|tool_call_begin|>", &["<|tool_call_end|>"]),
+            ("<｜tool_call_begin｜>", &["<｜tool_call_end｜>"]),
+            ("<｜tool▁call▁begin｜>", &["<｜tool▁call▁end｜>"]),
+            ("<｜tool▁calls▁begin｜>", &["<｜tool▁calls▁end｜>"]),
+            ("<|tool_calls_begin|>", &["<|tool_calls_end|>"]),
+            ("<|tool_call>call:", &["<tool_call|>"]),
+            ("<|call:", &["<call|>", "|>"]),
+            ("<|start|>assistant<|channel|>commentary", &["<|call|>", "<|end|>", "<|return|>"]),
+            ("<|channel|>commentary", &["<|call|>", "<|end|>", "<|return|>"]),
+            ("[TOOL_CALL]", &["[/TOOL_CALL]"]),
+            ("<|tool_call|>", &["<|tool_call_end|>", "</|tool_call|>"]),
+            ("<function=", &["</function>"]),
+            ("<invoke name=", &["</invoke>"]),
+            ("<|python_tag|>", &["<|eom_id|>", "<|eot_id|>"]),
+            ("[TOOL_CALLS]", &[]),
         ];
         const LIVE_SUPPRESS_PREFIXES: &[&str] = &[
             "<tool_call>",
@@ -3508,22 +3661,54 @@ impl InlineStreamTagFilter {
             "<|tool_calls_section_begin|>",
             "<｜tool_calls_section_begin｜>",
             "<｜tool▁calls▁section▁begin｜>",
+            "<|tool_call_begin|>",
+            "<｜tool_call_begin｜>",
+            "<｜tool▁call▁begin｜>",
             "<｜tool▁calls▁begin｜>",
             "<|tool_calls_begin|>",
+            "<|tool_call>call:",
             "<|call:",
             "<|start|>assistant<|channel|>commentary",
             "<|channel|>commentary",
             "[TOOL_CALLS]",
+            "[TOOL_CALL]",
+            "<|tool_call|>",
             "<|python_tag|>",
+            "<function=",
+            "<invoke name=",
         ];
 
         loop {
+            // Bounded suppression while inside an inline tool block: discard markup until its close tag,
+            // then resume streaming cleanly so prose after a tool block (or false positive) is never lost!
+            if let Some(close_tags) = self.active_tool_close {
+                if close_tags.is_empty() {
+                    self.pending.clear();
+                    break;
+                }
+                if let Some((pos, close_tag)) = find_first_any(&self.pending, close_tags) {
+                    let rest = self.pending[pos + close_tag.len()..]
+                        .trim_start_matches(['\r', '\n'])
+                        .to_string();
+                    self.pending = rest;
+                    self.active_tool_close = None;
+                    self.at_line_start = true;
+                    continue;
+                }
+                let hold = trailing_partial_prefix_len(&self.pending, close_tags);
+                let drop_end = self.pending.len().saturating_sub(hold);
+                if drop_end > 0 {
+                    self.pending.drain(..drop_end);
+                }
+                break;
+            }
+
             if let Some(close_tag) = self.active_reasoning_close {
                 let close_pos = self.pending.find(close_tag);
                 // Only treat a tool-call marker inside reasoning as an unclosed-`<think>` break when
                 // it starts a fresh line (ignoring inline prose mentions like "emit `<tool_call>`").
-                let mut earliest_tool_in_reason: Option<usize> = None;
-                for &m in LIVE_SUPPRESS_PREFIXES {
+                let mut earliest_tool_in_reason: Option<(usize, &'static [&'static str])> = None;
+                for &(m, closes) in LIVE_TOOL_BLOCKS {
                     let mut search_from = 0usize;
                     while let Some(rel) = self.pending[search_from..].find(m) {
                         let pos = search_from + rel;
@@ -3535,8 +3720,8 @@ impl InlineStreamTagFilter {
                             .bytes()
                             .all(|b| b == b' ' || b == b'\t' || b == b'\r');
                         if only_ws_before && (line_start > 0 || self.at_line_start) {
-                            if earliest_tool_in_reason.is_none_or(|best| pos < best) {
-                                earliest_tool_in_reason = Some(pos);
+                            if earliest_tool_in_reason.is_none_or(|(best, _)| pos < best) {
+                                earliest_tool_in_reason = Some((pos, closes));
                             }
                             break;
                         }
@@ -3544,20 +3729,21 @@ impl InlineStreamTagFilter {
                     }
                 }
                 let c_pos = close_pos.unwrap_or(usize::MAX);
-                let t_pos = earliest_tool_in_reason.unwrap_or(usize::MAX);
+                let t_pos = earliest_tool_in_reason.map(|(p, _)| p).unwrap_or(usize::MAX);
                 // If an open-weight model omits `</think>` before a line-start `<tool_call>`, close reasoning and
-                // immediately suppress raw tool XML so it never leaks into the Thinking UI!
+                // enter bounded tool suppression so raw tool XML never leaks into the Thinking UI!
                 if t_pos < c_pos && t_pos < usize::MAX {
+                    let (_, closes) = earliest_tool_in_reason.unwrap();
                     if t_pos > 0 {
                         let seg = &self.pending[..t_pos];
                         out_reasoning.push_str(seg);
                         self.live_emitted_reasoning.push_str(seg);
                         self.emitted_live_reasoning = true;
                     }
-                    self.pending.clear();
+                    self.pending.drain(..t_pos);
                     self.active_reasoning_close = None;
-                    self.suppress_tool_markup = true;
-                    break;
+                    self.active_tool_close = Some(closes);
+                    continue;
                 }
                 if let Some(pos) = close_pos {
                     if pos > 0 {
@@ -3589,9 +3775,9 @@ impl InlineStreamTagFilter {
                 break;
             }
 
-            // Inside a Markdown fenced code block (` ``` `): emit text literally until the closing fence,
-            // holding only a potential partial line-start fence marker (` `` ` or `\n`` `).
-            if self.in_code_fence {
+            // Inside a Markdown fenced code block (```` ``` ```` or `~~~`): emit text literally until
+            // the matching closing fence, holding only a potential partial line-start fence marker.
+            if let Some((fence_ch, open_len)) = self.active_fence {
                 if let Some(nl_pos) = self.pending.find('\n') {
                     let line_end = nl_pos + 1;
                     let seg = self.pending[..line_end].to_string();
@@ -3600,15 +3786,26 @@ impl InlineStreamTagFilter {
                     out_text.push_str(&seg);
                     continue;
                 }
-                let trimmed = self.pending.trim_start_matches([' ', '\t']);
-                if self.at_line_start && (trimmed == "`" || trimmed == "``") {
-                    break;
-                }
-                if self.at_line_start && trimmed.starts_with("```") {
-                    let seg = std::mem::take(&mut self.pending);
-                    self.advance_fence_state(&seg);
-                    out_text.push_str(&seg);
-                    continue;
+                if self.at_line_start {
+                    let trimmed = self.pending.trim_start_matches(' ');
+                    let leading_spaces = self.pending.len() - trimmed.len();
+                    if leading_spaces <= 3
+                        && !trimmed.is_empty()
+                        && trimmed.bytes().all(|b| b == fence_ch)
+                        && trimmed.len() < open_len
+                    {
+                        break;
+                    }
+                    if leading_spaces <= 3
+                        && trimmed.len() >= open_len
+                        && trimmed.bytes().take(open_len).all(|b| b == fence_ch)
+                    {
+                        // Wait for newline if only fence chars/spaces so far so we know if closing fence is valid.
+                        let rest_after_fence = trimmed.trim_start_matches(fence_ch as char);
+                        if rest_after_fence.bytes().all(|b| b == b' ' || b == b'\t' || b == b'\r') {
+                            break;
+                        }
+                    }
                 }
                 let seg = std::mem::take(&mut self.pending);
                 self.advance_fence_state(&seg);
@@ -3616,26 +3813,61 @@ impl InlineStreamTagFilter {
                 break;
             }
 
-            // Inside a Markdown inline backtick span (e.g. `` `<think>` ``): emit verbatim until closing `` ` `` or newline.
-            if self.in_inline_code {
-                let end_pos = self
-                    .pending
-                    .find(['`', '\n'])
-                    .map(|p| p + 1)
-                    .unwrap_or(self.pending.len());
+            // Inside a Markdown inline backtick span (exact tick count): emit verbatim until closing ticks or newline.
+            if self.inline_code_ticks > 0 {
+                let target_ticks = self.inline_code_ticks;
+                let bytes = self.pending.as_bytes();
+                let mut i = 0usize;
+                let mut close_end: Option<usize> = None;
+                let mut hold_partial = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        close_end = Some(i + 1);
+                        break;
+                    }
+                    if bytes[i] == b'`' {
+                        let start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        let run = i - start;
+                        if i == bytes.len() && run <= target_ticks {
+                            // Could still receive more backticks in the next chunk!
+                            hold_partial = true;
+                            if start > 0 {
+                                let seg = self.pending[..start].to_string();
+                                self.pending.drain(..start);
+                                self.advance_fence_state(&seg);
+                                out_text.push_str(&seg);
+                            }
+                            break;
+                        }
+                        if run == target_ticks {
+                            close_end = Some(i);
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if hold_partial {
+                    break;
+                }
+                let end_pos = close_end.unwrap_or(self.pending.len());
                 if end_pos > 0 {
                     let seg = self.pending[..end_pos].to_string();
                     self.pending.drain(..end_pos);
                     self.advance_fence_state(&seg);
                     out_text.push_str(&seg);
-                    if !self.in_inline_code {
+                    if self.inline_code_ticks == 0 {
                         continue;
                     }
                 }
                 break;
             }
 
-            // Check if a Markdown code fence OR inline backtick opens in `self.pending` BEFORE any tag!
+            // Check if a Markdown code fence (```` ``` ```` / `~~~`) OR inline backtick span opens BEFORE any tag!
+            let mut hold_trailing_ticks_or_tildes = false;
             let earliest_fence: Option<(usize, usize)> = {
                 let bytes = self.pending.as_bytes();
                 let mut found = None;
@@ -3644,21 +3876,24 @@ impl InlineStreamTagFilter {
                 while i < bytes.len() {
                     if line_start {
                         let mut j = i;
-                        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        while j < bytes.len() && j - i < 3 && bytes[j] == b' ' {
                             j += 1;
                         }
-                        if j + 2 < bytes.len() && bytes[j] == b'`' && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
-                            found = Some((j, 3));
-                            break;
-                        }
-                        // Hold 1–2 trailing backticks at line start so a triple-backtick fence
-                        // split across SSE chunks is buffered instead of misparsed as inline code.
-                        if j < bytes.len()
-                            && bytes[j] == b'`'
-                            && bytes.len() - j <= 2
-                            && bytes[j..].iter().all(|&b| b == b'`')
-                        {
-                            break;
+                        if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                            let fch = bytes[j];
+                            let mut run = 0usize;
+                            while j + run < bytes.len() && bytes[j + run] == fch {
+                                run += 1;
+                            }
+                            if j + run == bytes.len() {
+                                // Hold trailing fence characters at EOF of chunk so 3+ char fence isn't split!
+                                hold_trailing_ticks_or_tildes = true;
+                                break;
+                            }
+                            if run >= 3 {
+                                found = Some((j, run));
+                                break;
+                            }
                         }
                         if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
                             line_start = false;
@@ -3669,7 +3904,15 @@ impl InlineStreamTagFilter {
                         }
                     }
                     if bytes[i] == b'`' {
-                        found = Some((i, 1));
+                        let start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i == bytes.len() {
+                            hold_trailing_ticks_or_tildes = true;
+                            break;
+                        }
+                        found = Some((start, i - start));
                         break;
                     }
                     if bytes[i] == b'\n' {
@@ -3680,14 +3923,16 @@ impl InlineStreamTagFilter {
                 found
             };
 
-            // Find earliest Harmony final leader, reasoning opener, OR tool suppression opener
-            // in `self.pending` and dispatch strictly by minimum byte offset so coalesced
-            // `<|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>`
-            // chunks route analysis to `out_reasoning` rather than leaking into `out_text`.
             let mut earliest_leader: Option<(usize, &'static str)> = None;
             for leader in [
                 "<|start|>assistant<|channel|>final<|message|>",
                 "<|channel|>final<|message|>",
+                "<|turn>model\r\n",
+                "<|turn>model\n",
+                "<|turn>model",
+                "<|turn>assistant\r\n",
+                "<|turn>assistant\n",
+                "<|turn>assistant",
             ] {
                 if let Some(pos) = self.pending.find(leader) {
                     if earliest_leader.is_none_or(|(best, _)| pos < best) {
@@ -3695,27 +3940,48 @@ impl InlineStreamTagFilter {
                     }
                 }
             }
+            let is_quoted_at = |buf: &str, pos: usize, len: usize, prev_vis: Option<char>| -> bool {
+                let before = if pos > 0 {
+                    buf[..pos].chars().next_back()
+                } else {
+                    prev_vis
+                };
+                let after = buf[pos + len..].chars().next();
+                matches!((before, after), (Some('"'), Some('"')) | (Some('\''), Some('\'')))
+            };
             let mut earliest_reason: Option<(usize, &'static str, &'static str)> = None;
             for &(o, c) in LIVE_REASONING_PAIRS {
-                if let Some(pos) = self.pending.find(o) {
-                    if earliest_reason.is_none_or(|(best, _, _)| pos < best) {
-                        earliest_reason = Some((pos, o, c));
+                let mut scan = 0usize;
+                while let Some(rel) = self.pending[scan..].find(o) {
+                    let pos = scan + rel;
+                    if !is_quoted_at(&self.pending, pos, o.len(), self.last_visible_char) {
+                        if earliest_reason.is_none_or(|(best, _, _)| pos < best) {
+                            earliest_reason = Some((pos, o, c));
+                        }
+                        break;
                     }
+                    scan = pos + o.len();
                 }
             }
-            let mut earliest_tool: Option<usize> = None;
-            for &m in LIVE_SUPPRESS_PREFIXES {
-                if let Some(pos) = self.pending.find(m) {
-                    if earliest_tool.is_none_or(|best| pos < best) {
-                        earliest_tool = Some(pos);
+            let mut earliest_tool: Option<(usize, &'static str, &'static [&'static str])> = None;
+            for &(m, closes) in LIVE_TOOL_BLOCKS {
+                let mut scan = 0usize;
+                while let Some(rel) = self.pending[scan..].find(m) {
+                    let pos = scan + rel;
+                    if !is_quoted_at(&self.pending, pos, m.len(), self.last_visible_char) {
+                        if earliest_tool.is_none_or(|(best, _, _)| pos < best) {
+                            earliest_tool = Some((pos, m, closes));
+                        }
+                        break;
                     }
+                    scan = pos + m.len();
                 }
             }
 
             let f_pos = earliest_fence.map(|(p, _)| p).unwrap_or(usize::MAX);
             let l_pos = earliest_leader.map(|(p, _)| p).unwrap_or(usize::MAX);
             let r_pos = earliest_reason.map(|(p, _, _)| p).unwrap_or(usize::MAX);
-            let t_pos = earliest_tool.unwrap_or(usize::MAX);
+            let t_pos = earliest_tool.map(|(p, _, _)| p).unwrap_or(usize::MAX);
 
             if f_pos < usize::MAX && f_pos <= l_pos && f_pos <= r_pos && f_pos <= t_pos {
                 let (pos, marker_len) = earliest_fence.unwrap();
@@ -3738,6 +4004,21 @@ impl InlineStreamTagFilter {
             }
             if r_pos < usize::MAX && r_pos <= t_pos {
                 let (pos, o_tag, c_tag) = earliest_reason.unwrap();
+                // Wait 1 byte if preceded by quote and right at end of buffer so `"<think>"` can be detected!
+                let prev_ch = if pos > 0 {
+                    self.pending[..pos].chars().next_back()
+                } else {
+                    self.last_visible_char
+                };
+                if matches!(prev_ch, Some('"') | Some('\'')) && pos + o_tag.len() == self.pending.len() {
+                    if pos > 0 {
+                        let seg = self.pending[..pos].to_string();
+                        self.advance_fence_state(&seg);
+                        out_text.push_str(&seg);
+                        self.pending.drain(..pos);
+                    }
+                    break;
+                }
                 if pos > 0 {
                     let seg = self.pending[..pos].to_string();
                     self.advance_fence_state(&seg);
@@ -3748,22 +4029,41 @@ impl InlineStreamTagFilter {
                 continue;
             }
             if t_pos < usize::MAX {
-                if t_pos > 0 {
-                    let seg = self.pending[..t_pos].to_string();
+                let (pos, m_tag, closes) = earliest_tool.unwrap();
+                let prev_ch = if pos > 0 {
+                    self.pending[..pos].chars().next_back()
+                } else {
+                    self.last_visible_char
+                };
+                if matches!(prev_ch, Some('"') | Some('\'')) && pos + m_tag.len() == self.pending.len() {
+                    if pos > 0 {
+                        let seg = self.pending[..pos].to_string();
+                        self.advance_fence_state(&seg);
+                        out_text.push_str(&seg);
+                        self.pending.drain(..pos);
+                    }
+                    break;
+                }
+                if pos > 0 {
+                    let seg = self.pending[..pos].to_string();
                     self.advance_fence_state(&seg);
                     out_text.push_str(&seg);
                 }
-                self.pending.clear();
-                self.suppress_tool_markup = true;
-                break;
+                self.pending.drain(..pos + m_tag.len());
+                self.active_tool_close = Some(closes);
+                continue;
             }
             {
                 let mut hold = trailing_partial_prefix_len(
                     &self.pending,
                     &[
                         "```",
+                        "~~~",
                         "<think>",
+                        "<THINK>",
+                        "<|think|>",
                         "<thinking>",
+                        "<|thinking|>",
                         "[THINK]",
                         "<thought>",
                         "<|thought|>",
@@ -3775,6 +4075,8 @@ impl InlineStreamTagFilter {
                         "<|start|>assistant<|channel|>final<|message|>",
                         "<|start|>assistant<|channel|>analysis<|message|>",
                         "<|start|>assistant<|channel|>commentary",
+                        "<|turn>model",
+                        "<|turn>assistant",
                         "<seed:think>",
                         "<seed:tool_call>",
                         "<reasoning>",
@@ -3784,45 +4086,62 @@ impl InlineStreamTagFilter {
                         "<tool_calls>",
                         "<function_call>",
                         "<minimax:tool_call>",
-                            "<minimax:tool_calls>",
-                            "<｜DSML｜tool_calls>",
-                            "<|DSML|tool_calls>",
-                            "<||DSML||tool_calls>",
-                            "<｜DSML｜function_calls>",
-                            "<|DSML|function_calls>",
-                            "<||DSML||function_calls>",
-                            "<｜DSML｜invoke ",
-                            "<|DSML|invoke ",
-                            "<||DSML||invoke ",
-                            "<|tool_calls_section_begin|>",
-                            "<｜tool_calls_section_begin｜>",
-                            "<｜tool▁calls▁section▁begin｜>",
-                            "<｜tool▁calls▁begin｜>",
-                            "<|tool_calls_begin|>",
-                            "<|call:",
-                            "[TOOL_CALLS]",
-                            "<|python_tag|>",
-                        ],
-                    );
-                    if hold > self.pending.len() {
-                        hold = self.pending.len();
-                    }
-                    let emit_end = self.pending.len().saturating_sub(hold);
-                    if emit_end > 0 {
-                        let seg = self.pending[..emit_end].to_string();
-                        self.advance_fence_state(&seg);
-                        out_text.push_str(&seg);
-                        self.pending.drain(..emit_end);
-                    }
-                    break;
+                        "<minimax:tool_calls>",
+                        "<｜DSML｜tool_calls>",
+                        "<|DSML|tool_calls>",
+                        "<||DSML||tool_calls>",
+                        "<｜DSML｜function_calls>",
+                        "<|DSML|function_calls>",
+                        "<||DSML||function_calls>",
+                        "<｜DSML｜invoke ",
+                        "<|DSML|invoke ",
+                        "<||DSML||invoke ",
+                        "<|tool_calls_section_begin|>",
+                        "<｜tool_calls_section_begin｜>",
+                        "<｜tool▁calls▁section▁begin｜>",
+                        "<|tool_call_begin|>",
+                        "<｜tool_call_begin｜>",
+                        "<｜tool▁call▁begin｜>",
+                        "<｜tool▁calls▁begin｜>",
+                        "<|tool_calls_begin|>",
+                        "<|tool_call>call:",
+                        "<|call:",
+                        "[TOOL_CALLS]",
+                        "[TOOL_CALL]",
+                        "<|tool_call|>",
+                        "<|python_tag|>",
+                        "<function=",
+                        "<invoke name=",
+                    ],
+                );
+                if hold_trailing_ticks_or_tildes {
+                    let tail_run = self
+                        .pending
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'`' || b == b'~')
+                        .count();
+                    hold = hold.max(tail_run);
                 }
+                if hold > self.pending.len() {
+                    hold = self.pending.len();
+                }
+                let emit_end = self.pending.len().saturating_sub(hold);
+                if emit_end > 0 {
+                    let seg = self.pending[..emit_end].to_string();
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
+                    self.pending.drain(..emit_end);
+                }
+                break;
+            }
         }
         (out_text, out_reasoning)
     }
 
     /// Flushes any buffered trailing bytes at end-of-stream.
     pub fn finish(&mut self) -> (String, String) {
-        if self.suppress_tool_markup || self.pending.is_empty() {
+        if self.active_tool_close.is_some() || self.pending.is_empty() {
             self.pending.clear();
             return (String::new(), String::new());
         }
@@ -4031,6 +4350,71 @@ fn strip_optional_json_code_fence(raw: &str) -> &str {
         }
     }
     t
+}
+
+/// Escapes literal unescaped control characters (`\n`, `\r`, `\t`) inside double-quoted JSON strings
+/// emitted by open-weight models writing multiline code inside JSON tool arguments.
+fn escape_unescaped_control_chars_in_json_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_str {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_str = false;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_str = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Lenient JSON parser for open-weight tool arguments: handles strict JSON, trailing commas,
+/// unescaped literal newlines/tabs inside JSON string literals, and Python-literal dicts (`'k': True`).
+fn parse_lenient_json_value(s: &str) -> Result<Value, serde_json::Error> {
+    match serde_json::from_str::<Value>(s) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            let no_trailing = strip_trailing_json_commas(s);
+            if no_trailing != s {
+                if let Ok(v) = serde_json::from_str::<Value>(&no_trailing) {
+                    return Ok(v);
+                }
+            }
+            let escaped_ctrl = escape_unescaped_control_chars_in_json_strings(&no_trailing);
+            if escaped_ctrl != no_trailing {
+                if let Ok(v) = serde_json::from_str::<Value>(&escaped_ctrl) {
+                    return Ok(v);
+                }
+            }
+            if let Some(py_json) = convert_python_literal_to_json(s) {
+                let py_clean = escape_unescaped_control_chars_in_json_strings(&strip_trailing_json_commas(&py_json));
+                if let Ok(v) = serde_json::from_str::<Value>(&py_clean) {
+                    return Ok(v);
+                }
+            }
+            Err(first_err)
+        }
+    }
 }
 
 /// Removes trailing commas before `}` or `]` outside quoted JSON strings.
@@ -4335,7 +4719,7 @@ pub fn repair_and_coerce_tool_args_object(
     }
 
     let parse_obj_candidate = |s: &str| -> Result<Value, serde_json::Error> {
-        match serde_json::from_str::<Value>(s) {
+        match parse_lenient_json_value(s) {
             Ok(Value::Null) => Ok(Value::Null),
             Ok(Value::String(inner)) => {
                 let inner_t = strip_optional_json_code_fence(inner.trim());
@@ -4344,26 +4728,17 @@ pub fn repair_and_coerce_tool_args_object(
                 } else if inner_t.eq_ignore_ascii_case("null") {
                     Ok(Value::Null)
                 } else if inner_t.starts_with('{') {
-                    serde_json::from_str::<Value>(inner_t)
-                        .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(inner_t)))
+                    parse_lenient_json_value(inner_t)
                 } else {
                     Ok(Value::String(inner))
                 }
             }
             Ok(v) => Ok(v),
             Err(first_err) => {
-                let no_trailing = strip_trailing_json_commas(s);
-                if no_trailing != s {
-                    if let Ok(v) = serde_json::from_str::<Value>(&no_trailing) {
-                        return Ok(v);
-                    }
-                }
                 if let Some(open_pos) = s.find('{') {
                     if let Some(span_len) = find_balanced_json_span(&s[open_pos..], '{', '}') {
                         let slice = &s[open_pos..open_pos + span_len];
-                        if let Ok(v) = serde_json::from_str::<Value>(slice)
-                            .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(slice)))
-                        {
+                        if let Ok(v) = parse_lenient_json_value(slice) {
                             return Ok(v);
                         }
                     }
@@ -4868,5 +5243,63 @@ mod tests {
         let reasoning = format!("{r1}{r2}");
         assert_eq!(text, "Visible answer", "analysis must never leak into visible text");
         assert_eq!(reasoning, "secret plan");
+    }
+
+    #[test]
+    fn guard_47_m9_gemma4_tool_call_bounded_stream_filter_lenient_json_and_zero_arg_variants() {
+        let mut known = demo_known_tools();
+        known.insert("mcp.security.scan".to_string());
+
+        // 1. Official Gemma 4 `<|turn>model` + `<|tool_call>call:default_api:read_file{...}<tool_call|>`
+        //    AND dotted MCP name preserved before `.` split!
+        let g4_official = "<|turn>model\n<|channel>thought\nChecking file and MCP.\n<channel|>Running tools.\n<|tool_call>call:default_api:read_file{path:<|\"|>src/main.rs<|\"|>,start_line:1}<tool_call|><|tool_call>call:mcp.security.scan{target:<|\"|>app<|\"|>}<tool_call|>";
+        let g4 = normalize_open_weight_output(g4_official, false, &known);
+        assert_eq!(g4.parser_used, Some("gemma4"));
+        assert_eq!(g4.extracted_reasoning.as_deref(), Some("Checking file and MCP."));
+        assert_eq!(g4.cleaned_text, "Running tools.");
+        assert_eq!(g4.recovered_calls.len(), 2);
+        assert_eq!(g4.recovered_calls[0].name, "read_file");
+        assert_eq!(g4.recovered_calls[1].name, "mcp.security.scan");
+
+        // 2. Bounded InlineStreamTagFilter: resumes visible text after closed `<tool_call>...</tool_call>`,
+        //    handles `~~~` fences, double-backtick spans `` `<tool_call>` ``, quoted `"<tool_call>"`, and `<|think|>`.
+        let mut f = InlineStreamTagFilter::new();
+        let (a1, r1) = f.push("<|think|>plan</|think|>Before ");
+        let (a2, r2) = f.push("<tool_call>{\"name\":\"git_status\"}</tool_call> After. ");
+        let (a3, r3) = f.push("Quoted \"<tool_call>\" and `` `<tool_call>` `` and\n~~~\n<tool_call>raw</tool_call>\n~~~\nDone.");
+        let (a4, r4) = f.finish();
+        let vis = format!("{a1}{a2}{a3}{a4}");
+        let reas = format!("{r1}{r2}{r3}{r4}");
+        assert_eq!(reas, "plan");
+        assert!(vis.contains("Before "), "vis={vis:?}");
+        assert!(vis.contains("After."), "vis must resume after closed tool block: {vis:?}");
+        assert!(vis.contains("Quoted \"<tool_call>\""), "quoted prose must survive: {vis:?}");
+        assert!(vis.contains("`` `<tool_call>` ``"), "multi-backtick span must survive: {vis:?}");
+        assert!(vis.contains("~~~\n<tool_call>raw</tool_call>\n~~~"), "tilde fence must survive: {vis:?}");
+        assert!(vis.ends_with("Done."), "vis={vis:?}");
+
+        // 3. Lenient JSON repair: unescaped literal newline inside JSON string AND Python-dict single quotes
+        let multiline_json = "{\"path\": \"a.rs\", \"content\": \"fn main() {\n\tprintln!(1);\n}\"}";
+        let repaired = repair_and_coerce_tool_args_object("write_file", multiline_json, None).unwrap();
+        assert_eq!(repaired["content"], json!("fn main() {\n\tprintln!(1);\n}"));
+
+        let py_dict = "{'path': 'Cargo.toml', 'start_line': 5, 'ok': True,}";
+        let py_repaired = repair_and_coerce_tool_args_object("read_file", py_dict, None).unwrap();
+        assert_eq!(py_repaired["path"], json!("Cargo.toml"));
+        assert_eq!(py_repaired["start_line"], json!(5));
+        assert_eq!(py_repaired["ok"], json!(true));
+
+        // 4. Zero-arg Kimi without argument_begin & self-closing `<invoke name="git_status"/>`
+        let kimi_zero = "<|tool_calls_section_begin|><|tool_call_begin|>functions.git_status:0<|tool_call_end|><|tool_calls_section_end|>";
+        let kz = normalize_open_weight_output(kimi_zero, true, &known);
+        assert_eq!(kz.parser_used, Some("kimi"));
+        assert_eq!(kz.recovered_calls.len(), 1);
+        assert_eq!(kz.recovered_calls[0].name, "git_status");
+
+        let mm_sc = "<minimax:tool_call><invoke name=\"git_status\"/></minimax:tool_call>";
+        let mms = normalize_open_weight_output(mm_sc, true, &known);
+        assert_eq!(mms.parser_used, Some("minimax"));
+        assert_eq!(mms.recovered_calls.len(), 1);
+        assert_eq!(mms.recovered_calls[0].name, "git_status");
     }
 }
