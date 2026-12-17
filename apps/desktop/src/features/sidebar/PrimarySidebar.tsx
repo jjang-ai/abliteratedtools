@@ -8750,16 +8750,62 @@ export const PrimarySidebar: React.FC = () => {
       leftWidth: s.leftWidth,
     }))
   );
+  // Lazy-mount visited sidebar views and hide inactive views with `display: none` so Explorer
+  // tree state, Search queries, Git commit drafts, Scope/Findings forms, HTTPQL filters, and
+  // in-flight CLI scanner runs survive every rail switch cleanly!
+  const [visitedViews, setVisitedViews] = useState<Record<string, boolean>>(() => ({
+    [activeView]: true,
+  }));
+  useEffect(() => {
+    setVisitedViews((prev) => (prev[activeView] ? prev : { ...prev, [activeView]: true }));
+  }, [activeView]);
+
+  const panelStyle = (view: string): React.CSSProperties => ({
+    display: activeView === view ? "flex" : "none",
+    flexDirection: "column",
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    overflow: "hidden",
+  });
 
   return (
     <aside className="sidebar-pane" style={{ width: leftWidth }} aria-label="Primary Sidebar">
-      {activeView === "workspaces" && <WorkspaceTreeRail host="ide" />}
-      {activeView === "explorer" && <ExplorerView />}
-      {activeView === "search" && <SearchView />}
-      {activeView === "git" && <GitView />}
-      {activeView === "engagement" && <EngagementView />}
-      {activeView === "http" && <HttpSidebarView />}
-      {activeView === "scanners" && <ScannersView />}
+      {visitedViews.workspaces && (
+        <div style={panelStyle("workspaces")} aria-hidden={activeView !== "workspaces"}>
+          <WorkspaceTreeRail host="ide" />
+        </div>
+      )}
+      {visitedViews.explorer && (
+        <div style={panelStyle("explorer")} aria-hidden={activeView !== "explorer"}>
+          <ExplorerView />
+        </div>
+      )}
+      {visitedViews.search && (
+        <div style={panelStyle("search")} aria-hidden={activeView !== "search"}>
+          <SearchView />
+        </div>
+      )}
+      {visitedViews.git && (
+        <div style={panelStyle("git")} aria-hidden={activeView !== "git"}>
+          <GitView />
+        </div>
+      )}
+      {visitedViews.engagement && (
+        <div style={panelStyle("engagement")} aria-hidden={activeView !== "engagement"}>
+          <EngagementView />
+        </div>
+      )}
+      {visitedViews.http && (
+        <div style={panelStyle("http")} aria-hidden={activeView !== "http"}>
+          <HttpSidebarView />
+        </div>
+      )}
+      {visitedViews.scanners && (
+        <div style={panelStyle("scanners")} aria-hidden={activeView !== "scanners"}>
+          <ScannersView />
+        </div>
+      )}
     </aside>
   );
 };

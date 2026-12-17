@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-const SAFE_RULE_ID = /^[A-Z0-9_-]{2,24}$/i;
+const SAFE_RULE_ID = /^[A-Z0-9_-]{2,36}$/i;
 
 export interface SastIgnoreEdit {
   placement: "inline" | "above";
@@ -66,6 +66,8 @@ export function buildInlineSastIgnoreComment(
     isLineOnlyHashManifest(filePath) ||
     key === "python" ||
     key === "py" ||
+    key === "vyper" ||
+    key === "vy" ||
     key === "ruby" ||
     key === "rb" ||
     key === "shell" ||

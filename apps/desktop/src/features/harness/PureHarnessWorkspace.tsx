@@ -133,6 +133,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     deleteWorkspaceMemory,
     updateActiveAgentConfig,
     resolveToolApproval,
+    approveAndEnableFullAuto,
     toggleThreadTodoItem,
     addThreadTodoItem,
     removeThreadTodoItem,
@@ -200,6 +201,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       deleteWorkspaceMemory: s.deleteWorkspaceMemory,
       updateActiveAgentConfig: s.updateActiveAgentConfig,
       resolveToolApproval: s.resolveToolApproval,
+      approveAndEnableFullAuto: s.approveAndEnableFullAuto,
       toggleThreadTodoItem: s.toggleThreadTodoItem,
       addThreadTodoItem: s.addThreadTodoItem,
       removeThreadTodoItem: s.removeThreadTodoItem,
@@ -802,7 +804,7 @@ export const PureHarnessWorkspace: React.FC = () => {
         <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: "flex", position: "relative" }}>
           <div
             ref={agentStageWrapRef}
-            style={{ flex: 1, minHeight: 0, minWidth: 0, display: "flex" }}
+            style={{ flex: 1, minHeight: 0, minWidth: 0, display: "flex", isolation: "isolate", position: "relative", zIndex: 0 }}
           >
           <AgentDock
             harnessCenterStage
@@ -1541,8 +1543,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       className="pill-btn sev-ok"
                                       title="Approve this tool AND switch mission to Full Auto (Always Allow)"
                                       onClick={() => {
-                                        updateActiveAgentConfig({ policy: "full-auto-lab", maxToolRounds: 0 });
-                                        resolveToolApproval(tc.approvalId!, true);
+                                        void approveAndEnableFullAuto(tc.approvalId!, activeThread.id);
                                         pushToast("success", "Approved & switched mission to Full Auto");
                                         restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
                                       }}

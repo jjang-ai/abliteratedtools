@@ -167,9 +167,9 @@ export const AUDIT_RADAR_CATEGORIES: readonly AuditRadarCategorySpec[] = [
     cwe: "CWE-284",
     severity: "critical",
     pattern:
-      String.raw`\b(?:invoke|invoke_signed)\s*\(|bytemuck::(?:from_bytes|from_bytes_mut|try_from_bytes|try_from_bytes_mut)\b|Pubkey::create_program_address\s*\(|try_borrow_mut_lamports\s*\(`,
+      String.raw`\b(?:invoke|invoke_signed|UncheckedAccount|remaining_accounts|CpiContext|sub_lamports|init_if_needed|core::mem::transmute)\b|bytemuck::(?:from_bytes|from_bytes_mut|try_from_bytes|try_from_bytes_mut)\b|Pubkey::create_program_address\s*\(|try_borrow_mut_lamports\s*\(`,
     auditGuidance:
-      "Verify canonical target program IDs on CPIs, `is_signer` and `owner` assertions on raw accounts, canonical PDA bump seeds, and zero-copy discriminator/alignment checks.",
+      "Verify canonical target program IDs on CPIs, `is_signer` and `owner` assertions on raw accounts, canonical PDA bump seeds, duplicate mutable account checks, and zero-copy discriminator/alignment checks.",
   },
   {
     id: "web3-evm-econ",
@@ -178,9 +178,9 @@ export const AUDIT_RADAR_CATEGORIES: readonly AuditRadarCategorySpec[] = [
     cwe: "CWE-682",
     severity: "high",
     pattern:
-      String.raw`\.delegatecall\s*\(|\.call\s*\{|\becrecover\s*\(|\blatestRoundData\s*\(|\bmaintenance_margin\b|\bliquidate_position\b|\bconvertToShares\s*\(`,
+      String.raw`\.delegatecall\s*\(|\.call\s*\{|\b(?:ecrecover|latestRoundData|getReserves|abi\.encodePacked|flashLoan|ERC4626|totalAssets|convertToShares|tx\.origin|selfdestruct|maintenance_margin|liquidate_position)\b|\bassembly\s*\{`,
     auditGuidance:
-      "Verify CEI reentrancy safety, proxy initializer guards, signature replay fields, oracle staleness/confidence intervals, wide `mulDiv` rounding direction, and bad-debt/solvency gates.",
+      "Verify CEI reentrancy safety, proxy initializer & storage-gap guards, signature replay fields, oracle staleness/confidence intervals, ERC-4626 inflation/rounding direction, and bad-debt/solvency gates.",
   },
 ];
 

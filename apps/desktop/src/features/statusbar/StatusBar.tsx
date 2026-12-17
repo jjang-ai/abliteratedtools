@@ -436,12 +436,12 @@ export const StatusBar: React.FC = () => {
             type="button"
             className="status-item"
             onClick={() => openSettingsAtSection("safety")}
-            aria-label={`Sandbox isolation active (${settings.sandboxMode === "container" ? "Container" : "Seatbelt"}). Click to configure`}
-            title={`Execution sandbox enabled: ${settings.sandboxMode === "container" ? "OCI Container" : "macOS Seatbelt"} — click to configure`}
+            aria-label={`Optional sandbox_exec runtime enabled (${settings.sandboxMode === "container" ? "OCI Container" : "macOS Seatbelt"}; host pty_exec remains active). Click to configure`}
+            title={`Optional sandbox_exec runtime: ${settings.sandboxMode === "container" ? "OCI Container" : "macOS Seatbelt"} (host pty_exec still runs on workspace) — click to configure`}
             style={{ color: "var(--sev-ok)" }}
           >
             <span className="mono">
-              {settings.sandboxMode === "container" ? "Sandbox: OCI" : "Sandbox: Seatbelt"}
+              {settings.sandboxMode === "container" ? "sandbox_exec: OCI" : "sandbox_exec: Seatbelt"}
             </span>
           </button>
         )}
@@ -557,9 +557,7 @@ export const StatusBar: React.FC = () => {
             type="button"
             className="status-item"
             onClick={() => {
-              useWorkbenchStore.getState().focusAgentStage(
-                firstPendingApprovalThreadId ? { threadId: firstPendingApprovalThreadId } : undefined
-              );
+              useWorkbenchStore.getState().focusNextAwaitingApproval();
             }}
             aria-label={`${pendingApprovalCount} tool call${pendingApprovalCount === 1 ? "" : "s"} awaiting approval. Click to review`}
             title={`${pendingApprovalCount} pending tool approval(s) — click to jump to thread`}

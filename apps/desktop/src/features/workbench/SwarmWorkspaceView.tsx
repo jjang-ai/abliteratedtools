@@ -241,6 +241,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     setRightOpen,
     setHarnessPeekOpen,
     resolveToolApproval,
+    approveAndEnableFullAuto,
+    setExecutionPolicyEverywhere,
     mergeIntoActiveThread,
     broadcastToSwarmLanes,
     clearBlackboard,
@@ -289,6 +291,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       setRightOpen: s.setRightOpen,
       setHarnessPeekOpen: s.setHarnessPeekOpen,
       resolveToolApproval: s.resolveToolApproval,
+      approveAndEnableFullAuto: s.approveAndEnableFullAuto,
+      setExecutionPolicyEverywhere: s.setExecutionPolicyEverywhere,
       mergeIntoActiveThread: s.mergeIntoActiveThread,
       broadcastToSwarmLanes: s.broadcastToSwarmLanes,
       clearBlackboard: s.clearBlackboard,
@@ -840,6 +844,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   const isAnyLaneActive =
     !!activeSession &&
     (activeSession.status === "planning" ||
+      activeSession.status === "running" ||
+      activeSession.status === "synthesizing" ||
       (stats?.runningLanes ?? 0) > 0 ||
       !!stats?.coordinatorRunning);
 
@@ -2207,7 +2213,39 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                     ariaLabel="Active swarm token budget ceiling"
                     value={activeSession.tokenBudget ? String(activeSession.tokenBudget) : ""}
                     onChange={(v) => setSwarmTokenBudget(activeSession.id, v ? Number(v) : null)}
-                    options={TOKEN_BUDGET_OPTIONS}
+                    options={
+                      activeSession.tokenBudget &&
+                      !TOKEN_BUDGET_OPTIONS.some((o) => o.value === String(activeSession.tokenBudget))
+                        ? [
+                            ...TOKEN_BUDGET_OPTIONS,
+                            {
+                              value: String(activeSession.tokenBudget),
+                              label: `${formatTokenCount(activeSession.tokenBudget)} tok`,
+                            },
+                          ]
+                        : TOKEN_BUDGET_OPTIONS
+                    }
+                  />
+                </div>
+                <div style={{ minWidth: "calc(108px * var(--ui-zoom, 1))", flexShrink: 0 }}>
+                  <Dropdown
+                    compact
+                    ariaLabel="Swarm permission mode"
+                    value={
+                      threads.find((t) => t.id === activeSession.coordinatorThreadId)?.config.policy ??
+                      "full-auto-lab"
+                    }
+                    onChange={(policy) => {
+                      void setExecutionPolicyEverywhere(policy, {
+                        unlimitedTurns: policy === "full-auto-lab",
+                        notify: true,
+                      });
+                    }}
+                    options={[
+                      { value: "full-auto-lab", label: "Full Auto" },
+                      { value: "auto-in-scope", label: "Semi-Auto" },
+                      { value: "ask", label: "Always Ask" },
+                    ]}
                   />
                 </div>
                 {activeSession.tokenBudget && activeSession.tokenBudget > 0 && (
@@ -4434,11 +4472,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                               className="pill-btn gold-outline"
                                               aria-label={`Approve ${tc.toolName} and switch lane to Full Auto`}
                                               onClick={() => {
-                                                updateThreadAgentConfig(inspectedThread.id, {
-                                                  policy: "full-auto-lab",
-                                                  maxToolRounds: 0,
-                                                });
-                                                resolveToolApproval(tc.approvalId!, true);
+                                                void approveAndEnableFullAuto(tc.approvalId!, inspectedThread.id);
                                                 pushToast("info", `${inspectedThread.title} switched to Full Auto (∞)`);
                                                 restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
                                               }}

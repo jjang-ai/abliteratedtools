@@ -979,3 +979,8 @@ export interface AppUpdateCheckResult {
   channel?: "stable" | "beta" | string;
   error: string | null;
 }
+
+export interface MountedFolderEntry {
+  path: string;
+  writable: boolean;
+}

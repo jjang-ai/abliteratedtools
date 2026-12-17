@@ -474,6 +474,8 @@ export const AgentDock: React.FC<{
     stopAllActiveSwarms,
     steerActiveAgentRun,
     resolveToolApproval,
+    approveAndEnableFullAuto,
+    setExecutionPolicyEverywhere,
     openCheckpointDiff,
     openDiffTab,
     revertCheckpointById,
@@ -572,6 +574,8 @@ export const AgentDock: React.FC<{
       stopAllActiveSwarms: s.stopAllActiveSwarms,
       steerActiveAgentRun: s.steerActiveAgentRun,
       resolveToolApproval: s.resolveToolApproval,
+      approveAndEnableFullAuto: s.approveAndEnableFullAuto,
+      setExecutionPolicyEverywhere: s.setExecutionPolicyEverywhere,
       openCheckpointDiff: s.openCheckpointDiff,
       openDiffTab: s.openDiffTab,
       revertCheckpointById: s.revertCheckpointById,
@@ -1587,6 +1591,8 @@ export const AgentDock: React.FC<{
     setCtxBreakdownOpen(false);
     setTurnOutlineOpen(false);
     setEditingCustomModel(false);
+    setSlashDismissed(true);
+    setMentionDismissed(true);
   }, [harnessPeekOpen]);
 
   // Move keyboard focus cleanly into floating dialogs when opened
@@ -1649,7 +1655,7 @@ export const AgentDock: React.FC<{
             c.label.toLowerCase().includes(composerText.slice(1).toLowerCase())
         )
       : [];
-  const slashOpen = slashMatches.length > 0;
+  const slashOpen = !harnessPeekOpen && slashMatches.length > 0;
   const safeSlashIdx = slashMatches.length > 0 ? Math.min(slashIdx, slashMatches.length - 1) : 0;
 
   useEffect(() => {
@@ -1911,7 +1917,7 @@ export const AgentDock: React.FC<{
     attachStreamContextChip,
   ]);
 
-  const mentionOpen = !!activeMention && mentionMatches.length > 0;
+  const mentionOpen = !harnessPeekOpen && !!activeMention && mentionMatches.length > 0;
   const safeMentionIdx = mentionMatches.length > 0 ? Math.min(mentionIdx, mentionMatches.length - 1) : 0;
 
   useEffect(() => {
@@ -3183,19 +3189,20 @@ export const AgentDock: React.FC<{
         ariaLabel="Agent thread actions menu"
       />
 
-      {/* Background Thread Awaiting Permission Alert Banner */}
+      {/* Sticky Active OR Background Thread Awaiting Permission Alert Banner */}
       {(() => {
-        const bgPausedThreads = sortedThreads.filter(
-          (t) =>
-            t.id !== activeThread.id &&
-            t.messages.some((m) => m.toolCalls?.some((tc) => tc.status === "awaiting-approval"))
+        const pausedThreads = sortedThreads.filter((t) =>
+          t.messages.some((m) => m.toolCalls?.some((tc) => tc.status === "awaiting-approval"))
         );
-        const bgPaused = bgPausedThreads[0];
-        if (!bgPaused) return null;
-        const pausedTc = bgPaused.messages
+        if (pausedThreads.length === 0) return null;
+        // Prioritize active thread if awaiting (so scrolled-up operators always see a sticky Review banner), otherwise first background thread
+        const targetPaused =
+          pausedThreads.find((t) => t.id === activeThread.id) ?? pausedThreads[0];
+        const isSelf = targetPaused.id === activeThread.id;
+        const pausedTc = targetPaused.messages
           .flatMap((m) => m.toolCalls ?? [])
           .find((tc) => tc.status === "awaiting-approval");
-        const extraBgCount = bgPausedThreads.length - 1;
+        const extraCount = pausedThreads.length - 1;
         return (
           <div
             role="status"
@@ -3213,37 +3220,55 @@ export const AgentDock: React.FC<{
             }}
           >
             <span style={{ color: "var(--ink-primary)", minWidth: 0 }}>
-              <strong>{bgPaused.title}</strong> awaiting permission
-              {pausedTc ? ` (${pausedTc.toolName})` : ""}
-              {extraBgCount > 0 ? ` (+${extraBgCount} more)` : ""}
+              <strong>{isSelf ? "Approval needed" : targetPaused.title}</strong>
+              {pausedTc ? ` · ${pausedTc.toolName}` : " awaiting permission"}
+              {extraCount > 0 ? ` (+${extraCount} more thread${extraCount === 1 ? "" : "s"})` : ""}
             </span>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
               <button
                 type="button"
                 className="code-action-btn"
                 onClick={() => {
-                  setActiveThread(bgPaused.id);
-                  restoreFocusRaf(() => composerRef.current, undefined, {
-                    onlyIfDropped: true,
-                    preventScroll: true,
-                  });
+                  if (!isSelf) {
+                    setActiveThread(targetPaused.id);
+                  }
+                  if (pausedTc) {
+                    useWorkbenchStore.getState().requestScrollToToolCall(pausedTc.id);
+                  }
                 }}
               >
-                Review →
+                {isSelf ? "Jump to Card ↓" : "Review →"}
               </button>
+              {pausedTc?.approvalId && (
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  onClick={() => {
+                    resolveToolApproval(pausedTc.approvalId!, true);
+                    restoreFocusRaf(() => composerRef.current, undefined, {
+                      onlyIfDropped: true,
+                      preventScroll: true,
+                    });
+                  }}
+                >
+                  Allow Once
+                </button>
+              )}
               <button
                 type="button"
                 className="code-action-btn gold"
-                title="Approve pending tool & switch that thread to Full Auto (Always Allow)"
+                title="Approve pending tool & switch to Full Auto (Always Allow)"
                 onClick={() => {
-                  updateThreadAgentConfig(bgPaused.id, {
-                    policy: "full-auto-lab",
-                    maxToolRounds: 0,
-                  });
                   if (pausedTc?.approvalId) {
-                    resolveToolApproval(pausedTc.approvalId, true);
+                    void approveAndEnableFullAuto(pausedTc.approvalId, targetPaused.id);
+                  } else {
+                    updateThreadAgentConfig(targetPaused.id, {
+                      policy: "full-auto-lab",
+                      maxToolRounds: 0,
+                    });
                   }
-                  pushToast("success", `Approved & switched "${bgPaused.title}" to Full Auto`);
+                  setMaxRoundsDraft("0");
+                  pushToast("success", `Approved & switched "${targetPaused.title}" to Full Auto`);
                   restoreFocusRaf(() => composerRef.current, undefined, {
                     onlyIfDropped: true,
                     preventScroll: true,
@@ -4881,11 +4906,14 @@ export const AgentDock: React.FC<{
                         : [
                             {
                               id: "continue-auto",
-                              label: "Continue Autonomous Execution",
+                              label: "Switch to Full Auto & Continue",
                               icon: <Send size={12} />,
                               disabled: Boolean(activeRunId),
                               onSelect: () => {
-                                updateActiveAgentConfig({ policy: "full-auto-lab", maxToolRounds: 0 });
+                                updateActiveAgentConfig(
+                                  { policy: "full-auto-lab", maxToolRounds: 0 },
+                                  { syncDefault: false }
+                                );
                                 sendUserMessage(
                                   "Continue autonomously from your current progress until all remaining steps, verification checks, and findings are completed."
                                 );
@@ -5739,12 +5767,8 @@ export const AgentDock: React.FC<{
                                 aria-label={`Approve ${tc.toolName} and switch thread to Full Auto always allow`}
                                 title="Approve this tool AND switch this thread to Full Auto (Always Allow · Zero Permission Prompts)"
                                 onClick={() => {
-                                  updateActiveAgentConfig({
-                                    policy: "full-auto-lab",
-                                    maxToolRounds: 0,
-                                  });
                                   setMaxRoundsDraft("0");
-                                  resolveToolApproval(tc.approvalId!, true);
+                                  void approveAndEnableFullAuto(tc.approvalId!, activeThread.id);
                                   pushToast("success", "Approved & switched to Full Auto (Always Allow)");
                                   announce("Approved tool and switched thread to Full Auto");
                                   restoreFocusRaf(() => composerRef.current);
@@ -8830,12 +8854,10 @@ export const AgentDock: React.FC<{
                 onChange={(policy) => {
                   if (policy === "full-auto-lab") {
                     setMaxRoundsDraft("0");
-                    updateActiveAgentConfig({ policy, maxToolRounds: 0 });
-                    updateSettings({ defaultExecutionPolicy: policy, defaultMaxToolRounds: 0 });
-                  } else {
-                    updateActiveAgentConfig({ policy });
-                    updateSettings({ defaultExecutionPolicy: policy });
                   }
+                  void setExecutionPolicyEverywhere(policy, {
+                    unlimitedTurns: policy === "full-auto-lab",
+                  });
                   announce(
                     policy === "full-auto-lab"
                       ? "Permission mode set to Full Auto (Always Allow)"

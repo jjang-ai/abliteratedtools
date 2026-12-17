@@ -400,6 +400,7 @@ export const Titlebar: React.FC = () => {
                 position: "fixed",
                 top: wsPos ? wsPos.top : 42,
                 left: wsPos ? wsPos.left : 8,
+                zIndex: 1150,
                 width: "min(calc(300px * var(--ui-zoom, 1)), calc(100vw - 16px))",
                 maxWidth: "calc(100vw - 16px)",
                 maxHeight: "min(calc(340px * var(--ui-zoom, 1)), 65vh)",
@@ -659,9 +660,7 @@ export const Titlebar: React.FC = () => {
             type="button"
             className="pill-btn sev-high"
             onClick={() => {
-              useWorkbenchStore
-                .getState()
-                .focusAgentStage(firstApprovalThreadId ? { threadId: firstApprovalThreadId } : undefined);
+              useWorkbenchStore.getState().focusNextAwaitingApproval();
             }}
             aria-label={`${pendingApprovalCount} tool call${pendingApprovalCount === 1 ? "" : "s"} awaiting approval. Click to review`}
             title={`${pendingApprovalCount} pending tool approval(s) — click to review`}

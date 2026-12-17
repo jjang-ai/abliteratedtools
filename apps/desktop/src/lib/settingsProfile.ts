@@ -273,9 +273,9 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
       ? {
           defaultAutoCompactThresholdPct: clampInt(
             p.defaultAutoCompactThresholdPct,
-            50,
+            60,
             95,
-            base.defaultAutoCompactThresholdPct ?? 82
+            base.defaultAutoCompactThresholdPct ?? 85
           ),
         }
       : {}),
@@ -300,7 +300,7 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
           defaultSendStoreFalse:
             typeof p.defaultSendStoreFalse === "boolean"
               ? p.defaultSendStoreFalse
-              : (base.defaultSendStoreFalse ?? true),
+              : (base.defaultSendStoreFalse ?? false),
         }
       : {}),
     mandatoryScopeAttestation:

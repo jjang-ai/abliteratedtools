@@ -301,7 +301,14 @@ export type AgentStreamEvent =
       threadId: string;
       source: string;
       replaceSource: boolean;
+      scannedPath?: string | null;
       diagnostics: SastDiagnostic[];
+    }
+  | {
+      kind: "proxyPoolUpdated";
+      runId: string;
+      threadId: string;
+      snapshot?: ProxyPoolSnapshot | null;
     }
   | {
       kind: "sbomUpdated";
@@ -545,6 +552,11 @@ export const ipc = {
       };
     }
     return tauriInvoke("get_platform_info");
+  },
+
+  async consumeLaunchWorkspace(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke<string | null>("consume_launch_workspace");
   },
 
   async getDefaultWorkspace(): Promise<string> {
@@ -909,7 +921,7 @@ export const ipc = {
       wireFormat,
       modelId,
       diffSummary,
-      zdrEnabled: zdrEnabled ?? false,
+      zdrEnabled: zdrEnabled ?? true,
     });
   },
 
@@ -932,7 +944,7 @@ export const ipc = {
       modelId,
       transcript,
       threadId: threadId ?? null,
-      zdrEnabled: zdrEnabled ?? false,
+      zdrEnabled: zdrEnabled ?? true,
     });
   },
 
@@ -1439,6 +1451,41 @@ export const ipc = {
   async runSastScan(rootPath: string, subPath?: string): Promise<SastDiagnostic[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("run_sast_scan", { rootPath, subPath: subPath ?? null });
+  },
+
+  async runWeb3SecurityScan(
+    rootPath: string,
+    subPath?: string,
+    family?: string,
+    includeTests?: boolean
+  ): Promise<SastDiagnostic[]> {
+    if (!isTauriRuntime()) return [];
+    return tauriInvoke("run_web3_security_scan", {
+      rootPath,
+      subPath: subPath ?? null,
+      family: family ?? null,
+      includeTests: includeTests ?? false,
+    });
+  },
+
+  async listMountedFolders(workspaceRoot: string): Promise<Array<{ path: string; writable: boolean }>> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return [];
+    return tauriInvoke("list_mounted_folders", { workspaceRoot });
+  },
+
+  async unmountFolder(workspaceRoot: string, targetPath?: string | null): Promise<number> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return 0;
+    return tauriInvoke("unmount_folder", { workspaceRoot, targetPath: targetPath ?? null });
+  },
+
+  async loadWorkspaceDag(workspaceRoot: string): Promise<IntentNode[]> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return [];
+    return tauriInvoke("load_workspace_dag", { workspaceRoot });
+  },
+
+  async syncWorkspaceDag(workspaceRoot: string, nodes: IntentNode[]): Promise<void> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return;
+    return tauriInvoke("sync_workspace_dag", { workspaceRoot, nodes });
   },
 
   async appendSastIgnoreRule(rootPath: string, entry: string): Promise<string> {

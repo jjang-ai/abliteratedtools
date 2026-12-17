@@ -770,6 +770,7 @@ const SinglePtyView: React.FC<{
 
 export const BottomDrawer: React.FC = () => {
   const {
+    shellMode,
     bottomOpen,
     bottomHeight,
     activeBottomTab,
@@ -842,6 +843,7 @@ export const BottomDrawer: React.FC = () => {
       const needThreads =
         s.shellMode === "ide" && s.bottomOpen && s.activeBottomTab === "tool-runs";
       return {
+        shellMode: s.shellMode,
         bottomOpen: s.bottomOpen,
         bottomHeight: s.bottomHeight,
         activeBottomTab: s.activeBottomTab,
@@ -948,6 +950,15 @@ export const BottomDrawer: React.FC = () => {
     typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent)
       ? "ps"
       : "zsh";
+
+  const [terminalEverOpened, setTerminalEverOpened] = useState(
+    () => shellMode === "ide" && bottomOpen && activeBottomTab === "terminal"
+  );
+  useEffect(() => {
+    if ((shellMode === "ide" && bottomOpen && activeBottomTab === "terminal") || pendingTerminalPaste) {
+      setTerminalEverOpened(true);
+    }
+  }, [shellMode, bottomOpen, activeBottomTab, pendingTerminalPaste]);
 
   const [ptyTabs, setPtyTabs] = useState<PtyTabItem[]>(() =>
     !isTauriRuntime() || workspaceRoot
@@ -2736,20 +2747,21 @@ export const BottomDrawer: React.FC = () => {
                   </div>
                 </div>
               )}
-              {ptyTabs.map((t) => (
-                <SinglePtyView
-                  key={t.id}
-                  tab={t}
-                  active={bottomOpen && activeBottomTab === "terminal" && t.id === activePtyId}
-                  onRegisterHandle={registerPtyHandle}
-                  onSessionReady={(tabId, sid) =>
-                    setPtyTabs((prev) => prev.map((p) => (p.id === tabId ? { ...p, sessionId: sid } : p)))
-                  }
-                  onSessionExited={(tabId) =>
-                    setPtyTabs((prev) => prev.map((p) => (p.id === tabId ? { ...p, sessionId: null } : p)))
-                  }
-                />
-              ))}
+              {terminalEverOpened &&
+                ptyTabs.map((t) => (
+                  <SinglePtyView
+                    key={t.id}
+                    tab={t}
+                    active={shellMode === "ide" && bottomOpen && activeBottomTab === "terminal" && t.id === activePtyId}
+                    onRegisterHandle={registerPtyHandle}
+                    onSessionReady={(tabId, sid) =>
+                      setPtyTabs((prev) => prev.map((p) => (p.id === tabId ? { ...p, sessionId: sid } : p)))
+                    }
+                    onSessionExited={(tabId) =>
+                      setPtyTabs((prev) => prev.map((p) => (p.id === tabId ? { ...p, sessionId: null } : p)))
+                    }
+                  />
+                ))}
             </div>
             {/* Responsive right vertical shell switcher (scales down on narrow panes) */}
             <div

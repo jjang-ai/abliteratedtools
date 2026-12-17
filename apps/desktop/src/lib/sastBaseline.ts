@@ -7,6 +7,42 @@ import { stripWindowsVerbatimPrefix } from "./pathUtils";
 export const SAST_BASELINE_STORAGE_KEY = "abliterated.sast.baseline.v1";
 const MAX_WORKSPACES = 50;
 const MAX_FINGERPRINTS_PER_WORKSPACE = 2000;
+const MAX_STORAGE_UTF8_BYTES = 512 * 1024;
+
+function utf8ByteLen(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
+
+/** Deterministic 128-bit double FNV-1a hex digest keeping each baseline fingerprint ~28 bytes
+ *  so WKWebView/Chromium's 5 MiB `localStorage` quota is never exhausted across 50 repos. */
+function hashFingerprintCompact(raw: string): string {
+  let h1 = 0x811c9dc5 >>> 0;
+  let h2 = 0x050c5d1f >>> 0;
+  let h3 = 0x9e3779b9 >>> 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    h1 ^= ch & 0xff;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (ch >>> 8) ^ (ch & 0xff) ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    h3 = (Math.imul(h3 ^ ch, 0xc2b2ae35) ^ (h1 >>> 13)) >>> 0;
+  }
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
+  return `fp1:${hex(h1)}${hex(h2)}${hex(h3)}`;
+}
+
+function rawLegacyFingerprint(
+  diag: Pick<SastDiagnostic, "ruleId" | "relativePath" | "filePath" | "snippet">
+): string {
+  const rel = (diag.relativePath || diag.filePath || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .toLowerCase();
+  const rule = (diag.ruleId || "").trim().toUpperCase();
+  const snippet = (diag.snippet || "").replace(/\s+/g, " ").trim().slice(0, 180);
+  return `${rule}|${rel}|${snippet}`;
+}
 
 export interface SastBaselineSnapshot {
   savedAt: string;
@@ -27,14 +63,7 @@ export function normalizeBaselineWorkspaceKey(rootPath: string): string {
 export function sastDiagnosticFingerprint(
   diag: Pick<SastDiagnostic, "ruleId" | "relativePath" | "filePath" | "snippet">
 ): string {
-  const rel = (diag.relativePath || diag.filePath || "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "")
-    .toLowerCase();
-  const rule = (diag.ruleId || "").trim().toUpperCase();
-  const snippet = (diag.snippet || "").replace(/\s+/g, " ").trim().slice(0, 180);
-  return `${rule}|${rel}|${snippet}`;
+  return hashFingerprintCompact(rawLegacyFingerprint(diag));
 }
 
 export function buildSastBaselineSnapshot(
@@ -73,7 +102,8 @@ export function partitionDiagnosticsByBaseline(
   const fresh: SastDiagnostic[] = [];
   const baselined: SastDiagnostic[] = [];
   for (const d of diagnostics) {
-    if (baselineSet.has(sastDiagnosticFingerprint(d))) {
+    const compact = sastDiagnosticFingerprint(d);
+    if (baselineSet.has(compact) || baselineSet.has(rawLegacyFingerprint(d))) {
       baselined.push(d);
     } else {
       fresh.push(d);
@@ -139,11 +169,23 @@ export function saveWorkspaceSastBaseline(
       ? sanitizeBaselineMap(JSON.parse(existingRaw))
       : (Object.create(null) as Record<string, SastBaselineSnapshot>);
     map[key] = snap;
-    // Cap workspace count by newest savedAt
+    // Cap workspace count by newest savedAt AND enforce a strict <=512 KiB UTF-8 byte ceiling
+    // with LRU eviction so SAST baselines can never exhaust WKWebView's 5 MiB localStorage quota.
     const sorted = Object.entries(map)
       .sort((a, b) => b[1].savedAt.localeCompare(a[1].savedAt))
       .slice(0, MAX_WORKSPACES);
-    localStorage.setItem(SAST_BASELINE_STORAGE_KEY, JSON.stringify(Object.fromEntries(sorted)));
+    while (sorted.length > 1) {
+      const candidate = JSON.stringify(Object.fromEntries(sorted));
+      if (utf8ByteLen(candidate) <= MAX_STORAGE_UTF8_BYTES) {
+        localStorage.setItem(SAST_BASELINE_STORAGE_KEY, candidate);
+        return snap;
+      }
+      sorted.pop();
+    }
+    const finalJson = JSON.stringify(Object.fromEntries(sorted));
+    if (utf8ByteLen(finalJson) <= MAX_STORAGE_UTF8_BYTES) {
+      localStorage.setItem(SAST_BASELINE_STORAGE_KEY, finalJson);
+    }
   } catch {
     // ignore storage quota errors
   }

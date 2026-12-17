@@ -236,6 +236,7 @@ export const SettingsPage: React.FC = () => {
     setRemoteModels,
     syncProviderModels,
     updateActiveAgentConfig,
+    setExecutionPolicyEverywhere,
     removeMcpServerFromAllThreads,
     openFileTab,
     openWorkspace,
@@ -306,6 +307,7 @@ export const SettingsPage: React.FC = () => {
       setRemoteModels: s.setRemoteModels,
       syncProviderModels: s.syncProviderModels,
       updateActiveAgentConfig: s.updateActiveAgentConfig,
+      setExecutionPolicyEverywhere: s.setExecutionPolicyEverywhere,
       removeMcpServerFromAllThreads: s.removeMcpServerFromAllThreads,
       openFileTab: s.openFileTab,
       openWorkspace: s.openWorkspace,
@@ -1092,8 +1094,11 @@ export const SettingsPage: React.FC = () => {
   const [rulesTruncated, setRulesTruncated] = useState(false);
   const [rulesSaving, setRulesSaving] = useState(false);
   const [confirmStarterTemplate, setConfirmStarterTemplate] = useState(false);
+  const rulesLoadedRootRef = useRef<string | null>(null);
+  const rulesDirtyRef = useRef(false);
 
   const rulesDirty = rulesDraft !== rulesSavedContent;
+  rulesDirtyRef.current = rulesDirty;
 
   const STARTER_RULES_TEMPLATE = [
     "# Workspace Rules (.abliteratedrules)",
@@ -1122,6 +1127,7 @@ export const SettingsPage: React.FC = () => {
       setRulesExists(payload.exists);
       setRulesTruncated(payload.truncated);
       setConfirmStarterTemplate(false);
+      rulesLoadedRootRef.current = targetRoot;
     } catch (e) {
       if (
         !mountedRef.current ||
@@ -1253,13 +1259,20 @@ export const SettingsPage: React.FC = () => {
           if (!cancelled) setMcpServers(list);
         })
         .catch(() => {});
-      setRulesDraft("");
-      setRulesSavedContent("");
-      setRulesPath("");
-      setRulesExists(false);
-      setRulesTruncated(false);
-      setConfirmStarterTemplate(false);
-      void loadWorkspaceRules(workspaceRoot, isCancelled);
+      // Preserve unsaved .abliteratedrules drafts across internal Settings section switches;
+      // only reload from disk when the workspace changes or no local edits exist!
+      const workspaceChanged = rulesLoadedRootRef.current !== workspaceRoot;
+      if (workspaceChanged || !rulesDirtyRef.current) {
+        if (workspaceChanged) {
+          setRulesDraft("");
+          setRulesSavedContent("");
+          setRulesPath("");
+          setRulesExists(false);
+          setRulesTruncated(false);
+          setConfirmStarterTemplate(false);
+        }
+        void loadWorkspaceRules(workspaceRoot, isCancelled);
+      }
     }
     if (section === "system") {
       void runSystemCheck(false, workspaceRoot, isCancelled);
@@ -3881,13 +3894,11 @@ export const SettingsPage: React.FC = () => {
                         className={`ide-card-btn ${active ? "active" : ""}`}
                         onClick={() => {
                           if (opt.id === "full-auto-lab") {
-                            updateActiveAgentConfig({ policy: "full-auto-lab", maxToolRounds: 0 });
-                            updateSettings({ defaultExecutionPolicy: "full-auto-lab", defaultMaxToolRounds: 0 });
                             setDefaultMaxRoundsDraft("0");
-                          } else {
-                            updateActiveAgentConfig({ policy: opt.id });
-                            updateSettings({ defaultExecutionPolicy: opt.id });
                           }
+                          void setExecutionPolicyEverywhere(opt.id, {
+                            unlimitedTurns: opt.id === "full-auto-lab",
+                          });
                           announce(`Tool permission mode set to ${opt.title}`);
                         }}
                         style={{
@@ -5191,9 +5202,9 @@ export const SettingsPage: React.FC = () => {
               />
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(155px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 10, alignItems: "end" }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-                  <span className="eyebrow">Execution Sandbox Mode</span>
+                  <span className="eyebrow">Optional Sandbox Runtime (sandbox_exec)</span>
                   <Dropdown
-                    ariaLabel="Execution sandbox mode"
+                    ariaLabel="Optional sandbox_exec execution runtime"
                     value={settings.sandboxMode}
                     onChange={(sandboxMode) => updateSettings({ sandboxMode })}
                     options={[
@@ -5203,11 +5214,11 @@ export const SettingsPage: React.FC = () => {
                       },
                       {
                         value: "macos-sandbox-exec",
-                        label: `macOS Seatbelt (${sandboxBrowserStatus?.seatbeltAvailable ? "Ready" : "macOS only"})`,
+                        label: `macOS Seatbelt for sandbox_exec (${sandboxBrowserStatus?.seatbeltAvailable ? "Ready" : "macOS only"})`,
                       },
                       {
                         value: "container",
-                        label: `OCI Container (${
+                        label: `OCI Container for sandbox_exec (${
                           sandboxBrowserStatus?.dockerRunning
                             ? "Docker Running"
                             : sandboxBrowserStatus?.podmanRunning
@@ -5217,6 +5228,9 @@ export const SettingsPage: React.FC = () => {
                       },
                     ]}
                   />
+                  <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                    Applies to the optional <code>sandbox_exec</code> tool for untrusted scripts; host <code>pty_exec</code> remains available unless Terminal tools are disabled.
+                  </span>
                 </div>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                   <span className="eyebrow">Max Agent RPS (1–120)</span>
@@ -5345,7 +5359,7 @@ export const SettingsPage: React.FC = () => {
                         const res = await ipc.launchLabBrowser(
                           effectiveHost,
                           effectivePort,
-                          "http://127.0.0.1:8080"
+                          "about:blank"
                         );
                         if (mountedRef.current) {
                           if (res.ok) {
@@ -8126,6 +8140,9 @@ export const SettingsPage: React.FC = () => {
                   disabled={APP_VERSION.includes("-")}
                   onChange={(next) => {
                     updateSettings({ includeBetaUpdates: next });
+                    if (!next && appUpdateInfo?.isPrerelease) {
+                      useWorkbenchStore.setState({ appUpdateInfo: null });
+                    }
                     announce(next ? "Beta prerelease channel enabled" : "Switched to stable release channel", "essential");
                   }}
                   label="Include beta / prerelease builds"

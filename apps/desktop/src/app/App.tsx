@@ -204,13 +204,17 @@ export const App: React.FC = () => {
       ipc.setProxyAllowInsecureTls(true).catch(() => {});
     }
 
-    // Boot workspace hydration (restores last active workspace -> first registered -> default) + respectful Lyber env auto-import + live model discovery
+    // Boot workspace hydration: honor cold-launch CLI / macOS Finder folder FIRST, then last active -> registered -> default
     (async () => {
       try {
         const stBoot = useWorkbenchStore.getState();
+        const launchWs = await ipc.consumeLaunchWorkspace().catch(() => null);
         const candidates: string[] = [];
+        if (launchWs && !isWorkspaceHidden(launchWs)) {
+          candidates.push(launchWs);
+        }
         const lastActive = loadLastActiveWorkspace();
-        if (lastActive && !isWorkspaceHidden(lastActive)) {
+        if (lastActive && !isWorkspaceHidden(lastActive) && !candidates.includes(lastActive)) {
           candidates.push(lastActive);
         }
         for (const reg of stBoot.registeredWorkspaces) {
@@ -319,7 +323,14 @@ export const App: React.FC = () => {
       })
       .then((fn) => {
         if (cancelled) fn();
-        else unlistenOpenWs = fn;
+        else {
+          unlistenOpenWs = fn;
+          void ipc.consumeLaunchWorkspace().then((lateWs) => {
+            if (!cancelled && lateWs && !isWorkspaceHidden(lateWs)) {
+              void useWorkbenchStore.getState().openWorkspace(lateWs);
+            }
+          }).catch(() => {});
+        }
       });
     ipc.onProxyCaptured(addCapturedHttpRecord).then((fn) => {
       if (cancelled) fn();
@@ -441,17 +452,18 @@ export const App: React.FC = () => {
         flushNow();
         return;
       }
-      const nonThreadChanged =
+      const structuralChanged =
         next.workspaceRoot !== prev.workspaceRoot ||
         next.engagementName !== prev.engagementName ||
         next.scopeRules !== prev.scopeRules ||
         next.findings !== prev.findings ||
-        next.httpRecords !== prev.httpRecords ||
-        next.intentNodes !== prev.intentNodes ||
         next.swarmSessions !== prev.swarmSessions;
+      const streamingNoiseChanged =
+        next.httpRecords !== prev.httpRecords ||
+        next.intentNodes !== prev.intentNodes;
       const threadsChanged = next.threads !== prev.threads;
-      if (!nonThreadChanged && !threadsChanged) return;
-      if (nextStreaming && !nonThreadChanged && next.threads.length === prev.threads.length) {
+      if (!structuralChanged && !streamingNoiseChanged && !threadsChanged) return;
+      if (nextStreaming && !structuralChanged && next.threads.length === prev.threads.length) {
         scheduleStreamingThrottle();
       } else {
         scheduleDebounced();
@@ -1085,22 +1097,28 @@ export const App: React.FC = () => {
         dispatchWorkbenchMenuAction("agent:new-thread");
       } else if (matches("stopAgentRun")) {
         const activeThr = st.threads.find((t) => t.id === st.activeThreadId);
+        const isSwarmActive = (sw: (typeof st.swarmSessions)[number]) =>
+          sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing";
         const activeSwarmForThr = activeThr?.swarmId
-          ? st.swarmSessions.find(
-              (sw) =>
-                sw.id === activeThr.swarmId &&
-                (sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing")
-            )
+          ? st.swarmSessions.find((sw) => sw.id === activeThr.swarmId && isSwarmActive(sw))
           : null;
-        if (st.activeRunIdsByThread[st.activeThreadId] || st.compactingThreads[st.activeThreadId]) {
+        const anyActiveSwarm =
+          activeSwarmForThr ??
+          st.swarmSessions.find((sw) => sw.id === st.activeSwarmId && isSwarmActive(sw)) ??
+          st.swarmSessions.find(isSwarmActive) ??
+          null;
+        if (
+          st.activeRunIdsByThread[st.activeThreadId] ||
+          st.compactingThreads[st.activeThreadId]
+        ) {
           e.preventDefault();
           const wasRunning = Boolean(st.activeRunIdsByThread[st.activeThreadId]);
           st.stopActiveRun();
           st.announce(wasRunning ? "Stopped active agent stream" : "Cancelled thread compaction", "verbose");
-        } else if (activeSwarmForThr) {
+        } else if (anyActiveSwarm) {
           e.preventDefault();
-          st.stopSwarm(activeSwarmForThr.id);
-          st.announce(`Stopped swarm ${activeSwarmForThr.title}`, "verbose");
+          st.stopAllActiveSwarms();
+          st.announce(`Stopped swarm ${anyActiveSwarm.title}`, "verbose");
         }
       } else if (matches("toggleLocalProxy")) {
         e.preventDefault();

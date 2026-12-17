@@ -244,23 +244,14 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
       st.createNewThread();
       return;
     case "agent:policy-full-auto":
-      st.updateActiveAgentConfig({ policy: "full-auto-lab", maxToolRounds: 0 });
-      st.updateSettings({ defaultExecutionPolicy: "full-auto-lab", defaultMaxToolRounds: 0 });
-      st.pushToast("success", "Permission Mode: Full Auto (Always Allow · ∞ Unlimited Turns)");
-      st.announce("Permission mode set to Full Auto with Unlimited turns");
+      void st.setExecutionPolicyEverywhere("full-auto-lab", { unlimitedTurns: true, notify: true });
       return;
     case "agent:policy-semi-auto":
     case "agent:policy-auto-edit":
-      st.updateActiveAgentConfig({ policy: "auto-in-scope" });
-      st.updateSettings({ defaultExecutionPolicy: "auto-in-scope" });
-      st.pushToast("info", "Permission Mode: Semi-Auto (Auto Read/Edit/HTTP · Ask Shell & Delete)");
-      st.announce("Permission mode set to Semi-Auto");
+      void st.setExecutionPolicyEverywhere("auto-in-scope", { notify: true });
       return;
     case "agent:policy-ask":
-      st.updateActiveAgentConfig({ policy: "ask" });
-      st.updateSettings({ defaultExecutionPolicy: "ask" });
-      st.pushToast("info", "Permission Mode: Always Ask (Prompt Before Every Tool)");
-      st.announce("Permission mode set to Always Ask");
+      void st.setExecutionPolicyEverywhere("ask", { notify: true });
       return;
     case "agent:turns-unlimited":
       st.updateActiveAgentConfig({ maxToolRounds: 0 });
@@ -270,13 +261,31 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
     case "agent:compact":
       void st.compactActiveThread();
       return;
-    case "agent:stop":
-      if (!st.activeRunIdsByThread[st.activeThreadId] && !st.compactingThreads[st.activeThreadId]) {
-        st.pushToast("info", "No active agent run to stop");
+    case "agent:stop": {
+      const hasActiveRun = Boolean(
+        st.activeRunIdsByThread[st.activeThreadId] || st.compactingThreads[st.activeThreadId]
+      );
+      const hasActiveSwarm = st.swarmSessions.some(
+        (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
+      );
+      if (!hasActiveRun && !hasActiveSwarm) {
+        st.pushToast("info", "No active agent run or swarm to stop");
         return;
       }
       st.stopActiveRun();
       return;
+    }
+    case "agent:stop-swarms": {
+      const hasActiveSwarm = st.swarmSessions.some(
+        (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
+      );
+      if (!hasActiveSwarm) {
+        st.pushToast("info", "No active swarms to stop");
+        return;
+      }
+      st.stopAllActiveSwarms();
+      return;
+    }
     case "sec:sast-sweep":
       if (!st.workspaceRoot) {
         st.pushToast("info", "Open a workspace folder first to run a SAST sweep");
