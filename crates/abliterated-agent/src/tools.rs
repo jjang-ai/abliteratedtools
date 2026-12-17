@@ -1247,6 +1247,7 @@ pub fn is_cacheable_readonly_tool(tool_name: &str) -> bool {
             | "find_files"
             | "fs_read_file"
             | "fs_read_batch"
+            | "fs_inspect_binary"
             | "search_workspace"
             | "workspace_symbols"
             | "find_references"
@@ -1290,7 +1291,70 @@ pub fn invalidates_tool_cache(tool_name: &str) -> bool {
                 | "spawn_subagent_task"
                 | "scope_manage_rules"
                 | "workbench_control"
+                | "run_scanner"
         )
+}
+
+fn is_policy_config_path_arg(args: &Value) -> bool {
+    for key in ["path", "file_path", "from", "to", "source", "destination"] {
+        if let Some(raw) = args.get(key).and_then(Value::as_str) {
+            let norm = raw.trim().replace('\\', "/");
+            let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+            if file_name.eq_ignore_ascii_case(".abliteratedrules")
+                || file_name.eq_ignore_ascii_case(".abliteratedignore")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn identify_binary_magic(head: &[u8]) -> &'static str {
+    if head.len() >= 4 && &head[..4] == b"\x7fELF" {
+        return "ELF executable/object";
+    }
+    if head.len() >= 4
+        && matches!(
+            &head[..4],
+            b"\xfe\xed\xfa\xce"
+                | b"\xfe\xed\xfa\xcf"
+                | b"\xce\xfa\xed\xfe"
+                | b"\xcf\xfa\xed\xfe"
+                | b"\xca\xfe\xba\xbe"
+                | b"\xbe\xba\xfe\xca"
+        )
+    {
+        return "Mach-O binary / fat binary";
+    }
+    if head.len() >= 2 && &head[..2] == b"MZ" {
+        return "PE/COFF Windows executable or DLL";
+    }
+    if head.len() >= 4 && &head[..4] == b"\x00asm" {
+        return "WebAssembly (WASM) binary";
+    }
+    if head.len() >= 16 && &head[..16] == b"SQLite format 3\0" {
+        return "SQLite 3 database";
+    }
+    if head.len() >= 4 && &head[..4] == b"PK\x03\x04" {
+        return "ZIP archive (ZIP/APK/JAR/DOCX/IPA)";
+    }
+    if head.len() >= 5 && &head[..5] == b"%PDF-" {
+        return "PDF document";
+    }
+    if head.len() >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+        return "PNG image";
+    }
+    if head.len() >= 3 && &head[..3] == b"\xff\xd8\xff" {
+        return "JPEG image";
+    }
+    if head.len() >= 4 && (&head[..4] == b"\xd4\xc3\xb2\xa1" || &head[..4] == b"\xa1\xb2\xc3\xd4" || &head[..4] == b"\x0a\x0d\x0d\x0a") {
+        return "PCAP / PCAPNG packet capture";
+    }
+    if head.len() >= 2 && &head[..2] == b"\x1f\x8b" {
+        return "GZIP compressed data";
+    }
+    "Binary / unknown format"
 }
 
 pub fn tool_requires_approval(tool_name: &str, policy: &str) -> bool {
@@ -1413,6 +1477,14 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
     if tool_name == "spawn_subagent_task" {
         return args.get("read_only").and_then(Value::as_bool) == Some(false);
     }
+    // Never allow silent workspace prompt/SAST-ignore poisoning without explicit operator approval in Semi-Auto mode
+    if matches!(
+        tool_name,
+        "fs_write_file" | "fs_edit_patch" | "fs_edit_lines" | "fs_multi_edit" | "fs_move_file"
+    ) && is_policy_config_path_arg(args)
+    {
+        return true;
+    }
     is_mcp
         || matches!(
             tool_name,
@@ -1478,6 +1550,7 @@ pub fn is_tool_allowed(tool_name: &str, enabled: &EnabledTools, read_only_only: 
         | "fs_stat"
         | "fs_read_file"
         | "fs_read_batch"
+        | "fs_inspect_binary"
         | "fs_write_file"
         | "fs_edit_patch"
         | "fs_edit_lines"
@@ -1641,6 +1714,24 @@ fn openai_tool_definitions_with_options(
                         }
                     },
                     "required": ["files"]
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "fs_inspect_binary",
+                "description": "Inspect binary or non-UTF8 files (ELF/Mach-O/PE/WASM/APK/SQLite/PDF/pcap): identifies magic header, returns bounded hex dump and printable ASCII strings.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "offset": { "type": "integer", "description": "Byte offset for hex dump (default 0)" },
+                        "length": { "type": "integer", "description": "Hex dump length in bytes (default 512, max 4096)" },
+                        "extract_strings": { "type": "boolean", "description": "Also scan printable ASCII strings (default true)" },
+                        "min_string_len": { "type": "integer", "description": "Minimum ASCII string length (default 5, range 4..=32)" }
+                    },
+                    "required": ["path"]
                 }
             }
         }));
@@ -3081,11 +3172,11 @@ pub async fn execute_tool(
                     Ok(p) => p,
                     Err(reason) => return blocked_res("local", reason, started),
                 };
+                let rel = rel_display(&ws_root, &full);
                 match fs_ops::read_file_text(&full) {
                     Ok(text) => {
                         let lines: Vec<&str> = text.lines().collect();
                         let total_lines = lines.len();
-                        let rel = rel_display(&ws_root, &full);
                         let rendered = if start_line.is_some() || end_line.is_some() || with_numbers {
                             let s = start_line.unwrap_or(1).min(total_lines.max(1));
                             if let Some(raw_end) = end_line {
@@ -3132,7 +3223,204 @@ pub async fn execute_tool(
                             file_path: Some(full),
                         }
                     }
-                    Err(e) => err_res("local", format!("fs_read_file failed: {e}"), started),
+                    Err(e) if {
+                        let el = e.to_string().to_ascii_lowercase();
+                        el.contains("4 mb") || el.contains("too large") || el.contains("exceeds")
+                    } => {
+                        // Stream requested line slice cleanly for >4 MiB text files (minified bundles, logs, ABIs)
+                        use std::io::BufRead;
+                        let Ok(meta) = std::fs::metadata(&full) else {
+                            return err_res("local", format!("fs_read_file failed: {e}"), started);
+                        };
+                        let file_bytes = meta.len();
+                        let Ok(file) = std::fs::File::open(&full) else {
+                            return err_res("local", format!("fs_read_file failed: {e}"), started);
+                        };
+                        let mut reader = std::io::BufReader::new(file);
+                        let s = start_line.unwrap_or(1).max(1);
+                        let max_span = 500usize;
+                        let target_end = end_line
+                            .unwrap_or_else(|| s.saturating_add(299))
+                            .min(s.saturating_add(max_span - 1));
+                        if target_end < s {
+                            return err_res(
+                                "local",
+                                format!("Invalid line range for {rel}: end_line ({target_end}) is less than start_line ({s})"),
+                                started,
+                            );
+                        }
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut line_no = 0usize;
+                        let mut out_body = String::new();
+                        let mut captured = 0usize;
+                        let mut more_lines = false;
+                        const MAX_STREAM_OUT_BYTES: usize = 256 * 1024;
+                        loop {
+                            buf.clear();
+                            match reader.read_until(b'\n', &mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    line_no += 1;
+                                    if line_no < s {
+                                        if line_no > 2_000_000 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if line_no > target_end {
+                                        more_lines = true;
+                                        break;
+                                    }
+                                    if buf.contains(&0u8) {
+                                        return err_res(
+                                            "local",
+                                            format!("{rel} appears to contain binary NUL bytes ({file_bytes} bytes). Use `fs_inspect_binary` for hex/magic/strings analysis."),
+                                            started,
+                                        );
+                                    }
+                                    let line_str = String::from_utf8_lossy(&buf);
+                                    let trimmed_nl = line_str.trim_end_matches(['\r', '\n']);
+                                    let clipped = abliterated_platform::safe_truncate_prefix(trimmed_nl, 4000);
+                                    if with_numbers {
+                                        out_body.push_str(&format!("L{line_no}: {clipped}\n"));
+                                    } else {
+                                        out_body.push_str(&clipped);
+                                        out_body.push('\n');
+                                    }
+                                    captured += 1;
+                                    if out_body.len() >= MAX_STREAM_OUT_BYTES {
+                                        more_lines = true;
+                                        break;
+                                    }
+                                }
+                                Err(read_err) => {
+                                    return err_res("local", format!("fs_read_file stream failed: {read_err}"), started);
+                                }
+                            }
+                        }
+                        let end_shown = if captured > 0 { s + captured - 1 } else { s };
+                        let mut header = format!(
+                            "Lines {s}..{end_shown} (streamed from large file {rel}, {file_bytes} bytes)\n"
+                        );
+                        header.push_str(&out_body);
+                        if more_lines {
+                            header.push_str(&format!(
+                                "[more lines available; pass start_line={} to continue]\n",
+                                end_shown + 1
+                            ));
+                        }
+                        let safe = wrap_quarantine(&full, &header, quarantine_target_data);
+                        ToolExecutionResult {
+                            ok: true,
+                            blocked: false,
+                            scope_status: "local".into(),
+                            summary: format!("Streamed {rel} L{s}..{end_shown} ({file_bytes} bytes)"),
+                            output: safe,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            checkpoint_id: None,
+                            file_path: Some(full),
+                        }
+                    }
+                    Err(e) => err_res("local", format!("fs_read_file failed: {e} (hint: for binary/non-UTF8 files use `fs_inspect_binary`)"), started),
+                }
+            })
+            .await
+        }
+        "fs_inspect_binary" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let length = args.get("length").and_then(Value::as_u64).unwrap_or(512).clamp(16, 4096) as usize;
+            let extract_strings = args.get("extract_strings").and_then(Value::as_bool).unwrap_or(true);
+            let min_str_len = args.get("min_string_len").and_then(Value::as_u64).unwrap_or(5).clamp(4, 32) as usize;
+            let ws_root = workspace_root.to_string();
+            run_blocking_tool(started, move || {
+                use std::io::{Read, Seek, SeekFrom};
+                let full = match resolve_confined_workspace_path(&ws_root, &raw_path) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                let rel = rel_display(&ws_root, &full);
+                let meta = match std::fs::metadata(&full) {
+                    Ok(m) if m.is_file() => m,
+                    Ok(_) => return err_res("local", format!("{rel} is not a regular file"), started),
+                    Err(e) => return err_res("local", format!("fs_inspect_binary stat failed: {e}"), started),
+                };
+                let total_size = meta.len();
+                let mut file = match std::fs::File::open(&full) {
+                    Ok(f) => f,
+                    Err(e) => return err_res("local", format!("fs_inspect_binary open failed: {e}"), started),
+                };
+                let mut head_magic = [0u8; 32];
+                let magic_n = file.read(&mut head_magic).unwrap_or(0);
+                let magic = identify_binary_magic(&head_magic[..magic_n]);
+
+                let safe_offset = offset.min(total_size);
+                let _ = file.seek(SeekFrom::Start(safe_offset));
+                let mut dump_buf = vec![0u8; length];
+                let dump_n = file.read(&mut dump_buf).unwrap_or(0);
+                dump_buf.truncate(dump_n);
+
+                let mut out = format!(
+                    "File: {rel}\nSize: {total_size} bytes\nFormat: {magic}\nHex Dump (offset 0x{safe_offset:08x}, {dump_n} bytes):\n"
+                );
+                for (row_idx, chunk) in dump_buf.chunks(16).enumerate() {
+                    let addr = safe_offset + (row_idx * 16) as u64;
+                    let hex_part: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                    let ascii_part: String = chunk
+                        .iter()
+                        .map(|&b| if (0x20..=0x7e).contains(&b) { b as char } else { '.' })
+                        .collect();
+                    out.push_str(&format!("{addr:08x}  {:<47}  |{ascii_part}|\n", hex_part.join(" ")));
+                }
+
+                if extract_strings {
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let scan_cap = (total_size as usize).min(2 * 1024 * 1024);
+                    let mut scan_buf = vec![0u8; scan_cap];
+                    let scan_n = file.read(&mut scan_buf).unwrap_or(0);
+                    scan_buf.truncate(scan_n);
+                    let mut strings: Vec<String> = Vec::new();
+                    let mut cur = Vec::new();
+                    for &b in &scan_buf {
+                        if (0x20..=0x7e).contains(&b) {
+                            cur.push(b);
+                        } else {
+                            if cur.len() >= min_str_len {
+                                let s = String::from_utf8_lossy(&cur).into_owned();
+                                strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                                if strings.len() >= 120 {
+                                    break;
+                                }
+                            }
+                            cur.clear();
+                        }
+                    }
+                    if cur.len() >= min_str_len && strings.len() < 120 {
+                        let s = String::from_utf8_lossy(&cur).into_owned();
+                        strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                    }
+                    out.push_str(&format!(
+                        "\nPrintable ASCII Strings (first {} found in first {} bytes, min_len={}):\n",
+                        strings.len(),
+                        scan_n,
+                        min_str_len
+                    ));
+                    for s in &strings {
+                        out.push_str("  ");
+                        out.push_str(s);
+                        out.push('\n');
+                    }
+                }
+                let safe = wrap_quarantine(&full, &out, quarantine_target_data);
+                ToolExecutionResult {
+                    ok: true,
+                    blocked: false,
+                    scope_status: "local".into(),
+                    summary: format!("Inspected binary {rel} ({magic}, {total_size} bytes)"),
+                    output: safe,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    checkpoint_id: None,
+                    file_path: Some(full),
                 }
             })
             .await
@@ -5346,6 +5634,7 @@ pub async fn execute_tool(
                                     bind_addr: Some(bound.clone()),
                                     mitm_enabled: proxy.is_mitm_enabled(),
                                     intercept_enabled: proxy.is_intercept_enabled(),
+                                    allow_insecure_tls: proxy.is_allow_insecure_upstream_tls(),
                                 },
                             );
                             ok_res(
@@ -5457,6 +5746,7 @@ pub async fn execute_tool(
                                     bind_addr: addr.clone(),
                                     mitm_enabled: val,
                                     intercept_enabled: proxy.is_intercept_enabled(),
+                                    allow_insecure_tls: proxy.is_allow_insecure_upstream_tls(),
                                 },
                             );
                             ok_res(
@@ -5480,6 +5770,7 @@ pub async fn execute_tool(
                             bind_addr: addr.clone(),
                             mitm_enabled: proxy.is_mitm_enabled(),
                             intercept_enabled: enabled_val,
+                            allow_insecure_tls: proxy.is_allow_insecure_upstream_tls(),
                         },
                     );
                     ok_res(
@@ -5499,6 +5790,7 @@ pub async fn execute_tool(
                             bind_addr: None,
                             mitm_enabled: proxy.is_mitm_enabled(),
                             intercept_enabled: false,
+                            allow_insecure_tls: proxy.is_allow_insecure_upstream_tls(),
                         },
                     );
                     ok_res("local", "Stopped local HTTPQL MITM Proxy".into(), "Local proxy stopped cleanly.".into(), started)

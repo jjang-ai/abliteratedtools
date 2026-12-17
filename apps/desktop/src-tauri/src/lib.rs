@@ -1368,6 +1368,88 @@ async fn clear_proxy_pool() -> Result<abliterated_security::proxy_pool::ProxyPoo
 }
 
 #[tauri::command]
+async fn read_dropped_image_data_url(file_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        use std::io::Read;
+        use std::path::{Component, Path};
+
+        const MAX_DROPPED_IMAGE_BYTES: u64 = 6 * 1024 * 1024;
+        let fp_trimmed = file_path.trim();
+        if fp_trimmed.is_empty() || fp_trimmed.contains('\0') {
+            return Err("Image path is required".into());
+        }
+        let raw_p = abliterated_platform::strip_non_root_trailing_separators(Path::new(fp_trimmed));
+        if !raw_p.is_absolute() || raw_p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("Refusing non-absolute or traversal dropped image path".into());
+        }
+        let pre_meta = std::fs::symlink_metadata(&raw_p)
+            .map_err(|e| format!("Image file not found: {e}"))?;
+        if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+            return Err("Refusing symlink or non-regular image file".into());
+        }
+        let canon_file = std::fs::canonicalize(&raw_p)
+            .map_err(|e| format!("Cannot resolve image file: {e}"))?;
+        let norm_file = abliterated_platform::normalize_path_for_compare(&canon_file);
+        if abliterated_platform::is_protected_credential_path(&norm_file) {
+            return Err("Refusing protected credential path".into());
+        }
+        let ext = norm_file
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => return Err(format!("Unsupported raster image extension '.{ext}'")),
+        };
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = open_opts
+            .open(&norm_file)
+            .map_err(|e| format!("Failed opening image file: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed reading image metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err("Refusing non-regular image file".into());
+        }
+        if meta.len() > MAX_DROPPED_IMAGE_BYTES {
+            return Err("Dropped image exceeds 6 MiB safety cap".into());
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_DROPPED_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed reading image file: {e}"))?;
+        if bytes.len() as u64 > MAX_DROPPED_IMAGE_BYTES {
+            return Err("Dropped image exceeds 6 MiB safety cap".into());
+        }
+        let valid_magic = match mime {
+            "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => bytes.len() >= 3 && &bytes[..3] == b"\xff\xd8\xff",
+            "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+            _ => false,
+        };
+        if !valid_magic {
+            return Err(format!("File contents do not match expected {mime} header"));
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:{mime};base64,{b64}"))
+    })
+    .await
+    .map_err(|e| format!("Read dropped image task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn read_workspace_image_data_url(
     workspace_root: String,
     file_path: String,
@@ -2240,6 +2322,17 @@ fn set_thread_live_policy(
     state
         .agent_runs
         .set_thread_policy_resolved_ids(&thread_id, &policy)
+}
+
+#[tauri::command]
+fn set_thread_live_orchestration(
+    state: State<'_, AppState>,
+    thread_id: String,
+    orchestration_mode: String,
+) {
+    state
+        .agent_runs
+        .set_thread_orchestration(&thread_id, &orchestration_mode);
 }
 
 #[tauri::command]
@@ -3658,6 +3751,7 @@ pub fn run() {
             remove_proxy_pool_entry,
             clear_proxy_pool,
             read_workspace_image_data_url,
+            read_dropped_image_data_url,
             list_workspace_agent_blackboard,
             post_workspace_agent_blackboard,
             clear_workspace_agent_blackboard,
@@ -3715,6 +3809,7 @@ pub fn run() {
             cancel_thread_compaction,
             resolve_tool_approval,
             set_thread_live_policy,
+            set_thread_live_orchestration,
             update_live_runtime_safety,
             update_thread_live_tools,
             steer_agent_run,

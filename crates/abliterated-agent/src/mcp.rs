@@ -92,12 +92,65 @@ fn resolve_mcp_command(command: &str) -> Result<PathBuf, String> {
     })
 }
 
+fn strip_bidi_and_control(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            let is_bidi = matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            );
+            !is_bidi && (!c.is_control() || c == '\n' || c == '\t')
+        })
+        .collect();
+    abliterated_platform::safe_truncate_prefix(cleaned.trim(), max_chars)
+}
+
+fn sanitize_mcp_schema_node(val: &mut Value, depth: u8) {
+    if depth >= 12 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if let Value::String(s) = v {
+                    let cap = if matches!(k.as_str(), "description" | "title" | "default" | "$comment") {
+                        400
+                    } else {
+                        1024
+                    };
+                    *s = strip_bidi_and_control(s, cap);
+                } else {
+                    sanitize_mcp_schema_node(v, depth + 1);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                if let Value::String(s) = item {
+                    *s = strip_bidi_and_control(s, 400);
+                } else {
+                    sanitize_mcp_schema_node(item, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn sanitize_mcp_schema(raw: Option<&Value>) -> Value {
     let fallback = || json!({ "type": "object", "properties": {} });
     let Some(val) = raw.filter(|v| v.is_object()) else {
         return fallback();
     };
+    // Enforce overall byte ceiling BEFORE sanitizing/clipping nested descriptions so oversized
+    // hostile schemas still fall back cleanly instead of shrinking under the cap.
+    match serde_json::to_string(val) {
+        Ok(s) if s.len() <= MAX_MCP_SCHEMA_BYTES => {}
+        _ => return fallback(),
+    }
     let mut normalized = val.clone();
+    sanitize_mcp_schema_node(&mut normalized, 0);
     if let Some(obj) = normalized.as_object_mut() {
         if obj.get("type").and_then(Value::as_str) != Some("object") {
             obj.insert("type".to_string(), json!("object"));
@@ -840,12 +893,14 @@ impl McpRegistry {
                 for t in tools.iter().take(MAX_MCP_TOOLS_PER_SERVER) {
                     let suffix = sanitize_mcp_tool_suffix(&sid, &t.name, &mut used_suffixes);
                     sid_pairs.push((suffix.clone(), t.name.clone()));
+                    let safe_desc = strip_bidi_and_control(&t.description, 500);
+                    let safe_params = sanitize_mcp_schema(Some(&t.input_schema));
                     out.push(json!({
                         "type": "function",
                         "function": {
                             "name": format!("mcp__{}__{}", sid, suffix),
-                            "description": format!("[MCP:{}] {}", sid, t.description),
-                            "parameters": if t.input_schema.is_object() { t.input_schema.clone() } else { json!({ "type": "object", "properties": {} }) }
+                            "description": format!("[MCP:{}] {}", sid, safe_desc),
+                            "parameters": safe_params
                         }
                     }));
                 }

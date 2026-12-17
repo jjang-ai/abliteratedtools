@@ -67,6 +67,7 @@ pub enum AutonomousUiNotification {
         bind_addr: Option<String>,
         mitm_enabled: bool,
         intercept_enabled: bool,
+        allow_insecure_tls: bool,
     },
     AuditSurfaceRadarUpdated {
         batches: Value,
@@ -1183,7 +1184,7 @@ fn sanitize_todo_items_slice(raw_items: &[Value]) -> (Vec<Value>, usize, Option<
             .to_ascii_lowercase()
             .as_str()
         {
-            "completed" | "done" => {
+            "completed" | "done" | "cancelled" | "canceled" | "skipped" => {
                 completed += 1;
                 "completed"
             }

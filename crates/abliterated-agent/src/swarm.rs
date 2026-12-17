@@ -215,6 +215,8 @@ pub async fn plan_swarm_lanes_cancellable(
         default_sandbox_runtime: None,
         available_ready_models: Vec::new(),
         subagent_depth: 0,
+        images: Vec::new(),
+        allow_insecure_tls: false,
     };
 
     if *cancel_rx.borrow() {

@@ -543,6 +543,17 @@ impl ProxyManager {
         self.allow_insecure_upstream_tls.load(Ordering::SeqCst)
     }
 
+    /// Returns `true` when the global proxy is unbound OR bound to `workspace_root` (canonicalized).
+    pub fn is_workspace_owner(&self, workspace_root: &str) -> bool {
+        let Some(active) = current_active_proxy_workspace() else {
+            return true;
+        };
+        let Some(candidate) = canonicalize_workspace_tag(workspace_root) else {
+            return false;
+        };
+        abliterated_platform::paths_equal_platform(&active, &candidate)
+    }
+
     pub fn running_bind_addr(&self) -> Option<String> {
         self.running.lock().ok().and_then(|g| {
             g.as_ref().and_then(|r| {

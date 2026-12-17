@@ -1511,7 +1511,15 @@ fn parse_dsml_parameters(
         let raw_val = &inv_body[val_start..val_end];
 
         let parsed_val = if is_explicit_string {
-            Value::String(raw_val.to_string())
+            let trimmed_outer = raw_val
+                .strip_prefix("\r\n")
+                .or_else(|| raw_val.strip_prefix('\n'))
+                .unwrap_or(raw_val);
+            let trimmed_outer = trimmed_outer
+                .strip_suffix("\r\n")
+                .or_else(|| trimmed_outer.strip_suffix('\n'))
+                .unwrap_or(trimmed_outer);
+            Value::String(trimmed_outer.to_string())
         } else if is_explicit_non_string {
             let trimmed = raw_val.trim();
             serde_json::from_str::<Value>(trimmed)
@@ -1614,11 +1622,11 @@ fn try_extract_kimi_token_calls(
                 cursor = body_start;
                 continue;
             }
-            let Some((rel_cc, cc_tag)) = find_first_any(&text[body_start..], KIMI_CALL_CLOSE) else {
+            let Some((body_end, call_end)) =
+                find_matching_block_end(text, body_start, KIMI_CALL_OPEN, KIMI_CALL_CLOSE)
+            else {
                 break;
             };
-            let body_end = body_start + rel_cc;
-            let call_end = body_end + cc_tag.len();
             cursor = call_end;
 
             let call_body = &text[body_start..body_end];
@@ -3227,7 +3235,7 @@ fn try_extract_harmony_calls(
         let header = &text[after_marker..after_marker + rel_msg];
         let msg_start = after_marker + rel_msg + "<|message|>".len();
         let Some((rel_close, close_tag)) =
-            find_first_any(&text[msg_start..], &["<|call|>", "<|end|>", "<|return|>"])
+            find_first_harmony_close_outside_json_string(&text[msg_start..])
         else {
             break;
         };
@@ -3238,6 +3246,7 @@ fn try_extract_harmony_calls(
         let raw_target = header
             .split_whitespace()
             .find_map(|tok| tok.strip_prefix("to="))
+            .map(|tok| tok.split("<|").next().unwrap_or(tok))
             .unwrap_or("")
             .trim();
         let Some(resolved_name) = resolve_tool_alias(raw_target, known_tools) else {
@@ -3264,6 +3273,45 @@ fn try_extract_harmony_calls(
         return None;
     }
     Some((splice_out_spans(text, &removed_spans), calls))
+}
+
+/// Finds the first Harmony tool-call closing token (`<|call|>`, `<|end|>`, `<|return|>`)
+/// outside of JSON string literals so payloads mentioning Harmony tokens are not truncated.
+fn find_first_harmony_close_outside_json_string(s: &str) -> Option<(usize, &'static str)> {
+    const TAGS: &[&str] = &["<|call|>", "<|end|>", "<|return|>"];
+    let bytes = s.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'<' {
+            let rest = &s[i..];
+            for &tag in TAGS {
+                if rest.starts_with(tag) {
+                    return Some((i, tag));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Scrubs Harmony channel headers (`<|start|>assistant`, `<|channel|>final<|message|>`) and
@@ -3346,6 +3394,7 @@ pub struct InlineStreamTagFilter {
     emitted_live_reasoning: bool,
     live_emitted_reasoning: String,
     in_code_fence: bool,
+    in_inline_code: bool,
     at_line_start: bool,
 }
 
@@ -3364,6 +3413,7 @@ impl InlineStreamTagFilter {
             emitted_live_reasoning: false,
             live_emitted_reasoning: String::new(),
             in_code_fence: false,
+            in_inline_code: false,
             at_line_start: true,
         }
     }
@@ -3376,9 +3426,9 @@ impl InlineStreamTagFilter {
         &self.live_emitted_reasoning
     }
 
-    /// Scans `text` to advance `in_code_fence` / `at_line_start` state cleanly across chunk boundaries
-    /// (so Markdown triple-backtick code blocks showing `<tool_call>` or `<think>` examples never
-    /// suppress live text or get falsely routed into the Thinking drawer).
+    /// Scans `text` to advance `in_code_fence` / `in_inline_code` / `at_line_start` state cleanly
+    /// across chunk boundaries (so Markdown fenced code blocks AND inline backtick spans like
+    /// `` `<think>` `` never suppress live text or get falsely routed into the Thinking drawer).
     fn advance_fence_state(&mut self, text: &str) {
         let bytes = text.as_bytes();
         let mut i = 0usize;
@@ -3390,6 +3440,7 @@ impl InlineStreamTagFilter {
                 }
                 if j + 2 < bytes.len() && bytes[j] == b'`' && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
                     self.in_code_fence = !self.in_code_fence;
+                    self.in_inline_code = false;
                     self.at_line_start = false;
                     i = j + 3;
                     continue;
@@ -3402,8 +3453,12 @@ impl InlineStreamTagFilter {
                     break;
                 }
             }
+            if !self.in_code_fence && bytes[i] == b'`' {
+                self.in_inline_code = !self.in_inline_code;
+            }
             if bytes[i] == b'\n' {
                 self.at_line_start = true;
+                self.in_inline_code = false;
             }
             i += 1;
         }
@@ -3427,6 +3482,7 @@ impl InlineStreamTagFilter {
             ("<|channel>thought\n", "<channel|>"),
             ("<|channel>thought\r\n", "<channel|>"),
             ("<|channel>thought", "<channel|>"),
+            ("<|start|>assistant<|channel|>analysis<|message|>", "<|end|>"),
             ("<|channel|>analysis<|message|>", "<|end|>"),
             ("<seed:think>", "</seed:think>"),
             ("<reasoning>", "</reasoning>"),
@@ -3455,6 +3511,7 @@ impl InlineStreamTagFilter {
             "<｜tool▁calls▁begin｜>",
             "<|tool_calls_begin|>",
             "<|call:",
+            "<|start|>assistant<|channel|>commentary",
             "<|channel|>commentary",
             "[TOOL_CALLS]",
             "<|python_tag|>",
@@ -3463,17 +3520,32 @@ impl InlineStreamTagFilter {
         loop {
             if let Some(close_tag) = self.active_reasoning_close {
                 let close_pos = self.pending.find(close_tag);
+                // Only treat a tool-call marker inside reasoning as an unclosed-`<think>` break when
+                // it starts a fresh line (ignoring inline prose mentions like "emit `<tool_call>`").
                 let mut earliest_tool_in_reason: Option<usize> = None;
                 for &m in LIVE_SUPPRESS_PREFIXES {
-                    if let Some(pos) = self.pending.find(m) {
-                        if earliest_tool_in_reason.is_none_or(|best| pos < best) {
-                            earliest_tool_in_reason = Some(pos);
+                    let mut search_from = 0usize;
+                    while let Some(rel) = self.pending[search_from..].find(m) {
+                        let pos = search_from + rel;
+                        let line_start = self.pending[..pos]
+                            .rfind('\n')
+                            .map(|nl| nl + 1)
+                            .unwrap_or(0);
+                        let only_ws_before = self.pending[line_start..pos]
+                            .bytes()
+                            .all(|b| b == b' ' || b == b'\t' || b == b'\r');
+                        if only_ws_before && (line_start > 0 || self.at_line_start) {
+                            if earliest_tool_in_reason.is_none_or(|best| pos < best) {
+                                earliest_tool_in_reason = Some(pos);
+                            }
+                            break;
                         }
+                        search_from = pos + m.len();
                     }
                 }
                 let c_pos = close_pos.unwrap_or(usize::MAX);
                 let t_pos = earliest_tool_in_reason.unwrap_or(usize::MAX);
-                // If an open-weight model omits `</think>` before `<tool_call>`, close reasoning and
+                // If an open-weight model omits `</think>` before a line-start `<tool_call>`, close reasoning and
                 // immediately suppress raw tool XML so it never leaks into the Thinking UI!
                 if t_pos < c_pos && t_pos < usize::MAX {
                     if t_pos > 0 {
@@ -3508,6 +3580,7 @@ impl InlineStreamTagFilter {
                 let emit_end = self.pending.len().saturating_sub(hold);
                 if emit_end > 0 {
                     let seg = &self.pending[..emit_end];
+                    self.at_line_start = seg.ends_with('\n');
                     out_reasoning.push_str(seg);
                     self.live_emitted_reasoning.push_str(seg);
                     self.emitted_live_reasoning = true;
@@ -3543,8 +3616,27 @@ impl InlineStreamTagFilter {
                 break;
             }
 
-            // Check if a Markdown code fence opens in `self.pending` BEFORE any tag!
-            let earliest_fence: Option<usize> = {
+            // Inside a Markdown inline backtick span (e.g. `` `<think>` ``): emit verbatim until closing `` ` `` or newline.
+            if self.in_inline_code {
+                let end_pos = self
+                    .pending
+                    .find(['`', '\n'])
+                    .map(|p| p + 1)
+                    .unwrap_or(self.pending.len());
+                if end_pos > 0 {
+                    let seg = self.pending[..end_pos].to_string();
+                    self.pending.drain(..end_pos);
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
+                    if !self.in_inline_code {
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            // Check if a Markdown code fence OR inline backtick opens in `self.pending` BEFORE any tag!
+            let earliest_fence: Option<(usize, usize)> = {
                 let bytes = self.pending.as_bytes();
                 let mut found = None;
                 let mut i = 0usize;
@@ -3556,7 +3648,7 @@ impl InlineStreamTagFilter {
                             j += 1;
                         }
                         if j + 2 < bytes.len() && bytes[j] == b'`' && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
-                            found = Some(j);
+                            found = Some((j, 3));
                             break;
                         }
                         if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
@@ -3566,6 +3658,10 @@ impl InlineStreamTagFilter {
                         if i >= bytes.len() {
                             break;
                         }
+                    }
+                    if bytes[i] == b'`' {
+                        found = Some((i, 1));
+                        break;
                     }
                     if bytes[i] == b'\n' {
                         line_start = true;
@@ -3607,13 +3703,14 @@ impl InlineStreamTagFilter {
                 }
             }
 
-            let f_pos = earliest_fence.unwrap_or(usize::MAX);
+            let f_pos = earliest_fence.map(|(p, _)| p).unwrap_or(usize::MAX);
             let l_pos = earliest_leader.map(|(p, _)| p).unwrap_or(usize::MAX);
             let r_pos = earliest_reason.map(|(p, _, _)| p).unwrap_or(usize::MAX);
             let t_pos = earliest_tool.unwrap_or(usize::MAX);
 
             if f_pos < usize::MAX && f_pos <= l_pos && f_pos <= r_pos && f_pos <= t_pos {
-                let end = f_pos + 3;
+                let (pos, marker_len) = earliest_fence.unwrap();
+                let end = pos + marker_len;
                 let seg = self.pending[..end].to_string();
                 self.pending.drain(..end);
                 self.advance_fence_state(&seg);
@@ -3665,7 +3762,10 @@ impl InlineStreamTagFilter {
                         "<|channel|>analysis<|message|>",
                         "<|channel|>final<|message|>",
                         "<|channel|>commentary",
+                        "<|start|>assistant",
                         "<|start|>assistant<|channel|>final<|message|>",
+                        "<|start|>assistant<|channel|>analysis<|message|>",
+                        "<|start|>assistant<|channel|>commentary",
                         "<seed:think>",
                         "<seed:tool_call>",
                         "<reasoning>",
