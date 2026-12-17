@@ -5,6 +5,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowDownLeft,
   ArrowLeft,
+  ArrowUp,
   ArrowUpRight,
   Bot,
   Camera,
@@ -1072,10 +1073,11 @@ export const AgentDock: React.FC<{
   );
 
   // Rescue dropped focus after async model sync/discover re-enables or unmounts its trigger button
+  // Only restore focus when Config popover is actually open (never steal focus on background startup sync).
   useEffect(() => {
     const prev = wasSyncingProviderRef.current;
     wasSyncingProviderRef.current = isSyncingProvider;
-    if (prev && !isSyncingProvider) {
+    if (prev && !isSyncingProvider && configOpen) {
       restoreFocusRaf(
         () => syncModelsBtnRef.current ?? discoverModelsBtnRef.current,
         () =>
@@ -1086,7 +1088,7 @@ export const AgentDock: React.FC<{
         { onlyIfDropped: true }
       );
     }
-  }, [isSyncingProvider, restoreFocusRaf]);
+  }, [isSyncingProvider, configOpen, restoreFocusRaf]);
 
   const prefersReducedMotion = React.useCallback(
     () =>
@@ -2549,24 +2551,27 @@ export const AgentDock: React.FC<{
       {/* Crisp Zoom-Scaled Thread Header */}
       <div
         style={{
-          height: "calc(30px * var(--ui-zoom, 1))",
+          minHeight: harnessCenterStage
+            ? "calc(44px * var(--ui-zoom, 1))"
+            : "calc(32px * var(--ui-zoom, 1))",
           flexShrink: 0,
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 6,
-          padding: "0 7px",
+          gap: 8,
+          padding: harnessCenterStage ? "4px 16px" : "2px 8px",
           borderBottom: "1px solid var(--border-hairline)",
-          background: "var(--bg-void)",
+          background: harnessCenterStage ? "var(--bg-canvas)" : "var(--bg-void)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
           {harnessHeaderLeading}
-          {activeRunId ? (
-            <span className="streaming-dot" aria-hidden="true" title="Agent streaming live…" style={{ flexShrink: 0 }} />
-          ) : (
-            <Bot size={13} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
-          )}
+          {!harnessCenterStage &&
+            (activeRunId ? (
+              <span className="streaming-dot" aria-hidden="true" title="Agent streaming live…" style={{ flexShrink: 0 }} />
+            ) : (
+              <Bot size={13} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0 }} />
+            ))}
           {renamingThread ? (
             <input
               type="text"
@@ -2600,8 +2605,53 @@ export const AgentDock: React.FC<{
                   restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
                 }
               }}
-              style={{ height: "calc(21px * var(--ui-zoom, 1))", padding: "0 6px" }}
+              style={{ height: "calc(24px * var(--ui-zoom, 1))", padding: "0 8px" }}
             />
+          ) : harnessCenterStage ? (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                minWidth: 0,
+                flex: 1,
+                gap: 1,
+              }}
+              onDoubleClick={() => {
+                setThreadTitleDraft(activeThread.title);
+                setRenamingThread(true);
+              }}
+              title={`${activeThread.title} — ${workspaceRoot ? pathBasename(workspaceRoot) : "Workspace"} · ${cfg.provider}/${displayModel} (double-click to rename)`}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                {activeRunId && (
+                  <span className="streaming-dot" aria-hidden="true" title="Agent streaming live…" style={{ flexShrink: 0 }} />
+                )}
+                <span
+                  style={{
+                    fontSize: "var(--fs-md)",
+                    fontWeight: 600,
+                    color: "var(--ink-primary)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    minWidth: 0,
+                  }}
+                >
+                  {activeThread.title}
+                </span>
+              </div>
+              <span
+                style={{
+                  fontSize: "var(--fs-2xs)",
+                  color: "var(--ink-muted)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {workspaceRoot ? pathBasename(workspaceRoot) : "Workspace"} · {cfg.provider}/{displayModel}
+              </span>
+            </div>
           ) : (
             <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
               <Dropdown
@@ -2919,11 +2969,11 @@ export const AgentDock: React.FC<{
                   : "Connect Lyber.ai (#1 Recommended)"}
               </span>
             </span>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", maxWidth: "100%" }}>
               {lyberAccountStatus?.detectedLocalSource && (
                 <button
                   type="button"
-                  className="code-action-btn gold"
+                  className="pill-btn gold"
                   onClick={() => {
                     void connectDetectedLocalLyberKey().finally(() => {
                       restoreFocusRaf(() => composerRef.current, undefined, {
@@ -2938,7 +2988,7 @@ export const AgentDock: React.FC<{
               )}
               <button
                 type="button"
-                className={`code-action-btn ${lyberAccountStatus?.detectedLocalSource ? "" : "gold"}`}
+                className={`pill-btn ${lyberAccountStatus?.detectedLocalSource ? "" : "gold"}`}
                 disabled={signingInLyber}
                 onClick={() => {
                   void signInWithLyberAccount().finally(() => {
@@ -2949,12 +2999,12 @@ export const AgentDock: React.FC<{
                   });
                 }}
               >
-                <KeyRound size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <KeyRound size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span>{signingInLyber ? "Signing in…" : "Sign in with Lyber.ai"}</span>
               </button>
               <button
                 type="button"
-                className="code-action-btn"
+                className="pill-btn"
                 onClick={() => openSettingsAtSection("providers")}
               >
                 Keys
@@ -4523,66 +4573,78 @@ export const AgentDock: React.FC<{
             style={{
               margin: "auto",
               textAlign: "center",
-              padding: harnessCenterStage ? 24 : 16,
+              padding: harnessCenterStage ? "32px 24px" : "20px 14px",
               color: "var(--ink-muted)",
               maxWidth: harnessCenterStage
-                ? "min(calc(680px * var(--ui-zoom, 1)), 100%)"
-                : "min(calc(310px * var(--ui-zoom, 1)), 100%)",
+                ? "min(calc(540px * var(--ui-zoom, 1)), 100%)"
+                : "min(calc(300px * var(--ui-zoom, 1)), 100%)",
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              gap: harnessCenterStage ? 12 : 8,
+              gap: harnessCenterStage ? 14 : 10,
             }}
           >
-            <Cpu size={harnessCenterStage ? 24 : 20} aria-hidden="true" color="var(--accent-gold)" />
-            <div style={{ color: "var(--ink-primary)", fontWeight: 600, fontSize: harnessCenterStage ? "var(--fs-lg)" : "var(--fs-md)" }}>
-              {harnessCenterStage ? "Autonomous Agentic Harness" : "New Agent Session"}
+            <svg
+              width={harnessCenterStage ? 44 : 32}
+              height={harnessCenterStage ? 44 : 32}
+              viewBox="0 0 40 40"
+              fill="none"
+              aria-hidden="true"
+              style={{ opacity: 0.28, color: "var(--ink-primary)", flexShrink: 0 }}
+            >
+              <path
+                d="M20 4L34 12V28L20 36L6 28V12L20 4Z"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M20 12L27.5 26H12.5L20 12Z"
+                fill="currentColor"
+              />
+            </svg>
+            <div
+              style={{
+                color: "var(--ink-muted)",
+                fontSize: harnessCenterStage ? "var(--fs-base)" : "var(--fs-sm)",
+                lineHeight: 1.55,
+                maxWidth: "42ch",
+              }}
+            >
+              Tell the agent what to build, audit, or test. Mention any target URL or host and it updates scope automatically.
             </div>
             <div
               style={{
-                display: "grid",
-                gridTemplateColumns: harnessCenterStage
-                  ? "repeat(auto-fit, minmax(min(260px, 100%), 1fr))"
-                  : "1fr",
-                gap: harnessCenterStage ? 8 : 4,
-                width: "100%",
+                display: "flex",
+                flexWrap: "wrap",
+                justifyContent: "center",
+                gap: 6,
                 marginTop: 4,
-                textAlign: "left",
+                maxWidth: "100%",
               }}
             >
               {(harnessCenterStage
                 ? [
-                    "Explain the architecture, entry points, and core invariants of this codebase",
-                    "Plan a multi-step feature or refactor, implement it cleanly, and run tests until green",
-                    "Run a deep smart-contract & security audit with rounding, access-control, and PoC tests",
-                    "Audit recent git changes, attack-surface sinks, and dependencies for security regressions",
+                    { label: "Audit codebase & attack surface", prompt: "Explain the architecture, entry points, and audit key security sinks in this workspace" },
+                    { label: "Review git diff for bugs", prompt: "Review current git changes for logic bugs, edge cases, and security regressions" },
+                    { label: "Smart contract & Web3 audit", prompt: "Run a deep smart-contract and security audit with rounding, access-control, and PoC checks" },
                   ]
                 : [
-                    "Explain the architecture and key entry points of this workspace",
-                    "Review current git diff for bugs, edge cases, or security issues",
-                    "Scan this workspace for hardcoded secrets, unsafe patterns, and test gaps",
+                    { label: "Explore codebase", prompt: "Explain the architecture and key entry points of this workspace" },
+                    { label: "Review git diff", prompt: "Review current git diff for bugs, edge cases, or security issues" },
+                    { label: "Security scan", prompt: "Scan this workspace for hardcoded secrets, unsafe patterns, and test gaps" },
                   ]
               ).map((starter) => (
                 <button
-                  key={starter}
+                  key={starter.label}
                   type="button"
-                  className="ide-card-btn"
+                  className="empty-starter-pill"
                   onClick={() => {
-                    sendUserMessage(starter);
+                    sendUserMessage(starter.prompt);
                     restoreFocusRaf(() => composerRef.current);
                   }}
-                  style={{
-                    padding: "7px 9px",
-                    color: "var(--ink-primary)",
-                    fontSize: "var(--fs-sm)",
-                    lineHeight: 1.4,
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: 6,
-                  }}
                 >
-                  <Sparkles size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span style={{ minWidth: 0 }}>{starter}</span>
+                  <span>{starter.label}</span>
                 </button>
               ))}
             </div>
@@ -4717,11 +4779,13 @@ export const AgentDock: React.FC<{
                   flexDirection: "column",
                   gap: 5,
                   padding: isUser ? "7px 9px" : isMatched || isActiveMatch ? "5px 7px 8px" : "2px 2px 8px",
-                  borderRadius: isUser || isMatched || isActiveMatch ? 5 : 0,
+                  borderRadius: isUser ? 12 : isMatched || isActiveMatch ? 8 : 0,
                   background: isActiveMatch
                     ? "var(--accent-gold-wash)"
                     : isUser
-                      ? "var(--bg-elevated)"
+                      ? harnessCenterStage
+                        ? "var(--bg-surface)"
+                        : "var(--bg-elevated)"
                       : "transparent",
                   borderTop: isActiveMatch
                     ? "1px solid var(--accent-gold)"
@@ -4741,13 +4805,17 @@ export const AgentDock: React.FC<{
                     ? "1px solid var(--accent-gold)"
                     : isMatched
                       ? "1px solid var(--accent-gold-edge)"
-                      : "1px solid var(--border-hairline)",
+                      : isUser
+                        ? "1px solid var(--border-hairline)"
+                        : harnessCenterStage
+                          ? "none"
+                          : "1px solid var(--border-hairline)",
                   borderLeft: isActiveMatch
                     ? "2px solid var(--accent-gold)"
                     : isMatched
                       ? "2px solid var(--accent-gold-edge)"
                       : isUser
-                        ? "2px solid var(--accent-gold)"
+                        ? "1px solid var(--border-hairline)"
                         : "none",
                 }}
               >
@@ -6606,12 +6674,12 @@ export const AgentDock: React.FC<{
       <div
         className="agent-composer-footer"
         style={{
-          padding: harnessCenterStage ? "10px 22px 14px" : "7px 8px",
-          borderTop: "1px solid var(--border-hairline)",
-          background: "var(--bg-void)",
+          padding: harnessCenterStage ? "6px 22px 18px" : "7px 8px",
+          borderTop: harnessCenterStage ? "none" : "1px solid var(--border-hairline)",
+          background: harnessCenterStage ? "var(--bg-canvas)" : "var(--bg-void)",
           display: "flex",
           flexDirection: "column",
-          gap: 5,
+          gap: 6,
           position: "relative",
         }}
       >
@@ -8581,7 +8649,7 @@ export const AgentDock: React.FC<{
             <button
               ref={footerConfigTriggerRef}
               type="button"
-              className="pill-btn"
+              className="composer-ghost-btn"
               aria-haspopup="dialog"
               aria-expanded={configOpen}
               aria-controls={configOpen ? "agent-config-panel" : undefined}
@@ -8592,23 +8660,26 @@ export const AgentDock: React.FC<{
                 setConfigOpen(next);
               }}
               title={`Agent Config — Provider: ${providerPreset.name} · Model: ${displayModel} · Turns: ${cfg.maxToolRounds === 0 ? "∞ Unlimited" : cfg.maxToolRounds}`}
-              style={{ flex: "1 1 min(calc(74px * var(--ui-zoom, 1)), 100%)", maxWidth: "100%", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+              style={{ flex: "0 1 auto", maxWidth: "min(calc(220px * var(--ui-zoom, 1)), 100%)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
             >
-              <span style={{ color: "var(--accent-gold)", fontWeight: 600, flexShrink: 0 }}>{cfg.provider}</span>
+              <span style={{ color: "var(--ink-secondary)", fontWeight: 500, flexShrink: 0 }}>{cfg.provider}</span>
               <span style={{ color: "var(--ink-muted)", flexShrink: 0 }}>/</span>
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
                 {displayModel}
               </span>
             </button>
 
-            <div style={{ minWidth: "calc(74px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}>
+            <div style={{ minWidth: "calc(84px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}>
               <Dropdown
                 compact
                 direction="up"
                 width="100%"
                 value={cfg.reasoningEffort}
                 onChange={(reasoningEffort) => updateActiveAgentConfig({ reasoningEffort })}
-                options={reasoningOptions}
+                options={reasoningOptions.map((opt) => ({
+                  ...opt,
+                  label: opt.value === "default" ? "Think: Auto" : opt.label,
+                }))}
                 ariaLabel="Quick switch reasoning effort"
               />
             </div>
@@ -8760,15 +8831,34 @@ export const AgentDock: React.FC<{
                 )}
                 <button
                   type="button"
-                  className="pill-btn gold"
-                  style={{ flexShrink: 0 }}
+                  className={
+                    harnessCenterStage && cfg.orchestrationMode !== "planner-workers"
+                      ? "composer-send-btn icon-only"
+                      : "composer-send-btn"
+                  }
+                  aria-label={
+                    cfg.orchestrationMode === "planner-workers"
+                      ? tI18n("agent.launch")
+                      : tI18n("agent.send")
+                  }
+                  title={
+                    cfg.orchestrationMode === "planner-workers"
+                      ? `${tI18n("agent.launch")} (Enter)`
+                      : `${tI18n("agent.send")} (Enter)`
+                  }
                   onClick={() => {
                     handleSend();
                     restoreFocusRaf(() => composerRef.current);
                   }}
                 >
-                  <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>{cfg.orchestrationMode === "planner-workers" ? tI18n("agent.launch") : tI18n("agent.send")}</span>
+                  <ArrowUp size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  {(!harnessCenterStage || cfg.orchestrationMode === "planner-workers") && (
+                    <span>
+                      {cfg.orchestrationMode === "planner-workers"
+                        ? tI18n("agent.launch")
+                        : tI18n("agent.send")}
+                    </span>
+                  )}
                 </button>
               </div>
             );

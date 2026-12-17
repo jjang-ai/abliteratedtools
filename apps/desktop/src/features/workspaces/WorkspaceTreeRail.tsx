@@ -11,17 +11,22 @@ import {
   FolderOpen,
   FolderPlus,
   GitFork,
+  Globe,
   MessageSquare,
   MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
   Plus,
+  Radar,
   Search,
   Send,
+  Settings,
   Share2,
+  Shield,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -73,6 +78,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     activeRunIdsByThread,
     compactingThreads,
     swarmSessions,
+    findings,
+    scopeRules,
+    proxyRunning,
     agentActivity,
     shellMode,
     openWorkspace,
@@ -90,7 +98,10 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     attachStreamContextChip,
     sendNoteToThread,
     openSpecialTab,
+    openSettingsAtSection,
     setActiveView,
+    setBottomOpen,
+    setActiveBottomTab,
     setShellMode,
     setLeftOpen,
     announce,
@@ -105,6 +116,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       activeRunIdsByThread: s.activeRunIdsByThread,
       compactingThreads: s.compactingThreads,
       swarmSessions: s.swarmSessions,
+      findings: s.findings,
+      scopeRules: s.scopeRules,
+      proxyRunning: s.proxyRunning,
       agentActivity: s.agentActivity,
       shellMode: s.shellMode,
       openWorkspace: s.openWorkspace,
@@ -122,7 +136,10 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       attachStreamContextChip: s.attachStreamContextChip,
       sendNoteToThread: s.sendNoteToThread,
       openSpecialTab: s.openSpecialTab,
+      openSettingsAtSection: s.openSettingsAtSection,
       setActiveView: s.setActiveView,
+      setBottomOpen: s.setBottomOpen,
+      setActiveBottomTab: s.setActiveBottomTab,
       setShellMode: s.setShellMode,
       setLeftOpen: s.setLeftOpen,
       announce: s.announce,
@@ -1061,48 +1078,66 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       <div
         style={{
           display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          padding: "8px 10px 6px",
+          flexDirection: "column",
+          gap: host === "harness" ? 8 : 0,
+          padding: host === "harness" ? "10px 10px 8px" : "8px 10px 6px",
           borderBottom: "1px solid var(--border-hairline)",
           flexShrink: 0,
         }}
       >
-        <span className="eyebrow" style={{ color: "var(--ink-secondary)", fontWeight: 600 }}>
-          {t("workspaces.heading")}
-        </span>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+        {host === "harness" && (
           <button
-            ref={searchToggleBtnRef}
             type="button"
-            className={`icon-btn ${searchOpen || filterText ? "active" : ""}`}
-            aria-expanded={searchOpen || filterText.length > 0}
-            aria-controls={searchOpen || filterText.length > 0 ? "workspace-rail-filter-input" : undefined}
-            aria-label="Filter workspaces and chats"
-            title="Filter Workspaces & Chats"
-            onClick={() => {
-              setSearchOpen((prev) => {
-                const next = !prev;
-                if (!next) setFilterText("");
-                else restoreRailFocus(() => searchInputRef.current);
-                return next;
-              });
+            className="pill-btn gold"
+            onClick={() => createNewThread()}
+            style={{
+              width: "100%",
+              justifyContent: "center",
+              minHeight: "calc(30px * var(--ui-zoom, 1))",
+              borderRadius: 8,
+              fontSize: "var(--fs-sm)",
             }}
           >
-            <Search size={12} aria-hidden="true" />
+            <Plus size={13} aria-hidden="true" />
+            <span>{t("agent.newThread")}</span>
           </button>
-          <button
-            ref={addWorkspaceBtnRef}
-            type="button"
-            className="icon-btn"
-            disabled={pickingFolders}
-            aria-label="Add workspace folder or multiple folders"
-            title="Add Workspace Folder(s)…"
-            onClick={() => void handleAddWorkspaceFolders()}
-          >
-            <FolderPlus size={13} aria-hidden="true" />
-          </button>
+        )}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <span className="eyebrow" style={{ color: "var(--ink-muted)", fontWeight: 600 }}>
+            {t("workspaces.heading")}
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+            <button
+              ref={searchToggleBtnRef}
+              type="button"
+              className={`icon-btn ${searchOpen || filterText ? "active" : ""}`}
+              aria-expanded={searchOpen || filterText.length > 0}
+              aria-controls={searchOpen || filterText.length > 0 ? "workspace-rail-filter-input" : undefined}
+              aria-label="Filter workspaces and chats"
+              title="Filter Workspaces & Chats"
+              onClick={() => {
+                setSearchOpen((prev) => {
+                  const next = !prev;
+                  if (!next) setFilterText("");
+                  else restoreRailFocus(() => searchInputRef.current);
+                  return next;
+                });
+              }}
+            >
+              <Search size={12} aria-hidden="true" />
+            </button>
+            <button
+              ref={addWorkspaceBtnRef}
+              type="button"
+              className="icon-btn"
+              disabled={pickingFolders}
+              aria-label="Add workspace folder or multiple folders"
+              title="Add Workspace Folder(s)…"
+              onClick={() => void handleAddWorkspaceFolders()}
+            >
+              <FolderPlus size={13} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1964,11 +1999,11 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
                                       display: "flex",
                                       alignItems: "center",
                                       gap: 5,
-                                      padding: "4px 6px",
-                                      borderRadius: 5,
-                                      background: isSelected ? "var(--accent-gold-wash)" : "transparent",
+                                      padding: "5px 7px",
+                                      borderRadius: 7,
+                                      background: isSelected ? "var(--bg-elevated)" : "transparent",
                                       border: isSelected
-                                        ? "1px solid var(--accent-gold-edge)"
+                                        ? "1px solid var(--border-hairline)"
                                         : "1px solid transparent",
                                       minWidth: 0,
                                     }}
@@ -2210,6 +2245,152 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
           </button>
         </div>
       )}
+
+      {/* Serene Pure Harness Quick-Access Navigation + Pinned Settings Floor */}
+      {host === "harness" && (() => {
+        const enabledScopeCount = scopeRules.filter((r) => r.enabled).length;
+        const scopeFindingsLabel =
+          findings.length > 0
+            ? `Scope & Findings (${findings.length} finding${findings.length === 1 ? "" : "s"})`
+            : enabledScopeCount > 0
+              ? `Scope & Findings (${enabledScopeCount} active scope rule${enabledScopeCount === 1 ? "" : "s"})`
+              : "Scope & Findings";
+        const httpProxyLabel = proxyRunning ? "HTTP & Proxy (MITM proxy running)" : "HTTP & Proxy";
+        const swarmDagLabel =
+          swarmSessions.length > 0
+            ? `Swarm & DAG (${swarmSessions.length} session${swarmSessions.length === 1 ? "" : "s"})`
+            : "Swarm & DAG";
+        return (
+          <nav
+            aria-label="Workbench tools and settings"
+            style={{
+              borderTop: "1px solid var(--border-hairline)",
+              padding: "8px 8px 6px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+              flexShrink: 0,
+              maxHeight: "42%",
+              minHeight: 0,
+              overflowY: "auto",
+            }}
+          >
+            <span className="eyebrow" style={{ padding: "0 8px 4px", fontSize: "var(--fs-2xs)" }}>
+              Workbench
+            </span>
+            <button
+              type="button"
+              className="sidebar-nav-item"
+              title={scopeFindingsLabel}
+              aria-label={scopeFindingsLabel}
+              onClick={() => {
+                setLeftOpen(true);
+                setActiveView("engagement");
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Shield size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  Scope &amp; Findings
+                </span>
+              </span>
+              {(findings.length > 0 || enabledScopeCount > 0) && (
+                <span className="mono" aria-hidden="true" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                  {findings.length > 0 ? findings.length : enabledScopeCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="sidebar-nav-item"
+              title={httpProxyLabel}
+              aria-label={httpProxyLabel}
+              onClick={() => {
+                openSpecialTab("repeater", "special:repeater", "HTTP Repeater");
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Globe size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  HTTP &amp; Proxy
+                </span>
+              </span>
+              {proxyRunning && <span className="agent-activity-dot ok" aria-hidden="true" />}
+            </button>
+            <button
+              type="button"
+              className="sidebar-nav-item"
+              title="Scanners & Web3"
+              aria-label="Open Scanners and Web3 Audit"
+              onClick={() => {
+                setLeftOpen(true);
+                setActiveView("scanners");
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Radar size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  Scanners &amp; Web3
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-nav-item"
+              title={swarmDagLabel}
+              aria-label={swarmDagLabel}
+              onClick={() => {
+                openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                  subtitle: "Multi-Lane Harness & DAG",
+                });
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <GitFork size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  Swarm &amp; DAG
+                </span>
+              </span>
+              {swarmSessions.length > 0 && (
+                <span className="mono" aria-hidden="true" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                  {swarmSessions.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="sidebar-nav-item"
+              title="Terminal"
+              aria-label="Open Integrated Terminal"
+              onClick={() => {
+                setBottomOpen(true);
+                setActiveBottomTab("terminal");
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Terminal size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  Terminal
+                </span>
+              </span>
+            </button>
+            <div style={{ borderTop: "1px solid var(--border-hairline)", marginTop: 4, paddingTop: 4 }}>
+              <button
+                type="button"
+                className="sidebar-nav-item"
+                title={t("settings.title")}
+                aria-label={t("settings.title")}
+                onClick={() => openSettingsAtSection("providers")}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <Settings size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                  <span>{t("settings.title")}</span>
+                </span>
+              </button>
+            </div>
+          </nav>
+        );
+      })()}
 
       <ContextMenu
         open={Boolean(ctxMenu)}
