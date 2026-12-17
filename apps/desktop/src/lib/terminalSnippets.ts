@@ -301,3 +301,13 @@ export function removeWorkspaceTerminalSnippet(
   writeMapToStorage(map);
   return next;
 }
+
+export function clearWorkspaceTerminalSnippets(rootPath: string): void {
+  const key = normalizeSnippetWorkspaceKey(rootPath);
+  if (!key || FORBIDDEN_KEYS.has(key)) return;
+  const map = readMapFromStorage();
+  if (Object.prototype.hasOwnProperty.call(map, key)) {
+    delete map[key];
+    writeMapToStorage(map);
+  }
+}

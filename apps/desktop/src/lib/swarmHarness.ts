@@ -87,7 +87,8 @@ export function computeSwarmContextStats(
       subagentsByParent.set(t.parentThreadId, list);
     }
   }
-  const collectDescendantThreads = (rootTid: string): AgentThread[] => {
+  const laneThreadIds = new Set<string>(session.lanes.map((l) => l.threadId));
+  const collectDescendantThreads = (rootTid: string, excludeRoots?: ReadonlySet<string>): AgentThread[] => {
     const out: AgentThread[] = [];
     const seen = new Set<string>([rootTid]);
     const queue = [rootTid];
@@ -95,6 +96,7 @@ export function computeSwarmContextStats(
       const cur = queue.shift()!;
       for (const child of subagentsByParent.get(cur) ?? []) {
         if (seen.has(child.id)) continue;
+        if (excludeRoots?.has(child.id)) continue;
         seen.add(child.id);
         out.push(child);
         queue.push(child.id);
@@ -108,6 +110,10 @@ export function computeSwarmContextStats(
   let completedLanes = 0;
   let pausedLanes = 0;
   let errorLanes = 0;
+  let sumLanesPrompt = 0;
+  let sumLanesCompletion = 0;
+  let sumLanesCached = 0;
+  let sumLanesTotal = 0;
   let totalPromptTokens = plannerTok;
   let totalCompletionTokens = 0;
   let totalCachedTokens = 0;
@@ -143,20 +149,37 @@ export function computeSwarmContextStats(
           totalCachedTokens: 0,
         };
 
-    let lanePrompt = 0;
-    let laneCompletion = 0;
+    let laneRawPrompt = 0;
+    let laneRawCompletion = 0;
+    let laneMirroredPrompt = 0;
+    let laneMirroredCompletion = 0;
+    let laneMirroredCached = 0;
+    let laneMirroredTotal = 0;
     if (thread) {
       for (const m of thread.messages) {
         if (m.role !== "assistant") continue;
-        lanePrompt += finiteNonNeg(m.promptTokens, 0);
-        laneCompletion += finiteNonNeg(m.completionTokens, 0);
+        laneRawPrompt += finiteNonNeg(m.promptTokens, 0);
+        laneRawCompletion += finiteNonNeg(m.completionTokens, 0);
+        laneMirroredPrompt += finiteNonNeg(m.subagentPromptTokens, 0);
+        laneMirroredCompletion += finiteNonNeg(m.subagentCompletionTokens, 0);
+        laneMirroredCached += finiteNonNeg(m.subagentCachedTokens, 0);
+        laneMirroredTotal += finiteNonNeg(m.subagentTokensUsed, 0);
       }
     }
-    let laneTotal = finiteNonNeg(tel.totalTokens, 0) || lanePrompt + laneCompletion;
-    let laneCached = finiteNonNeg(tel.totalCachedTokens, 0);
+    const laneRawTotal = finiteNonNeg(tel.totalTokens, 0) || laneRawPrompt + laneRawCompletion;
+    const laneRawCached = finiteNonNeg(tel.totalCachedTokens, 0);
+    const laneOwnPrompt = Math.max(0, laneRawPrompt - laneMirroredPrompt);
+    const laneOwnCompletion = Math.max(0, laneRawCompletion - laneMirroredCompletion);
+    const laneOwnTotal = Math.max(0, laneRawTotal - laneMirroredTotal);
+    const laneOwnCached = Math.max(0, laneRawCached - laneMirroredCached);
+
     let laneToolCalls = tel.toolCallsCount;
     let compactions = finiteNonNeg(thread?.compactionCount, 0);
-    for (const sub of collectDescendantThreads(lane.threadId)) {
+    let descPrompt = 0;
+    let descCompletion = 0;
+    let descCached = 0;
+    let descTotal = 0;
+    for (const sub of collectDescendantThreads(lane.threadId, laneThreadIds)) {
       const subTel = computeThreadTelemetry(sub);
       let subPrompt = 0;
       let subCompletion = 0;
@@ -165,14 +188,23 @@ export function computeSwarmContextStats(
         subPrompt += finiteNonNeg(m.promptTokens, 0);
         subCompletion += finiteNonNeg(m.completionTokens, 0);
       }
-      lanePrompt += subPrompt;
-      laneCompletion += subCompletion;
-      laneTotal += finiteNonNeg(subTel.totalTokens, 0) || subPrompt + subCompletion;
-      laneCached += finiteNonNeg(subTel.totalCachedTokens, 0);
+      descPrompt += subPrompt;
+      descCompletion += subCompletion;
+      descTotal += finiteNonNeg(subTel.totalTokens, 0) || subPrompt + subCompletion;
+      descCached += finiteNonNeg(subTel.totalCachedTokens, 0);
       laneToolCalls += subTel.toolCallsCount;
       compactions += finiteNonNeg(sub.compactionCount, 0);
     }
+    // Count each delegated subagent once: lane's own tokens + max(live child threads, mirrored rollup).
+    const lanePrompt = laneOwnPrompt + Math.max(descPrompt, laneMirroredPrompt);
+    const laneCompletion = laneOwnCompletion + Math.max(descCompletion, laneMirroredCompletion);
+    const laneTotal = laneOwnTotal + Math.max(descTotal, laneMirroredTotal);
+    const laneCached = laneOwnCached + Math.max(descCached, laneMirroredCached);
 
+    sumLanesPrompt += lanePrompt;
+    sumLanesCompletion += laneCompletion;
+    sumLanesCached += laneCached;
+    sumLanesTotal += laneTotal;
     totalPromptTokens += lanePrompt;
     totalCompletionTokens += laneCompletion;
     totalCachedTokens += laneCached;
@@ -210,23 +242,74 @@ export function computeSwarmContextStats(
     };
   });
 
-  // Include coordinator thread usage in harness aggregate
+  // Include coordinator thread usage in harness aggregate without double-counting mirrored lane or subagent tokens
   const coordThread = threadById.get(session.coordinatorThreadId);
   const coordinatorRunning = !!activeRunIdsByThread[session.coordinatorThreadId];
   if (coordThread) {
-    const coordFamily = [coordThread, ...collectDescendantThreads(session.coordinatorThreadId)];
-    for (const ct of coordFamily) {
-      const coordTel = computeThreadTelemetry(ct);
-      for (const m of ct.messages) {
-        if (m.role !== "assistant") continue;
-        totalPromptTokens += finiteNonNeg(m.promptTokens, 0);
-        totalCompletionTokens += finiteNonNeg(m.completionTokens, 0);
-      }
-      totalCachedTokens += finiteNonNeg(coordTel.totalCachedTokens, 0);
-      totalTokens += finiteNonNeg(coordTel.totalTokens, 0);
-      totalToolCalls += coordTel.toolCallsCount;
-      totalCompactions += finiteNonNeg(ct.compactionCount, 0);
+    const coordTel = computeThreadTelemetry(coordThread);
+    let coordRawPrompt = 0;
+    let coordRawCompletion = 0;
+    let coordMirroredPrompt = 0;
+    let coordMirroredCompletion = 0;
+    let coordMirroredCached = 0;
+    let coordMirroredTotal = 0;
+    for (const m of coordThread.messages) {
+      if (m.role !== "assistant") continue;
+      coordRawPrompt += finiteNonNeg(m.promptTokens, 0);
+      coordRawCompletion += finiteNonNeg(m.completionTokens, 0);
+      coordMirroredPrompt += finiteNonNeg(m.subagentPromptTokens, 0);
+      coordMirroredCompletion += finiteNonNeg(m.subagentCompletionTokens, 0);
+      coordMirroredCached += finiteNonNeg(m.subagentCachedTokens, 0);
+      coordMirroredTotal += finiteNonNeg(m.subagentTokensUsed, 0);
     }
+    const coordRawTotal = finiteNonNeg(coordTel.totalTokens, 0) || coordRawPrompt + coordRawCompletion;
+    const coordRawCached = finiteNonNeg(coordTel.totalCachedTokens, 0);
+    const coordOwnPrompt = Math.max(0, coordRawPrompt - coordMirroredPrompt);
+    const coordOwnCompletion = Math.max(0, coordRawCompletion - coordMirroredCompletion);
+    const coordOwnCached = Math.max(0, coordRawCached - coordMirroredCached);
+    const coordOwnTotal = Math.max(0, coordRawTotal - coordMirroredTotal);
+
+    totalToolCalls += coordTel.toolCallsCount;
+    totalCompactions += finiteNonNeg(coordThread.compactionCount, 0);
+
+    // Non-lane descendants of coordinator (lanes and their subtrees were already counted above)
+    let coordDescPrompt = 0;
+    let coordDescCompletion = 0;
+    let coordDescCached = 0;
+    let coordDescTotal = 0;
+    for (const sub of collectDescendantThreads(session.coordinatorThreadId, laneThreadIds)) {
+      const subTel = computeThreadTelemetry(sub);
+      let subPrompt = 0;
+      let subCompletion = 0;
+      for (const m of sub.messages) {
+        if (m.role !== "assistant") continue;
+        subPrompt += finiteNonNeg(m.promptTokens, 0);
+        subCompletion += finiteNonNeg(m.completionTokens, 0);
+      }
+      coordDescPrompt += subPrompt;
+      coordDescCompletion += subCompletion;
+      coordDescCached += finiteNonNeg(subTel.totalCachedTokens, 0);
+      coordDescTotal += finiteNonNeg(subTel.totalTokens, 0) || subPrompt + subCompletion;
+      totalToolCalls += subTel.toolCallsCount;
+      totalCompactions += finiteNonNeg(sub.compactionCount, 0);
+    }
+    // Add coordinator's own tokens + non-lane descendants + any mirrored remainder from deleted child threads
+    totalPromptTokens +=
+      coordOwnPrompt +
+      coordDescPrompt +
+      Math.max(0, coordMirroredPrompt - (sumLanesPrompt + coordDescPrompt));
+    totalCompletionTokens +=
+      coordOwnCompletion +
+      coordDescCompletion +
+      Math.max(0, coordMirroredCompletion - (sumLanesCompletion + coordDescCompletion));
+    totalCachedTokens +=
+      coordOwnCached +
+      coordDescCached +
+      Math.max(0, coordMirroredCached - (sumLanesCached + coordDescCached));
+    totalTokens +=
+      coordOwnTotal +
+      coordDescTotal +
+      Math.max(0, coordMirroredTotal - (sumLanesTotal + coordDescTotal));
   }
 
   return {

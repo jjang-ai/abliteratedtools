@@ -296,6 +296,7 @@ export function sanitizeHttpRecords(raw: unknown): HttpRecord[] | null {
   if (!Array.isArray(raw)) return null;
   const out: HttpRecord[] = [];
   for (const item of raw) {
+    if (out.length >= 500) break;
     const h = asRec(item);
     if (!h || typeof h.id !== "string" || !h.id.trim()) continue;
     out.push({
@@ -621,6 +622,12 @@ export function sanitizeAgentMessage(raw: unknown): AgentMessage | null {
     promptTokens: finiteNonNeg(m.promptTokens),
     completionTokens: finiteNonNeg(m.completionTokens),
     cachedTokens: finiteNonNeg(m.cachedTokens),
+    reasoningTokens: finiteNonNeg(m.reasoningTokens),
+    cacheCreationTokens: finiteNonNeg(m.cacheCreationTokens),
+    subagentTokensUsed: finiteNonNeg(m.subagentTokensUsed),
+    subagentPromptTokens: finiteNonNeg(m.subagentPromptTokens),
+    subagentCompletionTokens: finiteNonNeg(m.subagentCompletionTokens),
+    subagentCachedTokens: finiteNonNeg(m.subagentCachedTokens),
     ttftMs: finiteNonNeg(m.ttftMs),
     totalMs: finiteNonNeg(m.totalMs),
     tokensPerSec: finiteNonNeg(m.tokensPerSec),

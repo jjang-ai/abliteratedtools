@@ -54,7 +54,7 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchEntry[] = [
     sectionLabel: "Providers & Models",
     title: "OS Keychain & Owner-Only API Key Vault",
     description: "Store and rotate provider API keys safely in the 0600 local vault mirrored to Keychain.",
-    keywords: ["keychain", "vault", "api key", "secret", "token", "credentials", "openai", "anthropic", "gemini", "ollama", "openrouter", "custom"],
+    keywords: ["keychain", "vault", "api key", "secret", "token", "credentials", "openai", "anthropic", "gemini", "deepseek", "ollama", "lmstudio", "openrouter", "custom"],
   },
   {
     id: "providers.custom-url",

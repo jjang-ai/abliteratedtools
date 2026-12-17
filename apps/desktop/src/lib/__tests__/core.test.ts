@@ -691,7 +691,7 @@ test("fuzzyScore ranks camelCase & basename matches above scattered subsequences
 test("PROVIDER_PRESETS defaults to Lyber.ai with zero hardcoded model IDs and clean theme IDs", () => {
   assert.deepEqual(
     PROVIDER_PRESETS.map((p) => p.id),
-    ["lyber", "anthropic", "openai", "gemini", "openrouter", "ollama", "custom"]
+    ["lyber", "anthropic", "openai", "gemini", "deepseek", "openrouter", "ollama", "lmstudio", "custom"]
   );
   assert.equal(PROVIDER_PRESETS[0].baseUrl, "https://api.lyber.ai/v1");
 

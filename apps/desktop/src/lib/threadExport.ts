@@ -16,10 +16,38 @@ function computeSafeBacktickFence(body: string): string {
   return "`".repeat(maxRun + 1);
 }
 
+const EXPORT_SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
+  [/\blyber_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_LYBER_KEY]"],
+  [/\bsk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_ANTHROPIC_KEY]"],
+  [/\bsk-(?:proj|svcacct|live)-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_OPENAI_KEY]"],
+  [/\bsk-or-v1-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_OPENROUTER_KEY]"],
+  [/\bsk-[A-Za-z0-9]{24,}\b/g, "[REDACTED_API_KEY]"],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "[REDACTED_GITHUB_TOKEN]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_GITHUB_TOKEN]"],
+  [/\bpypi-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED_PYPI_TOKEN]"],
+  [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_ACCESS_KEY]"],
+  [/\bAIza[0-9A-Za-z_-]{30,}\b/g, "[REDACTED_GOOGLE_API_KEY]"],
+  [/\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g, "[REDACTED_SLACK_TOKEN]"],
+  [/\b(Bearer\s+)(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|[A-Za-z0-9._-]{24,})/gi, "$1[REDACTED_TOKEN]"],
+  [/((?:x-api-key|api-key|authorization)\s*[:=]\s*)(?!\[REDACTED)([^\s"'`,;]{12,})/gi, "$1[REDACTED_SECRET]"],
+];
+
+export function scrubSecretsForExport(raw: string): string {
+  if (!raw) return raw;
+  let out = raw;
+  for (const [re, replacement] of EXPORT_SECRET_PATTERNS) {
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
+
 function stripControlAndNormalizeNewlines(raw: string): string {
-  return raw
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
-    .replace(/\r\n|\r/g, "\n");
+  return scrubSecretsForExport(
+    raw
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+      .replace(/\r\n|\r/g, "\n")
+  );
 }
 
 function formatSafeInlineCode(raw: string): string {
@@ -112,7 +140,7 @@ export function exportThreadToMarkdown(thread: AgentThread, workspaceName?: stri
       for (const tc of m.toolCalls) {
         const dur = typeof tc.durationMs === "number" && Number.isFinite(tc.durationMs) ? ` (${Math.round(tc.durationMs)}ms)` : "";
         lines.push(
-          `- ${formatSafeInlineCode(tc.toolName)} [${sanitizeMarkdownTableCell(tc.status)}]${dur}: ${sanitizeMarkdownTableCell(tc.summary)}`
+          `- ${formatSafeInlineCode(tc.toolName)} [${sanitizeMarkdownTableCell(tc.status)}]${dur}: ${sanitizeMarkdownTableCell(scrubSecretsForExport(tc.summary))}`
         );
       }
       lines.push("");
@@ -200,16 +228,16 @@ export function exportThreadToJson(thread: AgentThread, workspaceName?: string):
       reasoningDurationSec: m.reasoningDurationSec ?? null,
       contextChips: (m.contextChips ?? []).map((c) => ({
         kind: c.kind,
-        label: c.label,
-        detail: c.detail,
+        label: scrubSecretsForExport(c.label),
+        detail: scrubSecretsForExport(c.detail),
       })),
-      content: m.content,
-      reasoningTrace: m.reasoningTrace ?? null,
+      content: scrubSecretsForExport(m.content),
+      reasoningTrace: m.reasoningTrace ? scrubSecretsForExport(m.reasoningTrace) : null,
       toolCalls: (m.toolCalls ?? []).map((tc) => ({
         toolName: tc.toolName,
         status: tc.status,
         scopeStatus: tc.scopeStatus ?? null,
-        summary: tc.summary,
+        summary: scrubSecretsForExport(tc.summary),
         durationMs: tc.durationMs ?? null,
         filePath: tc.filePath ?? null,
       })),

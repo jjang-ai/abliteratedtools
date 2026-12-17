@@ -781,7 +781,7 @@ export const StatusBar: React.FC = () => {
             position: "fixed",
             right: 10,
             bottom: "calc(22px * var(--ui-zoom, 1) + 8px)",
-            zIndex: 1200,
+            zIndex: 500,
             width: "min(calc(324px * var(--ui-zoom, 1)), calc(100vw - 20px))",
             maxHeight: "calc(100vh - (22px * var(--ui-zoom, 1) + 24px))",
             overflowY: "auto",

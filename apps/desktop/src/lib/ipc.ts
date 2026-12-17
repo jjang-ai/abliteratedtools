@@ -81,6 +81,45 @@ export interface StorageStats {
   totalSwarmSessions: number;
 }
 
+export interface DatabaseHealthStatus {
+  ok: boolean;
+  error: string | null;
+}
+
+export interface GlobalSearchHit {
+  workspaceRoot: string;
+  entityKind: "thread" | "finding" | "scope" | "swarm" | string;
+  entityId: string;
+  title: string;
+  snippet: string;
+}
+
+export interface TurnCheckpointRecord {
+  workspaceRoot: string;
+  threadId: string;
+  roundIdx: number;
+  reason: string;
+  payloadJson: string;
+  updatedAt: string;
+}
+
+export interface LiveRuntimeTelemetry {
+  activePtyCount: number;
+  runningBgCount: number;
+  proxyRunning: boolean;
+  proxyBindAddr: string | null;
+  pendingInterceptCount: number;
+  mcpServerCount: number;
+  tempCdpDirCount: number;
+  tempCdpBytes: number;
+  browserShotsBytes: number;
+}
+
+export interface SweepTempArtifactsResult {
+  removedItems: number;
+  reclaimedBytes: number;
+}
+
 export interface WorkspaceSnapshotPayload {
   workspaceRoot: string;
   engagementName: string;
@@ -235,6 +274,8 @@ export type AgentStreamEvent =
       promptTokens: number;
       completionTokens: number;
       cachedTokens: number;
+      reasoningTokens?: number | null;
+      cacheCreationTokens?: number | null;
       ttftMs?: number | null;
       totalMs?: number | null;
       tokensPerSec?: number | null;
@@ -644,9 +685,13 @@ export const ipc = {
     return tauriInvoke("read_file_text", { path });
   },
 
-  async writeFileText(path: string, content: string): Promise<void> {
+  async writeFileText(path: string, content: string, expectedSha256?: string | null): Promise<void> {
     if (!isTauriRuntime()) return;
-    return tauriInvoke("write_file_text", { path, content });
+    return tauriInvoke("write_file_text", {
+      path,
+      content,
+      expectedSha256: expectedSha256 ?? null,
+    });
   },
 
   async createEntry(path: string, isDir: boolean, workspaceRoot: string): Promise<void> {
@@ -1174,10 +1219,14 @@ export const ipc = {
       method: string;
       url: string;
       headers: Record<string, string>;
+      orderedHeaders?: Array<[string, string]> | null;
       body: string;
+      bodyBase64?: string | null;
       enforceScope: boolean;
       scopeRules: ScopeRule[];
       insecureTls?: boolean;
+      preserveRawPath?: boolean;
+      http1Only?: boolean;
     },
     mandatoryScopeAttestation?: boolean,
     followRedirects?: boolean
@@ -1430,6 +1479,19 @@ export const ipc = {
     });
   },
 
+  async reapplyCheckpoint(
+    id: string,
+    workspaceRoot?: string | null,
+    force?: boolean
+  ): Promise<CheckpointRecord | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke("reapply_checkpoint", {
+      id,
+      workspaceRoot: workspaceRoot?.trim() ? workspaceRoot : null,
+      force: force ?? null,
+    });
+  },
+
   async pickSaveReportPath(defaultName: string, title = "Export Assessment Report"): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     const { save } = await import("@tauri-apps/plugin-dialog");
@@ -1511,9 +1573,13 @@ export const ipc = {
     return tauriInvoke("load_workspace_dag", { workspaceRoot });
   },
 
-  async syncWorkspaceDag(workspaceRoot: string, nodes: IntentNode[]): Promise<void> {
+  async syncWorkspaceDag(workspaceRoot: string, nodes: IntentNode[], syncSeq?: number): Promise<void> {
     if (!isTauriRuntime() || !workspaceRoot.trim()) return;
-    return tauriInvoke("sync_workspace_dag", { workspaceRoot, nodesJson: JSON.stringify(nodes) });
+    return tauriInvoke("sync_workspace_dag", {
+      workspaceRoot,
+      nodesJson: JSON.stringify(nodes),
+      syncSeq: typeof syncSeq === "number" ? syncSeq : null,
+    });
   },
 
   async appendSastIgnoreRule(rootPath: string, entry: string): Promise<string> {
@@ -1642,6 +1708,11 @@ export const ipc = {
   async setProxyAllowInsecureTls(enabled: boolean): Promise<boolean> {
     if (!isTauriRuntime()) return enabled;
     return tauriInvoke("set_proxy_allow_insecure_tls", { enabled });
+  },
+
+  async setCustomProviderAllowInsecureTls(enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return enabled;
+    return tauriInvoke("set_custom_provider_allow_insecure_tls", { enabled });
   },
 
   async setActiveProxyWorkspace(workspaceRoot: string | null): Promise<void> {
@@ -1864,6 +1935,53 @@ export const ipc = {
     return tauriInvoke("get_storage_stats");
   },
 
+  async getDatabaseHealth(): Promise<DatabaseHealthStatus> {
+    if (!isTauriRuntime()) return { ok: true, error: null };
+    return tauriInvoke("get_database_health");
+  },
+
+  async acknowledgeFindingDeleted(workspaceRoot: string, findingId: string): Promise<void> {
+    if (!isTauriRuntime() || !workspaceRoot.trim() || !findingId.trim()) return;
+    return tauriInvoke("acknowledge_finding_deleted", { workspaceRoot, findingId });
+  },
+
+  async searchGlobalIndex(
+    query: string,
+    opts?: { workspaceRoot?: string | null; kind?: string | null; limit?: number }
+  ): Promise<GlobalSearchHit[]> {
+    if (!isTauriRuntime() || !query.trim()) return [];
+    return tauriInvoke("search_global_index", {
+      query,
+      workspaceRoot: opts?.workspaceRoot?.trim() ? opts.workspaceRoot : null,
+      kind: opts?.kind?.trim() ? opts.kind : null,
+      limit: opts?.limit ?? 40,
+    });
+  },
+
+  async listTurnCheckpoints(workspaceRoot: string): Promise<TurnCheckpointRecord[]> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return [];
+    return tauriInvoke("list_turn_checkpoints", { workspaceRoot });
+  },
+
+  async clearTurnCheckpoint(workspaceRoot: string, threadId: string): Promise<void> {
+    if (!isTauriRuntime() || !workspaceRoot.trim() || !threadId.trim()) return;
+    return tauriInvoke("clear_turn_checkpoint", { workspaceRoot, threadId });
+  },
+
+  async getLiveRuntimeTelemetry(workspaceRoot?: string | null): Promise<LiveRuntimeTelemetry | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke("get_live_runtime_telemetry", {
+      workspaceRoot: workspaceRoot?.trim() ? workspaceRoot : null,
+    });
+  },
+
+  async sweepTempArtifacts(workspaceRoot?: string | null): Promise<SweepTempArtifactsResult> {
+    if (!isTauriRuntime()) return { removedItems: 0, reclaimedBytes: 0 };
+    return tauriInvoke("sweep_temp_artifacts", {
+      workspaceRoot: workspaceRoot?.trim() ? workspaceRoot : null,
+    });
+  },
+
   async pruneCheckpoints(
     keepLatest: number,
     onlyReverted: boolean,
@@ -1995,6 +2113,11 @@ export const ipc = {
     return tauriInvoke("clear_workspace_agent_blackboard", { workspaceRoot });
   },
 
+  async deleteWorkspaceBlackboardEntry(workspaceRoot: string, entryId: string): Promise<boolean> {
+    if (!isTauriRuntime() || !workspaceRoot || !entryId.trim()) return false;
+    return tauriInvoke("delete_workspace_agent_blackboard_entry", { workspaceRoot, entryId });
+  },
+
   async pruneWorkspaceBlackboardForThreads(
     workspaceRoot: string,
     threadIds: string[]
@@ -2039,9 +2162,22 @@ export const ipc = {
     zenMode: boolean;
     theme: string;
     approvalPolicy: string;
+    leftOpen?: boolean;
+    bottomOpen?: boolean;
+    rightOpen?: boolean;
+    proxyRunning?: boolean;
   }): Promise<void> {
     if (!isTauriRuntime()) return;
-    return tauriInvoke("sync_native_menu_state", payload);
+    return tauriInvoke("sync_native_menu_state", {
+      shellMode: payload.shellMode,
+      zenMode: payload.zenMode,
+      theme: payload.theme,
+      approvalPolicy: payload.approvalPolicy,
+      leftOpen: payload.leftOpen ?? null,
+      bottomOpen: payload.bottomOpen ?? null,
+      rightOpen: payload.rightOpen ?? null,
+      proxyRunning: payload.proxyRunning ?? null,
+    });
   },
 
   async sendPeerStreamMessage(opts: {

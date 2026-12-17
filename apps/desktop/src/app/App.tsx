@@ -17,7 +17,12 @@ import { shouldRunAutoUpdateCheck } from "@/lib/updatePolicy";
 import { dispatchWorkbenchMenuAction } from "@/lib/menuActions";
 import { doesWatchedEventMatchTab, workspaceRootsMatch } from "@/lib/fsWatchMatch";
 import { pathBasename, relativeToRoot } from "@/lib/pathUtils";
-import { eventMatchesChord, resolveChord } from "@/lib/keybindings";
+import {
+  eventMatchesChord,
+  isAltGrPrintableEvent,
+  isTerminalReservedChord,
+  resolveChord,
+} from "@/lib/keybindings";
 import { Titlebar } from "@/features/titlebar/Titlebar";
 import { ActivityRail } from "@/features/sidebar/ActivityRail";
 import { PrimarySidebar } from "@/features/sidebar/PrimarySidebar";
@@ -39,6 +44,10 @@ export const App: React.FC = () => {
     rightWidth,
     zenMode,
     shellMode,
+    proxyRunning,
+    dbHealth,
+    sqliteCorruptColumns,
+    acknowledgeCorruptColumnsAndResumeSave,
     activeThreadPolicy,
     settings,
     osLocale,
@@ -66,6 +75,10 @@ export const App: React.FC = () => {
       rightWidth: s.rightWidth,
       zenMode: s.zenMode,
       shellMode: s.shellMode,
+      proxyRunning: s.proxyRunning,
+      dbHealth: s.dbHealth,
+      sqliteCorruptColumns: s.sqliteCorruptColumns,
+      acknowledgeCorruptColumnsAndResumeSave: s.acknowledgeCorruptColumnsAndResumeSave,
       activeThreadPolicy:
         s.threads.find((t) => t.id === s.activeThreadId)?.config.policy ??
         s.settings.defaultExecutionPolicy ??
@@ -101,6 +114,11 @@ export const App: React.FC = () => {
   const [closeGuardPrompt, setCloseGuardPrompt] = useState<{
     dirtyCount: number;
     activeRunCount: number;
+    heldInterceptCount: number;
+    activeScannerCount: number;
+    fuzzRunning: boolean;
+    runningBgCount: number;
+    proxyRunning: boolean;
     isAppQuit?: boolean;
   } | null>(null);
   const [closingInProgress, setClosingInProgress] = useState(false);
@@ -164,9 +182,24 @@ export const App: React.FC = () => {
         zenMode,
         theme: settings.customThemeOverrides ? "" : settings.themeId,
         approvalPolicy,
+        leftOpen,
+        bottomOpen,
+        rightOpen,
+        proxyRunning,
       })
       .catch(() => {});
-  }, [shellMode, zenMode, settings.themeId, settings.customThemeOverrides, activeThreadPolicy, menuSyncNonce]);
+  }, [
+    shellMode,
+    zenMode,
+    settings.themeId,
+    settings.customThemeOverrides,
+    activeThreadPolicy,
+    leftOpen,
+    bottomOpen,
+    rightOpen,
+    proxyRunning,
+    menuSyncNonce,
+  ]);
 
   // Initialize default workspace, SQLite hydration & live agent SSE event stream (StrictMode-safe)
   useEffect(() => {
@@ -205,6 +238,10 @@ export const App: React.FC = () => {
     if (stInitial.settings.proxyAllowInsecureTls) {
       ipc.setProxyAllowInsecureTls(true).catch(() => {});
     }
+    if (stInitial.settings.customProviderAllowInsecureTls) {
+      ipc.setCustomProviderAllowInsecureTls(true).catch(() => {});
+    }
+    void stInitial.refreshDbHealth();
 
     let unlistenOpenWs: (() => void) | null = null;
     const openWsListenerReady = ipc
@@ -322,7 +359,11 @@ export const App: React.FC = () => {
           action.startsWith("mode:") ||
           action.startsWith("agent:policy-") ||
           action === "toggle-zen" ||
-          action === "toggle-harness-mode"
+          action === "toggle-harness-mode" ||
+          action === "toggle-left" ||
+          action === "toggle-bottom" ||
+          action === "toggle-right" ||
+          action === "sec:toggle-proxy"
         ) {
           setMenuSyncNonce((n) => n + 1);
         }
@@ -545,14 +586,35 @@ export const App: React.FC = () => {
         st.swarmSessions.filter(
           (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
         ).length;
-      return { dirtyCount, activeRunCount };
+      const heldInterceptCount = st.interceptQueue.length;
+      const activeScannerCount = st.scannerRunning ? 1 : 0;
+      const fuzzRunning = st.fuzzRunning;
+      const runningBgCount = st.bgProcesses.filter((p) => p.status === "running").length;
+      const proxyRunningNow = st.proxyRunning;
+      const hasRisk =
+        dirtyCount > 0 ||
+        activeRunCount > 0 ||
+        heldInterceptCount > 0 ||
+        activeScannerCount > 0 ||
+        fuzzRunning ||
+        runningBgCount > 0;
+      return {
+        dirtyCount,
+        activeRunCount,
+        heldInterceptCount,
+        activeScannerCount,
+        fuzzRunning,
+        runningBgCount,
+        proxyRunning: proxyRunningNow,
+        hasRisk,
+      };
     };
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       void useWorkbenchStore.getState().persistToSqlite();
       if (bypassCloseConfirmRef.current) return;
-      const { dirtyCount, activeRunCount } = inspectCloseRisk();
-      if (dirtyCount > 0 || activeRunCount > 0) {
+      const risk = inspectCloseRisk();
+      if (risk.hasRisk) {
         e.preventDefault();
         e.returnValue = "";
       }
@@ -567,9 +629,9 @@ export const App: React.FC = () => {
         if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
           const unQ = await ipc.onWindowQuitRequested(async () => {
             if (closingRef.current) return;
-            const { dirtyCount, activeRunCount } = inspectCloseRisk();
-            if (dirtyCount > 0 || activeRunCount > 0) {
-              setCloseGuardPrompt({ dirtyCount, activeRunCount, isAppQuit: true });
+            const risk = inspectCloseRisk();
+            if (risk.hasRisk) {
+              setCloseGuardPrompt({ ...risk, isAppQuit: true });
               return;
             }
             closingRef.current = true;
@@ -578,7 +640,7 @@ export const App: React.FC = () => {
             await Promise.race([
               useWorkbenchStore.getState().persistToSqlite().catch(() => {}),
               new Promise<void>((resolve) => {
-                flushTimer = setTimeout(resolve, 1500);
+                flushTimer = setTimeout(resolve, 6000);
               }),
             ]);
             if (flushTimer !== null) clearTimeout(flushTimer);
@@ -599,36 +661,40 @@ export const App: React.FC = () => {
               return;
             }
             if (!bypassCloseConfirmRef.current) {
-              const { dirtyCount, activeRunCount } = inspectCloseRisk();
-              if (dirtyCount > 0 || activeRunCount > 0) {
+              const risk = inspectCloseRisk();
+              if (risk.hasRisk) {
                 event.preventDefault();
-                setCloseGuardPrompt({ dirtyCount, activeRunCount });
+                setCloseGuardPrompt(risk);
                 return;
               }
             }
+            // Prevent immediate OS window teardown while SQLite WAL flushes (up to 6s), then destroy cleanly
+            event.preventDefault();
             closingRef.current = true;
+            bypassCloseConfirmRef.current = true;
             let flushTimer: ReturnType<typeof setTimeout> | null = null;
             await Promise.race([
               useWorkbenchStore.getState().persistToSqlite().catch(() => {}),
               new Promise<void>((resolve) => {
-                flushTimer = setTimeout(resolve, 1500);
+                flushTimer = setTimeout(resolve, 6000);
               }),
             ]);
             if (flushTimer !== null) clearTimeout(flushTimer);
+            await curWin.destroy().catch(() => {});
           });
           if (disposed) un();
           else unlistenClose = un;
 
           // Native OS file drag-and-drop: drop over Agent Dock / Harness attaches @file context chips; elsewhere opens editor tabs
-          const unDrop = await curWin.onDragDropEvent((event) => {
+          const unDrop = await curWin.onDragDropEvent(async (event) => {
             if (disposed || event.payload.type !== "drop") return;
             const rawPaths = (event.payload.paths ?? []).filter((p): p is string => typeof p === "string" && p.trim().length > 0);
             if (rawPaths.length === 0) return;
             const pos = event.payload.position;
-            const dpr = window.devicePixelRatio || 1;
+            const scale = await curWin.scaleFactor().catch(() => window.devicePixelRatio || 1);
             const el =
               pos
-                ? (document.elementFromPoint(pos.x / dpr, pos.y / dpr) ??
+                ? (document.elementFromPoint(pos.x / (scale || 1), pos.y / (scale || 1)) ??
                     document.elementFromPoint(pos.x, pos.y))
                 : null;
             const droppedOverAgent =
@@ -754,7 +820,16 @@ export const App: React.FC = () => {
             "warning",
             `${stillDirty.length} file${stillDirty.length === 1 ? "" : "s"} could not be saved (external conflict or write error) — resolve before closing.`
           );
-          setCloseGuardPrompt({ dirtyCount: stillDirty.length, activeRunCount, isAppQuit });
+          setCloseGuardPrompt({
+            dirtyCount: stillDirty.length,
+            activeRunCount,
+            heldInterceptCount: latest.interceptQueue.length,
+            activeScannerCount: latest.scannerRunning ? 1 : 0,
+            fuzzRunning: latest.fuzzRunning,
+            runningBgCount: latest.bgProcesses.filter((p) => p.status === "running").length,
+            proxyRunning: latest.proxyRunning,
+            isAppQuit,
+          });
           setClosingInProgress(false);
           return;
         }
@@ -762,11 +837,14 @@ export const App: React.FC = () => {
       st.stopAllRuns();
       ipc.cancelActiveScanners().catch(() => {});
       ipc.cancelHttpBatch().catch(() => {});
+      if (st.interceptQueue.length > 0) {
+        await ipc.dropAllAndDisableIntercept().catch(() => {});
+      }
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
       await Promise.race([
         st.persistToSqlite().catch(() => {}),
         new Promise<void>((resolve) => {
-          flushTimer = setTimeout(resolve, 1500);
+          flushTimer = setTimeout(resolve, 6000);
         }),
       ]);
       if (flushTimer !== null) clearTimeout(flushTimer);
@@ -915,6 +993,10 @@ export const App: React.FC = () => {
           activeEl.isContentEditable);
       const isXtermFocused = Boolean(activeEl?.closest?.(".xterm"));
       const mac = isMacPlatform();
+      // Never hijack Windows/Linux AltGr printable character input (e.g. @, {, }, [, ], \, ~, €, µ)
+      if (isAltGrPrintableEvent(e, mac)) {
+        return;
+      }
       // Preserve macOS Option accents/word-nav & AltGr in text inputs and xterm terminals
       if (
         (isTextInput || isXtermFocused) &&
@@ -925,17 +1007,8 @@ export const App: React.FC = () => {
       ) {
         return;
       }
-      // Preserve standard shell control/readline chords (Ctrl+C/D/Z/W/K/L/P/N/B/A/E/U/R/J/O/S) inside xterm on Windows/Linux
-      if (
-        isXtermFocused &&
-        !mac &&
-        e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        !e.shiftKey &&
-        /^[a-z]$/i.test(e.key) &&
-        "cdzwklpnbaeurjos".includes(e.key.toLowerCase())
-      ) {
+      // Preserve unified terminal control/readline/SIGQUIT chords (including Ctrl+\) inside xterm on Windows/Linux
+      if (isXtermFocused && isTerminalReservedChord(e, mac)) {
         return;
       }
 
@@ -943,9 +1016,12 @@ export const App: React.FC = () => {
       const overrides = st.settings.keybindingOverrides;
       const matches = (id: Parameters<typeof resolveChord>[0]) =>
         eventMatchesChord(e, resolveChord(id, overrides));
+      const contextMenuOpen = Boolean(document.querySelector('[data-context-menu="true"]'));
       const modalBlocking =
         st.commandPaletteOpen ||
         st.symbolOutlineOpen ||
+        st.newFilePromptOpen ||
+        contextMenuOpen ||
         Boolean(st.pendingCloseConfirm) ||
         closeGuardOpenRef.current;
       const editorSurfaceVisible = st.shellMode === "ide" || st.harnessPeekOpen;
@@ -1219,8 +1295,14 @@ export const App: React.FC = () => {
     const onWheelPinchZoom = (e: WheelEvent) => {
       if (!e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      // Allow SVG/canvas graph views to handle their own pinch-zoom
-      if (target?.closest?.(".graph-grid, .graph-canvas, .dag-canvas, [data-custom-pinch-zoom='true']")) return;
+      // Allow SVG/canvas graph views, Monaco editor, and xterm.js terminals to handle their own zoom/scroll
+      if (
+        target?.closest?.(
+          ".graph-grid, .graph-canvas, .dag-canvas, .monaco-editor, .xterm, [data-custom-pinch-zoom='true']"
+        )
+      ) {
+        return;
+      }
       e.preventDefault();
       const now = Date.now();
       if (now - lastPinchZoomAt < 120) return;
@@ -1444,6 +1526,40 @@ export const App: React.FC = () => {
     <div className="ide-shell">
       <Titlebar />
 
+      {(!dbHealth.ok || sqliteCorruptColumns.length > 0) && (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "4px 12px",
+            background: "color-mix(in srgb, var(--sev-high) 14%, var(--bg-elevated))",
+            borderBottom: "1px solid color-mix(in srgb, var(--sev-high) 45%, var(--border-strong))",
+            fontSize: "var(--fs-2xs)",
+            color: "var(--ink-primary)",
+            flexShrink: 0,
+          }}
+        >
+          <span>
+            {!dbHealth.ok
+              ? `SQLite database boot error — session changes are in-memory only: ${dbHealth.error ?? "unavailable"}`
+              : `Autosave paused: malformed SQLite snapshot column${sqliteCorruptColumns.length === 1 ? "" : "s"} (${sqliteCorruptColumns.join(", ")}) detected to protect stored data.`}
+          </span>
+          {dbHealth.ok && sqliteCorruptColumns.length > 0 && (
+            <button
+              type="button"
+              className="pill-btn gold"
+              style={{ fontSize: "var(--fs-2xs)", padding: "2px 8px" }}
+              onClick={() => acknowledgeCorruptColumnsAndResumeSave()}
+            >
+              Acknowledge & Resume Autosave
+            </button>
+          )}
+        </div>
+      )}
+
       {shellMode === "harness" && <PureHarnessWorkspace />}
 
       <div
@@ -1604,12 +1720,69 @@ export const App: React.FC = () => {
               id="close-guard-desc"
               style={{ margin: 0, fontSize: "var(--fs-sm)", lineHeight: 1.5, color: "var(--ink-secondary)" }}
             >
-              {closeGuardPrompt.dirtyCount > 0 && closeGuardPrompt.activeRunCount > 0
-                ? `You have ${closeGuardPrompt.dirtyCount} unsaved file${closeGuardPrompt.dirtyCount === 1 ? "" : "s"} and ${closeGuardPrompt.activeRunCount} active agent run${closeGuardPrompt.activeRunCount === 1 ? "" : "s"} in progress.`
-                : closeGuardPrompt.dirtyCount > 0
-                  ? `You have ${closeGuardPrompt.dirtyCount} unsaved editor file${closeGuardPrompt.dirtyCount === 1 ? "" : "s"}. Save before closing?`
-                  : `${closeGuardPrompt.activeRunCount} active agent run${closeGuardPrompt.activeRunCount === 1 ? "" : "s"} ${closeGuardPrompt.activeRunCount === 1 ? "is" : "are"} currently running. Closing will stop active runs and flush session state.`}
+              {(() => {
+                const items: string[] = [];
+                if (closeGuardPrompt.dirtyCount > 0) {
+                  items.push(`${closeGuardPrompt.dirtyCount} unsaved editor file${closeGuardPrompt.dirtyCount === 1 ? "" : "s"}`);
+                }
+                if (closeGuardPrompt.activeRunCount > 0) {
+                  items.push(`${closeGuardPrompt.activeRunCount} active agent run${closeGuardPrompt.activeRunCount === 1 ? "" : "s"}`);
+                }
+                if (closeGuardPrompt.heldInterceptCount > 0) {
+                  items.push(`${closeGuardPrompt.heldInterceptCount} held proxy intercept${closeGuardPrompt.heldInterceptCount === 1 ? "" : "s"}`);
+                }
+                if (closeGuardPrompt.activeScannerCount > 0) {
+                  items.push("an active security scanner");
+                }
+                if (closeGuardPrompt.fuzzRunning) {
+                  items.push("an active HTTP fuzz batch");
+                }
+                if (closeGuardPrompt.runningBgCount > 0) {
+                  items.push(`${closeGuardPrompt.runningBgCount} running background process${closeGuardPrompt.runningBgCount === 1 ? "" : "es"}`);
+                }
+                if (closeGuardPrompt.proxyRunning) {
+                  items.push("local MITM proxy listener active");
+                }
+                return `Active work in progress: ${items.join(", ")}. Closing will stop active tasks and flush session state to SQLite.`;
+              })()}
             </p>
+            {closeGuardPrompt.heldInterceptCount > 0 && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                  Resolve held proxy intercepts:
+                </span>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  disabled={closingInProgress}
+                  onClick={() => {
+                    void useWorkbenchStore
+                      .getState()
+                      .resolvePendingInterceptsAndContinue("forward")
+                      .then(() => {
+                        setCloseGuardPrompt((prev) => (prev ? { ...prev, heldInterceptCount: 0 } : null));
+                      });
+                  }}
+                >
+                  Forward All ({closeGuardPrompt.heldInterceptCount})
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn danger"
+                  disabled={closingInProgress}
+                  onClick={() => {
+                    void useWorkbenchStore
+                      .getState()
+                      .resolvePendingInterceptsAndContinue("drop")
+                      .then(() => {
+                        setCloseGuardPrompt((prev) => (prev ? { ...prev, heldInterceptCount: 0 } : null));
+                      });
+                  }}
+                >
+                  Drop All
+                </button>
+              </div>
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
               <button
                 ref={closeCancelBtnRef}

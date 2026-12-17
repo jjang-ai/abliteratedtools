@@ -74,7 +74,7 @@ pub(crate) fn streaming_http_client_for(
     provider_id: &str,
     allow_insecure_tls: bool,
 ) -> Result<&'static reqwest::Client, String> {
-    let insecure = allow_insecure_tls && matches!(provider_id, "custom" | "ollama");
+    let insecure = allow_insecure_tls && matches!(provider_id, "custom" | "ollama" | "lmstudio");
     streaming_http_client_with_tls(insecure)
 }
 
@@ -3369,7 +3369,7 @@ pub fn normalize_provider_openai_base_url(
                 return format!("{normalized}/v1");
             }
         }
-    } else if provider_id == "custom" {
+    } else if provider_id == "custom" || provider_id == "lmstudio" {
         // Custom OpenAI-compat root URLs (`http://127.0.0.1:8000`, `http://localhost:1234`, etc.)
         // auto-discover `/v1/models` and must also post chat/responses to `/v1/...`!
         if let Ok(parsed) = reqwest::Url::parse(&normalized) {
@@ -16628,7 +16628,7 @@ fn is_chat_capable_model(provider_id: &str, model_id: &str) -> bool {
             }
             true
         }
-        "ollama" | "custom" => {
+        "ollama" | "lmstudio" | "custom" => {
             let blocked_local = [
                 "nomic-embed",
                 "mxbai-embed",
@@ -17140,7 +17140,7 @@ pub async fn fetch_rich_provider_models(
     let api_key = get_provider_key_async(provider_id).await;
     let requires_cloud_api_key = matches!(
         provider_id,
-        "lyber" | "openai" | "anthropic" | "gemini" | "openrouter"
+        "lyber" | "openai" | "anthropic" | "gemini" | "deepseek" | "openrouter"
     );
     if requires_cloud_api_key && api_key.is_none() {
         return Err(format!(
@@ -17357,7 +17357,7 @@ pub async fn run_provider_diagnostic(mut req: ProviderDiagnosticRequest) -> Prov
         Err(e) => return diag_err(&req, 0, started, e),
     };
     let api_key = get_provider_key_async(&req.provider_id).await;
-    if api_key.is_none() && req.provider_id != "ollama" && req.provider_id != "custom" {
+    if api_key.is_none() && !matches!(req.provider_id.as_str(), "ollama" | "lmstudio" | "custom") {
         return diag_err(
             &req,
             0,

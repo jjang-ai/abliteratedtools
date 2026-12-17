@@ -232,10 +232,59 @@ export const MODIFIER_ONLY_KEYS = new Set([
 
 const IGNORED_CAPTURE_KEYS = new Set([...MODIFIER_ONLY_KEYS, "Tab", "Escape"]);
 
+/**
+ * Detects Windows/Linux AltGr printable-character input (`Ctrl+Alt+<key>` producing a character
+ * such as `@`, `{`, `}`, `[`, `]`, `\`, `~`, `|`, `€`, `µ` on international keyboard layouts)
+ * so global shortcuts (`Mod+Alt+...`) never hijack user typing on European/non-US keyboards.
+ */
+export function isAltGrPrintableEvent(e: KeyboardEvent, mac = isMacPlatform()): boolean {
+  if (mac) return false;
+  if (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) {
+    return true;
+  }
+  if (!e.ctrlKey || !e.altKey || e.metaKey) return false;
+  if (e.key === "AltGraph") return true;
+  if (e.key.length !== 1) return false;
+  const code = e.code || "";
+  // Non-ASCII character produced under Ctrl+Alt on Windows/Linux is always AltGr text entry
+  if (e.key.charCodeAt(0) > 127) return true;
+  // ASCII symbol emitted from an alphabetic or digit physical key (e.g. AltGr+Q -> '@', AltGr+7 -> '{')
+  if (/^Key[A-Z]$/.test(code) && !/^[A-Za-z]$/.test(e.key)) return true;
+  if (/^Digit[0-9]$/.test(code) && !/^[0-9]$/.test(e.key)) return true;
+  return false;
+}
+
+/**
+ * Unified terminal chord ownership predicate: identifies standard POSIX/readline/SIGQUIT
+ * control chords (`Ctrl+C/D/Z/W/K/L/P/N/B/A/E/U/R/J/O/S`, `Ctrl+\`, `Ctrl+]`, `Ctrl+[`, `Ctrl+Space`)
+ * that must pass through directly to xterm.js on Windows/Linux instead of firing workbench shortcuts.
+ */
+export function isTerminalReservedChord(e: KeyboardEvent, mac = isMacPlatform()): boolean {
+  if (mac || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+  const keyLow = e.key.toLowerCase();
+  if (/^[a-z]$/.test(keyLow) && "cdzwklpnbaeurjos".includes(keyLow)) {
+    return true;
+  }
+  if (
+    e.key === "\\" ||
+    e.code === "Backslash" ||
+    e.key === "]" ||
+    e.code === "BracketRight" ||
+    e.key === "[" ||
+    e.code === "BracketLeft" ||
+    e.key === " " ||
+    e.code === "Space"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Captures a canonical Mod/Alt + key chord from a KeyboardEvent during remapping. */
 export function chordFromKeyboardEvent(e: KeyboardEvent): string | null {
   if (IGNORED_CAPTURE_KEYS.has(e.key)) return null;
   const mac = isMacPlatform();
+  if (isAltGrPrintableEvent(e, mac)) return null;
   // Reject non-primary platform modifier symmetrically (Ctrl on macOS, Win/Meta on Windows/Linux)
   if ((mac && e.ctrlKey) || (!mac && e.metaKey)) return null;
   const hasMod = mac ? e.metaKey : e.ctrlKey;
@@ -277,6 +326,7 @@ export function eventMatchesChord(e: KeyboardEvent, chord: string): boolean {
 
   // Platform-native Mod strictly avoids hijacking Ctrl+<key> on macOS and Win/Meta+<key> on Windows/Linux
   const mac = isMacPlatform();
+  if (isAltGrPrintableEvent(e, mac)) return false;
   if ((mac && e.ctrlKey) || (!mac && e.metaKey)) return false;
   const hasMod = mac ? e.metaKey : e.ctrlKey;
   if (needMod !== hasMod) return false;

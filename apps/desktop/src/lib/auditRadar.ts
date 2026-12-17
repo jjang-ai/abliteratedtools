@@ -657,6 +657,69 @@ export function clearWorkspaceAuditReviews(
   return empty;
 }
 
+export function remapWorkspaceAuditReviews(
+  workspaceRoot: string,
+  oldPath: string,
+  newPath: string,
+  isDir = false,
+  storage?: Pick<Storage, "getItem" | "setItem">
+): boolean {
+  const wsKey = normalizeAuditWorkspaceKey(workspaceRoot);
+  if (!wsKey) return false;
+  const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : undefined);
+  if (!store) return false;
+  const normWs = stripWindowsVerbatimPrefix(workspaceRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+  const toRel = (p: string) => {
+    const fwd = stripWindowsVerbatimPrefix(p).replace(/\\/g, "/").replace(/\/+$/, "");
+    const ci = isWindowsRootPath(workspaceRoot);
+    const cmpWs = ci ? normWs.toLowerCase() : normWs;
+    const cmpP = ci ? fwd.toLowerCase() : fwd;
+    const rel = cmpP.startsWith(`${cmpWs}/`) ? fwd.slice(normWs.length + 1) : fwd;
+    return ci ? rel.toLowerCase() : rel;
+  };
+  const oldRel = toRel(oldPath);
+  const newRel = toRel(newPath);
+  if (!oldRel || !newRel || oldRel === newRel) return false;
+  try {
+    const raw = store.getItem(AUDIT_RADAR_STORAGE_KEY);
+    if (!raw || raw.length > MAX_STORAGE_UTF8_BYTES) return false;
+    const all = sanitizeAuditReviewStorage(JSON.parse(raw));
+    const wsMap = all[wsKey];
+    if (!wsMap) return false;
+    let changed = false;
+    const nextMap: Record<string, AuditReviewState> = Object.create(null);
+    for (const [fp, st] of Object.entries(wsMap)) {
+      const firstSep = fp.indexOf("|");
+      const secondSep = firstSep >= 0 ? fp.indexOf("|", firstSep + 1) : -1;
+      if (firstSep > 0 && secondSep > firstSep) {
+        const cat = fp.slice(0, firstSep);
+        const rel = fp.slice(firstSep + 1, secondSep);
+        const rest = fp.slice(secondSep + 1);
+        let mappedRel: string | null = null;
+        if (!isDir) {
+          if (rel === oldRel) mappedRel = newRel;
+        } else if (rel === oldRel) {
+          mappedRel = newRel;
+        } else if (rel.startsWith(`${oldRel}/`)) {
+          mappedRel = `${newRel}${rel.slice(oldRel.length)}`;
+        }
+        if (mappedRel !== null) {
+          nextMap[`${cat}|${mappedRel}|${rest}`] = st;
+          changed = true;
+          continue;
+        }
+      }
+      nextMap[fp] = st;
+    }
+    if (!changed) return false;
+    all[wsKey] = nextMap;
+    store.setItem(AUDIT_RADAR_STORAGE_KEY, JSON.stringify(all));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Formats a quarantined `@AUDIT` context payload neutralizing `<untrusted_target_data>` tags
  * and control characters before attaching to the Agent Dock.

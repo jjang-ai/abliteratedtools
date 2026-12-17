@@ -6,6 +6,7 @@ import {
   ipc,
   isTauriRuntime,
   type AgentStreamEvent,
+  type DatabaseHealthStatus,
   type InterceptResolution,
   type InterceptedRequest,
   type LiveRuntimeSafetyConfig,
@@ -13,7 +14,11 @@ import {
   type ProviderKeyStatus,
   type RepeaterResponse,
   type ScannerFindingRow,
+  type ScannerRunResult,
+  type TurnCheckpointRecord,
 } from "@/lib/ipc";
+import { clearWorkspaceTerminalSnippets } from "@/lib/terminalSnippets";
+import { parseHeadersText } from "@/lib/httpExport";
 
 export type ToastKind = "info" | "success" | "warning" | "error";
 
@@ -116,12 +121,19 @@ import {
   finalizeMessageTimeline,
   type StreamDeltaOp,
 } from "@/lib/agentTimeline";
-import { AUDIT_RADAR_CATEGORIES, clearWorkspaceAuditReviews, type AuditRadarCategoryId } from "@/lib/auditRadar";
+import {
+  AUDIT_RADAR_CATEGORIES,
+  AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB,
+  clearWorkspaceAuditReviews,
+  remapWorkspaceAuditReviews,
+  type AuditRadarCategoryId,
+} from "@/lib/auditRadar";
 import {
   DEFAULT_ABLITERATED_IGNORE_TEMPLATE,
   DEFAULT_ABLITERATED_RULES_TEMPLATE,
   MAX_ABLITERATED_RULES_BYTES,
   buildExecutiveReportFindings,
+  matchesAbliteratedIgnore,
   parseAbliteratedIgnore,
   renderExecutiveAuditFallbackMarkdown,
   utf8ByteLength,
@@ -166,6 +178,7 @@ import {
   type ContextChip,
   type DetectedTool,
   type FindingItem,
+  type FuzzResultRow,
   type GitSummary,
   type HttpRecord,
   type IntentNode,
@@ -535,7 +548,64 @@ let proxyInterceptSeq = 0;
 let proxyMitmSeq = 0;
 let checkpointsRefreshSeq = 0;
 let scopeRulesSeq = 0;
+let dagSyncSeq = 0;
+let findingIdHighWater = 0;
 let confirmCloseInFlight = false;
+let confirmCloseCancelled = false;
+
+function normalizePeekOpen(
+  s: Pick<WorkbenchState, "harnessPeekOpen" | "newFilePromptOpen">,
+  nextTabs: readonly WorkbenchTab[],
+  nextPending: WorkbenchState["pendingCloseConfirm"],
+  nextNewFile = s.newFilePromptOpen
+): { harnessPeekOpen?: boolean } {
+  return nextTabs.length === 0 && !nextPending && !nextNewFile ? { harnessPeekOpen: false } : {};
+}
+
+function syncFindingIdHighWater(findings: readonly FindingItem[]): void {
+  for (const f of findings) {
+    const m = /^f-(\d+)$/i.exec(f.id);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > findingIdHighWater) {
+        findingIdHighWater = n;
+      }
+    }
+  }
+}
+
+function allocateNextFindingId(findings: readonly FindingItem[]): string {
+  syncFindingIdHighWater(findings);
+  findingIdHighWater += 1;
+  return `f-${String(findingIdHighWater).padStart(3, "0")}`;
+}
+
+export function formatActionableProviderError(providerId: string, rawErr: string): string {
+  const clean = rawErr.replace(/^Error:\s*/i, "").trim();
+  const low = clean.toLowerCase();
+  if (/econnrefused|connection refused|failed to connect|tcp connect error/i.test(low)) {
+    if (providerId === "ollama") {
+      return `Cannot reach Ollama (connection refused). Start \`ollama serve\` locally or update the Base URL in Settings → Providers.`;
+    }
+    if (providerId === "lmstudio") {
+      return `Cannot reach LM Studio (connection refused). Start the Local Server in LM Studio (port 1234) or update the Base URL in Settings → Providers.`;
+    }
+    return `Connection refused by ${providerId}. Verify the server is running and the Base URL is reachable (${clean.slice(0, 140)}).`;
+  }
+  if (/\b401\b|\b403\b|unauthorized|invalid.*api.?key|authentication/i.test(low)) {
+    return `Authentication rejected by ${providerId} (HTTP 401/403). Check or re-save your API key in Settings → Providers.`;
+  }
+  if (/\b404\b|not found|unknown model|model.*does not exist/i.test(low)) {
+    return `Endpoint or model not found on ${providerId} (HTTP 404). Verify the Base URL path (e.g. /v1) and re-sync live models in Settings → Providers.`;
+  }
+  if (/\b400\b|\b422\b|bad request|unsupported parameter|invalid_request/i.test(low)) {
+    return `Request rejected by ${providerId} (HTTP 400/422): ${clean.slice(0, 220)} — try resetting reasoning effort, wire format, or sampling params.`;
+  }
+  if (/\b429\b|rate limit|too many requests|quota/i.test(low)) {
+    return `Rate limit / quota hit on ${providerId} (HTTP 429): ${clean.slice(0, 180)}`;
+  }
+  return clean;
+}
 let persistPromise: Promise<boolean> | null = null;
 let persistPending = false;
 let lastPersistErrorToastAt = 0;
@@ -1353,6 +1423,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   proxyAutoIntercept: false,
   proxyMitmEnabled: false,
   proxyAllowInsecureTls: false,
+  customProviderAllowInsecureTls: false,
   defaultScrubWorkerEnv: true,
   defaultQuarantineUntrusted: true,
   defaultExecutionPolicy: "full-auto-lab",
@@ -1531,6 +1602,11 @@ export interface WorkbenchState {
     createNewThread?: boolean;
     postSwitchAction?: "open-swarm" | "open-explorer" | "open-scope";
     activeRunCount?: number;
+    heldInterceptCount?: number;
+    activeScannerCount?: number;
+    fuzzRunning?: boolean;
+    runningBgCount?: number;
+    proxyRunning?: boolean;
   } | null;
   cursorLine: number;
   cursorCol: number;
@@ -1674,6 +1750,53 @@ export interface WorkbenchState {
     deliverLive?: boolean;
   }) => Promise<BlackboardEntry | null>;
   clearBlackboard: () => Promise<void>;
+  deleteBlackboardEntry: (entryId: string) => Promise<boolean>;
+  // Database health, interrupted-turn checkpoints, and lifted long-running tool state
+  dbHealth: DatabaseHealthStatus;
+  sqliteCorruptColumns: string[];
+  refreshDbHealth: () => Promise<DatabaseHealthStatus>;
+  acknowledgeCorruptColumnsAndResumeSave: () => void;
+  turnCheckpointsByThread: Record<string, TurnCheckpointRecord>;
+  refreshTurnCheckpoints: () => Promise<void>;
+  dismissTurnCheckpoint: (threadId: string) => Promise<void>;
+  resumeTurnFromCheckpoint: (threadId: string) => Promise<void>;
+  findingAgentUpdatedAt: Record<string, number>;
+  scannerRunning: boolean;
+  activeScannerRun: { toolId: string; target: string; startedAtMs: number } | null;
+  lastScannerResult: ScannerRunResult | null;
+  runScannerProfileInStore: (req: Parameters<typeof ipc.runScannerProfile>[0]) => Promise<ScannerRunResult | null>;
+  clearScannerOutput: () => void;
+  sastScanRunning: boolean;
+  web3ScanRunning: boolean;
+  runWeb3SecurityScanInStore: (opts?: { subPath?: string; family?: string; includeTests?: boolean }) => Promise<SastDiagnostic[]>;
+  auditRadarRunning: boolean;
+  auditRadarReviewsVersion: number;
+  runAuditRadarScanInStore: (opts?: { includeTests?: boolean }) => Promise<Array<{ categoryId: AuditRadarCategoryId; matches: SearchMatch[] }>>;
+  lyberWorkflowRunning: boolean;
+  lyberWorkflowResult: Record<string, unknown> | null;
+  lyberWorkflowError: string | null;
+  runLyberSecurityReviewInStore: (focus?: string) => Promise<Record<string, unknown> | null>;
+  repeaterSending: boolean;
+  sendActiveRepeaterRequest: (opts?: {
+    followRedirects?: boolean;
+    preserveRawPath?: boolean;
+    http1Only?: boolean;
+    orderedHeaders?: Array<[string, string]> | null;
+    bodyBase64?: string | null;
+  }) => Promise<RepeaterResponse | null>;
+  fuzzRunning: boolean;
+  fuzzPayloadsText: string;
+  fuzzResults: FuzzResultRow[];
+  fuzzStatusMsg: string | null;
+  setFuzzPayloadsText: (text: string) => void;
+  runFuzzBatchInStore: (opts?: { insecureTls?: boolean }) => Promise<FuzzResultRow[]>;
+  cancelFuzzBatchInStore: () => Promise<void>;
+  clearFuzzResults: () => void;
+  decoderInput: string;
+  decoderOutput: string;
+  decoderOp: string;
+  decoderChain: string[];
+  setDecoderState: (patch: Partial<Pick<WorkbenchState, "decoderInput" | "decoderOutput" | "decoderOp" | "decoderChain">>) => void;
   mergeIntoActiveThread: (opts: {
     label: string;
     content: string;
@@ -1933,6 +2056,7 @@ export interface WorkbenchState {
   synthesizeSwarm: (swarmId: string, opts?: { auto?: boolean }) => void;
   selectSwarmSession: (swarmId: string | null) => void;
   deleteSwarmSession: (swarmId: string) => void;
+  retrySwarmPlanning: (swarmId: string) => Promise<boolean>;
   resolveToolApproval: (
     approvalId: string,
     approved: boolean,
@@ -1958,6 +2082,10 @@ export interface WorkbenchState {
     checkpointId: string,
     opts?: { silent?: boolean; allowDuringBatch?: boolean }
   ) => Promise<{ ok: boolean; error?: string; stale?: boolean }>;
+  reapplyCheckpointById: (
+    checkpointId: string,
+    opts?: { silent?: boolean }
+  ) => Promise<{ ok: boolean; error?: string; stale?: boolean }>;
   revertCheckpointsBatchLifo: (checkpointIdsLifo: string[]) => Promise<{
     revertedCount: number;
     totalAttempted: number;
@@ -1982,8 +2110,10 @@ export interface WorkbenchState {
   removeScopeRule: (id: string) => void;
   createFinding: () => FindingItem;
   promoteSastToFinding: (diag: SastDiagnostic) => FindingItem;
+  promoteAndOpenFinding: (partial: Partial<Omit<FindingItem, "id">> & { title: string }) => FindingItem;
   updateFinding: (id: string, patch: Partial<FindingItem>) => void;
   deleteFinding: (id: string) => void;
+  resolvePendingInterceptsAndContinue: (action: "forward" | "drop") => Promise<void>;
   addIntentNode: (opts?: Partial<Omit<IntentNode, "id">>) => IntentNode;
   updateIntentNode: (id: string, patch: Partial<Omit<IntentNode, "id">>) => void;
   moveIntentNode: (id: string, x: number, y: number) => void;
@@ -2310,6 +2440,29 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   harnessRightWidth: INITIAL_LAYOUT.harnessRightWidth,
   workspaceMemories: [],
   blackboardEntries: [],
+  dbHealth: { ok: true, error: null },
+  sqliteCorruptColumns: [],
+  turnCheckpointsByThread: {},
+  findingAgentUpdatedAt: {},
+  scannerRunning: false,
+  activeScannerRun: null,
+  lastScannerResult: null,
+  sastScanRunning: false,
+  web3ScanRunning: false,
+  auditRadarRunning: false,
+  auditRadarReviewsVersion: 0,
+  lyberWorkflowRunning: false,
+  lyberWorkflowResult: null,
+  lyberWorkflowError: null,
+  repeaterSending: false,
+  fuzzRunning: false,
+  fuzzPayloadsText: "admin\n1' OR '1'='1\n../etc/passwd\n{{7*7}}\n<script>alert(1)</script>",
+  fuzzResults: [],
+  fuzzStatusMsg: null,
+  decoderInput: "",
+  decoderOutput: "",
+  decoderOp: "base64_decode",
+  decoderChain: [],
   lyberAccountStatus: null,
   signingInLyber: false,
 
@@ -2850,6 +3003,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       clearWorkspaceSastBaseline(trimmed);
       clearWorkspaceAuditReviews(trimmed);
       clearWorkspaceUiState(trimmed);
+      clearWorkspaceTerminalSnippets(trimmed);
+      unhideWorkspacePath(trimmed);
     }
 
     if (isCurrent && removeEpoch !== null && workspaceLifecycleSeq !== removeEpoch) {
@@ -2909,6 +3064,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         sastFullScanSeq += 1;
         sastFileRefreshSeq.clear();
         checkpointsRefreshSeq += 1;
+        dagSyncSeq += 1;
+        findingIdHighWater = 0;
         activeDispatchSeqByThread.clear();
         cancelledPendingSeqByThread.clear();
         lifecycleCancelSeqByThread.clear();
@@ -2979,6 +3136,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           repeaterNextSeq: 2,
           workspaceMemories: [],
           blackboardEntries: [],
+          sqliteCorruptColumns: [],
+          turnCheckpointsByThread: {},
+          findingAgentUpdatedAt: {},
+          scannerRunning: false,
+          activeScannerRun: null,
+          lastScannerResult: null,
+          sastScanRunning: false,
+          web3ScanRunning: false,
+          auditRadarRunning: false,
+          lyberWorkflowRunning: false,
+          lyberWorkflowResult: null,
+          lyberWorkflowError: null,
+          repeaterSending: false,
+          fuzzRunning: false,
+          fuzzResults: [],
+          fuzzStatusMsg: null,
           bgProcesses: [],
           selectedBgProcessId: null,
           auditLogs: [],
@@ -3059,7 +3232,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         curState.swarmSessions.filter(
           (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
         ).length;
-      if (dirtyEditors.length > 0 || activeRunCount > 0) {
+      const heldInterceptCount = curState.interceptQueue.length;
+      const activeScannerCount = curState.scannerRunning ? 1 : 0;
+      const fuzzRunning = curState.fuzzRunning;
+      const runningBgCount = curState.bgProcesses.filter((p) => p.status === "running").length;
+      const proxyRunning = curState.proxyRunning;
+      if (
+        dirtyEditors.length > 0 ||
+        activeRunCount > 0 ||
+        heldInterceptCount > 0 ||
+        activeScannerCount > 0 ||
+        fuzzRunning
+      ) {
         set((s) => ({
           ...(dirtyEditors.length > 0 ? { activeTabId: dirtyEditors[0].id } : {}),
           pendingCloseConfirm: {
@@ -3070,6 +3254,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             createNewThread: opts?.createNewThread,
             postSwitchAction: opts?.postSwitchAction,
             activeRunCount,
+            heldInterceptCount,
+            activeScannerCount,
+            fuzzRunning,
+            runningBgCount,
+            proxyRunning,
           },
           ...(s.shellMode === "harness" ? { harnessPeekOpen: true } : {}),
         }));
@@ -3130,13 +3319,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         recentlyStoppedRuns.clear();
         ipc.cancelActiveScanners().catch(() => {});
         ipc.cancelHttpBatch().catch(() => {});
-        // Atomically disarm Intercept & drop all held requests BEFORE switching proxy workspace
-        // so held traffic from the previous engagement can never be forwarded into the new one.
+        // Lock proxy scope to fail-closed & drop held intercepts BEFORE switching proxy workspace
+        // so traffic from Workspace A can never leak under Workspace B's rules during transition.
+        scopeRulesSeq += 1;
         if (get().proxyRunning || get().proxyIntercepting || get().interceptQueue.length > 0) {
           await ipc.dropAllAndDisableIntercept().catch(() => {});
           set({ proxyIntercepting: false, interceptQueue: [] });
         }
+        await ipc.updateProxyScopeRules([], { workspaceRoot: null, seq: scopeRulesSeq }).catch(() => {});
         await ipc.setActiveProxyWorkspace(root).catch(() => {});
+        dagSyncSeq += 1;
+        findingIdHighWater = 0;
         activeDispatchSeqByThread.clear();
         cancelledPendingSeqByThread.clear();
         lifecycleCancelSeqByThread.clear();
@@ -3148,6 +3341,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         sastFullScanSeq += 1;
         sastFileRefreshSeq.clear();
         checkpointsRefreshSeq += 1;
+        dagSyncSeq += 1;
+        findingIdHighWater = 0;
         if (prevThreadIds.length > 0) {
           ipc.cleanupThreadRuntimeState(prevThreadIds).catch(() => {});
         }
@@ -3270,6 +3465,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         repeaterNextSeq: 2,
         workspaceMemories: [],
         blackboardEntries: [],
+        sqliteCorruptColumns: [],
+        turnCheckpointsByThread: {},
+        findingAgentUpdatedAt: {},
+        scannerRunning: false,
+        activeScannerRun: null,
+        lastScannerResult: null,
+        sastScanRunning: false,
+        web3ScanRunning: false,
+        auditRadarRunning: false,
+        lyberWorkflowRunning: false,
+        lyberWorkflowResult: null,
+        lyberWorkflowError: null,
+        repeaterSending: false,
+        fuzzRunning: false,
+        fuzzResults: [],
+        fuzzStatusMsg: null,
         harnessPeekOpen: false,
         recentFilesVersion: get().recentFilesVersion + 1,
       });
@@ -3291,6 +3502,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         queuedPromptsByThread: {},
         workspaceMemories: [],
         blackboardEntries: [],
+        sqliteCorruptColumns: [],
+        turnCheckpointsByThread: {},
+        findingAgentUpdatedAt: {},
+        scannerRunning: false,
+        activeScannerRun: null,
+        lastScannerResult: null,
+        sastScanRunning: false,
+        web3ScanRunning: false,
+        auditRadarRunning: false,
+        lyberWorkflowRunning: false,
+        lyberWorkflowResult: null,
+        lyberWorkflowError: null,
+        repeaterSending: false,
+        fuzzRunning: false,
+        fuzzResults: [],
+        fuzzStatusMsg: null,
         harnessPeekOpen: false,
         recentFilesVersion: s.recentFilesVersion + 1,
       }));
@@ -3353,6 +3580,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     runPostSwitchAction(opts?.postSwitchAction);
     void get().refreshGitSummary();
     void get().refreshCheckpoints();
+    void get().refreshTurnCheckpoints();
     void get().refreshWorkspaceCatalog();
     return true;
   },
@@ -3933,6 +4161,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         agentActivity: pruneTouchedTabs(s.agentActivity, nextTabs),
         attachedChipsByThread: nextByThread,
         attachedChips: nextByThread[s.activeThreadId] ?? [],
+        ...normalizePeekOpen(s, nextTabs, s.pendingCloseConfirm),
       };
     });
     void get().persistToSqlite();
@@ -4238,11 +4467,39 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     st.closeTabsToRight(anchorId);
   },
 
-  cancelPendingClose: () =>
+  cancelPendingClose: () => {
+    confirmCloseCancelled = true;
+    set((s) => {
+      const mode = s.pendingCloseConfirm?.mode;
+      const shouldCollapsePeek =
+        s.shellMode === "harness" &&
+        Boolean(s.pendingCloseConfirm) &&
+        (s.openTabs.length === 0 || mode === "switch-workspace" || mode === "quit-app");
+      return {
+        pendingCloseConfirm: null,
+        ...(shouldCollapsePeek ? { harnessPeekOpen: false } : {}),
+      };
+    });
+  },
+
+  resolvePendingInterceptsAndContinue: async (action) => {
+    const queue = [...get().interceptQueue];
+    for (const item of queue) {
+      await ipc
+        .resolveProxyIntercept(item.id, { action })
+        .catch(() => {});
+    }
     set((s) => ({
-      pendingCloseConfirm: null,
-      ...(s.shellMode === "harness" && s.pendingCloseConfirm ? { harnessPeekOpen: false } : {}),
-    })),
+      interceptQueue: [],
+      pendingCloseConfirm: s.pendingCloseConfirm
+        ? { ...s.pendingCloseConfirm, heldInterceptCount: 0 }
+        : null,
+    }));
+    get().pushToast(
+      "info",
+      `${action === "forward" ? "Forwarded" : "Dropped"} ${queue.length} held intercept${queue.length === 1 ? "" : "s"}`
+    );
+  },
 
   confirmPendingClose: async (saveFirst) => {
     if (confirmCloseInFlight) return;
@@ -4251,6 +4508,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const startRoot = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     confirmCloseInFlight = true;
+    confirmCloseCancelled = false;
 
     const getDynamicTargetDirtyIds = () => {
       if (pending.mode === "switch-workspace" || pending.mode === "quit-app") {
@@ -4353,7 +4611,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (
         workspaceLifecycleSeq !== startEpoch ||
         get().workspaceRoot !== startRoot ||
-        !get().pendingCloseConfirm
+        confirmCloseCancelled
       ) {
         return;
       }
@@ -4364,7 +4622,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ipc.cancelHttpBatch().catch(() => {});
         await Promise.race([
           get().persistToSqlite().catch(() => false),
-          new Promise((resolve) => setTimeout(resolve, 1800)),
+          new Promise((resolve) => setTimeout(resolve, 6000)),
         ]);
         await ipc.confirmAppQuit();
       } else if (pending.mode === "switch-workspace" && pending.targetWorkspaceRoot) {
@@ -4395,13 +4653,30 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       st.swarmSessions.filter(
         (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
       ).length;
-    if (dirtyEditors.length > 0 || activeRunCount > 0) {
+    const heldInterceptCount = st.interceptQueue.length;
+    const activeScannerCount = st.scannerRunning ? 1 : 0;
+    const fuzzRunning = st.fuzzRunning;
+    const runningBgCount = st.bgProcesses.filter((p) => p.status === "running").length;
+    const proxyRunning = st.proxyRunning;
+    if (
+      dirtyEditors.length > 0 ||
+      activeRunCount > 0 ||
+      heldInterceptCount > 0 ||
+      activeScannerCount > 0 ||
+      fuzzRunning ||
+      runningBgCount > 0
+    ) {
       set((s) => ({
         ...(dirtyEditors.length > 0 ? { activeTabId: dirtyEditors[0].id } : {}),
         pendingCloseConfirm: {
           mode: "quit-app",
           tabIds: dirtyEditors.map((t) => t.id),
           activeRunCount,
+          heldInterceptCount,
+          activeScannerCount,
+          fuzzRunning,
+          runningBgCount,
+          proxyRunning,
         },
         ...(s.shellMode === "harness" ? { harnessPeekOpen: true } : {}),
       }));
@@ -4409,7 +4684,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     await Promise.race([
       get().persistToSqlite().catch(() => false),
-      new Promise((resolve) => setTimeout(resolve, 1500)),
+      new Promise((resolve) => setTimeout(resolve, 6000)),
     ]);
     await ipc.confirmAppQuit();
   },
@@ -4848,7 +5123,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const nextTab: WorkbenchTab = {
           ...t,
           id: newId,
-          title: t.kind === "diff" ? `Diff: ${pathBasename(updatedPath)}` : pathBasename(updatedPath),
+          title:
+            t.kind === "diff"
+              ? t.checkpointId
+                ? `Checkpoint: ${pathBasename(updatedPath)}`
+                : `Diff: ${pathBasename(updatedPath)}`
+              : pathBasename(updatedPath),
           subtitle:
             t.kind === "image" && s.workspaceRoot
               ? relativeToRoot(s.workspaceRoot, updatedPath)
@@ -4954,12 +5234,32 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ...batch,
         matches: batch.matches.map((m) => {
           const up = mapPath(m.filePath);
-          return up ? { ...m, filePath: up } : m;
+          return up
+            ? {
+                ...m,
+                filePath: up,
+                relativePath: s.workspaceRoot ? relativeToRoot(s.workspaceRoot, up) : m.relativePath,
+              }
+            : m;
         }),
       }));
+      const findings = s.findings.map((f) => {
+        if (!f.filePath) return f;
+        const up = mapPath(f.filePath);
+        if (!up) return f;
+        const nextRel = s.workspaceRoot ? relativeToRoot(s.workspaceRoot, up) : up;
+        const oldRel = s.workspaceRoot ? relativeToRoot(s.workspaceRoot, f.filePath) : f.filePath;
+        const nextTarget =
+          f.target && (f.target === oldRel || f.target.startsWith(`${oldRel}:`))
+            ? `${nextRel}${f.target.slice(oldRel.length)}`
+            : f.target;
+        return { ...f, filePath: up, target: nextTarget };
+      });
+      let radarRemapped = false;
       if (s.workspaceRoot) {
         remapWorkspaceRecentFile(s.workspaceRoot, oldPath, newPath, isDir);
         remapWorkspaceBookmarks(s.workspaceRoot, oldPath, newPath, isDir);
+        radarRemapped = remapWorkspaceAuditReviews(s.workspaceRoot, oldPath, newPath, isDir);
       }
       return {
         openTabs,
@@ -4973,10 +5273,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         editorNavHistory,
         sastDiagnostics,
         auditRadarBatches,
+        findings,
         attachedChipsByThread: nextByThread,
         attachedChips: nextByThread[s.activeThreadId] ?? [],
         recentFilesVersion: s.workspaceRoot ? s.recentFilesVersion + 1 : s.recentFilesVersion,
         bookmarksVersion: s.workspaceRoot ? s.bookmarksVersion + 1 : s.bookmarksVersion,
+        auditRadarReviewsVersion: radarRemapped ? s.auditRadarReviewsVersion + 1 : s.auditRadarReviewsVersion,
       };
     }),
 
@@ -4997,13 +5299,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       };
       const preserveDirty = Boolean(opts?.preserveDirty);
       const closedIds = new Set<string>();
-      let anyPreservedDirty = false;
+      const preservedDirtyPaths: string[] = [];
+      const isPreservedDirtyPath = (fp?: string) =>
+        Boolean(fp && preservedDirtyPaths.some((p) => pathsEqualCrossPlatform(p, fp)));
       const remaining: WorkbenchTab[] = [];
       for (const t of s.openTabs) {
         const isFileBacked = t.kind === "editor" || t.kind === "image" || t.kind === "diff";
         if (isFileBacked && matches(t.filePath)) {
           if (preserveDirty && t.kind === "editor" && t.dirty) {
-            anyPreservedDirty = true;
+            if (t.filePath) preservedDirtyPaths.push(t.filePath);
             if (!t.deletedOnDisk) {
               preservedDirtyNames.push(t.title);
             }
@@ -5015,7 +5319,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           remaining.push(t);
         }
       }
-      const closedTabsHistory = s.closedTabsHistory.filter((h) => !matches(h.filePath));
+      const anyPreservedDirty = preservedDirtyPaths.length > 0;
+      const closedTabsHistory = s.closedTabsHistory.filter(
+        (h) => !matches(h.filePath) || isPreservedDirtyPath(h.filePath)
+      );
       const nextActive = remaining.some((t) => t.id === s.activeTabId)
         ? s.activeTabId
         : remaining[0]?.id ?? null;
@@ -5028,11 +5335,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             : null;
       }
       const activeEditorSelection =
-        !anyPreservedDirty && s.activeEditorSelection && matches(s.activeEditorSelection.filePath)
+        s.activeEditorSelection &&
+        matches(s.activeEditorSelection.filePath) &&
+        !isPreservedDirtyPath(s.activeEditorSelection.filePath)
           ? null
           : s.activeEditorSelection;
       const pendingJump =
-        !anyPreservedDirty && s.pendingJump && matches(s.pendingJump.filePath) ? null : s.pendingJump;
+        s.pendingJump && matches(s.pendingJump.filePath) && !isPreservedDirtyPath(s.pendingJump.filePath)
+          ? null
+          : s.pendingJump;
       const editorNavHistory = anyPreservedDirty
         ? s.editorNavHistory
         : pruneEditorNavForDeletedFile(s.editorNavHistory, targetPath, isDir);
@@ -5043,21 +5354,36 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         matches: batch.matches.filter((m) => !matches(m.filePath)),
       }));
       const nextSplit = remaining.some((t) => t.id === s.splitTabId) ? s.splitTabId : null;
-      const nextByThread = anyPreservedDirty
-        ? s.attachedChipsByThread
-        : pruneChipsMap(s.attachedChipsByThread, (c) => {
-            if (c.kind !== "file") return false;
-            if (c.id.startsWith("file:")) return matches(c.id.slice(5));
-            if (c.id.startsWith("sel:")) {
-              const rest = c.id.slice(4);
-              const origFp = rest.replace(/:\d+-\d+$/, "");
-              return matches(origFp);
+      const nextByThread = pruneChipsMap(s.attachedChipsByThread, (c) => {
+        if (c.kind === "image" && c.id.startsWith("img:")) {
+          const fp = c.id.slice(4);
+          return matches(fp) && !isPreservedDirtyPath(fp);
+        }
+        if (c.kind !== "file") return false;
+        if (c.id.startsWith("file:")) {
+          const fp = c.id.slice(5);
+          return matches(fp) && !isPreservedDirtyPath(fp);
+        }
+        if (c.id.startsWith("sel:")) {
+          const rest = c.id.slice(4);
+          const origFp = rest.replace(/:\d+-\d+$/, "");
+          return matches(origFp) && !isPreservedDirtyPath(origFp);
+        }
+        return false;
+      });
+      if (s.workspaceRoot) {
+        if (!anyPreservedDirty) {
+          pruneWorkspaceRecentFile(s.workspaceRoot, targetPath, isDir);
+          pruneWorkspaceBookmarks(s.workspaceRoot, targetPath, isDir);
+        } else if (isDir) {
+          // Prune closed clean sibling tabs under the deleted directory while retaining preserved dirty files
+          for (const t of s.openTabs) {
+            if (closedIds.has(t.id) && t.filePath) {
+              pruneWorkspaceRecentFile(s.workspaceRoot, t.filePath, false);
+              pruneWorkspaceBookmarks(s.workspaceRoot, t.filePath, false);
             }
-            return false;
-          });
-      if (s.workspaceRoot && !anyPreservedDirty) {
-        pruneWorkspaceRecentFile(s.workspaceRoot, targetPath, isDir);
-        pruneWorkspaceBookmarks(s.workspaceRoot, targetPath, isDir);
+          }
+        }
       }
       return {
         openTabs: remaining,
@@ -5076,7 +5402,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         attachedChips: nextByThread[s.activeThreadId] ?? [],
         recentFilesVersion: s.workspaceRoot ? s.recentFilesVersion + 1 : s.recentFilesVersion,
         bookmarksVersion: s.workspaceRoot ? s.bookmarksVersion + 1 : s.bookmarksVersion,
-        ...(remaining.length === 0 && !s.newFilePromptOpen ? { harnessPeekOpen: false } : {}),
+        ...normalizePeekOpen(s, remaining, nextPending),
       };
     });
     if (preservedDirtyNames.length > 0) {
@@ -5526,7 +5852,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         };
       });
       let pendingCloseConfirm = s.pendingCloseConfirm;
-      if (becameClean && pendingCloseConfirm && pendingCloseConfirm.tabIds.includes(id)) {
+      if (
+        !confirmCloseInFlight &&
+        becameClean &&
+        pendingCloseConfirm &&
+        pendingCloseConfirm.tabIds.includes(id)
+      ) {
         const remainingIds = pendingCloseConfirm.tabIds.filter((tid) => tid !== id);
         pendingCloseConfirm = remainingIds.length > 0 ? { ...pendingCloseConfirm, tabIds: remainingIds } : null;
       }
@@ -6256,6 +6587,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             ? null
             : s.composerDraftSeed,
         agentActivity: { ...pruneTouchedTabs(s.agentActivity, nextTabs), threadUnseen: nextThreadUnseen },
+        ...normalizePeekOpen(s, nextTabs, s.pendingCloseConfirm),
       };
     });
     void syncPeerDirectoryToBackend(get());
@@ -7101,12 +7433,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     } catch (e) {
       if (providerSyncSeq[providerId] === seq) {
         const errStr = String(e);
+        const actionableErr = formatActionableProviderError(providerId, errStr);
         const isUnconfiguredKey = /no api key configured/i.test(errStr);
         // Suppress scary red sync error banners on clean keyless first-run boot!
         set((s) => ({
           providerSyncErrorsByProvider: {
             ...s.providerSyncErrorsByProvider,
-            [providerId]: !opts?.notify && isUnconfiguredKey ? null : errStr,
+            [providerId]: !opts?.notify && isUnconfiguredKey ? null : actionableErr,
           },
         }));
         // Clear cached models ONLY on explicit auth/config rejection (401/403/no API key); preserve
@@ -7119,7 +7452,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           get().setRemoteModels(providerId, []);
         }
         if (opts?.notify) {
-          get().pushToast("error", `Model discovery failed (${providerId}): ${errStr}`);
+          get().pushToast("error", `Model discovery failed (${providerId}): ${actionableErr}`);
         }
       }
       return [];
@@ -7369,6 +7702,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       lifecycleCancelSeqByThread.set(tid, (lifecycleCancelSeqByThread.get(tid) ?? 0) + 1);
       clearThreadPendingDeltas(tid);
       activeDispatchSeqByThread.delete(tid);
+      lastFatalCompactionErrorByThread.delete(tid);
       cancelledPendingSeqByThread.delete(tid);
       activeTurnRecoveryByThread.delete(tid);
     }
@@ -7473,6 +7807,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           ...pruneTouchedTabs(s.agentActivity, nextTabs),
           threadUnseen: nextThreadUnseen,
         },
+        ...normalizePeekOpen(s, nextTabs, s.pendingCloseConfirm),
       };
     });
     void syncPeerDirectoryToBackend(get());
@@ -7481,6 +7816,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().pushToast("info", `Deleted swarm "${swarmTitle}"`);
       get().announce(`Deleted swarm session ${swarmTitle}`);
     }
+  },
+
+  retrySwarmPlanning: async (swarmId) => {
+    const sess = get().swarmSessions.find((sw) => sw.id === swarmId);
+    if (!sess) return false;
+    if (sess.lanes.length > 0) {
+      get().resumePausedSwarmLanes(swarmId);
+      return true;
+    }
+    const { objective, laneCountRequested, readOnlyLanes, tokenBudget } = sess;
+    get().deleteSwarmSession(swarmId);
+    const relaunched = await get().launchAgentSwarm({
+      objective,
+      desiredLanes: laneCountRequested,
+      readOnlyLanes,
+      tokenBudget: tokenBudget ?? null,
+    });
+    return Boolean(relaunched);
   },
 
   stopSwarm: (swarmId, opts) => {
@@ -7769,7 +8122,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         runId: planRunId,
         zdrEnabled: latestThread.config.zdrEnabled,
         maxOutputTokensLimit: maxOutput ?? null,
-        allowInsecureTls: Boolean(get().settings.proxyAllowInsecureTls),
+        allowInsecureTls: Boolean(get().settings.customProviderAllowInsecureTls),
       });
     } catch (err) {
       activePlanningRunIdBySwarm.delete(swarmId);
@@ -8628,6 +8981,26 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       const syncRevertedFile = (rec: CheckpointRecord) => {
         const normPath = normalizeWorkspaceFilePath(get(), rec.filePath);
+        // Close stale Git Diff tabs for this file so outdated diffs are never shown post-revert
+        set((s) => {
+          const nextTabs = s.openTabs.filter(
+            (t) =>
+              !(
+                t.kind === "diff" &&
+                !t.checkpointId &&
+                t.filePath &&
+                pathsEqualCrossPlatform(normalizeWorkspaceFilePath(s, t.filePath), normPath)
+              )
+          );
+          if (nextTabs.length === s.openTabs.length) return s;
+          const ids = new Set(nextTabs.map((t) => t.id));
+          return {
+            openTabs: nextTabs,
+            activeTabId: s.activeTabId && ids.has(s.activeTabId) ? s.activeTabId : (nextTabs[0]?.id ?? null),
+            splitTabId: s.splitTabId && ids.has(s.splitTabId) ? s.splitTabId : null,
+            ...normalizePeekOpen(s, nextTabs, s.pendingCloseConfirm),
+          };
+        });
         if (rec.beforeContent === null) {
           // File did not exist before edit and was removed on revert — atomically prune tabs, nav, bookmarks & SAST diagnostics
           get().closeTabsUnderPath(normPath, false);
@@ -8676,6 +9049,110 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         get().pushToast("error", `Revert failed: ${errText}`);
         get().announce(`Revert failed: ${errText}`);
       }
+      return { ok: false, error: errText };
+    }
+  },
+
+  reapplyCheckpointById: async (checkpointId, opts) => {
+    const silent = Boolean(opts?.silent);
+    if (get().revertingCheckpoints) {
+      const msg = "Wait for active checkpoint operation to finish";
+      if (!silent) get().pushToast("info", msg);
+      return { ok: false, error: msg };
+    }
+    if (Object.keys(get().activeRunIdsByThread).length > 0) {
+      const msg = "Stop active agent runs before re-applying a file checkpoint";
+      if (!silent) get().pushToast("info", msg);
+      return { ok: false, error: msg };
+    }
+    const startRoot = get().workspaceRoot;
+    const startEpoch = workspaceLifecycleSeq;
+    try {
+      let reapplied: CheckpointRecord | null;
+      try {
+        reapplied = await ipc.reapplyCheckpoint(checkpointId, startRoot, false);
+      } catch (firstErr) {
+        const firstMsg = String(firstErr);
+        if (firstMsg.includes("EXTERNAL_MODIFICATION:")) {
+          const detail = firstMsg.replace(/^.*?EXTERNAL_MODIFICATION:\s*/, "");
+          const confirmed =
+            !silent &&
+            typeof window !== "undefined" &&
+            window.confirm(
+              `${detail}\n\nOverwrite current disk edits and re-apply checkpoint ${checkpointId}?`
+            );
+          if (!confirmed) {
+            const msg = `Redo paused: ${detail}`;
+            if (!silent) get().pushToast("warning", msg);
+            return { ok: false, error: msg };
+          }
+          reapplied = await ipc.reapplyCheckpoint(checkpointId, startRoot, true);
+        } else {
+          throw firstErr;
+        }
+      }
+      if (!reapplied) {
+        const msg = "Checkpoint not found or not currently reverted";
+        if (!silent) get().pushToast("info", msg);
+        return { ok: false, error: msg };
+      }
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+        return { ok: false, stale: true, error: "Workspace changed during redo" };
+      }
+      const syncReapplied = (rec: CheckpointRecord) => {
+        const normPath = normalizeWorkspaceFilePath(get(), rec.filePath);
+        set((s) => {
+          const nextTabs = s.openTabs.filter(
+            (t) =>
+              !(
+                t.kind === "diff" &&
+                !t.checkpointId &&
+                t.filePath &&
+                pathsEqualCrossPlatform(normalizeWorkspaceFilePath(s, t.filePath), normPath)
+              )
+          );
+          if (nextTabs.length === s.openTabs.length) return s;
+          const ids = new Set(nextTabs.map((t) => t.id));
+          return {
+            openTabs: nextTabs,
+            activeTabId: s.activeTabId && ids.has(s.activeTabId) ? s.activeTabId : (nextTabs[0]?.id ?? null),
+            splitTabId: s.splitTabId && ids.has(s.splitTabId) ? s.splitTabId : null,
+            ...normalizePeekOpen(s, nextTabs, s.pendingCloseConfirm),
+          };
+        });
+        if (rec.toolName === "fs_delete_file" || rec.toolName === "fs_move_file:source") {
+          get().closeTabsUnderPath(normPath, false);
+        } else {
+          const matchedTab = findOpenEditorTab(get().openTabs, normPath);
+          if (matchedTab) {
+            get().markTabSaved(matchedTab.id, rec.afterContent, true);
+          }
+          void get().refreshFileSastDiagnostics(normPath);
+        }
+      };
+      syncReapplied(reapplied);
+      if (reapplied.linkedCheckpointId && isTauriRuntime()) {
+        const linked = await ipc.getCheckpoint(reapplied.linkedCheckpointId).catch(() => null);
+        if (linked && workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+          syncReapplied(linked);
+        }
+      }
+      get().bumpExplorerRefresh();
+      void get().refreshGitSummary();
+      get().bumpGitRefresh();
+      await get().refreshCheckpoints();
+      if (!silent) {
+        const msg = `Re-applied checkpoint ${reapplied.id} (${pathBasename(reapplied.filePath)})`;
+        get().pushToast("success", msg);
+        get().announce(msg);
+      }
+      return { ok: true };
+    } catch (e) {
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+        return { ok: false, stale: true, error: "Workspace changed during redo" };
+      }
+      const errText = String(e);
+      if (!silent) get().pushToast("error", `Redo checkpoint failed: ${errText}`);
       return { ok: false, error: errText };
     }
   },
@@ -8849,6 +9326,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         return;
       }
       const safeThreads = sanitized.threads ?? [];
+      if (sanitized.findings) {
+        syncFindingIdHighWater(sanitized.findings);
+      }
+      const hasCorruptCols = sanitized.corruptColumns.length > 0;
       if (sanitized.scopeRules !== null) {
         scopeRulesSeq += 1;
       }
@@ -8894,7 +9375,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (nextThreadIds.has(tid)) nextQueued[tid] = q;
         }
         return {
-          hydratedWorkspaceRoot: workspaceRoot,
+          // Pause autosave when SQLite columns are corrupt so malformed DB state is never silently overwritten
+          hydratedWorkspaceRoot: hasCorruptCols ? null : workspaceRoot,
+          sqliteCorruptColumns: sanitized.corruptColumns,
           engagementName: snap.engagementName || s.engagementName,
           scopeRules: sanitized.scopeRules ?? s.scopeRules,
           findings: sanitized.findings ?? s.findings,
@@ -8955,7 +9438,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (sanitized.corruptColumns.length > 0) {
         get().pushToast(
           "error",
-          `Skipped malformed SQLite snapshot column${sanitized.corruptColumns.length === 1 ? "" : "s"} (${sanitized.corruptColumns.join(", ")}); valid sections restored.`
+          `Skipped malformed SQLite snapshot column${sanitized.corruptColumns.length === 1 ? "" : "s"} (${sanitized.corruptColumns.join(", ")}); autosave paused to protect stored DB data.`,
+          {
+            actionLabel: "Resume Autosave",
+            onAction: () => get().acknowledgeCorruptColumnsAndResumeSave(),
+            durationMs: 12000,
+          }
         );
       }
       await ipc.setActiveProxyWorkspace(workspaceRoot).catch(() => {});
@@ -8981,7 +9469,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               set({ intentNodes: Array.from(byId.values()) });
             }
           }
-          void ipc.syncWorkspaceDag(workspaceRoot, get().intentNodes).catch(() => {});
+          void ipc.syncWorkspaceDag(workspaceRoot, get().intentNodes, ++dagSyncSeq).catch(() => {});
         })
         .catch(() => {});
       if (sanitized.scopeRules) {
@@ -9126,9 +9614,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               const tail = Math.max(0, maxChars - head - 24);
               return `${txt.slice(0, head)}\n…[trimmed ${txt.length - maxChars} chars]…\n${txt.slice(txt.length - tail)}`;
             };
-            // Progressive threadsJson soft-cap trimming BEFORE crossing SQLite's 25 MiB column limit:
+            // Progressive threadsJson soft-cap trimming using UTF-8 byte lengths BEFORE crossing SQLite's 25 MiB limit:
             // Stage 1 (> 12 MiB): strip duplicate text/reasoning payloads inside `timeline[]` (keeping exchanges & tool refs intact)
-            if (threadsJson.length > 12 * 1024 * 1024 && threadsForPersist.length > 0) {
+            if (utf8ByteLength(threadsJson) > 12 * 1024 * 1024 && threadsForPersist.length > 0) {
               const stage1 = threadsForPersist.map((t) => ({
                 ...t,
                 messages: t.messages.map((m) =>
@@ -9147,7 +9635,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               threadsJson = JSON.stringify(stage1);
             }
             // Stage 2 (> 16 MiB): head+tail truncate oversized tool outputs & reasoning while preserving peer exchanges
-            if (threadsJson.length > 16 * 1024 * 1024 && threadsForPersist.length > 0) {
+            if (utf8ByteLength(threadsJson) > 16 * 1024 * 1024 && threadsForPersist.length > 0) {
               const stage2 = threadsForPersist.map((t) => {
                 const isActive = t.id === s.activeThreadId;
                 const keepTail = isActive ? 24 : 8;
@@ -9177,7 +9665,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               threadsJson = JSON.stringify(stage2);
             }
             // Stage 3 (> 20 MiB): aggressive compaction of older non-active threads while keeping peer exchanges
-            if (threadsJson.length > 20 * 1024 * 1024 && threadsForPersist.length > 0) {
+            if (utf8ByteLength(threadsJson) > 20 * 1024 * 1024 && threadsForPersist.length > 0) {
               const stage3 = threadsForPersist.map((t) => {
                 const isActive = t.id === s.activeThreadId;
                 const keepMsgs = isActive ? t.messages.slice(-40) : t.messages.slice(-12);
@@ -9208,14 +9696,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               });
               threadsJson = JSON.stringify(stage3);
             }
-            // Auto-trim oldest captured HTTP bodies before crossing SQLite's 25 MiB cap! (Fixes P1-6)
+            // Auto-trim oldest captured HTTP bodies before crossing SQLite's 25 MiB UTF-8 byte cap!
             const nonHttpBytes =
-              scopeRulesJson.length +
-              findingsJson.length +
-              threadsJson.length +
-              intentNodesJson.length +
-              swarmSessionsJson.length;
-            if (nonHttpBytes + httpRecordsJson.length > SOFT_SNAPSHOT_CAP && s.httpRecords.length > 0) {
+              utf8ByteLength(scopeRulesJson) +
+              utf8ByteLength(findingsJson) +
+              utf8ByteLength(threadsJson) +
+              utf8ByteLength(intentNodesJson) +
+              utf8ByteLength(swarmSessionsJson);
+            if (nonHttpBytes + utf8ByteLength(httpRecordsJson) > SOFT_SNAPSHOT_CAP && s.httpRecords.length > 0) {
               const trimmedHttp = s.httpRecords.map((rec, idx) =>
                 idx < 40
                   ? {
@@ -9239,7 +9727,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               swarmSessionsJson,
               updatedAt: new Date().toISOString(),
             });
-            void ipc.syncWorkspaceDag(startRoot, sanitizedNodes).catch(() => {});
+            await ipc.syncWorkspaceDag(startRoot, sanitizedNodes, ++dagSyncSeq).catch(() => {});
             if (catalogSig !== lastPersistedCatalogSig) {
               lastPersistedCatalogSig = catalogSig;
               catalogChanged = true;
@@ -10197,7 +10685,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         try {
           localStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettingsToPersist));
         } catch {
-          // ignore storage quota errors
+          get().pushToast(
+            "warning",
+            "Browser storage quota reached — proxy setting update could not be persisted locally."
+          );
         }
       }
       void get().refreshSandboxBrowserStatus();
@@ -10315,14 +10806,36 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           const name = typeof p.name === "string" ? p.name.trim() : "";
           if (url) {
             const nextDraft = { method, url, headersText: headers, body };
-            set((s) => ({
-              repeaterDraft: nextDraft,
-              repeaterTabs: s.repeaterTabs.map((t) =>
-                t.id === s.activeRepeaterTabId
-                  ? { ...t, ...nextDraft, label: name || t.label, response: null }
-                  : t
-              ),
-            }));
+            set((s) => {
+              const curTab = s.repeaterTabs.find((t) => t.id === s.activeRepeaterTabId);
+              const hasOperatorInput = Boolean(
+                curTab && (curTab.url.trim().length > 0 || curTab.body.trim().length > 0)
+              );
+              if (hasOperatorInput && s.repeaterTabs.length < 12) {
+                const seq = s.repeaterNextSeq;
+                const newId = `rep-${seq}-${Date.now()}`;
+                const newTab: RepeaterTabItem = {
+                  id: newId,
+                  label: name || `Req #${seq}`,
+                  ...nextDraft,
+                  response: null,
+                };
+                return {
+                  repeaterDraft: nextDraft,
+                  repeaterTabs: [...s.repeaterTabs, newTab],
+                  activeRepeaterTabId: newId,
+                  repeaterNextSeq: seq + 1,
+                };
+              }
+              return {
+                repeaterDraft: nextDraft,
+                repeaterTabs: s.repeaterTabs.map((t) =>
+                  t.id === s.activeRepeaterTabId
+                    ? { ...t, ...nextDraft, label: name || t.label, response: null }
+                    : t
+                ),
+              };
+            });
             get().openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
               subtitle: name || `${method} ${url.slice(0, 48)}`,
             });
@@ -10842,10 +11355,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             swarmToAutoSynth = sess.id;
             return { ...sess, lanes: nextLanes, status: "synthesizing" as const };
           }
+          const anyActive = nextLanes.some((l) => l.status === "running" || l.status === "queued");
           return {
             ...sess,
             lanes: nextLanes,
-            status: allDone && !anyCompleted ? ("stopped" as const) : sess.status,
+            status: !anyActive && sess.status === "running" ? ("stopped" as const) : sess.status,
           };
         });
         const nextNodes = s.intentNodes.map((n) =>
@@ -10972,6 +11486,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           "Provider gateway returned a transient server error (5xx). Retry or switch to another ready model.",
           { durationMs: 7000 }
         );
+      } else {
+        const isConnOrEndpointErr =
+          /econnrefused|connection refused|failed to connect|\b404\b|\b400\b|\b422\b|bad request|not found|unknown model/i.test(
+            errMsgLower
+          );
+        if (isConnOrEndpointErr) {
+          const provId = failedThread?.config.provider ?? "provider";
+          get().pushToast("error", formatActionableProviderError(provId, ev.message || ""), {
+            actionLabel: "Open Providers",
+            onAction: () => get().openSettingsAtSection("providers"),
+            durationMs: 9000,
+          });
+        }
       }
       void syncPeerDirectoryToBackend(get());
       return;
@@ -10983,6 +11510,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const roundPrompt = Math.max(0, Number.isFinite(ev.promptTokens) ? ev.promptTokens : 0);
       const roundCompletion = Math.max(0, Number.isFinite(ev.completionTokens) ? ev.completionTokens : 0);
       const roundCached = Math.max(0, Number.isFinite(ev.cachedTokens) ? ev.cachedTokens : 0);
+      const roundReasoning =
+        typeof ev.reasoningTokens === "number" && Number.isFinite(ev.reasoningTokens) && ev.reasoningTokens > 0
+          ? ev.reasoningTokens
+          : 0;
+      const roundCacheCreate =
+        typeof ev.cacheCreationTokens === "number" &&
+        Number.isFinite(ev.cacheCreationTokens) &&
+        ev.cacheCreationTokens > 0
+          ? ev.cacheCreationTokens
+          : 0;
       const roundTotal = roundPrompt + roundCompletion;
       set((s) => {
         const nextThreads = s.threads.map((t) =>
@@ -11000,6 +11537,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                         promptTokens: (m.promptTokens ?? 0) + roundPrompt,
                         completionTokens: (m.completionTokens ?? 0) + roundCompletion,
                         cachedTokens: (m.cachedTokens ?? 0) + roundCached,
+                        ...(roundReasoning > 0
+                          ? { reasoningTokens: (m.reasoningTokens ?? 0) + roundReasoning }
+                          : {}),
+                        ...(roundCacheCreate > 0
+                          ? { cacheCreationTokens: (m.cacheCreationTokens ?? 0) + roundCacheCreate }
+                          : {}),
+                        ...(ev.isSubagent
+                          ? {
+                              subagentTokensUsed: (m.subagentTokensUsed ?? 0) + roundTotal,
+                              subagentPromptTokens: (m.subagentPromptTokens ?? 0) + roundPrompt,
+                              subagentCompletionTokens: (m.subagentCompletionTokens ?? 0) + roundCompletion,
+                              subagentCachedTokens: (m.subagentCachedTokens ?? 0) + roundCached,
+                            }
+                          : {}),
                         ttftMs: m.ttftMs ?? (ev.ttftMs ?? undefined),
                         totalMs: ev.totalMs != null ? (m.totalMs ?? 0) + ev.totalMs : m.totalMs,
                         tokensPerSec: ev.isSubagent ? m.tokensPerSec : (ev.tokensPerSec ?? m.tokensPerSec),
@@ -11131,6 +11682,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if ((!ownsRun(ev.runId, ev.threadId) || !belongsToWorkspace) && !inGrace) return;
       const incoming = ev.finding;
       if (incoming && typeof incoming.id === "string" && typeof incoming.title === "string") {
+        syncFindingIdHighWater([incoming]);
         set((s) => {
           const exists = s.findings.some((f) => f.id === incoming.id);
           const nextFindings = exists
@@ -11142,7 +11694,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           agentActivity = withDrawerUnseen({ ...s, agentActivity }, "problems", tone);
           agentActivity = withHarnessTabUnseen({ ...s, agentActivity }, "swarm", tone);
           agentActivity = withTouchedTab({ ...s, agentActivity }, "special:telemetry", "engagement_upsert_finding");
-          return { findings: nextFindings, agentActivity };
+          return {
+            findings: nextFindings,
+            findingAgentUpdatedAt: { ...s.findingAgentUpdatedAt, [incoming.id]: Date.now() },
+            openTabs: s.openTabs.map((t) =>
+              t.findingId === incoming.id
+                ? {
+                    ...t,
+                    title: `${incoming.id.toUpperCase()} · ${incoming.title.slice(0, 22)}`,
+                    subtitle: `${incoming.severity.toUpperCase()} · ${incoming.status}${incoming.target ? ` · ${incoming.target.slice(0, 32)}` : ""}`,
+                  }
+                : t
+            ),
+            agentActivity,
+          };
         });
         const sevLabel = String(incoming.severity ?? "info").toUpperCase();
         get().pushToast("info", `Finding logged [${sevLabel}]: ${incoming.title}`);
@@ -11224,12 +11789,21 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             swarmToAutoSynth = sess.id;
             return { ...sess, lanes: nextLanes, status: "synthesizing" as const };
           }
+          const anyActive = nextLanes.some((l) => l.status === "running" || l.status === "queued");
           return {
             ...sess,
             lanes: nextLanes,
-            status: ev.cancelled && !nextLanes.some((l) => l.status === "running") ? ("stopped" as const) : sess.status,
+            status: !anyActive && sess.status === "running" ? ("stopped" as const) : sess.status,
           };
         });
+        const nextTurnChks =
+          ev.threadId in s.turnCheckpointsByThread
+            ? (() => {
+                const copy = { ...s.turnCheckpointsByThread };
+                delete copy[ev.threadId];
+                return copy;
+              })()
+            : s.turnCheckpointsByThread;
         const nextNodes = s.intentNodes.map((n) => {
           if (n.linkedThreadId === ev.threadId && n.status === "active" && n.role !== "planner") {
             return {
@@ -11270,6 +11844,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         return {
           ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
+          turnCheckpointsByThread: nextTurnChks,
           queuedPromptsByThread: nextQueued,
           swarmSessions: nextSessions,
           intentNodes: nextNodes,
@@ -11835,7 +12410,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             providerId: freshThread.config.provider,
             baseUrl: freshBaseUrl,
             providerBaseUrls: freshState.providerBaseUrls,
-            allowInsecureTls: Boolean(freshState.settings.proxyAllowInsecureTls),
+            allowInsecureTls: Boolean(freshState.settings.customProviderAllowInsecureTls),
             wireFormat: freshThread.config.wireFormat || freshPreset.wireFormat,
             modelId: effectiveModel,
             reasoningEffort: freshThread.config.reasoningEffort,
@@ -12154,12 +12729,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   createFinding: () => {
-    const existingNums = get().findings.map((f) => {
-      const m = /^f-(\d+)$/i.exec(f.id);
-      return m ? Number(m[1]) : 0;
-    });
-    const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
-    const id = `f-${String(nextNum).padStart(3, "0")}`;
+    const id = allocateNextFindingId(get().findings);
     const item: FindingItem = {
       id,
       title: "Untitled Security Finding",
@@ -12176,7 +12746,47 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     void get().persistToSqlite();
     get().openSpecialTab("finding", `finding:${item.id}`, `${item.id.toUpperCase()} · Finding`, {
       findingId: item.id,
+      subtitle: "MEDIUM · draft",
     });
+    return item;
+  },
+
+  promoteAndOpenFinding: (partial) => {
+    const id = allocateNextFindingId(get().findings);
+    const severity = partial.severity ?? "medium";
+    const status = partial.status ?? "draft";
+    const item: FindingItem = {
+      id,
+      title: partial.title.trim() || "Untitled Security Finding",
+      severity,
+      cvss: typeof partial.cvss === "number" && Number.isFinite(partial.cvss) ? partial.cvss : defaultCvssForSeverity(severity),
+      cvssVector: partial.cvssVector,
+      status,
+      cwe: partial.cwe,
+      verificationStatus: partial.verificationStatus,
+      filePath: partial.filePath,
+      lineNumber: partial.lineNumber,
+      target: partial.target ?? "",
+      description: partial.description ?? "",
+      sourceSinkTrace: partial.sourceSinkTrace ?? [],
+      poc: partial.poc ?? "",
+      pocCommand: partial.pocCommand,
+      evidenceHttpIds: partial.evidenceHttpIds,
+      checkpointId: partial.checkpointId,
+      remediation: partial.remediation ?? "",
+    };
+    set((s) => ({ findings: [item, ...s.findings] }));
+    void get().persistToSqlite();
+    get().openSpecialTab(
+      "finding",
+      `finding:${item.id}`,
+      `${item.id.toUpperCase()} · ${item.title.slice(0, 22)}`,
+      {
+        findingId: item.id,
+        subtitle: `${item.severity.toUpperCase()} · ${item.status}${item.target ? ` · ${item.target.slice(0, 32)}` : ""}`,
+      }
+    );
+    get().pushToast("success", `Promoted to ${item.id.toUpperCase()}`);
     return item;
   },
 
@@ -12195,17 +12805,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         "finding",
         `finding:${existing.id}`,
         `${existing.id.toUpperCase()} · ${existing.title.slice(0, 22)}`,
-        { findingId: existing.id }
+        {
+          findingId: existing.id,
+          subtitle: `${existing.severity.toUpperCase()} · ${existing.status}${existing.target ? ` · ${existing.target.slice(0, 32)}` : ""}`,
+        }
       );
       get().pushToast("info", `Opened existing finding ${existing.id.toUpperCase()} for ${diag.ruleId}`);
       return existing;
     }
-    const existingNums = get().findings.map((f) => {
-      const m = /^f-(\d+)$/i.exec(f.id);
-      return m ? Number(m[1]) : 0;
-    });
-    const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
-    const id = `f-${String(nextNum).padStart(3, "0")}`;
+    const id = allocateNextFindingId(get().findings);
     const normRel = (diag.relativePath || diag.filePath).replace(/\\/g, "/");
     const cweTag = diag.cwe ? ` · ${diag.cwe}` : "";
     const item: FindingItem = {
@@ -12238,18 +12846,33 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   updateFinding: (id, patch) => {
-    set((s) => ({
-      findings: s.findings.map((f) => (f.id === id ? { ...f, ...patch } : f)),
-      openTabs: s.openTabs.map((t) =>
-        t.findingId === id && patch.title
-          ? { ...t, title: `${id.toUpperCase()} · ${patch.title.slice(0, 22)}` }
-          : t
-      ),
-    }));
+    set((s) => {
+      const nextFindings = s.findings.map((f) => (f.id === id ? { ...f, ...patch } : f));
+      const updated = nextFindings.find((f) => f.id === id);
+      const nextUpdatedAt = { ...s.findingAgentUpdatedAt };
+      delete nextUpdatedAt[id];
+      return {
+        findings: nextFindings,
+        findingAgentUpdatedAt: nextUpdatedAt,
+        openTabs: s.openTabs.map((t) =>
+          t.findingId === id && updated
+            ? {
+                ...t,
+                title: `${id.toUpperCase()} · ${updated.title.slice(0, 22)}`,
+                subtitle: `${updated.severity.toUpperCase()} · ${updated.status}${updated.target ? ` · ${updated.target.slice(0, 32)}` : ""}`,
+              }
+            : t
+        ),
+      };
+    });
     void get().persistToSqlite();
   },
 
   deleteFinding: (id) => {
+    const ws = get().workspaceRoot;
+    if (ws) {
+      ipc.acknowledgeFindingDeleted(ws, id).catch(() => {});
+    }
     set((s) => {
       const deletedIds = new Set(s.openTabs.filter((t) => t.findingId === id).map((t) => t.id));
       const nextTabs = s.openTabs.filter((t) => t.findingId !== id);
@@ -12268,8 +12891,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         s.attachedChipsByThread,
         (c) => c.kind === "finding" && (c.id === `finding:${id}` || c.id === id)
       );
+      const nextNodes = s.intentNodes.map((n) =>
+        n.linkedFindingId === id ? { ...n, linkedFindingId: undefined } : n
+      );
+      const nextAgentUpd = { ...s.findingAgentUpdatedAt };
+      delete nextAgentUpd[id];
       return {
         findings: s.findings.filter((f) => f.id !== id),
+        findingAgentUpdatedAt: nextAgentUpd,
+        intentNodes: nextNodes,
         openTabs: nextTabs,
         activeTabId: activeDeleted ? (nextTabs[nextTabs.length - 1]?.id ?? null) : s.activeTabId,
         splitTabId: nextSplit,
@@ -12278,6 +12908,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         agentActivity: pruneTouchedTabs(s.agentActivity, nextTabs),
         attachedChipsByThread: nextChipsMap,
         attachedChips: nextChipsMap[s.activeThreadId] ?? [],
+        ...normalizePeekOpen(s, nextTabs, nextPending),
       };
     });
     void get().persistToSqlite();
@@ -12469,6 +13100,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (!startRoot || !isTauriRuntime()) return;
     const myFullSeq = ++sastFullScanSeq;
     sastFileRefreshSeq.clear();
+    set({ sastScanRunning: true });
     try {
       const [freshSast, freshWeb3] = await Promise.all([
         ipc.runSastScan(startRoot),
@@ -12496,6 +13128,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       set({ sastDiagnostics: combined.length > 2000 ? combined.slice(0, 2000) : combined });
     } catch {
       // Non-fatal background workspace SAST refresh failure
+    } finally {
+      if (sastFullScanSeq === myFullSeq && workspaceLifecycleSeq === startEpoch) {
+        set({ sastScanRunning: false });
+      }
     }
   },
 
@@ -13724,6 +14360,363 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
   },
 
+  deleteBlackboardEntry: async (entryId) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const root = get().workspaceRoot;
+    if (!root || !entryId.trim()) return false;
+    try {
+      const removed = await ipc.deleteWorkspaceBlackboardEntry(root, entryId);
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === root) {
+        blackboardSeq += 1;
+        set((s) => ({
+          blackboardEntries: s.blackboardEntries.filter((e) => e.id !== entryId),
+        }));
+      }
+      return removed;
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch) {
+        get().pushToast("error", `Failed deleting blackboard note: ${String(e)}`);
+      }
+      return false;
+    }
+  },
+
+  refreshDbHealth: async () => {
+    try {
+      const health = await ipc.getDatabaseHealth();
+      set({ dbHealth: health });
+      if (!health.ok && health.error) {
+        get().pushToast(
+          "error",
+          `Local SQLite database failed to initialize (${health.error}). Session changes are in-memory only until resolved.`,
+          { durationMs: 12000 }
+        );
+      }
+      return health;
+    } catch {
+      return get().dbHealth;
+    }
+  },
+
+  acknowledgeCorruptColumnsAndResumeSave: () => {
+    const ws = get().workspaceRoot;
+    if (!ws) return;
+    set({ hydratedWorkspaceRoot: ws, sqliteCorruptColumns: [] });
+    void get().persistToSqlite();
+    get().pushToast("info", "Resumed SQLite autosave for active workspace.");
+  },
+
+  refreshTurnCheckpoints: async () => {
+    const root = get().workspaceRoot;
+    const startEpoch = workspaceLifecycleSeq;
+    if (!root || !isTauriRuntime()) {
+      set({ turnCheckpointsByThread: {} });
+      return;
+    }
+    try {
+      const list = await ipc.listTurnCheckpoints(root);
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) return;
+      const map: Record<string, TurnCheckpointRecord> = {};
+      for (const rec of list) {
+        map[rec.threadId] = rec;
+      }
+      set({ turnCheckpointsByThread: map });
+    } catch {
+      // ignore non-fatal checkpoint listing error
+    }
+  },
+
+  dismissTurnCheckpoint: async (threadId) => {
+    const root = get().workspaceRoot;
+    set((s) => {
+      if (!(threadId in s.turnCheckpointsByThread)) return s;
+      const next = { ...s.turnCheckpointsByThread };
+      delete next[threadId];
+      return { turnCheckpointsByThread: next };
+    });
+    if (root && isTauriRuntime()) {
+      await ipc.clearTurnCheckpoint(root, threadId).catch(() => {});
+    }
+  },
+
+  resumeTurnFromCheckpoint: async (threadId) => {
+    const rec = get().turnCheckpointsByThread[threadId];
+    if (!rec) return;
+    await get().dismissTurnCheckpoint(threadId);
+    let summaryHint = "";
+    try {
+      const parsed = JSON.parse(rec.payloadJson) as { textPreview?: string; toolCount?: number };
+      if (parsed.textPreview?.trim()) {
+        summaryHint = `\nLast saved progress excerpt:\n${parsed.textPreview.slice(0, 600)}`;
+      }
+    } catch {
+      // ignore invalid checkpoint payload preview
+    }
+    const resumePrompt = `Resume the interrupted autonomous turn cleanly from round ${rec.roundIdx}. Inspect current workspace state & mission todos to avoid repeating completed actions, then continue to completion.${summaryHint}`;
+    get().sendUserMessage(resumePrompt, { targetThreadId: threadId, skipContextChips: true });
+  },
+
+  runScannerProfileInStore: async (req) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
+    if (get().scannerRunning) {
+      get().pushToast("info", "A security scanner is already running — wait or cancel it first.");
+      return null;
+    }
+    set({
+      scannerRunning: true,
+      activeScannerRun: { toolId: req.toolId, target: req.target ?? req.workspaceRoot, startedAtMs: Date.now() },
+    });
+    try {
+      const res = await ipc.runScannerProfile(req);
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
+      set({ lastScannerResult: res, scannerRunning: false, activeScannerRun: null });
+      if (res.rows && res.rows.length > 0) {
+        get().addScannerRows(res.rows);
+      }
+      return res;
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({
+          scannerRunning: false,
+          activeScannerRun: null,
+          lastScannerResult: {
+            ok: false,
+            blockedByScope: false,
+            toolId: req.toolId,
+            commandPreview: "",
+            durationMs: 0,
+            rows: [],
+            rawSummary: "",
+            error: String(e),
+          },
+        });
+      }
+      return null;
+    }
+  },
+
+  clearScannerOutput: () => set({ lastScannerResult: null }),
+
+  runWeb3SecurityScanInStore: async (opts) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
+    if (!startRoot) return [];
+    set({ web3ScanRunning: true });
+    try {
+      const diags = await ipc.runWeb3SecurityScan(
+        startRoot,
+        opts?.subPath,
+        opts?.family,
+        opts?.includeTests
+      );
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
+      const filtered = await ipc.filterDiagnosticsByIgnore(startRoot, diags).catch(() => diags);
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
+      set((s) => {
+        const nonWeb3 = s.sastDiagnostics.filter((d) => d.scanner !== "web3-security-scan");
+        return { sastDiagnostics: [...filtered, ...nonWeb3], web3ScanRunning: false };
+      });
+      return filtered;
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ web3ScanRunning: false });
+        get().pushToast("error", `Web3 scan failed: ${String(e)}`);
+      }
+      return [];
+    }
+  },
+
+  runAuditRadarScanInStore: async (opts) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
+    if (!startRoot) return [];
+    set({ auditRadarRunning: true });
+    const excludeGlob = opts?.includeTests
+      ? "**/target/**, **/dist/**, **/node_modules/**, **/*.lock, **/*.md"
+      : AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB;
+    try {
+      // Respect workspace `.abliteratedignore` path & CWE rules on Audit Radar scans
+      let rawIgnore = "";
+      try {
+        rawIgnore = await ipc.readFileText(joinPath(startRoot, ".abliteratedignore"));
+      } catch {
+        // no .abliteratedignore present
+      }
+      const batches = await Promise.all(
+        AUDIT_RADAR_CATEGORIES.map(async (cat) => {
+          const matches = await ipc
+            .searchWorkspace(startRoot, cat.pattern, true, false, undefined, excludeGlob)
+            .catch(() => [] as SearchMatch[]);
+          const filtered = rawIgnore.trim()
+            ? matches.filter((m) => {
+                const rel = (m.relativePath || relativeToRoot(startRoot, m.filePath)).replace(/\\/g, "/");
+                return !matchesAbliteratedIgnore(rawIgnore, rel, cat.cwe);
+              })
+            : matches;
+          return { categoryId: cat.id, matches: filtered };
+        })
+      );
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ auditRadarBatches: batches, auditRadarHasScanned: true, auditRadarRunning: false });
+        return batches;
+      }
+      return [];
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ auditRadarRunning: false });
+        get().pushToast("error", `Audit Radar scan failed: ${String(e)}`);
+      }
+      return [];
+    }
+  },
+
+  runLyberSecurityReviewInStore: async (focus) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
+    let st = get();
+    let lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
+    if (lyberModels.length === 0) {
+      await st.syncProviderModels("lyber", { notify: false }).catch(() => {});
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
+      st = get();
+      lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
+    }
+    const activeThread = st.threads.find((t) => t.id === st.activeThreadId);
+    const customOverride =
+      activeThread?.config.provider === "lyber" ? activeThread.config.customModelOverride.trim() : "";
+    const activeThreadModelId =
+      activeThread?.config.provider === "lyber" ? activeThread.config.modelId.trim() : "";
+    const modelId =
+      customOverride ||
+      (activeThreadModelId && lyberModels.some((m) => m.id === activeThreadModelId)
+        ? activeThreadModelId
+        : (lyberModels[0]?.id ?? ""));
+    if (!modelId) {
+      const msg = "No live Lyber.ai model discovered yet — sync Lyber models in Settings first";
+      set({ lyberWorkflowRunning: false, lyberWorkflowError: msg });
+      get().pushToast("error", msg);
+      return null;
+    }
+    const baseUrl = resolveProviderBaseUrl(st.providerBaseUrls, "lyber");
+    set({ lyberWorkflowRunning: true, lyberWorkflowError: null });
+    try {
+      const diff = startRoot ? await ipc.getGitDiff(startRoot, ".").catch(() => "") : "";
+      const repoSummary = diff || `Workspace: ${startRoot || "(none)"}`;
+      const result = await ipc.runLyberSecurityWorkflow(
+        baseUrl,
+        modelId,
+        repoSummary,
+        focus?.trim() || startRoot || "Full workspace security audit"
+      );
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ lyberWorkflowResult: result, lyberWorkflowRunning: false, lyberWorkflowError: null });
+        return result;
+      }
+      return null;
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ lyberWorkflowRunning: false, lyberWorkflowError: String(e) });
+      }
+      return null;
+    }
+  },
+
+  sendActiveRepeaterRequest: async (opts) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
+    const st = get();
+    const tabId = st.activeRepeaterTabId;
+    const draft = st.repeaterDraft;
+    if (!draft.url.trim()) return null;
+    set({ repeaterSending: true });
+    try {
+      const headers = parseHeadersText(draft.headersText);
+      const resp = await ipc.sendHttpRepeater(
+        {
+          method: draft.method,
+          url: draft.url.trim(),
+          headers,
+          orderedHeaders: opts?.orderedHeaders ?? null,
+          body: draft.body,
+          bodyBase64: opts?.bodyBase64 ?? null,
+          enforceScope: true,
+          scopeRules: st.scopeRules,
+          insecureTls: Boolean(st.proxyAllowInsecureTls),
+          preserveRawPath: opts?.preserveRawPath ?? false,
+          http1Only: opts?.http1Only ?? false,
+        },
+        st.settings.mandatoryScopeAttestation,
+        opts?.followRedirects ?? false
+      );
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
+      get().setRepeaterTabResponse(tabId, resp);
+      set({ repeaterSending: false });
+      return resp;
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ repeaterSending: false });
+        get().pushToast("error", `Repeater request failed: ${String(e)}`);
+      }
+      return null;
+    }
+  },
+
+  setFuzzPayloadsText: (fuzzPayloadsText) => set({ fuzzPayloadsText }),
+  clearFuzzResults: () => set({ fuzzResults: [], fuzzStatusMsg: null }),
+
+  runFuzzBatchInStore: async (opts) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
+    const st = get();
+    const draft = st.repeaterDraft;
+    const payloads = st.fuzzPayloadsText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!draft.url.trim() || payloads.length === 0) {
+      set({ fuzzStatusMsg: "Enter a URL (with §FUZZ§ marker) and at least one payload." });
+      return [];
+    }
+    set({ fuzzRunning: true, fuzzStatusMsg: `Running ${payloads.length} payloads…`, fuzzResults: [] });
+    try {
+      const rows = await ipc.runHttpBatch(
+        {
+          method: draft.method,
+          urlTemplate: draft.url.trim(),
+          headers: parseHeadersText(draft.headersText),
+          bodyTemplate: draft.body || null,
+          payloads,
+          enforceScope: true,
+          scopeRules: st.scopeRules,
+          insecureTls: opts?.insecureTls ?? Boolean(st.proxyAllowInsecureTls),
+        },
+        st.settings.mandatoryScopeAttestation,
+        st.settings.maxAgentRps
+      );
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
+      const blocked = rows.filter((r) => r.blockedByScope).length;
+      set({
+        fuzzRunning: false,
+        fuzzResults: rows,
+        fuzzStatusMsg: `Completed ${rows.length} request${rows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`,
+      });
+      return rows;
+    } catch (e) {
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ fuzzRunning: false, fuzzStatusMsg: `Batch error: ${String(e)}` });
+      }
+      return [];
+    }
+  },
+
+  cancelFuzzBatchInStore: async () => {
+    await ipc.cancelHttpBatch().catch(() => {});
+    set({ fuzzRunning: false, fuzzStatusMsg: "Fuzz batch cancelled" });
+  },
+
+  setDecoderState: (patch) => set((s) => ({ ...s, ...patch })),
+
   mergeIntoActiveThread: ({ label, content, sourceId }) => {
     const st = get();
     const active = st.threads.find((t) => t.id === st.activeThreadId);
@@ -14528,14 +15521,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ...(next.srVerbosity === "off" ? { srAnnouncement: "" } : {}),
       };
     });
+    const savedSettings = nextSettingsSnapshot as AppSettings | null;
     if (
       !opts?.skipBackendSync &&
-      nextSettingsSnapshot &&
+      savedSettings &&
       (patch.mandatoryScopeAttestation !== undefined ||
         patch.maxAgentRps !== undefined ||
         patch.sandboxMode !== undefined)
     ) {
-      pushLiveSafetyToBackend(nextSettingsSnapshot);
+      pushLiveSafetyToBackend(savedSettings);
+    }
+    if (
+      !opts?.skipBackendSync &&
+      savedSettings &&
+      patch.customProviderAllowInsecureTls !== undefined
+    ) {
+      ipc
+        .setCustomProviderAllowInsecureTls(Boolean(savedSettings.customProviderAllowInsecureTls))
+        .catch(() => {});
     }
   },
 

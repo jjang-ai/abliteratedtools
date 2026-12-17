@@ -119,6 +119,16 @@ export function formatAsCurl(
   return parts.join(" ");
 }
 
+function escapeSingleQuotePs(s: string): string {
+  return s.replace(/'/g, "''");
+}
+
+function escapeHttpieHeaderArg(ck: string, cv: string): string {
+  // HTTPie treats `Header:@file` as reading a local file; escape leading `@` with `\@`
+  const safeVal = cv.startsWith("@") ? `\\${cv}` : cv;
+  return `'${escapeSingleQuoteSh(`${ck}:${safeVal}`)}'`;
+}
+
 export function formatAsHttpie(
   method: string,
   url: string,
@@ -128,16 +138,53 @@ export function formatAsHttpie(
   const safeMethod = sanitizeHttpMethod(method);
   const safeUrl = sanitizeHttpUrl(url);
   const cleanHeaders = sanitizeHttpHeaders(headers);
-  const headerArgs = Object.entries(cleanHeaders).map(
-    ([ck, cv]) => `'${escapeSingleQuoteSh(`${ck}:${cv}`)}'`
-  );
+  const headerArgs = Object.entries(cleanHeaders).map(([ck, cv]) => escapeHttpieHeaderArg(ck, cv));
   const rawBody = typeof body === "string" ? body : "";
   const hasVisibleBody = rawBody.replace(ANSI_ESCAPE_RE, "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().length > 0;
-  const cmdParts = ["http", "--print=HhBb", safeMethod, `'${escapeSingleQuoteSh(safeUrl)}'`, ...headerArgs];
+  // Terminate option parsing with `--` so attacker-controlled URLs/headers starting with `-` cannot inject flags
+  const cmdParts = ["http", "--print=HhBb", "--", safeMethod, `'${escapeSingleQuoteSh(safeUrl)}'`, ...headerArgs];
   if (hasVisibleBody) {
     return `printf %s ${formatCurlDataArg(rawBody)} | ${cmdParts.join(" ")}`;
   }
   return cmdParts.join(" ");
+}
+
+/**
+ * Formats an HTTP request for Windows PowerShell using explicit `curl.exe` (never PowerShell's
+ * `Invoke-WebRequest` alias), single-quoted literal strings, `--data-raw`, and `--` option termination.
+ */
+export function formatAsPowerShellCurl(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body?: string
+): string {
+  const safeMethod = sanitizeHttpMethod(method);
+  const safeUrl = sanitizeHttpUrl(url);
+  const cleanHeaders = sanitizeHttpHeaders(headers);
+  const parts = [`curl.exe -i -g -X '${escapeSingleQuotePs(safeMethod)}'`];
+  for (const [ck, cv] of Object.entries(cleanHeaders)) {
+    parts.push(`-H '${escapeSingleQuotePs(`${ck}: ${cv}`)}'`);
+  }
+  const rawBody = typeof body === "string" ? body : "";
+  const cleanedBody = rawBody
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
+  if (cleanedBody.trim().length > 0) {
+    if (/[\r\n]/.test(cleanedBody)) {
+      const psEscaped = cleanedBody
+        .replace(/`/g, "``")
+        .replace(/"/g, '`"')
+        .replace(/\$/g, "`$")
+        .replace(/\r/g, "`r")
+        .replace(/\n/g, "`n");
+      parts.push(`--data-raw "${psEscaped}"`);
+    } else {
+      parts.push(`--data-raw '${escapeSingleQuotePs(cleanedBody)}'`);
+    }
+  }
+  parts.push(`-- '${escapeSingleQuotePs(safeUrl)}'`);
+  return parts.join(" ");
 }
 
 export function formatAsPythonRequests(

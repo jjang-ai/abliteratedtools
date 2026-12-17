@@ -268,6 +268,112 @@ export function parseAbliteratedIgnore(raw: string): AbliteratedIgnoreValidation
   };
 }
 
+/**
+ * Match a workspace-relative file path (and optional rule/CWE ID) against `.abliteratedignore`.
+ * Enforces the same safety cap and traversal/absolute-path rejections as `parseAbliteratedIgnore`
+ * and supports path-only entries (`vendor/`), glob entries (`*.generated.ts`), `*:path`, and `RULE:path`.
+ */
+export function matchesAbliteratedIgnore(
+  raw: string,
+  relativePath: string,
+  ruleId?: string
+): boolean {
+  if (!raw || !relativePath) return false;
+  // Truncate safely at MAX_ABLITERATED_IGNORE_BYTES boundary (by lines)
+  const normRel = relativePath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+/g, "/");
+  if (!normRel) return false;
+  const normRule = ruleId?.trim().toUpperCase() || "";
+
+  let bytesSeen = 0;
+  const lines = raw.split(/\r?\n/);
+
+  const pathMatchesPattern = (pathStr: string, pattern: string): boolean => {
+    const cleanPat = pattern
+      .replace(/\\/g, "/")
+      .replace(/\/+/g, "/")
+      .split("/")
+      .filter((seg) => seg !== "" && seg !== ".")
+      .join("/");
+    if (!cleanPat) return false;
+    if (!cleanPat.includes("*") && !cleanPat.includes("?")) {
+      return (
+        pathStr === cleanPat ||
+        pathStr.startsWith(`${cleanPat}/`) ||
+        pathStr.includes(`/${cleanPat}/`) ||
+        pathStr.endsWith(`/${cleanPat}`)
+      );
+    }
+    // Linear-time glob conversion (`**` matches any path segment chain, `*` matches non-slash, `?` matches 1 non-slash)
+    let rx = "^";
+    for (let i = 0; i < cleanPat.length; i++) {
+      const ch = cleanPat[i];
+      if (ch === "*") {
+        if (cleanPat[i + 1] === "*") {
+          rx += ".*";
+          i += 1;
+        } else {
+          rx += "[^/]*";
+        }
+      } else if (ch === "?") {
+        rx += "[^/]";
+      } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+        rx += `\\${ch}`;
+      } else {
+        rx += ch;
+      }
+    }
+    rx += "(?:/.*)?$";
+    try {
+      const re = new RegExp(rx);
+      if (re.test(pathStr)) return true;
+      // Also allow basename glob matches like `*.min.js` when pattern contains no `/`
+      if (!cleanPat.includes("/")) {
+        const base = pathStr.split("/").pop() || pathStr;
+        return re.test(base);
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  for (const line of lines) {
+    bytesSeen += utf8ByteLength(line) + 1;
+    if (bytesSeen > MAX_ABLITERATED_IGNORE_BYTES + 1) break;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.length > 256) continue;
+    if (trimmed.includes("#") || /[\x00-\x08\x0b-\x1f\x7f]/.test(trimmed)) continue;
+    if (/^([\\/]|[A-Za-z]:)/.test(trimmed)) continue;
+    const low = trimmed.toLowerCase();
+    if (low === "*" || low === "all" || low === "*:*" || low === "all:*" || low === "*:" || low === "all:") continue;
+
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx !== -1) {
+      const rulePart = trimmed.slice(0, colonIdx).trim();
+      const pathPart = trimmed.slice(colonIdx + 1).trim();
+      if (!pathPart || pathPart === "*" || pathPart === ".") {
+        if (normRule && rulePart.toUpperCase() === normRule) return true;
+        continue;
+      }
+      if (pathPart.replace(/\\/g, "/").split("/").some((seg) => seg === "..")) continue;
+      if (/^([\\/]|[A-Za-z]:)/.test(pathPart)) continue;
+      const ruleLow = rulePart.toLowerCase();
+      const ruleMatch =
+        ruleLow === "*" ||
+        ruleLow === "all" ||
+        (normRule.length > 0 && rulePart.toUpperCase() === normRule);
+      if (ruleMatch && pathMatchesPattern(normRel, pathPart)) return true;
+    } else if (/^(?:sec-\d+|web3-[a-z]+-\d+|cwe-\d+)$/i.test(trimmed)) {
+      if (normRule && trimmed.toUpperCase() === normRule) return true;
+    } else {
+      if (trimmed.replace(/\\/g, "/").split("/").some((seg) => seg === "..")) continue;
+      if (pathMatchesPattern(normRel, trimmed)) return true;
+    }
+  }
+
+  return false;
+}
+
 export interface PolicyLintIssue {
   line: number;
   severity: "error" | "warning";

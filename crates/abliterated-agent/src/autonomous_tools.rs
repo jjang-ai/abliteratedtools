@@ -2968,6 +2968,26 @@ pub fn clear_workspace_blackboard(workspace_root: &str) -> Result<(), String> {
     save_blackboard_unlocked(&path, &[])
 }
 
+pub fn delete_workspace_blackboard_entry(workspace_root: &str, entry_id: &str) -> Result<bool, String> {
+    let clean_id = entry_id.trim();
+    if clean_id.is_empty() {
+        return Ok(false);
+    }
+    let path = workspace_blackboard_file_path(workspace_root)?;
+    let _guard = workspace_blackboard_lock()
+        .lock()
+        .map_err(|_| "Workspace blackboard lock poisoned".to_string())?;
+    let mut entries = load_blackboard_unlocked(&path)?;
+    let before = entries.len();
+    entries.retain(|e| e.id != clean_id);
+    if entries.len() != before {
+        save_blackboard_unlocked(&path, &entries)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Removes blackboard entries authored by or directly addressed to any deleted thread ID
 /// (including nested `"{tid}-sub-*"` child subagent threads) so deleted chats/swarms never
 /// leave ghost notes on disk after app restart.

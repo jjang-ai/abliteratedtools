@@ -20,9 +20,11 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
 
   switch (actionId) {
     case "open-about":
+    case "help:open-about":
       st.openSettingsAtSection("about");
       return;
     case "check-updates":
+    case "help:check-updates":
       st.openSettingsAtSection("about");
       void st.checkForAppUpdates({ manual: true });
       return;
@@ -122,6 +124,10 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
       st.setActiveView("search");
       return;
     case "go-to-symbol": {
+      if (st.shellMode === "harness" && !st.harnessPeekOpen) {
+        st.pushToast("info", "Open a file in Peek or switch to IDE mode first to jump to symbols");
+        return;
+      }
       const focused = getFocusedVisibleEditorTab(st);
       if (focused?.kind === "editor") {
         st.setSymbolOutlineOpen(true);
@@ -208,6 +214,7 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
       });
       return;
     case "drawer:processes":
+    case "sec:processes":
       if (st.shellMode === "harness") {
         st.focusHarnessInspectorTab("changes");
       } else {
@@ -215,6 +222,14 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
         st.setActiveBottomTab("processes");
       }
       void st.refreshBgProcesses();
+      return;
+    case "sec:engagement":
+      if (st.shellMode === "harness") {
+        st.focusHarnessInspectorTab("swarm");
+      } else {
+        st.setLeftOpen(true);
+        st.setActiveView("engagement");
+      }
       return;
     case "drawer:terminal":
       ensureIdeMode();

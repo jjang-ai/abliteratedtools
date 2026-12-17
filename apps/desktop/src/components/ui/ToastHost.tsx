@@ -309,7 +309,7 @@ export const ToastHost: React.FC = () => {
         position: "fixed",
         right: 9,
         bottom: "calc(22px * var(--ui-zoom, 1) + 7px)",
-        zIndex: 1200,
+        zIndex: 800,
         display: "flex",
         flexDirection: "column",
         gap: 6,

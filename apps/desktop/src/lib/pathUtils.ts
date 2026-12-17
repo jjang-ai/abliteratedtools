@@ -22,20 +22,36 @@ export function pathBasename(filePath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
+function trimTrailingSepPreserveRoot(raw: string): string {
+  if (!raw) return "";
+  if (/^\/+$/.test(raw)) return "/";
+  const driveRoot = /^([A-Za-z]:)[\\/]+$/.exec(raw);
+  if (driveRoot) return `${driveRoot[1]}${raw.includes("\\") ? "\\" : "/"}`;
+  const uncRoot = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)[\\/]+$/.exec(raw);
+  if (uncRoot) return uncRoot[1];
+  return raw.replace(/[\\/]+$/, "");
+}
+
 export function joinPath(base: string, ...segments: string[]): string {
   const sep = base.includes("\\") && !base.includes("/") ? "\\" : "/";
-  let out = base.replace(/[\\/]+$/, "");
+  let out = trimTrailingSepPreserveRoot(base);
   for (const seg of segments) {
     const clean = seg.replace(/^[\\/]+|[\\/]+$/g, "");
     if (clean) {
-      out = out ? `${out}${sep}${clean}` : clean;
+      if (!out) {
+        out = clean;
+      } else if (out.endsWith("/") || out.endsWith("\\")) {
+        out = `${out}${clean}`;
+      } else {
+        out = `${out}${sep}${clean}`;
+      }
     }
   }
   return out;
 }
 
 export function relativeToRoot(root: string, fullPath: string): string {
-  const cleanRoot = stripWindowsVerbatimPrefix(root).replace(/[\\/]+$/, "");
+  const cleanRoot = trimTrailingSepPreserveRoot(stripWindowsVerbatimPrefix(root));
   const cleanFull = stripWindowsVerbatimPrefix(fullPath);
   if (!cleanRoot) return cleanFull;
   const rootFwd = cleanRoot.replace(/\\/g, "/");
@@ -43,8 +59,10 @@ export function relativeToRoot(root: string, fullPath: string): string {
   const isWindowsDrive = /^[A-Za-z]:(\/|$)/.test(rootFwd) || rootFwd.startsWith("//");
   const cmpRoot = isWindowsDrive ? rootFwd.toLowerCase() : rootFwd;
   const cmpFull = isWindowsDrive ? fullFwd.toLowerCase() : fullFwd;
-  if (cmpFull.startsWith(cmpRoot + "/")) {
-    return cleanFull.slice(cleanRoot.length + 1);
+  const prefix = cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
+  if (cmpFull.startsWith(prefix)) {
+    const offset = rootFwd.endsWith("/") ? cleanRoot.length : cleanRoot.length + 1;
+    return cleanFull.slice(offset);
   }
   return fullPath;
 }
@@ -106,7 +124,7 @@ export function pathsEqualCrossPlatform(a: string, b: string): boolean {
 export function ancestorDirsWithinRoot(root: string, filePath: string): string[] {
   const cleanRoot = stripWindowsVerbatimPrefix(root.trim());
   const cleanFile = stripWindowsVerbatimPrefix(filePath.trim());
-  const normRoot = cleanRoot.replace(/[\\/]+$/, "");
+  const normRoot = trimTrailingSepPreserveRoot(cleanRoot);
   if (!normRoot || !cleanFile) return [];
   const rootFwd = normRoot.replace(/\\/g, "/");
   const fileFwd = cleanFile.replace(/\\/g, "/");
@@ -114,8 +132,9 @@ export function ancestorDirsWithinRoot(root: string, filePath: string): string[]
     /^[A-Za-z]:\//.test(rootFwd) || /^[A-Za-z]:$/.test(rootFwd) || rootFwd.startsWith("//");
   const cmpRoot = isCaseInsensitive ? rootFwd.toLowerCase() : rootFwd;
   const cmpFile = isCaseInsensitive ? fileFwd.toLowerCase() : fileFwd;
-  if (!cmpFile.startsWith(cmpRoot + "/")) return [];
-  const rel = fileFwd.slice(rootFwd.length + 1);
+  const prefix = cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
+  if (!cmpFile.startsWith(prefix)) return [];
+  const rel = fileFwd.slice(rootFwd.endsWith("/") ? rootFwd.length : rootFwd.length + 1);
   const parts = rel.split("/").filter(Boolean);
   if (parts.length <= 1) return [normRoot];
   const dirs = [normRoot];

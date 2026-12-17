@@ -1664,6 +1664,18 @@ async fn clear_workspace_agent_blackboard(workspace_root: String) -> Result<(), 
 }
 
 #[tauri::command]
+async fn delete_workspace_agent_blackboard_entry(
+    workspace_root: String,
+    entry_id: String,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::autonomous_tools::delete_workspace_blackboard_entry(&workspace_root, &entry_id)
+    })
+    .await
+    .map_err(|e| format!("Delete workspace blackboard entry task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn prune_workspace_agent_blackboard_for_threads(
     workspace_root: String,
     thread_ids: Vec<String>,
@@ -2113,8 +2125,10 @@ async fn list_provider_key_statuses() -> Result<Vec<ProviderKeyStatus>, String> 
             "anthropic",
             "openai",
             "gemini",
+            "deepseek",
             "openrouter",
             "ollama",
+            "lmstudio",
             "custom",
         ])
     })
@@ -2716,9 +2730,21 @@ async fn load_workspace_dag(workspace_root: String) -> Result<Vec<serde_json::Va
 }
 
 #[tauri::command]
-async fn sync_workspace_dag(workspace_root: String, nodes_json: String) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        abliterated_agent::autonomous_tools::sync_workspace_dag_nodes(&workspace_root, &nodes_json)
+async fn sync_workspace_dag(
+    workspace_root: String,
+    nodes_json: String,
+    sync_seq: Option<u64>,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || match sync_seq {
+        Some(seq) => abliterated_agent::autonomous_tools::sync_workspace_dag_nodes_with_seq(
+            &workspace_root,
+            &nodes_json,
+            seq,
+        ),
+        None => abliterated_agent::autonomous_tools::sync_workspace_dag_nodes(
+            &workspace_root,
+            &nodes_json,
+        ),
     })
     .await
     .map_err(|e| format!("Sync workspace DAG task failed: {e}"))?
@@ -4363,6 +4389,7 @@ pub fn run() {
             list_workspace_agent_blackboard,
             post_workspace_agent_blackboard,
             clear_workspace_agent_blackboard,
+            delete_workspace_agent_blackboard_entry,
             prune_workspace_agent_blackboard_for_threads,
             list_mounted_folders,
             unmount_folder,

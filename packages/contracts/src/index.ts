@@ -34,8 +34,10 @@ export type ProviderId =
   | "anthropic"
   | "openai"
   | "gemini"
+  | "deepseek"
   | "openrouter"
   | "ollama"
+  | "lmstudio"
   | "custom";
 
 export type ReasoningEffort =
@@ -311,6 +313,12 @@ export interface AgentMessage {
   promptTokens?: number;
   completionTokens?: number;
   cachedTokens?: number;
+  reasoningTokens?: number;
+  cacheCreationTokens?: number;
+  subagentTokensUsed?: number;
+  subagentPromptTokens?: number;
+  subagentCompletionTokens?: number;
+  subagentCachedTokens?: number;
   ttftMs?: number;
   totalMs?: number;
   tokensPerSec?: number;
@@ -606,6 +614,10 @@ export interface FuzzResultRow {
   blockedByScope: boolean;
   error: string | null;
   responsePreview?: string | null;
+  fullUrl?: string | null;
+  reqHeaders?: Record<string, string> | null;
+  reqBody?: string | null;
+  resHeaders?: Record<string, string> | null;
 }
 
 export interface FindingItem {
@@ -786,6 +798,7 @@ export interface AppSettings {
   proxyAutoIntercept: boolean;
   proxyMitmEnabled?: boolean;
   proxyAllowInsecureTls?: boolean;
+  customProviderAllowInsecureTls?: boolean;
   defaultScrubWorkerEnv: boolean;
   defaultQuarantineUntrusted: boolean;
   defaultExecutionPolicy?: ExecutionPolicy;
@@ -857,6 +870,16 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     models: [],
   },
   {
+    id: "deepseek",
+    name: "DeepSeek",
+    tagline: "DeepSeek Chat & Reasoner API · Native reasoning_content & DSML tool-call support",
+    baseUrl: "https://api.deepseek.com/v1",
+    wireFormat: "openai-chat",
+    supportedWireFormats: ["openai-chat"],
+    defaultModel: "",
+    models: [],
+  },
+  {
     id: "openrouter",
     name: "OpenRouter",
     tagline: "Unified multi-provider routing · Live /api/v1/models capability discovery",
@@ -873,6 +896,16 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     baseUrl: "http://127.0.0.1:11434/v1",
     wireFormat: "openai-chat",
     supportedWireFormats: ["openai-chat"],
+    defaultModel: "",
+    models: [],
+  },
+  {
+    id: "lmstudio",
+    name: "LM Studio (Local)",
+    tagline: "Local LM Studio OpenAI-compatible server · Zero API key required",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    wireFormat: "openai-chat",
+    supportedWireFormats: ["openai-chat", "openai-responses"],
     defaultModel: "",
     models: [],
   },

@@ -205,6 +205,14 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
               : (base.proxyAllowInsecureTls ?? false),
         }
       : {}),
+    ...(p.customProviderAllowInsecureTls !== undefined || base.customProviderAllowInsecureTls !== undefined
+      ? {
+          customProviderAllowInsecureTls:
+            typeof p.customProviderAllowInsecureTls === "boolean"
+              ? p.customProviderAllowInsecureTls
+              : (base.customProviderAllowInsecureTls ?? false),
+        }
+      : {}),
     defaultScrubWorkerEnv:
       typeof p.defaultScrubWorkerEnv === "boolean" ? p.defaultScrubWorkerEnv : base.defaultScrubWorkerEnv,
     defaultQuarantineUntrusted:
