@@ -2459,6 +2459,48 @@ impl AgentRunRegistry {
             apply_safety_patch(entry, &cfg);
         } else {
             apply_safety_patch(&mut guard.global, &cfg);
+            // Global Settings UI changes must take immediate effect and never stay permanently
+            // shadowed by earlier per-workspace / per-thread `workbench_control` overrides.
+            let clear_shadowed = |target: &mut LiveRuntimeSafetyConfig| {
+                if cfg.mandatory_scope_attestation.is_some() {
+                    target.mandatory_scope_attestation = None;
+                }
+                if cfg.clear_max_agent_rps == Some(true) || cfg.max_agent_rps.is_some() {
+                    target.max_agent_rps = None;
+                    target.clear_max_agent_rps = None;
+                }
+                if cfg.quarantine_target_data.is_some() {
+                    target.quarantine_target_data = None;
+                }
+                if cfg.scrub_worker_env.is_some() {
+                    target.scrub_worker_env = None;
+                }
+                if cfg.default_sandbox_runtime.is_some() {
+                    target.default_sandbox_runtime = None;
+                }
+            };
+            for entry in guard.by_workspace.values_mut() {
+                clear_shadowed(entry);
+            }
+            for entry in guard.by_thread.values_mut() {
+                clear_shadowed(entry);
+            }
+        }
+    }
+
+    pub fn clear_workspace_runtime_state(&self, workspace_root: &str) {
+        let Some(ws_key) = normalize_workspace_key(workspace_root) else {
+            return;
+        };
+        if let Ok(mut guard) = self.live_safety.lock() {
+            guard
+                .by_workspace
+                .retain(|k, _| !abliterated_platform::paths_equal_platform(k, &ws_key));
+        }
+        if let Ok(mut rules) = self.live_scope_rules.lock() {
+            rules
+                .rules_by_workspace
+                .retain(|k, _| !abliterated_platform::paths_equal_platform(k, &ws_key));
         }
     }
 
@@ -6035,12 +6077,14 @@ where
             live_emitted_inline_reasoning = stream_tag_filter.live_emitted_reasoning().to_string();
 
             // Non-SSE HTTP 200 JSON fallback (gateways/proxies that ignore `stream: true` or return 200 JSON errors)
+            let mut parsed_non_sse_json = false;
             if !saw_any_sse_data
                 && transport_err.is_none()
                 && stream_error.is_none()
                 && !raw_non_sse_buf.is_empty()
             {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&raw_non_sse_buf) {
+                    parsed_non_sse_json = true;
                     if let Some(err_msg) = extract_sse_stream_error(&parsed) {
                         stream_error = Some(err_msg);
                     } else {
@@ -6112,7 +6156,7 @@ where
 
             if transport_err.is_none()
                 && stream_error.is_none()
-                && ((!saw_any_sse_data && raw_non_sse_buf.is_empty())
+                && ((!saw_any_sse_data && !parsed_non_sse_json)
                     || (saw_any_sse_data && !saw_done_sentinel && finish_reason.is_none()))
             {
                 transport_err = Some(
@@ -11740,12 +11784,14 @@ where
                 }
             }
 
+            let mut parsed_non_sse_json = false;
             if !saw_any_sse_data
                 && transport_err.is_none()
                 && stream_error.is_none()
                 && !raw_non_sse_buf.is_empty()
             {
                 if let Ok(v) = serde_json::from_slice::<Value>(&raw_non_sse_buf) {
+                    parsed_non_sse_json = true;
                     if let Some(err_msg) = extract_sse_stream_error(&v) {
                         stream_error = Some(err_msg);
                     } else {
@@ -11789,7 +11835,7 @@ where
 
             if transport_err.is_none()
                 && stream_error.is_none()
-                && ((!saw_any_sse_data && raw_non_sse_buf.is_empty())
+                && ((!saw_any_sse_data && !parsed_non_sse_json)
                     || (saw_any_sse_data && !saw_terminal_event))
             {
                 transport_err = Some(
@@ -13074,12 +13120,14 @@ where
                 }
             }
 
+            let mut parsed_non_sse_json = false;
             if !saw_any_sse_data
                 && transport_err.is_none()
                 && stream_error.is_none()
                 && !raw_non_sse_buf.is_empty()
             {
                 if let Ok(v) = serde_json::from_slice::<Value>(&raw_non_sse_buf) {
+                    parsed_non_sse_json = true;
                     if let Some(err_msg) = extract_sse_stream_error(&v) {
                         stream_error = Some(err_msg);
                     } else {
@@ -13164,7 +13212,7 @@ where
 
             if transport_err.is_none()
                 && stream_error.is_none()
-                && ((!saw_any_sse_data && raw_non_sse_buf.is_empty())
+                && ((!saw_any_sse_data && !parsed_non_sse_json)
                     || (saw_any_sse_data && !saw_message_stop && stop_reason.is_none()))
             {
                 transport_err = Some(

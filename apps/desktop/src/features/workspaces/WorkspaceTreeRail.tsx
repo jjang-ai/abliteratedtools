@@ -59,6 +59,8 @@ const WORKSPACE_RAIL_MEMORY: {
 interface WorkspaceTreeRailProps {
   /** Whether hosted inside Pure Harness left rail or IDE primary sidebar */
   host: "harness" | "ide";
+  /** Whether this rail is currently visible (disables global Escape & clears transient dialogs when hidden) */
+  active?: boolean;
 }
 
 interface WorkspaceNodeEntry {
@@ -69,7 +71,7 @@ interface WorkspaceNodeEntry {
   summary?: WorkspaceSessionSummary;
 }
 
-export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) => {
+export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, active = true }) => {
   const {
     workspaceRoot,
     registeredWorkspaces,
@@ -253,9 +255,20 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     setExpandedWs((prev) => ({ ...prev, [workspaceRoot]: true }));
   }, [workspaceRoot]);
 
+  // Clear transient inline dialogs when hidden by lazy-mounted PrimarySidebar view switches
+  useEffect(() => {
+    if (!active) {
+      setConfirmDelete(null);
+      setPeerNoteTarget(null);
+      setPeerNoteDraft("");
+      setCtxMenu(null);
+      setRenamingThreadId(null);
+    }
+  }, [active]);
+
   // Escape closes inline confirm / peer note / search cleanly (never fighting modals, menus, or Monaco popups)
   useEffect(() => {
-    if (!confirmDelete && !peerNoteTarget && !searchOpen && !filterText) return;
+    if (!active || (!confirmDelete && !peerNoteTarget && !searchOpen && !filterText)) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       if (ctxMenu) return;
@@ -297,7 +310,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [confirmDelete, peerNoteTarget, searchOpen, filterText, ctxMenu]);
+  }, [active, confirmDelete, peerNoteTarget, searchOpen, filterText, ctxMenu]);
 
   // Move focus safely to Cancel button when inline delete alertdialog opens
   useEffect(() => {

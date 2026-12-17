@@ -12,7 +12,7 @@ use abliterated_security::scope::{evaluate_scope_with_policy, ScopeRule};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -811,18 +811,42 @@ fn build_macos_seatbelt_profile(
         sb.push_str("(deny network-inbound)\n");
         sb.push_str("(deny network-outbound (remote ip))\n");
         sb.push_str("(allow network* (local unix))\n");
-        sb.push_str("(deny network-outbound (remote unix-socket (literal \"/var/run/docker.sock\")))\n");
-        sb.push_str("(deny network-outbound (remote unix-socket (literal \"/private/var/run/docker.sock\")))\n");
-        if !home.is_empty() && home != "." {
-            let home_p = PathBuf::from(&home);
-            for sock_rel in [
-                ".docker/run/docker.sock",
-                ".colima",
-                ".orbstack/run",
-                ".rd/docker.sock",
-                ".local/share/containers/podman/machine",
-            ] {
-                let sock_str = home_p.join(sock_rel).to_string_lossy().to_string();
+    }
+    // Always deny container/daemon Unix sockets unconditionally (even when allow_network=true)
+    // so sandboxed code cannot talk to host Docker/Podman/Colima/OrbStack/Rancher daemons!
+    let mut deny_unix_paths: Vec<String> = vec![
+        "/var/run/docker.sock".into(),
+        "/private/var/run/docker.sock".into(),
+    ];
+    for raw_sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+        if let Ok(canon) = fs::canonicalize(raw_sock) {
+            let s = canon.to_string_lossy().to_string();
+            if is_safe_sbpl_path(&s) && !deny_unix_paths.contains(&s) {
+                deny_unix_paths.push(s);
+            }
+        }
+    }
+    for sock_path in &deny_unix_paths {
+        sb.push_str(&format!(
+            "(deny network-outbound (remote unix-socket (literal \"{sock_path}\")))\n"
+        ));
+    }
+    if !home.is_empty() && home != "." {
+        let home_p = PathBuf::from(&home);
+        for sock_rel in [
+            ".docker/run/docker.sock",
+            ".colima",
+            ".orbstack/run",
+            ".rd/docker.sock",
+            ".local/share/containers/podman/machine",
+            "Library/Containers/com.docker.docker/Data",
+        ] {
+            let joined = home_p.join(sock_rel);
+            for cand in [Some(joined.clone()), fs::canonicalize(&joined).ok()]
+                .into_iter()
+                .flatten()
+            {
+                let sock_str = cand.to_string_lossy().to_string();
                 if is_safe_sbpl_path(&sock_str) {
                     sb.push_str(&format!(
                         "(deny network-outbound (remote unix-socket (subpath \"{sock_str}\")))\n"
@@ -1136,10 +1160,24 @@ async fn exec_sandbox_tool(
                 mount_spec,
             ];
             // Protect host `.git` from container writes (hook/config RCE parity with Seatbelt)
+            // Fail closed if `.git` is a symlink so an untrusted repo cannot bind-mount host secrets.
             let git_dir = Path::new(&confined_ws).join(".git");
-            if !read_only_ws && git_dir.exists() {
-                docker_args.push("-v".into());
-                docker_args.push(format!("{}:/workspace/.git:ro", git_dir.to_string_lossy()));
+            if !read_only_ws {
+                match std::fs::symlink_metadata(&git_dir) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return err_res(
+                            "BLOCKED sandbox_exec: refusing container mount because workspace .git is a symlink".into(),
+                            true,
+                            "blocked",
+                            started,
+                        );
+                    }
+                    Ok(_) => {
+                        docker_args.push("-v".into());
+                        docker_args.push(format!("{}:/workspace/.git:ro", git_dir.to_string_lossy()));
+                    }
+                    Err(_) => {}
+                }
             }
             docker_args.extend([
                 "-w".into(),
@@ -1779,6 +1817,7 @@ struct CdpSession {
     uses_local_proxy: bool,
     main_frame_id: Option<String>,
     dns_cache: HashMap<(String, u16), bool>,
+    origin_scoped_headers: Option<(String, Vec<(String, String)>)>,
     network_log: Vec<Value>,
     blocked_requests: Vec<String>,
     console_errors: Vec<String>,
@@ -1855,6 +1894,7 @@ impl CdpSession {
             uses_local_proxy,
             main_frame_id: None,
             dns_cache: HashMap::new(),
+            origin_scoped_headers: None,
             network_log: Vec::new(),
             blocked_requests: Vec::new(),
             console_errors: Vec::new(),
@@ -2061,7 +2101,38 @@ impl CdpSession {
                     }
                 }
                 if allowed {
-                    self.send_fire_and_forget("Fetch.continueRequest", json!({ "requestId": req_id }))
+                    let mut continue_params = json!({ "requestId": req_id });
+                    if let Some((ref auth_origin, ref scoped_hdrs)) = self.origin_scoped_headers {
+                        let req_origin = Url::parse(url).ok().and_then(|u| {
+                            Some(format!(
+                                "{}://{}:{}",
+                                u.scheme().to_ascii_lowercase(),
+                                u.host_str()?.to_ascii_lowercase(),
+                                u.port_or_known_default()?
+                            ))
+                        });
+                        if req_origin.as_deref() == Some(auth_origin.as_str()) {
+                            let mut merged: Vec<Value> = Vec::new();
+                            let mut seen_lower: HashSet<String> = HashSet::new();
+                            for (hk, hv) in scoped_hdrs {
+                                seen_lower.insert(hk.to_ascii_lowercase());
+                                merged.push(json!({ "name": hk, "value": hv }));
+                            }
+                            if let Some(orig_hdrs) =
+                                params.pointer("/request/headers").and_then(Value::as_object)
+                            {
+                                for (hk, hv) in orig_hdrs {
+                                    if !seen_lower.contains(&hk.to_ascii_lowercase()) {
+                                        if let Some(vs) = hv.as_str() {
+                                            merged.push(json!({ "name": hk, "value": vs }));
+                                        }
+                                    }
+                                }
+                            }
+                            continue_params["headers"] = Value::Array(merged);
+                        }
+                    }
+                    self.send_fire_and_forget("Fetch.continueRequest", continue_params)
                         .await;
                 } else {
                     if self.blocked_requests.len() < 30 {
@@ -2876,8 +2947,10 @@ async fn exec_headless_browser_tool(
         let mut saved_shots: Vec<String> = Vec::new();
         let mut step_results: Vec<Value> = Vec::new();
 
-        // Inject authenticated role-session jar + explicit caller headers/cookies BEFORE navigation
+        // Inject authenticated role-session jar (origin-scoped via Fetch.continueRequest!)
+        // + explicit caller headers/cookies BEFORE navigation
         let mut extra_headers_map: serde_json::Map<String, Value> = serde_json::Map::new();
+        let mut session_scoped_headers: Vec<(String, String)> = Vec::new();
         let mut cdp_cookies: Vec<Value> = Vec::new();
         let seed_url_for_auth = initial_url
             .as_deref()
@@ -2894,7 +2967,7 @@ async fn exec_headless_browser_tool(
                     crate::tools::snapshot_http_session_jar(thread_id, sname, seed_url_for_auth)
                 {
                     for (hk, hv) in snap.extra_headers {
-                        extra_headers_map.insert(hk, Value::String(hv));
+                        session_scoped_headers.push((hk, hv));
                     }
                     for c in snap.cookies {
                         let mut cobj = json!({
@@ -2911,6 +2984,19 @@ async fn exec_headless_browser_tool(
                         }
                         cdp_cookies.push(cobj);
                     }
+                }
+            }
+        }
+        if !session_scoped_headers.is_empty() {
+            if let Ok(u) = Url::parse(seed_url_for_auth) {
+                if let (Some(h), Some(p)) = (u.host_str(), u.port_or_known_default()) {
+                    let origin_key = format!(
+                        "{}://{}:{}",
+                        u.scheme().to_ascii_lowercase(),
+                        h.to_ascii_lowercase(),
+                        p
+                    );
+                    cdp.origin_scoped_headers = Some((origin_key, session_scoped_headers));
                 }
             }
         }

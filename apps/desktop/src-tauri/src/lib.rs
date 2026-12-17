@@ -2402,10 +2402,12 @@ async fn delete_workspace_snapshot(
 ) -> Result<bool, String> {
     let bg = Arc::clone(&state.bg_processes);
     let mcp = Arc::clone(&state.mcp);
+    let agent_runs = Arc::clone(&state.agent_runs);
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             bg.stop_for_workspace(&workspace_root);
             mcp.evict_workspace_sessions(&workspace_root);
+            agent_runs.clear_workspace_runtime_state(&workspace_root);
             abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
             abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
             abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
@@ -2417,6 +2419,7 @@ async fn delete_workspace_snapshot(
         let deleted = db.delete_workspace_snapshot(&workspace_root)?;
         bg.stop_for_workspace(&workspace_root);
         mcp.evict_workspace_sessions(&workspace_root);
+        agent_runs.clear_workspace_runtime_state(&workspace_root);
         abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
         abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
         abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);

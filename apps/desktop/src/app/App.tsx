@@ -204,9 +204,23 @@ export const App: React.FC = () => {
       ipc.setProxyAllowInsecureTls(true).catch(() => {});
     }
 
-    // Boot workspace hydration: honor cold-launch CLI / macOS Finder folder FIRST, then last active -> registered -> default
+    let unlistenOpenWs: (() => void) | null = null;
+    const openWsListenerReady = ipc
+      .onWorkspaceOpenRequest((wsPath) => {
+        if (cancelled || !wsPath) return;
+        void useWorkbenchStore.getState().openWorkspace(wsPath);
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenOpenWs = fn;
+      })
+      .catch(() => {});
+
+    // Boot workspace hydration: await open-request listener first, then consume one-shot cold-launch folder ONCE
     (async () => {
       try {
+        await openWsListenerReady;
+        if (cancelled) return;
         const stBoot = useWorkbenchStore.getState();
         const launchWs = await ipc.consumeLaunchWorkspace().catch(() => null);
         const candidates: string[] = [];
@@ -283,7 +297,6 @@ export const App: React.FC = () => {
     let unlistenInterceptResolved: (() => void) | null = null;
     let unlistenFs: (() => void) | null = null;
     let unlistenMenu: (() => void) | null = null;
-    let unlistenOpenWs: (() => void) | null = null;
     let gitRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
     if (isTauriRuntime()) {
@@ -315,22 +328,6 @@ export const App: React.FC = () => {
       .then((fn) => {
         if (cancelled) fn();
         else unlistenMenu = fn;
-      });
-    ipc
-      .onWorkspaceOpenRequest((wsPath) => {
-        if (cancelled || !wsPath) return;
-        void useWorkbenchStore.getState().openWorkspace(wsPath);
-      })
-      .then((fn) => {
-        if (cancelled) fn();
-        else {
-          unlistenOpenWs = fn;
-          void ipc.consumeLaunchWorkspace().then((lateWs) => {
-            if (!cancelled && lateWs && !isWorkspaceHidden(lateWs)) {
-              void useWorkbenchStore.getState().openWorkspace(lateWs);
-            }
-          }).catch(() => {});
-        }
       });
     ipc.onProxyCaptured(addCapturedHttpRecord).then((fn) => {
       if (cancelled) fn();

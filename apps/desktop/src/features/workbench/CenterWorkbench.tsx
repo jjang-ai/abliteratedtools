@@ -6168,7 +6168,7 @@ export const CenterWorkbench: React.FC = () => {
               : []),
             {
               id: "reveal",
-              label: "Reveal in File Manager",
+              label: revealInFileManagerLabel(),
               icon: <ExternalLink size={12} />,
               onSelect: () => {
                 ipc.revealInFileManager(tab.filePath!).catch((e) => pushToast("error", String(e)));
@@ -10728,7 +10728,6 @@ export const CenterWorkbench: React.FC = () => {
                       st.setCursorPos(ev.position.lineNumber, ev.position.column);
                     }
                   });
-                  primaryEditorDisposablesRef.current.push(dSaveVs, dScrollVs);
                   const d2 = editor.onDidChangeCursorSelection((ev) => {
                     const sel = ev.selection;
                     const isEmpty =
@@ -10822,7 +10821,7 @@ export const CenterWorkbench: React.FC = () => {
                     contextMenuOrder: 1.2,
                     run: () => attachSelectionForPane(false),
                   });
-                  primaryEditorDisposablesRef.current = [d1, d2, d3, d4, d5, d6];
+                  primaryEditorDisposablesRef.current = [dSaveVs, dScrollVs, d1, d2, d3, d4, d5, d6];
                 }}
                 options={{
                   fontFamily: settings.editorFontFamily,
@@ -11164,6 +11163,11 @@ export const CenterWorkbench: React.FC = () => {
                       restoreMonacoViewState(splitTab.filePath ? `split:${splitTab.filePath}` : undefined, editor);
                       setSplitMountNonce((n) => n + 1);
                       splitEditorDisposablesRef.current.forEach((d) => d.dispose());
+                      const dSplitSaveVs = editor.onDidDispose(() => {
+                        const st = useWorkbenchStore.getState();
+                        const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
+                        saveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
+                      });
                       const dSplitScroll = editor.onDidScrollChange(() => {
                         const st = useWorkbenchStore.getState();
                         const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
@@ -11177,7 +11181,6 @@ export const CenterWorkbench: React.FC = () => {
                           st.setCursorPos(e.position.lineNumber, e.position.column);
                         }
                       });
-                      splitEditorDisposablesRef.current.push(dSplitScroll);
                       const dSel = editor.onDidChangeCursorSelection((ev) => {
                         const sel = ev.selection;
                         const isEmpty =
@@ -11271,7 +11274,7 @@ export const CenterWorkbench: React.FC = () => {
                         contextMenuOrder: 1.2,
                         run: () => attachSplitSelection(false),
                       });
-                      splitEditorDisposablesRef.current = [dPos, dSel, dDef, dPeek, dAskSplit, dAttachSplit];
+                      splitEditorDisposablesRef.current = [dSplitSaveVs, dSplitScroll, dPos, dSel, dDef, dPeek, dAskSplit, dAttachSplit];
                     }}
                     options={{
                       fontFamily: settings.editorFontFamily,

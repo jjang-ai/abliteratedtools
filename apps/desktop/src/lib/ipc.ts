@@ -131,9 +131,12 @@ export interface PtyExitPayload {
 export interface LiveRuntimeSafetyConfig {
   mandatoryScopeAttestation?: boolean | null;
   maxAgentRps?: number | null;
+  clearMaxAgentRps?: boolean | null;
   quarantineTargetData?: boolean | null;
   scrubWorkerEnv?: boolean | null;
   defaultSandboxRuntime?: string | null;
+  workspaceRoot?: string | null;
+  threadId?: string | null;
 }
 
 export interface DecodeResult {
@@ -1475,7 +1478,7 @@ export const ipc = {
 
   async unmountFolder(workspaceRoot: string, targetPath?: string | null): Promise<number> {
     if (!isTauriRuntime() || !workspaceRoot.trim()) return 0;
-    return tauriInvoke("unmount_folder", { workspaceRoot, targetPath: targetPath ?? null });
+    return tauriInvoke("unmount_folder", { workspaceRoot, folderPath: targetPath ?? null });
   },
 
   async loadWorkspaceDag(workspaceRoot: string): Promise<IntentNode[]> {
@@ -1485,7 +1488,7 @@ export const ipc = {
 
   async syncWorkspaceDag(workspaceRoot: string, nodes: IntentNode[]): Promise<void> {
     if (!isTauriRuntime() || !workspaceRoot.trim()) return;
-    return tauriInvoke("sync_workspace_dag", { workspaceRoot, nodes });
+    return tauriInvoke("sync_workspace_dag", { workspaceRoot, nodesJson: JSON.stringify(nodes) });
   },
 
   async appendSastIgnoreRule(rootPath: string, entry: string): Promise<string> {

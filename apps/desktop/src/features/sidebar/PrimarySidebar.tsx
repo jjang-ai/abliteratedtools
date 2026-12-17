@@ -956,7 +956,7 @@ const ExplorerView: React.FC = () => {
     },
     {
       id: "reveal",
-      label: "Reveal in File Manager",
+      label: revealInFileManagerLabel(),
       icon: <ExternalLink size={12} />,
       onSelect: async () => {
         try {
@@ -8774,7 +8774,7 @@ export const PrimarySidebar: React.FC = () => {
     <aside className="sidebar-pane" style={{ width: leftWidth }} aria-label="Primary Sidebar">
       {visitedViews.workspaces && (
         <div style={panelStyle("workspaces")} aria-hidden={activeView !== "workspaces"}>
-          <WorkspaceTreeRail host="ide" />
+          <WorkspaceTreeRail host="ide" active={activeView === "workspaces"} />
         </div>
       )}
       {visitedViews.explorer && (

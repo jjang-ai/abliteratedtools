@@ -1397,7 +1397,11 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
         return is_headed;
     }
     if tool_name == "web3_rpc_call" {
-        if let Some(batch) = args.get("batch").and_then(Value::as_array) {
+        if let Some(batch) = args
+            .get("batch")
+            .and_then(Value::as_array)
+            .filter(|b| !b.is_empty())
+        {
             return batch.iter().any(|item| {
                 let m = item.get("method").and_then(Value::as_str).unwrap_or("");
                 !crate::web3_tools::is_read_only_web3_rpc_method(m)
@@ -6312,6 +6316,22 @@ pub async fn execute_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                let base_origin = canonical_http_origin_key(&sample_in_scope_url);
+                let all_same_origin = base_origin.is_some()
+                    && payloads.iter().all(|p| {
+                        let cand = url_template.replace("§FUZZ§", p);
+                        if !evaluate_scope_with_policy(&cand, scope_rules, extras.mandatory_scope_attestation).allowed {
+                            return true;
+                        }
+                        canonical_http_origin_key(&cand) == base_origin
+                    });
+                if !all_same_origin {
+                    return blocked_res(
+                        "out-of-scope",
+                        "BLOCKED http_fuzz_batch: session_name cannot be applied when §FUZZ§ changes request scheme/host/port across origins".into(),
+                        started,
+                    );
+                }
                 apply_http_session_jar(thread_id, sname, &sample_in_scope_url, &mut headers);
             }
             let body_template = args.get("body_template").and_then(Value::as_str).map(String::from);

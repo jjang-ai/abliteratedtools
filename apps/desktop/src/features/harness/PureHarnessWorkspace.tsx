@@ -140,6 +140,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     removeScopeRule,
     createFinding,
     setSastDiagnostics,
+    refreshWorkspaceSastDiagnostics,
     attachContextChip,
     refreshWorkspaceMemories,
     upsertWorkspaceMemory,
@@ -218,6 +219,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       removeScopeRule: s.removeScopeRule,
       createFinding: s.createFinding,
       setSastDiagnostics: s.setSastDiagnostics,
+      refreshWorkspaceSastDiagnostics: s.refreshWorkspaceSastDiagnostics,
       attachContextChip: s.attachContextChip,
       refreshWorkspaceMemories: s.refreshWorkspaceMemories,
       upsertWorkspaceMemory: s.upsertWorkspaceMemory,
@@ -564,6 +566,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     setTodoDraft("");
     setPeekedBgLogId(null);
     setPeekedBgLogText("");
+    setScanningHarnessSast(false);
   }, [workspaceRoot, activeThreadId]);
 
   const activeThread = useMemo(
@@ -3006,22 +3009,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                         const startRoot = workspaceRoot;
                         setScanningHarnessSast(true);
                         try {
-                          const [sast, web3] = await Promise.all([
-                            ipc.runSastScan(startRoot).catch(() => []),
-                            ipc.runWeb3SecurityScan(startRoot, undefined, "all", false).catch(() => []),
-                          ]);
+                          await refreshWorkspaceSastDiagnostics();
                           if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                          const seen = new Set<string>();
-                          const merged = [...sast, ...web3].filter((d) => {
-                            const k = `${d.filePath}:${d.lineNumber}:${d.ruleId}`;
-                            if (seen.has(k)) return false;
-                            seen.add(k);
-                            return true;
-                          });
-                          setSastDiagnostics(merged);
-                          pushToast("info", `SAST & Web3 scan found ${merged.length} diagnostics`);
+                          const count = useWorkbenchStore.getState().sastDiagnostics.length;
+                          pushToast("info", `SAST & Web3 scan complete (${count} diagnostics)`);
                         } finally {
-                          if (mountedRef.current) setScanningHarnessSast(false);
+                          if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
+                            setScanningHarnessSast(false);
+                          }
                         }
                       }}
                     >
@@ -3826,8 +3821,16 @@ export const PureHarnessWorkspace: React.FC = () => {
                         : "Open Lab mode — all non-metadata targets allowed unless explicitly DENY-listed."}
                     </div>
                   ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                      {scopeRules.slice(0, 8).map((r) => (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                        maxHeight: "calc(220px * var(--ui-zoom, 1))",
+                        overflowY: "auto",
+                      }}
+                    >
+                      {scopeRules.map((r) => (
                         <div
                           key={r.id}
                           className="mono"

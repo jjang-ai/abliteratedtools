@@ -2713,6 +2713,9 @@ pub fn encode_evm_calldata(signature: &str, args: &[Value]) -> Result<String, St
     let canon = canonicalize_evm_signature(signature);
     let open = canon.find('(').ok_or("Invalid function signature (missing '(')")?;
     let close = canon.rfind(')').ok_or("Invalid function signature (missing ')')")?;
+    if close <= open {
+        return Err("Invalid function signature (')' precedes '(')".into());
+    }
     let inner = &canon[open + 1..close];
     let types: Vec<&str> = if inner.is_empty() {
         Vec::new()
@@ -2754,30 +2757,23 @@ pub fn encode_evm_calldata(signature: &str, args: &[Value]) -> Result<String, St
     Ok(format!("0x{}", hex::encode(out)))
 }
 
-fn encode_storage_key_word(raw_key: &str) -> Result<[u8; 32], String> {
+fn encode_storage_key_bytes(raw_key: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw_key.trim();
     if let Some(hx) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
         let b = hex::decode(hx).map_err(|e| format!("Invalid hex key '{raw_key}': {e}"))?;
         if b.len() > 32 {
-            // Dynamic bytes/string mapping key in Solidity hashes directly without 32-byte pad
-            return Ok(ethereum_keccak256(&b));
+            // Dynamic bytes mapping key in Solidity hashes keccak256(raw_bytes || slot_32) directly
+            return Ok(b);
         }
         let mut word = [0u8; 32];
         word[32 - b.len()..].copy_from_slice(&b);
-        return Ok(word);
+        return Ok(word.to_vec());
     }
     if let Ok(u) = parse_u256_or_scale(trimmed) {
-        return Ok(u.to_be_bytes());
+        return Ok(u.to_be_bytes().to_vec());
     }
-    // Treat non-numeric string key as Solidity string mapping key (keccak256 of raw UTF-8 + slot)
-    let mut word = [0u8; 32];
-    let bytes = trimmed.as_bytes();
-    if bytes.len() <= 32 {
-        word[..bytes.len()].copy_from_slice(bytes);
-        Ok(word)
-    } else {
-        Ok(ethereum_keccak256(bytes))
-    }
+    // Solidity string mapping key: keccak256(raw_utf8_bytes || slot_32) without 32-byte padding
+    Ok(trimmed.as_bytes().to_vec())
 }
 
 pub fn compute_anchor_discriminator(preimage: &str) -> [u8; 8] {
@@ -3384,13 +3380,13 @@ async fn exec_web3_crypto_toolkit(
                         return err_result("storage_slot mode='mapping' requires 'key' or 'keys' array and 'slot'".into(), started);
                     }
                     for k in &keys {
-                        let k_word = match encode_storage_key_word(k) {
+                        let k_bytes = match encode_storage_key_bytes(k) {
                             Ok(w) => w,
                             Err(e) => return err_result(e, started),
                         };
-                        let mut buf = [0u8; 64];
-                        buf[..32].copy_from_slice(&k_word);
-                        buf[32..64].copy_from_slice(&cur_slot);
+                        let mut buf = Vec::with_capacity(k_bytes.len() + 32);
+                        buf.extend_from_slice(&k_bytes);
+                        buf.extend_from_slice(&cur_slot);
                         cur_slot = ethereum_keccak256(&buf);
                     }
                     let slot_hex = format!("0x{}", hex::encode(cur_slot));

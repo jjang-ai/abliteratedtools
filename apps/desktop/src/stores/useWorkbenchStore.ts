@@ -1787,7 +1787,7 @@ export interface WorkbenchState {
   updateThreadAgentConfig: (
     threadId: string,
     patch: Partial<AgentConfig>,
-    opts?: { syncDefault?: boolean; cascadeAllSwarms?: boolean }
+    opts?: { syncDefault?: boolean; cascadeAllSwarms?: boolean; skipLivePolicySync?: boolean }
   ) => void;
   setExecutionPolicyEverywhere: (
     policy: AgentConfig["policy"],
@@ -2617,12 +2617,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (isCurrent) {
       workspaceLifecycleSeq += 1;
       removeEpoch = workspaceLifecycleSeq;
-      recentlyStoppedRuns.clear();
       blackboardSeq += 1;
       activeBatchRevertToken = 0;
       scopeRulesSeq += 1;
       clearPendingStreamDeltas();
       get().stopAllRuns();
+      recentlyStoppedRuns.clear();
       const prevThreadIds = get().threads.map((t) => t.id);
       if (prevThreadIds.length > 0) {
         ipc.cleanupThreadRuntimeState(prevThreadIds).catch(() => {});
@@ -2741,6 +2741,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           workspaceRoot: "",
           canonicalWorkspaceRoot: null,
           hydratedWorkspaceRoot: null,
+          mountedFolders: [],
           engagementName: "No Active Workspace",
           gitSummary: { isRepo: false, branch: "", files: [], ahead: 0, behind: 0 },
           openTabs: [],
@@ -6047,8 +6048,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }
       }
     }
-    // Update UI config & persisted default synchronously without firing a racing resolveToolApproval
-    get().updateThreadAgentConfig(targetTid, { policy: "full-auto-lab" }, { syncDefault: true });
+    // Update UI config & persisted default synchronously without double-firing live policy IPC
+    get().updateThreadAgentConfig(
+      targetTid,
+      { policy: "full-auto-lab", maxToolRounds: 0 },
+      { syncDefault: true, skipLivePolicySync: true }
+    );
     if (!isTauriRuntime()) {
       get().resolveToolApproval(approvalId, true, { silentIfAlreadyResolved: true });
       return;
@@ -6098,7 +6103,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const isActiveThread = get().activeThreadId === threadId;
     const shouldSyncDefault = opts?.syncDefault !== false;
     const cascadePolicyIds = new Set<string>([threadId]);
-    if (patch.policy !== undefined) {
+    if (patch.policy !== undefined && !opts?.skipLivePolicySync) {
       const curState = get();
       for (const did of collectDescendantThreadIds(curState.threads, threadId)) {
         cascadePolicyIds.add(did);
@@ -6344,7 +6349,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     }
     void get().persistToSqlite();
-    if (patch.policy !== undefined) {
+    if (patch.policy !== undefined && !opts?.skipLivePolicySync) {
       const targetPolicyIds = Array.from(cascadePolicyIds);
       void Promise.all(targetPolicyIds.map((tid) => ipc.setThreadLivePolicy(tid, patch.policy!)))
         .then((idLists) => {
@@ -6398,6 +6403,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (patch.scrubWorkerEnv !== undefined || patch.quarantineTargetData !== undefined) {
       ipc
         .updateLiveRuntimeSafety({
+          threadId,
           ...(patch.scrubWorkerEnv !== undefined ? { scrubWorkerEnv: patch.scrubWorkerEnv } : {}),
           ...(patch.quarantineTargetData !== undefined
             ? { quarantineTargetData: patch.quarantineTargetData }
@@ -8347,12 +8353,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (opts?.forceStopRuns) {
       const prevThreadIds = get().threads.map((t) => t.id);
       workspaceLifecycleSeq += 1;
-      recentlyStoppedRuns.clear();
       blackboardSeq += 1;
       memoriesSeq += 1;
       activeBatchRevertToken = 0;
       clearPendingStreamDeltas();
       get().stopAllRuns();
+      recentlyStoppedRuns.clear();
       activeDispatchSeqByThread.clear();
       cancelledPendingSeqByThread.clear();
       lifecycleCancelSeqByThread.clear();

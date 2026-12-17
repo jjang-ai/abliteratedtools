@@ -379,13 +379,43 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             None
         }
     };
-    let sanitize_proxy_url = |raw: Option<&str>| -> Option<String> {
-        let s = raw?.trim();
-        let u = Url::parse(s).ok()?;
+    let sanitize_proxy_url = |raw: Option<&str>| -> Result<Option<String>, String> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let u = Url::parse(s).map_err(|e| format!("Invalid proxy_url '{s}': {e}"))?;
         if !matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") {
-            return None;
+            return Err(format!("Unsupported proxy_url scheme '{}' (expected loopback http/https/socks5)", u.scheme()));
         }
-        Some(u.to_string())
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err("proxy_url for external scanners must not include embedded credentials".into());
+        }
+        let host = u
+            .host_str()
+            .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost") {
+            return Err(format!(
+                "BLOCKED proxy_url host '{host}': scanner proxy_url is restricted strictly to loopback (127.0.0.1 / ::1 / localhost) to prevent RoE/SSRF bypass"
+            ));
+        }
+        Ok(Some(u.to_string()))
+    };
+    let validated_proxy_url = match sanitize_proxy_url(req.proxy_url.as_deref()) {
+        Ok(p) => p,
+        Err(reason) => {
+            return ScannerRunResult {
+                ok: false,
+                blocked_by_scope: true,
+                tool_id: req.tool_id,
+                command_preview: format!("BLOCKED proxy_url ({reason})"),
+                duration_ms: started.elapsed().as_millis() as u64,
+                rows: Vec::new(),
+                raw_summary: reason.clone(),
+                error: Some(reason),
+                partial: false,
+            };
+        }
     };
     let local_scan_target = if !is_network {
         req.target
@@ -500,7 +530,8 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 }
             };
             if let Some(custom_ports) = sanitize_flag_token(req.ports.as_deref(), true) {
-                if !crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
+                if port_args.first().map(String::as_str) == Some("--top-ports")
+                    && !crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
                     && custom_ports.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
                 {
                     port_args = vec!["-p".into(), custom_ports];
@@ -562,9 +593,9 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 n_args.push("-rl".into());
                 n_args.push(rl.clamp(1, 150).to_string());
             }
-            if let Some(px) = sanitize_proxy_url(req.proxy_url.as_deref()) {
+            if let Some(ref px) = validated_proxy_url {
                 n_args.push("-proxy".into());
-                n_args.push(px);
+                n_args.push(px.clone());
             }
             ("nuclei", n_args)
         }
@@ -584,9 +615,9 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 h_args.push("-rl".into());
                 h_args.push(rl.clamp(1, 150).to_string());
             }
-            if let Some(px) = sanitize_proxy_url(req.proxy_url.as_deref()) {
+            if let Some(ref px) = validated_proxy_url {
                 h_args.push("-http-proxy".into());
-                h_args.push(px);
+                h_args.push(px.clone());
             }
             ("httpx", h_args)
         }
@@ -626,6 +657,8 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "-jsonl".into(),
                 "-silent".into(),
                 "-duc".into(),
+                "-fs".into(),
+                "fqdn".into(),
                 "-d".into(),
                 "2".into(),
             ];
@@ -633,9 +666,9 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 k_args.push("-rl".into());
                 k_args.push(rl.clamp(1, 150).to_string());
             }
-            if let Some(px) = sanitize_proxy_url(req.proxy_url.as_deref()) {
+            if let Some(ref px) = validated_proxy_url {
                 k_args.push("-proxy".into());
-                k_args.push(px);
+                k_args.push(px.clone());
             }
             ("katana", k_args)
         }
@@ -643,27 +676,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     };
 
     let bin_owned = bin.to_string();
-    let ws_for_venv = canon_ws.clone();
-    let resolved_bin = match tokio::task::spawn_blocking(move || {
-        if let Some(global) = find_binary(&bin_owned) {
-            return Some(global);
-        }
-        // Check confined workspace `.venv/bin` / `venv/bin` for Python-installed analyzers (`semgrep`, `slither`)
-        if matches!(bin_owned.as_str(), "semgrep" | "slither") {
-            for (label, bin_dir) in abliterated_platform::detect_workspace_local_bins(&ws_for_venv) {
-                if label.contains("venv") {
-                    #[cfg(windows)]
-                    let cand = bin_dir.join(format!("{bin_owned}.exe"));
-                    #[cfg(not(windows))]
-                    let cand = bin_dir.join(&bin_owned);
-                    if cand.is_file() {
-                        return Some(cand.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-        None
-    })
+    let resolved_bin = match tokio::task::spawn_blocking(move || find_binary(&bin_owned))
     .await
     {
         Ok(Some(p)) => p,

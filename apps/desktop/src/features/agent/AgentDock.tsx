@@ -3267,7 +3267,7 @@ export const AgentDock: React.FC<{
                       maxToolRounds: 0,
                     });
                   }
-                  setMaxRoundsDraft("0");
+                  if (isSelf) setMaxRoundsDraft("0");
                   pushToast("success", `Approved & switched "${targetPaused.title}" to Full Auto`);
                   restoreFocusRaf(() => composerRef.current, undefined, {
                     onlyIfDropped: true,

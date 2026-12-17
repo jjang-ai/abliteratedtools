@@ -2227,28 +2227,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                     }
                   />
                 </div>
-                <div style={{ minWidth: "calc(108px * var(--ui-zoom, 1))", flexShrink: 0 }}>
-                  <Dropdown
-                    compact
-                    ariaLabel="Swarm permission mode"
-                    value={
-                      threads.find((t) => t.id === activeSession.coordinatorThreadId)?.config.policy ??
-                      "full-auto-lab"
-                    }
-                    onChange={(policy) => {
-                      void setExecutionPolicyEverywhere(policy, {
-                        unlimitedTurns: policy === "full-auto-lab",
-                        notify: true,
-                      });
-                    }}
-                    options={[
-                      { value: "full-auto-lab", label: "Full Auto" },
-                      { value: "auto-in-scope", label: "Semi-Auto" },
-                      { value: "ask", label: "Always Ask" },
-                    ]}
-                  />
-                </div>
-                {activeSession.tokenBudget && activeSession.tokenBudget > 0 && (
+                    {activeSession.tokenBudget && activeSession.tokenBudget > 0 && (
                   <span
                     className="mono"
                     style={{
@@ -2265,6 +2244,27 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                     {Math.min(100, Math.round((stats.totalTokens / activeSession.tokenBudget) * 100))}%
                   </span>
                 )}
+              </div>
+              <div style={{ minWidth: "calc(108px * var(--ui-zoom, 1))", flexShrink: 0 }}>
+                <Dropdown
+                  compact
+                  ariaLabel="Swarm permission mode"
+                  value={
+                    threads.find((t) => t.id === activeSession.coordinatorThreadId)?.config.policy ??
+                    "full-auto-lab"
+                  }
+                  onChange={(policy) => {
+                    void setExecutionPolicyEverywhere(policy, {
+                      unlimitedTurns: policy === "full-auto-lab",
+                      notify: true,
+                    });
+                  }}
+                  options={[
+                    { value: "full-auto-lab", label: "Full Auto" },
+                    { value: "auto-in-scope", label: "Semi-Auto" },
+                    { value: "ask", label: "Always Ask" },
+                  ]}
+                />
               </div>
               <div
                 style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
@@ -2895,7 +2895,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                               icon: <Copy size={12} />,
                               onSelect: () => {
                                 const text = [
-                                  `Lane ${lane.index}: ${lane.title} (${lane.status})`,
+                                  `Lane ${displayLaneIdx}: ${lane.title} (${lane.status})`,
                                   lane.focus ? `Focus: ${lane.focus}` : "",
                                   lastAssistant?.content ? `\n${lastAssistant.content}` : "",
                                 ]
@@ -2903,7 +2903,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                   .join("\n");
                                 void copyTextToClipboard(text).then((ok) => {
                                   if (mountedRef.current && ok) {
-                                    pushToast("info", `Copied Lane ${lane.index} summary`);
+                                    pushToast("info", `Copied Lane ${displayLaneIdx} summary`);
                                   }
                                 });
                               },
@@ -3014,7 +3014,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         </div>
                         <div
                           role="meter"
-                          aria-label={`Lane ${lane.index} context window usage`}
+                          aria-label={`Lane ${displayLaneIdx} context window usage`}
                           aria-valuemin={0}
                           aria-valuemax={100}
                           aria-valuenow={pct}
@@ -3074,7 +3074,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             }}
                             type="button"
                             className="pill-btn danger"
-                            aria-label={`Stop Lane ${lane.index}`}
+                            aria-label={`Stop Lane ${displayLaneIdx}`}
                             style={{
                               padding: "2px 7px",
                               fontSize: "var(--fs-2xs)",
@@ -3098,7 +3098,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             type="button"
                             className="pill-btn gold-outline"
                             disabled={!!compactingThreads[lane.threadId]}
-                            aria-label={`Resume Lane ${lane.index}`}
+                            aria-label={`Resume Lane ${displayLaneIdx}`}
                             style={{ padding: "2px 7px", fontSize: "var(--fs-2xs)" }}
                             onClick={() => {
                               setSelectedThreadId(lane.threadId);
@@ -3117,7 +3117,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         <button
                           type="button"
                           className="pill-btn"
-                          aria-label={`Open Lane ${lane.index} in right Agent Dock`}
+                          aria-label={`Open Lane ${displayLaneIdx} in right Agent Dock`}
                           style={{ padding: "2px 7px", fontSize: "var(--fs-2xs)" }}
                           onClick={() => openThreadInDock(lane.threadId)}
                         >
@@ -3134,12 +3134,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             <button
                               type="button"
                               className="pill-btn"
-                              aria-label={`Merge Lane ${lane.index} findings into active thread`}
+                              aria-label={`Merge Lane ${displayLaneIdx} findings into active thread`}
                               title="Attach this lane's distilled findings as peer context in your active thread"
                               style={{ padding: "2px 7px", fontSize: "var(--fs-2xs)" }}
                               onClick={() =>
                                 mergeIntoActiveThread({
-                                  label: `L${lane.index}: ${lane.title}`,
+                                  label: `L${displayLaneIdx}: ${lane.title}`,
                                   content: laneMsg.content,
                                   sourceId: lane.id,
                                 })
