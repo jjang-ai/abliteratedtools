@@ -164,6 +164,39 @@ class TestAbliteratedCli(unittest.TestCase):
                 self.assertEqual(installed, app_dir)
                 dl_mock.assert_not_called()
 
+    def test_check_beta_prints_beta_url_and_sha_and_upgrade_subcommand(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from abliterated_tools.cli import cmd_check
+
+        manifest = {
+            "version": "0.1.0",
+            "publishedAt": "2026-12-16",
+            "macosDmgUrl": "https://abliterated.tools/downloads/abliterated.tools-0.1.0-arm64.dmg",
+            "sha256": "1" * 64,
+            "beta": {
+                "version": "0.1.1-beta.5",
+                "publishedAt": "2026-12-17",
+                "macosArm64DmgUrl": "https://abliterated.tools/downloads/abliterated.tools-0.1.1-beta.5-arm64.dmg",
+                "macosArm64Sha256": "b" * 64,
+            },
+        }
+        buf = io.StringIO()
+        with (
+            mock.patch("abliterated_tools.cli.fetch_manifest", return_value=manifest),
+            mock.patch("abliterated_tools.cli.find_installed_app", return_value=None),
+            redirect_stdout(buf),
+        ):
+            self.assertEqual(cmd_check(include_beta=True), 0)
+        out = buf.getvalue()
+        self.assertIn("abliterated.tools-0.1.1-beta.5-arm64.dmg", out)
+        self.assertIn("b" * 64, out)
+        self.assertNotIn("1" * 64, out)
+
+        with mock.patch("abliterated_tools.cli.install_macos") as inst_mock:
+            self.assertEqual(main(["upgrade", "--beta"]), 0)
+            inst_mock.assert_called_once_with(None, force=False, beta=True)
+
 
 if __name__ == "__main__":
     unittest.main()

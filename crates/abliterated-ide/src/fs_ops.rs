@@ -5,8 +5,10 @@ use abliterated_platform::{
     is_path_in_protected_dirs, is_protected_credential_path, normalize_path_for_compare,
     path_starts_with_platform, paths_equal_platform, protected_credential_dirs,
     strip_prefix_platform, try_resolve_path_for_security_check,
+    validate_no_reserved_device_components,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -22,6 +24,8 @@ pub enum FsError {
     NotFound(String),
     #[error("File too large to open in editor ({0} bytes)")]
     TooLarge(u64),
+    #[error("CONFLICT_MODIFIED_ON_DISK: file changed externally on disk (expected sha256 {expected}, found {actual})")]
+    Conflict { expected: String, actual: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +68,7 @@ fn sanitize_fs_path_input(raw: &str) -> Result<std::path::PathBuf, String> {
         return Err("Invalid empty or NUL-containing path".into());
     }
     let cleaned = abliterated_platform::strip_non_root_trailing_separators(Path::new(raw));
+    validate_no_reserved_device_components(&cleaned)?;
     #[cfg(windows)]
     {
         if cleaned.components().any(|c| match c {
@@ -272,6 +277,16 @@ fn replace_file_atomically(tmp_path: &Path, target_path: &Path, seq: u64) -> std
 }
 
 pub fn write_file_text(file_path: &str, content: &str) -> Result<(), FsError> {
+    write_file_text_cas(file_path, content, None)
+}
+
+/// Atomically writes UTF-8 text to `file_path`, optionally checking that the current on-disk file
+/// matches `expected_sha256` right before replacing it (preventing user-save vs agent-patch TOCTOU clobbers).
+pub fn write_file_text_cas(
+    file_path: &str,
+    content: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), FsError> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(FsError::TooLarge(content.len() as u64));
     }
@@ -370,13 +385,41 @@ pub fn write_file_text(file_path: &str, content: &str) -> Result<(), FsError> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        if let Some(exp_hex) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut hasher = Sha256::new();
+            match fs::read(&target_path) {
+                Ok(cur_bytes) => {
+                    hasher.update(&cur_bytes);
+                    let actual_hex = hex::encode(hasher.finalize());
+                    if !actual_hex.eq_ignore_ascii_case(exp_hex) {
+                        return Err(std::io::Error::other(format!(
+                            "CONFLICT_MODIFIED_ON_DISK: expected sha256 {exp_hex}, found {actual_hex}"
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(std::io::Error::other(format!(
+                        "CONFLICT_MODIFIED_ON_DISK: expected sha256 {exp_hex}, file removed on disk"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         replace_file_atomically(&tmp_path, &target_path, seq)
     })();
 
-    if write_res.is_err() {
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        let msg = err.to_string();
+        if msg.starts_with("CONFLICT_MODIFIED_ON_DISK:") {
+            let exp = expected_sha256.unwrap_or_default().to_string();
+            return Err(FsError::Conflict {
+                expected: exp,
+                actual: msg,
+            });
+        }
+        return Err(FsError::Io(err));
     }
-    write_res?;
     Ok(())
 }
 

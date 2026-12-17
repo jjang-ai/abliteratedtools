@@ -45,6 +45,7 @@ struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     ring_buffer: Arc<Mutex<VecDeque<u8>>>,
+    cwd_canon: std::path::PathBuf,
 }
 
 #[derive(Default)]
@@ -230,6 +231,7 @@ impl PtyManager {
             writer: Arc::new(Mutex::new(writer)),
             child,
             ring_buffer,
+            cwd_canon: canon_cwd.clone(),
         };
 
         // Insert into `self.sessions` BEFORE spawning the reader thread so concurrent overflow races
@@ -259,6 +261,53 @@ impl PtyManager {
         let sid_clone = session_id.clone();
         let sessions_weak: Weak<Mutex<HashMap<String, PtySession>>> = Arc::downgrade(&self.sessions);
 
+        // Coalesce high-rate PTY floods (e.g. `cat`, `nmap -vv`) over a 12ms / 32 KiB window
+        // while keeping 0ms first-byte latency for interactive typing via a dedicated flusher channel.
+        let (emit_tx, emit_rx) = std::sync::mpsc::channel::<String>();
+        let sid_for_emit = session_id.clone();
+        thread::spawn(move || {
+            const COALESCE_WINDOW: Duration = Duration::from_millis(12);
+            const COALESCE_MAX_BYTES: usize = 32 * 1024;
+            let mut batch = String::new();
+            let mut last_emit = Instant::now() - COALESCE_WINDOW;
+            loop {
+                if batch.is_empty() {
+                    match emit_rx.recv() {
+                        Ok(chunk) => {
+                            if last_emit.elapsed() >= COALESCE_WINDOW || chunk.len() >= COALESCE_MAX_BYTES {
+                                on_output(sid_for_emit.clone(), chunk);
+                                last_emit = Instant::now();
+                            } else {
+                                batch.push_str(&chunk);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                } else {
+                    let wait = COALESCE_WINDOW.saturating_sub(last_emit.elapsed());
+                    match emit_rx.recv_timeout(wait) {
+                        Ok(chunk) => {
+                            batch.push_str(&chunk);
+                            if batch.len() >= COALESCE_MAX_BYTES || last_emit.elapsed() >= COALESCE_WINDOW {
+                                on_output(sid_for_emit.clone(), std::mem::take(&mut batch));
+                                last_emit = Instant::now();
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            on_output(sid_for_emit.clone(), std::mem::take(&mut batch));
+                            last_emit = Instant::now();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            if !batch.is_empty() {
+                                on_output(sid_for_emit.clone(), std::mem::take(&mut batch));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             let mut utf8_carry: Vec<u8> = Vec::new();
@@ -269,7 +318,7 @@ impl PtyManager {
                             let tail = String::from_utf8_lossy(&utf8_carry).to_string();
                             utf8_carry.clear();
                             if !tail.is_empty() {
-                                on_output(sid_clone.clone(), tail);
+                                let _ = emit_tx.send(tail);
                             }
                         }
                         break;
@@ -294,12 +343,13 @@ impl PtyManager {
                         }
                         let text = decode_utf8_stream_chunk(&mut utf8_carry, slice);
                         if !text.is_empty() {
-                            on_output(sid_clone.clone(), text);
+                            let _ = emit_tx.send(text);
                         }
                     }
                     Err(_) => break,
                 }
             }
+            drop(emit_tx);
             // Reap naturally exited shells on EOF so they do not leak session slots, FDs, or Unix zombies,
             // and notify the UI with the shell's exit code so dead tabs show a clear Restart Shell prompt (Fixes Status H5).
             let mut exit_code: Option<u32> = None;
@@ -460,6 +510,67 @@ impl PtyManager {
         Ok(())
     }
 
+    pub fn active_session_count(&self) -> usize {
+        let Ok(mut map) = self.sessions.lock() else {
+            return 0;
+        };
+        let evicted = evict_exited_sessions_locked(&mut map);
+        let n = map.len();
+        drop(map);
+        drop(evicted);
+        n
+    }
+
+    /// Terminates all PTY sessions whose initial cwd lies inside `workspace_root` or any `mounted_roots`.
+    pub fn kill_for_workspace(&self, workspace_root: &str, mounted_roots: &[String]) -> usize {
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        let trimmed = workspace_root.trim();
+        if !trimmed.is_empty() {
+            roots.push(normalize_path_for_compare(Path::new(trimmed)));
+            if let Ok(c) = std::fs::canonicalize(trimmed) {
+                roots.push(normalize_path_for_compare(&c));
+            }
+        }
+        for m in mounted_roots {
+            let mt = m.trim();
+            if !mt.is_empty() {
+                roots.push(normalize_path_for_compare(Path::new(mt)));
+                if let Ok(c) = std::fs::canonicalize(mt) {
+                    roots.push(normalize_path_for_compare(&c));
+                }
+            }
+        }
+        if roots.is_empty() {
+            return 0;
+        }
+        let matching: Vec<PtySession> = {
+            let Ok(mut map) = self.sessions.lock() else {
+                return 0;
+            };
+            let ids: Vec<String> = map
+                .iter()
+                .filter(|(_, sess)| {
+                    roots.iter().any(|r| {
+                        abliterated_platform::path_starts_with_platform(&sess.cwd_canon, r)
+                    })
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(s) = map.remove(&id) {
+                    out.push(s);
+                }
+            }
+            out
+        };
+        let count = matching.len();
+        for s in matching {
+            terminate_session(s);
+        }
+        count
+    }
+
     pub fn kill_all(&self) {
         let drained: Vec<PtySession> = match self.sessions.lock() {
             Ok(mut map) => map.drain().map(|(_, s)| s).collect(),
@@ -507,13 +618,15 @@ fn signal_kill_child(child: &mut Box<dyn Child + Send + Sync>) {
     #[cfg(windows)]
     if let Some(pid) = child.process_id() {
         if pid > 0 {
-            let mut tk = std::process::Command::new("taskkill");
-            abliterated_platform::configure_no_window_std(&mut tk);
-            let _ = tk
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            if let Some(taskkill) = resolve_in_path("taskkill.exe") {
+                let mut tk = std::process::Command::new(taskkill);
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
     }
     let _ = child.kill();

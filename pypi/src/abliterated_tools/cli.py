@@ -36,11 +36,77 @@ APP_BUNDLE_NAME = "abliterated.tools.app"
 EXPECTED_BUNDLE_ID = "tools.abliterated.desktop"
 
 
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+MAX_ALLOWED_REDIRECTS = 3
+
+
+class SafeAllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, *, allow_github: bool = False) -> None:
+        super().__init__()
+        self._allow_github = allow_github
+        self._hops = 0
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise urllib.error.HTTPError(
-            req.full_url, code, f"Blocked redirect to {newurl}", headers, fp
+        self._hops += 1
+        if self._hops > MAX_ALLOWED_REDIRECTS:
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"Too many redirects (> {MAX_ALLOWED_REDIRECTS})", headers, fp
+            )
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_safe_download_url(resolved, allow_github=self._allow_github):
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"Blocked redirect to untrusted URL: {resolved}", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _is_apple_silicon() -> bool:
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        return True
+    # Detect Apple Silicon even when running under Rosetta (x86_64 Python / Conda / legacy brew)
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/sysctl", "-in", "hw.optional.arm64"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
         )
+        return res.returncode == 0 and res.stdout.strip() == "1"
+    except Exception:
+        return False
+
+
+def _is_app_bundle_running(app_path: Path) -> bool:
+    try:
+        needle = str(app_path.resolve())
+    except OSError:
+        needle = str(app_path)
+    try:
+        res = subprocess.run(
+            ["/usr/bin/pgrep", "-f", needle],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
+    except Exception:
+        return False
+
+
+def _extract_entry_download_and_sha(entry: dict[str, Any]) -> tuple[str, str]:
+    dl_url = str(
+        entry.get("macosArm64DmgUrl")
+        or entry.get("macosDmgUrl")
+        or entry.get("downloadUrl")
+        or ""
+    ).strip()
+    expected_sha = str(
+        entry.get("macosArm64Sha256")
+        or entry.get("sha256")
+        or ""
+    ).strip()
+    return dl_url, expected_sha
 
 
 def is_safe_download_url(raw: str, *, allow_github: bool = True) -> bool:
@@ -72,7 +138,7 @@ def is_safe_download_url(raw: str, *, allow_github: bool = True) -> bool:
 def fetch_manifest(url: str = MANIFEST_URL, timeout: float = 10.0) -> dict[str, Any]:
     if not is_safe_download_url(url, allow_github=False):
         raise ValueError(f"Refusing untrusted manifest URL: {url}")
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(SafeAllowlistRedirectHandler(allow_github=False))
     req = urllib.request.Request(
         url,
         headers={
@@ -187,13 +253,13 @@ def sha256_file(path: Path) -> str:
 
 
 def download_verified_dmg(url: str, expected_sha256: str, dest: Path) -> Path:
-    # Direct NoRedirectHandler binary downloads must originate strictly from abliterated.tools
+    # Verified binary downloads must originate strictly from abliterated.tools (with bounded allowlisted redirects)
     if not is_safe_download_url(url, allow_github=False):
         raise ValueError(f"Blocked untrusted or redirect-only download URL: {url}")
     if not SHA256_RE.match(expected_sha256.strip()):
         raise ValueError("Release manifest missing valid SHA-256 checksum; refusing unverified download")
 
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(SafeAllowlistRedirectHandler(allow_github=False))
     req = urllib.request.Request(
         url,
         headers={"User-Agent": f"abliterated-tools-cli/{__version__}"},
@@ -235,13 +301,15 @@ def verify_app_bundle_identity(app_path: Path) -> None:
         )
 
 
-def install_macos(target_dir: Path, force: bool = False, beta: bool = False) -> Path:
+def install_macos(
+    target_dir: Optional[Path] = None, force: bool = False, beta: bool = False
+) -> Path:
     if platform.system() != "Darwin":
         raise RuntimeError(
             "Native macOS .dmg installation is supported on macOS Apple Silicon. "
             "Windows builds are coming soon — see https://abliterated.tools"
         )
-    if platform.machine().lower() not in ("arm64", "aarch64"):
+    if not _is_apple_silicon():
         raise RuntimeError("abliterated.tools currently targets Apple Silicon (arm64) Macs.")
 
     manifest = fetch_manifest()
@@ -252,8 +320,20 @@ def install_macos(target_dir: Path, force: bool = False, beta: bool = False) -> 
             if compare_semver(beta_entry["version"], manifest["version"]) > 0:
                 entry = beta_entry
     ver = str(entry["version"]).strip().lstrip("v")
-    dl_url = str(entry.get("macosDmgUrl") or entry.get("downloadUrl") or "")
-    expected_sha = str(entry.get("sha256") or "")
+    dl_url, expected_sha = _extract_entry_download_and_sha(entry)
+
+    # When --dir is omitted and an existing installation is writable (e.g. /Applications via Homebrew),
+    # upgrade it in place rather than creating a split-brain second copy in ~/Applications.
+    if target_dir is None:
+        detected = find_installed_app()
+        if detected is not None and detected.parent.exists() and (detected.parent / ".abliterated-write-probe" or True):
+            import os
+            if os.access(detected.parent, os.W_OK):
+                target_dir = detected.parent
+            else:
+                target_dir = Path.home() / "Applications"
+        else:
+            target_dir = Path.home() / "Applications"
 
     dest_app = target_dir / APP_BUNDLE_NAME
     if dest_app.is_symlink():
@@ -275,6 +355,12 @@ def install_macos(target_dir: Path, force: bool = False, beta: bool = False) -> 
                 f"(pass --force to reinstall v{ver})."
             )
             return dest_app
+
+    if dest_app.exists() and _is_app_bundle_running(dest_app):
+        raise RuntimeError(
+            f"abliterated.tools is currently running from {dest_app}. "
+            "Please quit the app first and re-run `abliterated-tools upgrade`."
+        )
 
     print(f"Downloading abliterated.tools v{ver} (Apple Notarized macOS arm64 DMG)...")
     with tempfile.TemporaryDirectory(prefix="abliterated-install-") as tmp:
@@ -300,11 +386,19 @@ def install_macos(target_dir: Path, force: bool = False, beta: bool = False) -> 
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-            subprocess.run(
+            spctl_res = subprocess.run(
                 ["/usr/sbin/spctl", "--assess", "--type", "exec", str(src_app)],
-                check=True,
-                stdout=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            if spctl_res.returncode == 3 and "assessments disabled" in (spctl_res.stderr or "").lower():
+                print("note: macOS Gatekeeper assessments are disabled on this host; codesign & SHA-256 verified.")
+            elif spctl_res.returncode != 0:
+                raise RuntimeError(
+                    f"Gatekeeper spctl assessment failed (exit {spctl_res.returncode}): "
+                    f"{(spctl_res.stderr or spctl_res.stdout or '').strip()}"
+                )
             target_dir.mkdir(parents=True, exist_ok=True)
             staging_dir = Path(tempfile.mkdtemp(prefix=f".{APP_BUNDLE_NAME}.staging-", dir=str(target_dir)))
             staged_app = staging_dir / APP_BUNDLE_NAME
@@ -355,7 +449,6 @@ def cmd_check(include_beta: bool = False) -> int:
     manifest = fetch_manifest()
     ver = str(manifest["version"]).strip().lstrip("v")
     published = manifest.get("publishedAt") or ""
-    dl = manifest.get("macosDmgUrl") or manifest.get("downloadUrl") or "https://abliterated.tools/#platforms"
     beta_entry = manifest.get("beta")
     beta_ver = (
         str(beta_entry["version"]).strip().lstrip("v")
@@ -364,27 +457,31 @@ def cmd_check(include_beta: bool = False) -> int:
         and SEMVER_RE.match(beta_entry["version"].strip())
         else None
     )
+    use_beta = bool(include_beta and beta_ver and compare_semver(beta_ver, ver) > 0)
+    active_entry = beta_entry if (use_beta and isinstance(beta_entry, dict)) else manifest
+    dl_raw, active_sha = _extract_entry_download_and_sha(active_entry)
+    dl = dl_raw or "https://abliterated.tools/#platforms"
     installed_app = find_installed_app() if platform.system() == "Darwin" else None
     installed_ver = read_installed_app_version(installed_app) if installed_app is not None else None
     print(f"Latest release: v{ver}" + (f" ({published})" if published else ""))
     if beta_ver and compare_semver(beta_ver, ver) > 0:
         beta_pub = beta_entry.get("publishedAt") or ""
         print(f"Latest beta:    v{beta_ver}" + (f" ({beta_pub})" if beta_pub else "") + " (install with `--beta`)")
-    target_ver = beta_ver if (include_beta and beta_ver and compare_semver(beta_ver, ver) > 0) else ver
+    target_ver = beta_ver if use_beta and beta_ver else ver
     if installed_app is not None and installed_ver is not None:
         if compare_semver(installed_ver, target_ver) >= 0:
             status = "up to date"
         else:
             flag = " --beta" if target_ver == beta_ver and target_ver != ver else ""
-            status = f"update available -> v{target_ver} (run `abliterated-tools install{flag}`)"
+            status = f"update available -> v{target_ver} (run `abliterated-tools upgrade{flag}`)"
         print(f"Installed:      v{installed_ver} at {installed_app} ({status})")
     elif installed_app is not None:
         print(f"Installed:      {installed_app}")
     else:
         print("Installed:      not found in /Applications or ~/Applications")
     print(f"Download:       {dl}")
-    if manifest.get("sha256"):
-        print(f"SHA-256:        {manifest['sha256']}")
+    if active_sha:
+        print(f"SHA-256:        {active_sha}")
     if manifest.get("homebrew"):
         print(f"Homebrew:       {manifest['homebrew']}")
     return 0
@@ -417,7 +514,7 @@ def cmd_launch(workspace: Optional[str]) -> int:
     return 0
 
 
-KNOWN_SUBCOMMANDS = frozenset({"install", "check", "open"})
+KNOWN_SUBCOMMANDS = frozenset({"install", "upgrade", "update", "check", "open"})
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -429,11 +526,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--version", action="version", version=f"abliterated-tools {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    p_install = sub.add_parser("install", help="Download, SHA-256 verify, and install abliterated.tools.app")
+    p_install = sub.add_parser(
+        "install",
+        aliases=["upgrade", "update"],
+        help="Download, SHA-256 verify, and install/upgrade abliterated.tools.app",
+    )
     p_install.add_argument(
         "--dir",
-        default=str(Path.home() / "Applications"),
-        help="Destination Applications directory (default: ~/Applications)",
+        default=None,
+        help="Destination Applications directory (default: existing writable install dir, or ~/Applications)",
     )
     p_install.add_argument("--force", action="store_true", help="Reinstall even if already installed")
     p_install.add_argument("--beta", action="store_true", help="Install latest signed beta prerelease if newer than stable")
@@ -450,8 +551,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     ns = parser.parse_args(raw_argv)
     try:
-        if ns.command == "install":
-            install_macos(Path(ns.dir).expanduser(), force=bool(ns.force), beta=bool(ns.beta))
+        if ns.command in ("install", "upgrade", "update"):
+            target_dir = Path(ns.dir).expanduser() if ns.dir else None
+            install_macos(target_dir, force=bool(ns.force), beta=bool(ns.beta))
             return 0
         if ns.command == "check":
             return cmd_check(include_beta=bool(ns.beta))

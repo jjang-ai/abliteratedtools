@@ -95,8 +95,17 @@ pub(crate) fn classify_event_path(
             return (true, false);
         }
 
-        for part in &comps {
+        for (idx, part) in comps.iter().enumerate() {
             let lower = part.to_ascii_lowercase();
+            // Ignore internal `.abliterated/browser-shots` CDP screenshot captures so they never
+            // trigger spurious `fs:changed` or Git refresh storms during autonomous browser runs.
+            if lower == ".abliterated"
+                && comps
+                    .get(idx + 1)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("browser-shots"))
+            {
+                return (true, false);
+            }
             if matches!(
                 lower.as_str(),
                 "node_modules"

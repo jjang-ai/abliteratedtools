@@ -48,7 +48,7 @@ pub struct SymbolReference {
 }
 
 const MAX_SCAN_FILES: usize = 3000;
-const MAX_SYMBOL_FILE_BYTES: u64 = 512 * 1024;
+const MAX_SYMBOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_SYMBOLS_COLLECTED: usize = 20_000;
 
 struct CompiledMatchers {
@@ -60,6 +60,13 @@ struct CompiledMatchers {
     py_decl: Regex,
     go_fn: Regex,
     go_type: Regex,
+    sol_decl: Regex,
+    sol_fn: Regex,
+    move_decl: Regex,
+    php_decl: Regex,
+    rb_decl: Regex,
+    ex_decl: Regex,
+    zig_decl: Regex,
     c_like_type: Regex,
     md_heading: Regex,
 }
@@ -99,6 +106,34 @@ fn matchers() -> &'static CompiledMatchers {
             r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b",
         )
         .unwrap(),
+        sol_decl: Regex::new(
+            r"^\s*(?:abstract\s+)?(contract|interface|library|struct|enum|event|error|modifier)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        sol_fn: Regex::new(
+            r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        )
+        .unwrap(),
+        move_decl: Regex::new(
+            r"^\s*(?:public(?:\([^)]*\))?\s+)?(?:entry\s+)?(module|fun|struct|spec|trait|impl)\s+([A-Za-z_][A-Za-z0-9_:]*)",
+        )
+        .unwrap(),
+        php_decl: Regex::new(
+            r"^\s*(?:public|private|protected|static|final|abstract|\s)*\b(class|interface|trait|enum|function)\s+&?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap(),
+        rb_decl: Regex::new(
+            r"^\s*(class|module|def)\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_!?]*)",
+        )
+        .unwrap(),
+        ex_decl: Regex::new(
+            r"^\s*(defmodule|defp?|defmacro|defstruct|defprotocol)\s+([A-Za-z_][A-Za-z0-9_.!?]*)",
+        )
+        .unwrap(),
+        zig_decl: Regex::new(
+            r"^\s*(?:pub\s+)?(?:export\s+|inline\s+)?(?:fn\s+([A-Za-z_][A-Za-z0-9_]*)|const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:packed\s+|extern\s+)?(?:struct|enum|union)\b)",
+        )
+        .unwrap(),
         c_like_type: Regex::new(
             r"^\s*(?:public|private|protected|internal|static|final|abstract|sealed|export|\s)*\b(class|interface|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
         )
@@ -116,8 +151,21 @@ fn is_supported_ext(ext: &str) -> bool {
             | "jsx"
             | "mjs"
             | "cjs"
+            | "vue"
+            | "svelte"
             | "py"
+            | "vy"
             | "go"
+            | "sol"
+            | "move"
+            | "cairo"
+            | "php"
+            | "rb"
+            | "ex"
+            | "exs"
+            | "zig"
+            | "dart"
+            | "scala"
             | "java"
             | "kt"
             | "cs"
@@ -207,7 +255,7 @@ fn extract_symbols_from_content(
         let utf16_col = |byte_start: usize| line[..byte_start].encode_utf16().count() + 1;
 
         let found: Option<(String, String, usize)> = match ext {
-            "rs" => {
+            "rs" | "cairo" => {
                 if let Some(cap) = m.rust_fn.captures(line) {
                     let g = cap.get(1).unwrap();
                     Some((g.as_str().to_string(), "function".to_string(), utf16_col(g.start())))
@@ -222,7 +270,7 @@ fn extract_symbols_from_content(
                     None
                 }
             }
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => {
                 if let Some(cap) = m.ts_decl.captures(line) {
                     let kind = cap.get(1).unwrap().as_str().to_string();
                     let g = cap.get(2).unwrap();
@@ -234,11 +282,60 @@ fn extract_symbols_from_content(
                     None
                 }
             }
-            "py" => m.py_decl.captures(line).map(|cap| {
+            "py" | "vy" => m.py_decl.captures(line).map(|cap| {
                 let raw_kind = cap.get(1).unwrap().as_str();
                 let kind = if raw_kind == "def" { "function" } else { "class" };
                 let g = cap.get(2).unwrap();
                 (g.as_str().to_string(), kind.to_string(), utf16_col(g.start()))
+            }),
+            "sol" => {
+                if let Some(cap) = m.sol_fn.captures(line) {
+                    let g = cap.get(1).unwrap();
+                    Some((g.as_str().to_string(), "function".to_string(), utf16_col(g.start())))
+                } else if let Some(cap) = m.sol_decl.captures(line) {
+                    let kind = cap.get(1).unwrap().as_str().to_string();
+                    let g = cap.get(2).unwrap();
+                    Some((g.as_str().to_string(), kind, utf16_col(g.start())))
+                } else {
+                    None
+                }
+            }
+            "move" => m.move_decl.captures(line).map(|cap| {
+                let raw_kind = cap.get(1).unwrap().as_str();
+                let kind = if raw_kind == "fun" { "function" } else { raw_kind };
+                let g = cap.get(2).unwrap();
+                (g.as_str().to_string(), kind.to_string(), utf16_col(g.start()))
+            }),
+            "php" => m.php_decl.captures(line).map(|cap| {
+                let kind = cap.get(1).unwrap().as_str().to_string();
+                let g = cap.get(2).unwrap();
+                (g.as_str().to_string(), kind, utf16_col(g.start()))
+            }),
+            "rb" => m.rb_decl.captures(line).map(|cap| {
+                let raw_kind = cap.get(1).unwrap().as_str();
+                let kind = if raw_kind == "def" { "function" } else { raw_kind };
+                let g = cap.get(2).unwrap();
+                (g.as_str().to_string(), kind.to_string(), utf16_col(g.start()))
+            }),
+            "ex" | "exs" => m.ex_decl.captures(line).map(|cap| {
+                let raw_kind = cap.get(1).unwrap().as_str();
+                let kind = if raw_kind == "def" || raw_kind == "defp" {
+                    "function"
+                } else if raw_kind == "defmodule" {
+                    "mod"
+                } else {
+                    raw_kind
+                };
+                let g = cap.get(2).unwrap();
+                (g.as_str().to_string(), kind.to_string(), utf16_col(g.start()))
+            }),
+            "zig" => m.zig_decl.captures(line).and_then(|cap| {
+                if let Some(g) = cap.get(1) {
+                    Some((g.as_str().to_string(), "function".to_string(), utf16_col(g.start())))
+                } else {
+                    cap.get(2)
+                        .map(|g| (g.as_str().to_string(), "struct".to_string(), utf16_col(g.start())))
+                }
             }),
             "go" => {
                 if let Some(cap) = m.go_fn.captures(line) {
@@ -498,10 +595,36 @@ pub fn find_symbol_references(
         if has_skipped_component(&rel) {
             continue;
         }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) else {
-            continue;
-        };
-        if !is_supported_ext(&ext) || ext == "md" {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        // Skip prose docs & known binary/media extensions, but scan all non-binary source files
+        // regardless of extension so Solidity, Vyper, Move, Cairo, PHP, Ruby, Vue, Svelte, etc. all match.
+        if matches!(
+            ext.as_str(),
+            "md" | "txt"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "ico"
+                | "pdf"
+                | "zip"
+                | "gz"
+                | "tar"
+                | "wasm"
+                | "lock"
+                | "map"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+                | "mp4"
+                | "mp3"
+        ) {
             continue;
         }
         let Some(file) = open_regular_file_nonblocking(path) else {

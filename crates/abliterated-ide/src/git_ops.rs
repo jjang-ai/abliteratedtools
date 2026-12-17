@@ -46,14 +46,16 @@ fn kill_git_process_group(child: &mut Child) {
     {
         let pid = child.id();
         if pid > 0 {
-            let mut tk = Command::new("taskkill");
-            abliterated_platform::configure_no_window_std(&mut tk);
-            let _ = tk
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if let Some(taskkill) = resolve_in_path("taskkill.exe") {
+                let mut tk = Command::new(taskkill);
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     }
     let _ = child.kill();
@@ -87,27 +89,18 @@ fn reject_protected_git_path(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn build_hardened_git_command(root_path: &str) -> Result<Command, String> {
-    let raw_root = Path::new(root_path);
-    reject_protected_git_path(raw_root, "git root")?;
-    let clean_dir = normalize_path_for_compare(raw_root);
-    // Resolve git strictly from absolute PATH directories (blocks Windows CWD git.exe hijacking)
-    let git_bin = resolve_in_path("git")
-        .ok_or_else(|| "Git executable was not found in trusted absolute PATH directories".to_string())?;
-    let mut cmd = Command::new(&git_bin);
+fn build_base_git_command(git_bin: &Path, clean_dir: &Path) -> Command {
+    let mut cmd = Command::new(git_bin);
     abliterated_platform::configure_no_window_std(&mut cmd);
-    // Hydrate PATH so macOS Finder .app launches can still locate Homebrew git helpers (e.g. git-lfs)
-    let safe_path = abliterated_platform::augmented_safe_path();
-    if !safe_path.is_empty() {
-        cmd.env("PATH", safe_path);
+    // Clear host env so git drivers/helpers never inherit LLM API keys, cloud creds, or SSH sockets.
+    cmd.env_clear();
+    for (k, v) in abliterated_platform::scrubbed_non_tty_worker_env(true) {
+        cmd.env(k, v);
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // Disable repo-configured fsmonitor/pager/credential/askPass/ssh/ext-diff/submodule/hooks so untrusted repos cannot execute commands
-    let null_hooks = if cfg!(windows) {
-        "core.hooksPath=NUL"
-    } else {
-        "core.hooksPath=/dev/null"
-    };
+    // Disable repo-configured fsmonitor/pager/credential/askPass/ssh/ext-diff/submodule/hooks/attributes so untrusted repos cannot execute commands
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let null_hooks = format!("core.hooksPath={null_dev}");
+    let null_attrs = format!("core.attributesfile={null_dev}");
     cmd.args([
         "-c",
         "core.fsmonitor=false",
@@ -138,18 +131,72 @@ fn build_hardened_git_command(root_path: &str) -> Result<Command, String> {
         "-c",
         "sequence.editor=false",
         "-c",
-        null_hooks,
+        &null_hooks,
+        "-c",
+        &null_attrs,
     ])
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GCM_INTERACTIVE", "never")
     .env("GIT_ASKPASS", "")
     .env("SSH_ASKPASS", "")
-    .current_dir(&clean_dir)
+    .current_dir(clean_dir)
     .stdin(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Safe non-executing pre-scan of repository `.git/config` keys that can trigger arbitrary
+/// command execution via `.gitattributes` (`filter.*.(clean|smudge|process)`, `merge.*.driver`,
+/// `diff.*.(textconv|command)`). Returns `-c <key>=` override pairs to neutralize them completely.
+fn discover_executable_git_driver_keys(git_bin: &Path, clean_dir: &Path) -> Vec<String> {
+    let mut scan = build_base_git_command(git_bin, clean_dir);
+    scan.args([
+        "config",
+        "--name-only",
+        "--get-regexp",
+        r"^(filter\.[^.]+\.(clean|smudge|process)|merge\.[^.]+\.driver|diff\.[^.]+\.(textconv|command))$",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let Ok(out) = scan.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let key = line.trim();
+        if !key.is_empty()
+            && key.len() <= 160
+            && !key.contains('=')
+            && !key.chars().any(char::is_control)
+            && !keys.iter().any(|k: &String| k == key)
+        {
+            keys.push(key.to_string());
+            if keys.len() >= 64 {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+fn build_hardened_git_command(root_path: &str) -> Result<Command, String> {
+    let raw_root = Path::new(root_path);
+    reject_protected_git_path(raw_root, "git root")?;
+    let clean_dir = normalize_path_for_compare(raw_root);
+    // Resolve git strictly from absolute PATH directories (blocks Windows CWD git.exe hijacking)
+    let git_bin = resolve_in_path("git")
+        .ok_or_else(|| "Git executable was not found in trusted absolute PATH directories".to_string())?;
+    let mut cmd = build_base_git_command(&git_bin, &clean_dir);
+    for key in discover_executable_git_driver_keys(&git_bin, &clean_dir) {
+        cmd.arg("-c").arg(format!("{key}="));
     }
     Ok(cmd)
 }
@@ -772,7 +819,13 @@ pub fn git_diff_with_options(
     scope: &str,
     stat_only: bool,
 ) -> Result<String, String> {
-    let mut args: Vec<String> = vec!["diff".into(), "--no-ext-diff".into(), "--no-textconv".into()];
+    let mut args: Vec<String> = Vec::new();
+    // Use `--literal-pathspecs` whenever an explicit file path is provided so framework paths
+    // like Next.js/SvelteKit `app/users/[id]/page.tsx` are not interpreted as Git globs!
+    if relative_path.is_some() {
+        args.push("--literal-pathspecs".into());
+    }
+    args.extend(["diff".into(), "--no-ext-diff".into(), "--no-textconv".into()]);
     match scope {
         "staged" | "cached" => args.push("--cached".into()),
         "all" => args.push("HEAD".into()),
@@ -1458,8 +1511,41 @@ pub fn git_log(root_path: &str, limit: usize) -> Result<Vec<GitCommitEntry>, Str
     Ok(entries)
 }
 
+fn resolve_safe_commit_ref(root_path: &str, raw_ref: &str) -> Result<String, String> {
+    let clean = raw_ref.trim();
+    if let Ok(hex_hash) = validate_commit_hash(clean) {
+        return Ok(hex_hash);
+    }
+    if clean.is_empty()
+        || clean.len() > 160
+        || clean.starts_with('-')
+        || clean.contains("..")
+        || clean.contains("@{")
+        || clean.contains(':')
+        || clean.contains('\\')
+        || !clean.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~' | '^')
+        })
+    {
+        return Err(
+            "Invalid git commit ref (expected 7–40 hex hash, HEAD, HEAD~N, branch, or tag)"
+                .to_string(),
+        );
+    }
+    let rev_spec = format!("{clean}^{{commit}}");
+    let (ok, resolved) = run_git_stdout_capped(
+        root_path,
+        &["rev-parse", "--verify", "--end-of-options", &rev_spec],
+        256,
+    )?;
+    if !ok {
+        return Err(format!("Could not resolve git ref '{clean}' to a commit"));
+    }
+    validate_commit_hash(resolved.trim())
+}
+
 pub fn git_show_commit_diff(root_path: &str, hash: &str) -> Result<String, String> {
-    let clean_hash = validate_commit_hash(hash)?;
+    let clean_hash = resolve_safe_commit_ref(root_path, hash)?;
     let (ok, raw) = run_git_stdout_capped(
         root_path,
         &[

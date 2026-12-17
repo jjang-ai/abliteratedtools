@@ -432,6 +432,26 @@ fn passes_globs(relative_path: &str, includes: &[Regex], excludes: &[Regex]) -> 
     true
 }
 
+fn extract_bounded_line_preview(line: &str, match_start: usize, match_end: usize, max_chars: usize) -> String {
+    if line.len() <= MAX_SEARCH_LINE_BYTES {
+        return safe_truncate_prefix(line.trim_start(), max_chars);
+    }
+    // For minified JS / long single-line bundles (>16 KiB), emit a ±110-char window centered on the match.
+    let half = (max_chars / 2).max(40);
+    let mut start = match_start.saturating_sub(half);
+    while start > 0 && !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (match_end.saturating_add(half)).min(line.len());
+    while end < line.len() && !line.is_char_boundary(end) {
+        end += 1;
+    }
+    let snippet = &line[start..end];
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < line.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", safe_truncate_prefix(snippet, max_chars))
+}
+
 pub fn search_workspace(query: &SearchQuery) -> Result<Vec<SearchMatch>, String> {
     if query.pattern.trim().is_empty() {
         return Ok(Vec::new());
@@ -478,11 +498,8 @@ pub fn search_workspace(query: &SearchQuery) -> Result<Vec<SearchMatch>, String>
             .to_string();
         if let Some(content) = read_regular_text_bounded(root, MAX_SEARCH_FILE_BYTES) {
             for (idx, line) in content.lines().enumerate() {
-                if line.len() > MAX_SEARCH_LINE_BYTES {
-                    continue;
-                }
                 if let Some(m) = re.find(line) {
-                    let preview = safe_truncate_prefix(line.trim_start(), 220);
+                    let preview = extract_bounded_line_preview(line, m.start(), m.end(), 220);
                     let col_utf16 = line[..m.start()].encode_utf16().count() + 1;
                     matches.push(SearchMatch {
                         file_path: path_str.clone(),
@@ -538,11 +555,8 @@ pub fn search_workspace(query: &SearchQuery) -> Result<Vec<SearchMatch>, String>
         };
 
         for (idx, line) in content.lines().enumerate() {
-            if line.len() > MAX_SEARCH_LINE_BYTES {
-                continue;
-            }
             if let Some(m) = re.find(line) {
-                let preview = safe_truncate_prefix(line.trim_start(), 220);
+                let preview = extract_bounded_line_preview(line, m.start(), m.end(), 220);
                 let col_utf16 = line[..m.start()].encode_utf16().count() + 1;
                 matches.push(SearchMatch {
                     file_path: path_str.clone(),

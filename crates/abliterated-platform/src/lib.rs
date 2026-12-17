@@ -1102,13 +1102,18 @@ fn compute_platform_info() -> PlatformInfo {
     let is_macos = cfg!(target_os = "macos");
 
     let default_shell = if cfg!(target_os = "windows") {
-        resolve_in_path("pwsh")
-            .or_else(|| resolve_in_path("powershell"))
+        resolve_windows_shell()
             .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| std::env::var("COMSPEC").ok())
             .unwrap_or_else(|| "powershell.exe".to_string())
-    } else {
+    } else if cfg!(target_os = "macos") {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
+    } else {
+        std::env::var("SHELL").unwrap_or_else(|_| {
+            resolve_in_path("/bin/bash")
+                .or_else(|| resolve_in_path("/bin/sh"))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/bin/sh".to_string())
+        })
     };
 
     let home_dir = resolve_home_dir();
@@ -1181,7 +1186,6 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "GOBIN",
         "GOROOT",
         "GOMODCACHE",
-        "RUSTFLAGS",
         "HOMEBREW_PREFIX",
         "HOMEBREW_CELLAR",
         "HOMEBREW_REPOSITORY",
@@ -1214,7 +1218,6 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "ANDROID_HOME",
         "ANDROID_SDK_ROOT",
         "JAVA_HOME",
-        "PYTHONPATH",
         "PYTHONUTF8",
         "PYTHONIOENCODING",
         "PIP_CACHE_DIR",
@@ -1232,11 +1235,6 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "CURL_CA_BUNDLE",
         "REQUESTS_CA_BUNDLE",
         "NODE_EXTRA_CA_CERTS",
-        "DOCKER_HOST",
-        "DOCKER_CONTEXT",
-        "DOCKER_CONFIG",
-        "PODMAN_HOST",
-        "CONTAINER_HOST",
         // Windows standard runtime vars
         "USERPROFILE",
         "HOMEDRIVE",
@@ -1260,6 +1258,10 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
             if !allowed {
                 continue;
             }
+            // Strip proxy env vars that contain embedded userinfo credentials (user:pass@host)
+            if matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY") && v.contains('@') {
+                continue;
+            }
         }
         env.insert(k, v);
     }
@@ -1268,15 +1270,18 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
     if !hydrated_path.is_empty() {
         env.insert("PATH".to_string(), hydrated_path);
     }
-    // Hydrate container runtime socket centrally so Colima/OrbStack/Lima/Podman work from Finder-launched shells too
-    if !env.contains_key("DOCKER_HOST") {
-        if let Some(sock_uri) = detect_container_socket_host("docker") {
-            env.insert("DOCKER_HOST".to_string(), sock_uri);
+    // Hydrate container runtime socket only for non-scrubbed interactive user shells;
+    // scrubbed agent workers never inherit host Docker/Podman daemon access (`sandbox_exec` hydrates explicitly).
+    if !scrub_secrets {
+        if !env.contains_key("DOCKER_HOST") {
+            if let Some(sock_uri) = detect_container_socket_host("docker") {
+                env.insert("DOCKER_HOST".to_string(), sock_uri);
+            }
         }
-    }
-    if !env.contains_key("CONTAINER_HOST") && !env.contains_key("PODMAN_HOST") {
-        if let Some(pod_uri) = detect_container_socket_host("podman") {
-            env.insert("CONTAINER_HOST".to_string(), pod_uri);
+        if !env.contains_key("CONTAINER_HOST") && !env.contains_key("PODMAN_HOST") {
+            if let Some(pod_uri) = detect_container_socket_host("podman") {
+                env.insert("CONTAINER_HOST".to_string(), pod_uri);
+            }
         }
     }
     // macOS Finder/LaunchServices omits LANG, causing Python Click/Semgrep/Slither/sed UTF-8 crashes
@@ -1303,10 +1308,197 @@ pub fn scrubbed_non_tty_worker_env(scrub_secrets: bool) -> HashMap<String, Strin
     env.insert("PAGER".to_string(), "cat".to_string());
     env.insert("GIT_PAGER".to_string(), "cat".to_string());
     env.insert("MANPAGER".to_string(), "cat".to_string());
+    env.insert("SYSTEMD_PAGER".to_string(), "cat".to_string());
+    env.insert("AWS_PAGER".to_string(), String::new());
     env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.insert("GCM_INTERACTIVE".to_string(), "never".to_string());
+    env.insert("GIT_ASKPASS".to_string(), String::new());
+    env.insert("SSH_ASKPASS".to_string(), String::new());
+    env.insert("CI".to_string(), "1".to_string());
+    env.insert("PIP_NO_INPUT".to_string(), "1".to_string());
+    env.insert("NPM_CONFIG_YES".to_string(), "true".to_string());
+    env.insert("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string());
+    env.insert("GH_PROMPT_DISABLED".to_string(), "1".to_string());
+    env.insert("HOMEBREW_NO_AUTO_UPDATE".to_string(), "1".to_string());
+    env.insert("COREPACK_ENABLE_DOWNLOAD_PROMPT".to_string(), "0".to_string());
     env.insert("PYTHONUTF8".to_string(), "1".to_string());
     env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
     env
+}
+
+/// Unified Windows shell discovery (`pwsh` -> `powershell` -> `COMSPEC` -> `cmd.exe`).
+pub fn resolve_windows_shell() -> Option<PathBuf> {
+    resolve_in_path("pwsh")
+        .or_else(|| resolve_in_path("pwsh.exe"))
+        .or_else(|| resolve_in_path("powershell"))
+        .or_else(|| resolve_in_path("powershell.exe"))
+        .or_else(|| {
+            std::env::var("COMSPEC")
+                .ok()
+                .and_then(|c| resolve_in_path(&c))
+        })
+        .or_else(|| resolve_in_path("cmd.exe"))
+}
+
+/// Checks whether a single filename component is a reserved Windows DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, with or without extensions/trailing dots).
+pub fn is_windows_reserved_device_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Rejects Win32 reserved DOS device filenames (`CON`, `NUL`, `AUX`, `PRN`, `COM1-9`, `LPT1-9`)
+/// and (on Windows) trailing dots/spaces in normal path components that silently alias files or hang I/O.
+pub fn validate_no_reserved_device_components(path: &Path) -> Result<(), String> {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            if is_windows_reserved_device_name(&s) {
+                return Err(format!(
+                    "Refusing reserved Windows device filename component: '{s}'"
+                ));
+            }
+            #[cfg(windows)]
+            if s.ends_with('.') || s.ends_with(' ') {
+                return Err(format!(
+                    "Refusing Windows path component with trailing dot or space: '{s}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+static ATOMIC_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Cross-platform atomic file replacement (`fs::rename` on Unix; symlink-checked backup-swap on Windows).
+pub fn replace_file_atomically(tmp_path: &Path, target_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        match std::fs::symlink_metadata(target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Refusing to overwrite symlink or non-regular file",
+                    ));
+                }
+                let seq = ATOMIC_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let bak_name = format!(
+                    ".{}.abliterated.bak.{}.{nonce}.{seq}",
+                    target_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file"),
+                    std::process::id()
+                );
+                let bak_path = target_path
+                    .parent()
+                    .map(|p| p.join(&bak_name))
+                    .unwrap_or_else(|| PathBuf::from(&bak_name));
+                std::fs::rename(target_path, &bak_path)?;
+                match std::fs::rename(tmp_path, target_path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&bak_path);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&bak_path, target_path);
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(tmp_path, target_path)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, target_path)
+    }
+}
+
+/// Atomically writes a private file (`0600` on Unix, unique PID/nonce tmp name, `sync_all`,
+/// symlink-refusing replacement on Windows & Unix).
+pub fn write_private_file_atomically(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| "Target file path has no parent directory".to_string())?;
+    ensure_private_dir(parent, "private config directory")?;
+    if let Ok(meta) = std::fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Refusing to overwrite symlink or non-regular file".to_string());
+        }
+    }
+    let seq = ATOMIC_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp_path = parent.join(format!(
+        ".{fname}.{}.{nonce}.{seq}.tmp",
+        std::process::id()
+    ));
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        replace_file_atomically(&tmp_path, target_path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing private file: {e}"));
+    }
+    Ok(())
 }
 
 /// Strips Windows verbatim (`\\?\`, `//?/`, `\\?\UNC\`, `//?/UNC/`) and Win32 device-namespace
@@ -2084,6 +2276,33 @@ pub fn check_system_permissions(workspace_root: Option<&str>) -> SystemPermissio
                 None
             } else {
                 Some("Ensure /usr/bin is on PATH and login Keychain is unlocked.".into())
+            },
+        });
+    } else if info.os == "linux" {
+        let has_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_secret_tool = resolve_in_path("secret-tool").is_some()
+            || resolve_in_path("gnome-keyring-daemon").is_some()
+            || resolve_in_path("kwalletd6").is_some()
+            || resolve_in_path("kwalletd5").is_some();
+        let ready = has_dbus && has_secret_tool;
+        checks.push(SystemCheckItem {
+            id: "secret-storage".into(),
+            label: "Linux Secret Service Keyring".into(),
+            category: "permissions".into(),
+            status: if ready { "ok".into() } else { "warn".into() },
+            detail: if ready {
+                "D-Bus session bus and Secret Service keyring daemon detected.".into()
+            } else if !has_dbus {
+                "DBUS_SESSION_BUS_ADDRESS is unset; falling back to local 0600 file storage.".into()
+            } else {
+                "No Secret Service daemon (gnome-keyring / kwallet) detected on PATH; local 0600 fallback may be used.".into()
+            },
+            remediation: if ready {
+                None
+            } else {
+                Some("Install and unlock gnome-keyring or KWallet with an active D-Bus user session for OS-keyring storage.".into())
             },
         });
     } else {

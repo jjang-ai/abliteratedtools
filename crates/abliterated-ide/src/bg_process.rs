@@ -3,7 +3,6 @@
 
 use abliterated_platform::{
     is_protected_credential_path, normalize_path_for_compare, platform_info, resolve_in_path,
-    scrubbed_worker_env,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -73,6 +72,9 @@ struct BgLogBuffer {
     total_written: usize,
     truncated: bool,
     detected_ports: Vec<u16>,
+    /// Rolling ANSI-stripped tail window (~256 chars) so port banners split across 4 KiB
+    /// read chunks or styled with ANSI escape codes (e.g. Vite `\x1b[1m5173\x1b[22m`) still match.
+    port_scan_tail: String,
 }
 
 impl Default for BgLogBuffer {
@@ -82,6 +84,7 @@ impl Default for BgLogBuffer {
             total_written: 0,
             truncated: false,
             detected_ports: Vec::new(),
+            port_scan_tail: String::new(),
         }
     }
 }
@@ -95,7 +98,6 @@ struct BgProcessEntry {
     pid: Option<u32>,
     started_by: String,
     started_at_epoch_ms: u64,
-    started_instant: Instant,
     finished_uptime_ms: Option<u64>,
     exit_code: Option<i32>,
     exited: bool,
@@ -145,6 +147,13 @@ fn extract_ports_into(text: &str, ports: &mut Vec<u16>) {
     }
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn append_log_chunk(buf: &Arc<Mutex<BgLogBuffer>>, chunk: &[u8]) {
     if chunk.is_empty() {
         return;
@@ -152,10 +161,20 @@ fn append_log_chunk(buf: &Arc<Mutex<BgLogBuffer>>, chunk: &[u8]) {
     let Ok(mut guard) = buf.lock() else {
         return;
     };
-    let text_sample = String::from_utf8_lossy(chunk);
+    let text_sample = abliterated_platform::strip_ansi_escape_sequences(&String::from_utf8_lossy(chunk));
+    let mut scan_window = String::with_capacity(guard.port_scan_tail.len() + text_sample.len());
+    scan_window.push_str(&guard.port_scan_tail);
+    scan_window.push_str(&text_sample);
     let mut ports = std::mem::take(&mut guard.detected_ports);
-    extract_ports_into(&text_sample, &mut ports);
+    extract_ports_into(&scan_window, &mut ports);
     guard.detected_ports = ports;
+    // Retain up to 256 trailing chars for cross-chunk port detection.
+    let total_chars = scan_window.chars().count();
+    guard.port_scan_tail = if total_chars > 256 {
+        scan_window.chars().skip(total_chars - 256).collect()
+    } else {
+        scan_window
+    };
 
     guard.total_written = guard.total_written.saturating_add(chunk.len());
     if chunk.len() >= MAX_LOG_RING_BYTES {
@@ -193,7 +212,7 @@ fn refresh_entry_status(entry: &mut BgProcessEntry) {
         if let Ok(Some(status)) = child.try_wait() {
             entry.exited = true;
             entry.exit_code = status.code();
-            entry.finished_uptime_ms = Some(entry.started_instant.elapsed().as_millis() as u64);
+            entry.finished_uptime_ms = Some(now_epoch_ms().saturating_sub(entry.started_at_epoch_ms));
             if let Ok(mut guard) = entry.stdin.lock() {
                 *guard = None;
             }
@@ -202,7 +221,7 @@ fn refresh_entry_status(entry: &mut BgProcessEntry) {
     } else {
         entry.exited = true;
         if entry.finished_uptime_ms.is_none() {
-            entry.finished_uptime_ms = Some(entry.started_instant.elapsed().as_millis() as u64);
+            entry.finished_uptime_ms = Some(now_epoch_ms().saturating_sub(entry.started_at_epoch_ms));
         }
     }
 }
@@ -214,7 +233,7 @@ fn entry_to_info(entry: &BgProcessEntry) -> BgProcessInfo {
     };
     let uptime_ms = entry
         .finished_uptime_ms
-        .unwrap_or_else(|| entry.started_instant.elapsed().as_millis() as u64);
+        .unwrap_or_else(|| now_epoch_ms().saturating_sub(entry.started_at_epoch_ms));
     BgProcessInfo {
         id: entry.id.clone(),
         label: entry.label.clone(),
@@ -463,7 +482,6 @@ impl BgProcessManager {
             pid,
             started_by,
             started_at_epoch_ms,
-            started_instant: Instant::now(),
             finished_uptime_ms: None,
             exit_code: None,
             exited: false,
@@ -722,7 +740,7 @@ impl BgProcessManager {
                 entry.exit_code = code;
             }
             if entry.finished_uptime_ms.is_none() {
-                entry.finished_uptime_ms = Some(entry.started_instant.elapsed().as_millis() as u64);
+                entry.finished_uptime_ms = Some(now_epoch_ms().saturating_sub(entry.started_at_epoch_ms));
             }
             Ok(entry_to_info(entry))
         } else {
@@ -746,25 +764,41 @@ impl BgProcessManager {
     /// Terminates all background processes whose `cwd` lies inside `workspace_root`
     /// (used when deleting or removing an inactive workspace so OS processes never leak).
     pub fn stop_for_workspace(&self, workspace_root: &str) -> usize {
+        self.stop_for_workspace_and_mounts(workspace_root, &[])
+    }
+
+    /// Terminates all background processes whose `cwd` lies inside `workspace_root` or any `mounted_roots`.
+    pub fn stop_for_workspace_and_mounts(
+        &self,
+        workspace_root: &str,
+        mounted_roots: &[String],
+    ) -> usize {
+        let mut allowed_roots: Vec<PathBuf> = Vec::new();
         let trimmed = workspace_root.trim();
-        if trimmed.is_empty() {
-            return 0;
-        }
-        let ws_raw = abliterated_platform::normalize_path_for_compare(Path::new(trimmed));
-        let ws_canon = std::fs::canonicalize(trimmed)
-            .ok()
-            .map(|p| abliterated_platform::normalize_path_for_compare(&p));
-        let matches_ws = |cwd: &str| -> bool {
-            let norm_cwd = abliterated_platform::normalize_path_for_compare(Path::new(cwd));
-            if abliterated_platform::path_starts_with_platform(&norm_cwd, &ws_raw) {
-                return true;
+        if !trimmed.is_empty() {
+            allowed_roots.push(abliterated_platform::normalize_path_for_compare(Path::new(
+                trimmed,
+            )));
+            if let Ok(c) = std::fs::canonicalize(trimmed) {
+                allowed_roots.push(abliterated_platform::normalize_path_for_compare(&c));
             }
-            if let Some(ref c) = ws_canon {
-                if abliterated_platform::path_starts_with_platform(&norm_cwd, c) {
-                    return true;
+        }
+        for m in mounted_roots {
+            let mt = m.trim();
+            if !mt.is_empty() {
+                allowed_roots.push(abliterated_platform::normalize_path_for_compare(Path::new(mt)));
+                if let Ok(c) = std::fs::canonicalize(mt) {
+                    allowed_roots.push(abliterated_platform::normalize_path_for_compare(&c));
                 }
             }
-            false
+        }
+        if allowed_roots.is_empty() {
+            return 0;
+        }
+        let matches_ws = |cwd_canon: &Path| -> bool {
+            allowed_roots
+                .iter()
+                .any(|root| abliterated_platform::path_starts_with_platform(cwd_canon, root))
         };
 
         type StdinHandle = Arc<Mutex<Option<ChildStdin>>>;
@@ -780,7 +814,7 @@ impl BgProcessManager {
             };
             let matching_ids: Vec<String> = map
                 .iter()
-                .filter(|(_, e)| matches_ws(&e.cwd))
+                .filter(|(_, e)| matches_ws(&e.cwd_canon))
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut out = Vec::new();
@@ -905,24 +939,27 @@ fn build_shell_command(
 ) -> Result<Command, String> {
     #[cfg(windows)]
     {
-        let shell_bin = resolve_in_path("powershell.exe")
-            .or_else(|| resolve_in_path("cmd.exe"))
-            .ok_or_else(|| "Neither powershell.exe nor cmd.exe found in trusted PATH".to_string())?;
-        let is_ps = shell_bin
+        let shell_bin = abliterated_platform::resolve_windows_shell()
+            .ok_or_else(|| "Neither pwsh, powershell.exe, nor cmd.exe found in trusted PATH".to_string())?;
+        let base_low = shell_bin
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|s| s.eq_ignore_ascii_case("powershell.exe"))
-            .unwrap_or(false);
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_ps = base_low == "pwsh.exe" || base_low == "pwsh" || base_low == "powershell.exe" || base_low == "powershell";
         let mut cmd = Command::new(&shell_bin);
         abliterated_platform::configure_no_window_std(&mut cmd);
         if is_ps {
-            cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]);
+            let wrapped = format!(
+                "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {command}"
+            );
+            cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &wrapped]);
         } else {
             cmd.args(["/D", "/S", "/C", command]);
         }
         cmd.current_dir(cwd);
         cmd.env_clear();
-        let mut env = scrubbed_worker_env(scrub_secrets);
+        let mut env = abliterated_platform::scrubbed_non_tty_worker_env(scrub_secrets);
         abliterated_platform::append_workspace_local_bins_to_env(&mut env, cwd);
         if let Some(ws) = workspace_root {
             abliterated_platform::append_workspace_local_bins_to_env(&mut env, ws);
@@ -936,8 +973,8 @@ fn build_shell_command(
     {
         let default_shell = platform_info().default_shell;
         let shell_bin = resolve_in_path(&default_shell)
-            .or_else(|| resolve_in_path("/bin/zsh"))
             .or_else(|| resolve_in_path("/bin/bash"))
+            .or_else(|| resolve_in_path("/bin/zsh"))
             .or_else(|| resolve_in_path("/bin/sh"))
             .ok_or_else(|| "No POSIX shell found in trusted system paths".to_string())?;
         let base = shell_bin
@@ -960,10 +997,10 @@ fn build_shell_command(
                 _ => {}
             }
         }
-        // Always populate via `scrubbed_worker_env` so Finder `.app` launches get hydrated toolchain PATH
-        // even when `scrub_secrets == false`, while still scrubbing API/cloud secrets when enabled.
+        // Populate via non-TTY scrubbed worker env so background daemons disable pagers/interactive prompts
+        // while keeping Finder-hydrated toolchain PATH intact.
         cmd.env_clear();
-        let mut env = scrubbed_worker_env(scrub_secrets);
+        let mut env = abliterated_platform::scrubbed_non_tty_worker_env(scrub_secrets);
         abliterated_platform::append_workspace_local_bins_to_env(&mut env, cwd);
         if let Some(ws) = workspace_root {
             abliterated_platform::append_workspace_local_bins_to_env(&mut env, ws);
