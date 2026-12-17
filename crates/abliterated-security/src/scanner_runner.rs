@@ -778,6 +778,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
 
     let (exit_ok, exit_code_opt, timed_out) = match timed {
         Ok(Ok(status)) => {
+            #[cfg(unix)]
             pg_guard.kill_now();
             pg_guard.disarm();
             (status.success(), status.code(), false)

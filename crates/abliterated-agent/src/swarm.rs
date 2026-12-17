@@ -13,7 +13,7 @@ use crate::runtime::{
     parse_retry_after_ms, prune_old_anthropic_tool_outputs, prune_old_openai_tool_outputs,
     prune_old_responses_tool_outputs, read_response_text_capped, read_response_text_capped_strict,
     retry_backoff_with_jitter_ms, run_openai_compat_single_text, should_emit_responses_reasoning,
-    streaming_http_client, strip_rejected_optional_params_zdr, validate_provider_base_url,
+    streaming_http_client_for, strip_rejected_optional_params_zdr, validate_provider_base_url,
     wait_for_cancel, AgentRunRegistry, AgentRunRequest, AgentStreamEvent, TurnToolCache,
     MAX_ERROR_BODY_BYTES,
 };
@@ -1117,7 +1117,7 @@ where
         registry.effective_safety(req);
     let host_svcs = registry.host_services_snapshot();
     let live_proxy_addr = match host_svcs.proxy.as_ref() {
-        Some(p) => p.running_bind_addr(),
+        Some(p) => p.running_bind_addr_for_workspace(&req.workspace_root),
         None => req.active_proxy_addr.clone(),
     };
     crate::autonomous_tools::update_peer_stream_activity(worker_thread_id, Some(tool_name), None);
@@ -1469,7 +1469,7 @@ async fn execute_single_worker<F>(
 where
     F: Fn(AgentStreamEvent) + Send + Sync,
 {
-    let client = streaming_http_client()?;
+    let client = streaming_http_client_for(&req.provider_id, req.allow_insecure_tls)?;
     let validated_base = validate_provider_base_url(&req.base_url)?;
     let cache_key = param_cache_key(&req.provider_id, &validated_base, &req.model_id);
     let safe_temp = req
@@ -1646,12 +1646,13 @@ where
                     WorkerSendOutcome::ContextExceeded(ctx_err) => {
                         if overflow_retries < 2 {
                             overflow_retries += 1;
+                            let (live_quarantine, _, _, _, _) = registry.effective_safety(req);
                             let pruned = prune_old_anthropic_tool_outputs(&mut msgs, 2);
                             let compacted = compact_anthropic_trajectory_with_projection(
                                 &mut msgs,
                                 worker_thread_id,
                                 &req.workspace_root,
-                                req.quarantine_target_data,
+                                live_quarantine,
                                 round_idx,
                             );
                             let shrunk = if pruned + compacted == 0 {
@@ -1939,12 +1940,13 @@ where
                     WorkerSendOutcome::ContextExceeded(ctx_err) => {
                         if overflow_retries < 2 {
                             overflow_retries += 1;
+                            let (live_quarantine, _, _, _, _) = registry.effective_safety(req);
                             let pruned = prune_old_responses_tool_outputs(&mut input_items, 2);
                             let compacted = compact_responses_trajectory_with_projection(
                                 &mut input_items,
                                 worker_thread_id,
                                 &req.workspace_root,
-                                req.quarantine_target_data,
+                                live_quarantine,
                                 round_idx,
                             );
                             let shrunk = if pruned + compacted == 0 {
@@ -2307,12 +2309,13 @@ where
                 WorkerSendOutcome::ContextExceeded(ctx_err) => {
                     if overflow_retries < 2 {
                         overflow_retries += 1;
+                        let (live_quarantine, _, _, _, _) = registry.effective_safety(req);
                         let pruned = prune_old_openai_tool_outputs(&mut messages, 2);
                         let compacted = compact_openai_trajectory_with_projection(
                             &mut messages,
                             worker_thread_id,
                             &req.workspace_root,
-                            req.quarantine_target_data,
+                            live_quarantine,
                             round_idx,
                         );
                         let shrunk = if pruned + compacted == 0 {

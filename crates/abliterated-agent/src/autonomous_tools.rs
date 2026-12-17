@@ -3496,7 +3496,7 @@ async fn exec_bg_process_start(
     let mut extra_env = HashMap::new();
     if args.get("use_local_proxy").and_then(Value::as_bool).unwrap_or(false) {
         let proxy_addr = match extras.live_proxy {
-            Some(p) => p.running_bind_addr(),
+            Some(p) => p.running_bind_addr_for_workspace(workspace_root),
             None => extras.active_proxy_addr.map(str::to_string),
         };
         if let Some(addr) = proxy_addr {

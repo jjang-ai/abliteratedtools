@@ -916,7 +916,7 @@ async fn exec_sandbox_tool(
 
     if action == "status" {
         let live_proxy_addr = match extras.live_proxy {
-            Some(p) => p.running_bind_addr(),
+            Some(p) => p.running_bind_addr_for_workspace(workspace_root),
             None => extras.active_proxy_addr.map(str::to_string),
         };
         let status = detect_sandbox_browser_status(
@@ -2798,7 +2798,7 @@ async fn exec_headless_browser_tool(
 
     if action == "status" {
         let live_proxy_addr = match extras.live_proxy {
-            Some(p) => p.running_bind_addr(),
+            Some(p) => p.running_bind_addr_for_workspace(workspace_root),
             None => extras.active_proxy_addr.map(str::to_string),
         };
         let status = detect_sandbox_browser_status(
@@ -2901,7 +2901,7 @@ async fn exec_headless_browser_tool(
     let target_is_loopback = effective_target_url.is_some_and(is_loopback_url);
 
     let live_proxy_addr_owned: Option<String> = match extras.live_proxy {
-        Some(p) => p.running_bind_addr(),
+        Some(p) => p.running_bind_addr_for_workspace(workspace_root),
         None => extras.active_proxy_addr.map(String::from),
     };
     let (proxy_url, proxy_label, ignore_cert_errors, selected_pool_id): (

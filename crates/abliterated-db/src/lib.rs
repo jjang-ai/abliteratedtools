@@ -1515,6 +1515,17 @@ impl Database {
         target_workspace_root: &str,
         bundle_json: &str,
     ) -> Result<WorkspaceSnapshot, String> {
+        let (snap, _, _) =
+            self.import_workspace_bundle_with_sidecars(target_workspace_root, bundle_json)?;
+        Ok(snap)
+    }
+
+    /// Imports a validated JSON workspace bundle and returns `(snapshot, remapped_blackboard_json, memories_json)`.
+    pub fn import_workspace_bundle_with_sidecars(
+        &self,
+        target_workspace_root: &str,
+        bundle_json: &str,
+    ) -> Result<(WorkspaceSnapshot, Option<String>, Option<String>), String> {
         let target_root = target_workspace_root.trim();
         if target_root.is_empty() || target_root.contains('\0') {
             return Err("Target workspace root cannot be empty or contain NUL bytes".into());
@@ -1541,7 +1552,7 @@ impl Database {
         // Remap imported thread IDs (preserving `{parent}-sub-*` subagent hierarchy and remapping
         // parentThreadId, toolCalls[].subThreadId, timeline[] peer IDs, swarmSessions, and
         // intentNodes.linkedThreadId; also stripping stale checkpointIds from source workspace).
-        let (threads_json, intent_nodes_json, swarm_sessions_json) = {
+        let (threads_json, intent_nodes_json, swarm_sessions_json, remapped_blackboard_json) = {
             let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             let mut threads_val: serde_json::Value =
                 serde_json::from_str(&threads_json_raw).unwrap_or_else(|_| serde_json::json!([]));
@@ -1683,10 +1694,36 @@ impl Database {
                     }
                 }
             }
+            let remapped_bb = bundle.blackboard_json.as_ref().map(|bb_raw| {
+                if let Ok(mut bb_val) = serde_json::from_str::<serde_json::Value>(bb_raw) {
+                    if let Some(arr) = bb_val.as_array_mut() {
+                        for item in arr.iter_mut() {
+                            if let Some(obj) = item.as_object_mut() {
+                                for k in ["authorThreadId", "targetThreadId"] {
+                                    if let Some(old_ref) =
+                                        obj.get(k).and_then(|v| v.as_str()).map(str::to_string)
+                                    {
+                                        if let Some(new_ref) = id_map.get(&old_ref) {
+                                            obj.insert(
+                                                k.into(),
+                                                serde_json::Value::String(new_ref.clone()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    serde_json::to_string(&bb_val).unwrap_or_else(|_| bb_raw.clone())
+                } else {
+                    bb_raw.clone()
+                }
+            });
             (
                 serde_json::to_string(&threads_val).unwrap_or(threads_json_raw),
                 serde_json::to_string(&nodes_val).unwrap_or(intent_nodes_json_raw),
                 serde_json::to_string(&swarms_val).unwrap_or(swarm_sessions_json_raw),
+                remapped_bb,
             )
         };
 
@@ -1716,7 +1753,7 @@ impl Database {
         // Atomically clear stale checkpoints belonging to `target_root` and write the imported
         // snapshot inside a SINGLE transaction AFTER all validation/size checks pass (Fixes P1-1 & F-H1).
         self.save_workspace_snapshot_internal(&snap, true)?;
-        Ok(snap)
+        Ok((snap, remapped_blackboard_json, bundle.memories_json))
     }
 
     pub fn delete_checkpoints_for_workspace(&self, workspace_root: &str) -> Result<usize, String> {

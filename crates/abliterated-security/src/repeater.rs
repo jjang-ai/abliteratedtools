@@ -527,6 +527,9 @@ pub async fn send_repeater_request_with_redirects(
                     && !k.eq_ignore_ascii_case("cookie")
                     && !k.eq_ignore_ascii_case("x-api-key")
                     && !k.eq_ignore_ascii_case("x-auth-token")
+                    && !k.eq_ignore_ascii_case("x-csrf-token")
+                    && !k.eq_ignore_ascii_case("x-xsrf-token")
+                    && !k.eq_ignore_ascii_case("host")
             });
         }
         if matches!(resp.status, 301..=303) && !req.method.eq_ignore_ascii_case("HEAD") {

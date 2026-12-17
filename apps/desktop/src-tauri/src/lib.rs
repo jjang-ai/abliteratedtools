@@ -1288,7 +1288,10 @@ async fn get_sandbox_browser_status(
     state: State<'_, AppState>,
     workspace_root: Option<String>,
 ) -> Result<abliterated_agent::sandbox_browser_tools::SandboxBrowserStatus, String> {
-    let proxy_addr = state.proxy.running_bind_addr();
+    let proxy_addr = match workspace_root.as_deref() {
+        Some(ws) if !ws.trim().is_empty() => state.proxy.running_bind_addr_for_workspace(ws),
+        _ => state.proxy.running_bind_addr(),
+    };
     Ok(
         abliterated_agent::sandbox_browser_tools::detect_sandbox_browser_status(
             workspace_root.as_deref(),
@@ -1866,6 +1869,7 @@ async fn set_proxy_mitm(state: State<'_, AppState>, enabled: bool) -> Result<boo
 #[tauri::command]
 fn set_proxy_allow_insecure_tls(state: State<'_, AppState>, enabled: bool) -> bool {
     state.proxy.set_allow_insecure_upstream_tls(enabled);
+    abliterated_agent::runtime::set_custom_provider_allow_insecure_tls(enabled);
     state.proxy.is_allow_insecure_upstream_tls()
 }
 
@@ -2226,8 +2230,10 @@ async fn start_agent_turn(
     if !req.workspace_root.trim().is_empty() {
         assert_not_protected_credential_path_async(req.workspace_root.clone()).await?;
     }
-    // SBX-H1: Always derive active_proxy_addr authoritatively from host ProxyManager (never trust caller-supplied IPC value)
-    req.active_proxy_addr = state.proxy.running_bind_addr();
+    // SBX-H1: Always derive active_proxy_addr authoritatively from host ProxyManager scoped to this workspace
+    req.active_proxy_addr = state
+        .proxy
+        .running_bind_addr_for_workspace(&req.workspace_root);
     let registry = Arc::clone(&state.agent_runs);
     let db = state.db.clone();
     let mcp = Some(Arc::clone(&state.mcp));
@@ -2676,10 +2682,11 @@ async fn import_workspace_bundle(
         assert_not_protected_credential_path(&target_workspace_root)?;
         // Validate and commit the imported snapshot atomically FIRST; only purge old workspace
         // sidecar artifacts & live captures AFTER the import commits (Fixes F-H1 & F-H4).
-        let snap = db.import_workspace_bundle(&target_workspace_root, &bundle_json)?;
-        let (bb_sidecar, mem_sidecar) = Database::extract_bundle_sidecars(&bundle_json);
+        let (snap, bb_sidecar, mem_sidecar) =
+            db.import_workspace_bundle_with_sidecars(&target_workspace_root, &bundle_json)?;
         abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&target_workspace_root);
         abliterated_agent::tools::clear_mounted_workspace_folders(&target_workspace_root);
+        abliterated_agent::tools::clear_workspace_http_sessions(&target_workspace_root);
         abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&target_workspace_root);
         if let Some(bb_raw) = bb_sidecar {
             abliterated_agent::autonomous_tools::import_workspace_blackboard_json(
@@ -3014,17 +3021,30 @@ fn check_checkpoint_external_modification(
     target: &std::path::Path,
     chk: &CheckpointRecord,
 ) -> Result<(), String> {
-    // Only check when the checkpoint recorded non-empty `after_content` (created/modified file)
-    if chk.after_content.is_empty() || chk.tool_name == "fs_delete_file" {
-        return Ok(());
+    if chk.tool_name == "fs_delete_file" {
+        return match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(format!(
+                "EXTERNAL_MODIFICATION: '{}' was recreated on disk after checkpoint {} deleted it. Pass force=true to overwrite current changes.",
+                chk.file_path, chk.id
+            )),
+            Err(e) => Err(format!(
+                "EXTERNAL_MODIFICATION: cannot verify '{}' before revert ({e}). Pass force=true to overwrite.",
+                chk.file_path
+            )),
+        };
     }
     let target_str = target.to_string_lossy().to_string();
     match fs_ops::read_file_text(&target_str) {
-        Ok(cur) if cur != chk.after_content => Err(format!(
+        Ok(cur) if cur == chk.after_content => Ok(()),
+        Ok(_) => Err(format!(
             "EXTERNAL_MODIFICATION: '{}' has been modified on disk since checkpoint {} was recorded. Pass force=true to overwrite current changes.",
             chk.file_path, chk.id
         )),
-        _ => Ok(()),
+        Err(e) => Err(format!(
+            "EXTERNAL_MODIFICATION: '{}' changed or could not be verified on disk since checkpoint {} ({e}). Pass force=true to overwrite current changes.",
+            chk.file_path, chk.id
+        )),
     }
 }
 

@@ -343,17 +343,23 @@ fn mounted_folders_store() -> &'static Mutex<HashMap<PathBuf, Vec<MountedWorkspa
                 {
                     let protected = abliterated_platform::protected_credential_dirs();
                     for (ws_str, entries) in parsed.into_iter().take(MAX_MOUNTED_WORKSPACES) {
-                        let ws_key = PathBuf::from(&ws_str);
+                        let Some(ws_key) = canonical_workspace_mount_key(&ws_str) else {
+                            continue;
+                        };
                         let mut valid: Vec<MountedWorkspaceFolder> = Vec::new();
                         for e in entries.into_iter().take(MAX_MOUNTED_FOLDERS_PER_WORKSPACE) {
-                            let p = PathBuf::from(&e.path);
-                            if p.is_dir()
-                                && !abliterated_platform::is_protected_credential_path(&p)
-                                && !abliterated_platform::is_ancestor_of_any_dir(&p, &protected)
-                                && !is_forbidden_mount_root(&p)
+                            let Ok(canon) = std::fs::canonicalize(&e.path) else {
+                                continue;
+                            };
+                            let norm = abliterated_platform::normalize_path_for_compare(&canon);
+                            if canon.is_dir()
+                                && !is_sensitive_home_credential_target(&norm)
+                                && !abliterated_platform::is_protected_credential_path(&canon)
+                                && !abliterated_platform::is_ancestor_of_any_dir(&canon, &protected)
+                                && !is_forbidden_mount_root(&norm)
                             {
                                 valid.push(MountedWorkspaceFolder {
-                                    path: p,
+                                    path: canon,
                                     writable: e.writable,
                                 });
                             }
@@ -513,14 +519,22 @@ pub(crate) fn effective_confining_root_for_read_path(
     workspace_root.to_string()
 }
 
-fn file_mutation_lock_for(path: &str) -> Arc<Mutex<()>> {
+fn file_mutation_lock_key(path: &str) -> String {
     let norm = abliterated_platform::normalize_path_for_compare(Path::new(path))
         .to_string_lossy()
         .to_string();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let key = norm.to_ascii_lowercase();
+    {
+        norm.to_ascii_lowercase()
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let key = norm;
+    {
+        norm
+    }
+}
+
+fn file_mutation_lock_for(path: &str) -> Arc<Mutex<()>> {
+    let key = file_mutation_lock_key(path);
     let map = FILE_MUTATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
     if g.len() >= 1024 && !g.contains_key(&key) {
@@ -674,18 +688,16 @@ fn lookup_merged_http_session_jar(
     origin: &str,
 ) -> Option<HttpRoleSessionJar> {
     let jar_key = (session_name.to_string(), origin.to_string());
-    let thread_jar = thread_http_sessions()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(thread_id).and_then(|m| m.get(&jar_key)).cloned());
-    if thread_jar.is_some() {
-        return thread_jar;
+    if let Some(ws_key) = canonical_workspace_session_key(workspace_root) {
+        return workspace_http_sessions()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&ws_key).and_then(|m| m.get(&jar_key)).cloned());
     }
-    let ws_key = canonical_workspace_session_key(workspace_root)?;
-    workspace_http_sessions()
+    thread_http_sessions()
         .lock()
         .ok()
-        .and_then(|g| g.get(&ws_key).and_then(|m| m.get(&jar_key)).cloned())
+        .and_then(|g| g.get(thread_id).and_then(|m| m.get(&jar_key)).cloned())
 }
 
 pub(crate) fn snapshot_http_session_jar(
@@ -897,21 +909,6 @@ fn upsert_session_jar_both<F>(
     F: FnMut(&mut HttpRoleSessionJar),
 {
     let jar_key = (session_name.to_string(), origin.to_string());
-    if let Ok(mut g) = thread_http_sessions().lock() {
-        if g.len() >= 128 && !g.contains_key(thread_id) {
-            if let Some(evict) = g.keys().next().cloned() {
-                g.remove(&evict);
-            }
-        }
-        let thread_jars = g.entry(thread_id.to_string()).or_default();
-        if thread_jars.len() >= 32 && !thread_jars.contains_key(&jar_key) {
-            if let Some(evict) = thread_jars.keys().next().cloned() {
-                thread_jars.remove(&evict);
-            }
-        }
-        let jar = thread_jars.entry(jar_key.clone()).or_default();
-        updater(jar);
-    }
     if let Some(ws_key) = canonical_workspace_session_key(workspace_root) {
         if let Ok(mut wg) = workspace_http_sessions().lock() {
             if wg.len() >= 64 && !wg.contains_key(&ws_key) {
@@ -928,6 +925,22 @@ fn upsert_session_jar_both<F>(
             let jar = ws_jars.entry(jar_key).or_default();
             updater(jar);
         }
+        return;
+    }
+    if let Ok(mut g) = thread_http_sessions().lock() {
+        if g.len() >= 128 && !g.contains_key(thread_id) {
+            if let Some(evict) = g.keys().next().cloned() {
+                g.remove(&evict);
+            }
+        }
+        let thread_jars = g.entry(thread_id.to_string()).or_default();
+        if thread_jars.len() >= 32 && !thread_jars.contains_key(&jar_key) {
+            if let Some(evict) = thread_jars.keys().next().cloned() {
+                thread_jars.remove(&evict);
+            }
+        }
+        let jar = thread_jars.entry(jar_key).or_default();
+        updater(jar);
     }
 }
 
@@ -3516,16 +3529,30 @@ pub async fn execute_tool(
                         let el = e.to_string().to_ascii_lowercase();
                         el.contains("4 mb") || el.contains("too large") || el.contains("exceeds")
                     } => {
-                        // Stream requested line slice cleanly for >4 MiB text files (minified bundles, logs, ABIs)
+                        // Stream requested line slice cleanly for >4 MiB text files with strict O_NOFOLLOW/O_NONBLOCK
+                        // and bounded per-line memory so huge single-line files/FIFOs can never OOM or hang.
                         use std::io::BufRead;
-                        let Ok(meta) = std::fs::metadata(&full) else {
+                        let open_res = {
+                            let mut opts = std::fs::OpenOptions::new();
+                            opts.read(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                            }
+                            opts.open(&full)
+                        };
+                        let Ok(file) = open_res else {
                             return err_res("local", format!("fs_read_file failed: {e}"), started);
                         };
+                        let Ok(meta) = file.metadata() else {
+                            return err_res("local", format!("fs_read_file failed: {e}"), started);
+                        };
+                        if !meta.is_file() {
+                            return err_res("local", format!("fs_read_file refused non-regular file: {rel}"), started);
+                        }
                         let file_bytes = meta.len();
-                        let Ok(file) = std::fs::File::open(&full) else {
-                            return err_res("local", format!("fs_read_file failed: {e}"), started);
-                        };
-                        let mut reader = std::io::BufReader::new(file);
+                        let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
                         let s = start_line.unwrap_or(1).max(1);
                         let max_span = 500usize;
                         let target_end = end_line
@@ -3538,53 +3565,103 @@ pub async fn execute_tool(
                                 started,
                             );
                         }
+                        const MAX_STREAM_LINE_BUF: usize = 64 * 1024;
+                        const MAX_STREAM_OUT_BYTES: usize = 256 * 1024;
+                        const MAX_STREAM_SCAN_BYTES: usize = 128 * 1024 * 1024;
                         let mut buf = Vec::with_capacity(4096);
                         let mut line_no = 0usize;
                         let mut out_body = String::new();
                         let mut captured = 0usize;
                         let mut more_lines = false;
-                        const MAX_STREAM_OUT_BYTES: usize = 256 * 1024;
+                        let mut total_scanned = 0usize;
                         loop {
                             buf.clear();
-                            match reader.read_until(b'\n', &mut buf) {
-                                Ok(0) => break,
-                                Ok(_) => {
-                                    line_no += 1;
-                                    if line_no < s {
-                                        if line_no > 2_000_000 {
+                            let mut line_has_nul = false;
+                            let mut line_any_bytes = false;
+                            let mut line_truncated = false;
+                            loop {
+                                match reader.fill_buf() {
+                                    Ok([]) => break,
+                                    Ok(avail) => {
+                                        line_any_bytes = true;
+                                        let nl_pos = avail.iter().position(|&b| b == b'\n');
+                                        let take = nl_pos.map_or(avail.len(), |p| p + 1);
+                                        let slice = &avail[..take];
+                                        if slice.contains(&0u8) {
+                                            line_has_nul = true;
+                                        }
+                                        if line_no + 1 >= s && line_no < target_end {
+                                            let rem = MAX_STREAM_LINE_BUF.saturating_sub(buf.len());
+                                            if rem > 0 {
+                                                let copy_n = rem.min(slice.len());
+                                                buf.extend_from_slice(&slice[..copy_n]);
+                                                if copy_n < slice.len() {
+                                                    line_truncated = true;
+                                                }
+                                            } else {
+                                                line_truncated = true;
+                                            }
+                                        }
+                                        total_scanned = total_scanned.saturating_add(take);
+                                        reader.consume(take);
+                                        if line_has_nul && line_no + 1 >= s && line_no < target_end {
+                                            return err_res(
+                                                "local",
+                                                format!("{rel} appears to contain binary NUL bytes ({file_bytes} bytes). Use `fs_inspect_binary` for hex/magic/strings analysis."),
+                                                started,
+                                            );
+                                        }
+                                        if nl_pos.is_some() {
                                             break;
                                         }
-                                        continue;
+                                        if total_scanned >= MAX_STREAM_SCAN_BYTES {
+                                            more_lines = true;
+                                            break;
+                                        }
                                     }
-                                    if line_no > target_end {
-                                        more_lines = true;
-                                        break;
-                                    }
-                                    if buf.contains(&0u8) {
-                                        return err_res(
-                                            "local",
-                                            format!("{rel} appears to contain binary NUL bytes ({file_bytes} bytes). Use `fs_inspect_binary` for hex/magic/strings analysis."),
-                                            started,
-                                        );
-                                    }
-                                    let line_str = String::from_utf8_lossy(&buf);
-                                    let trimmed_nl = line_str.trim_end_matches(['\r', '\n']);
-                                    let clipped = abliterated_platform::safe_truncate_prefix(trimmed_nl, 4000);
-                                    if with_numbers {
-                                        out_body.push_str(&format!("L{line_no}: {clipped}\n"));
-                                    } else {
-                                        out_body.push_str(&clipped);
-                                        out_body.push('\n');
-                                    }
-                                    captured += 1;
-                                    if out_body.len() >= MAX_STREAM_OUT_BYTES {
-                                        more_lines = true;
-                                        break;
+                                    Err(read_err) => {
+                                        return err_res("local", format!("fs_read_file stream failed: {read_err}"), started);
                                     }
                                 }
-                                Err(read_err) => {
-                                    return err_res("local", format!("fs_read_file stream failed: {read_err}"), started);
+                            }
+                            if !line_any_bytes {
+                                break;
+                            }
+                            line_no += 1;
+                            if line_no < s {
+                                if line_no > 2_000_000 || total_scanned >= MAX_STREAM_SCAN_BYTES {
+                                    more_lines = true;
+                                    break;
                                 }
+                                continue;
+                            }
+                            if line_no > target_end {
+                                more_lines = true;
+                                break;
+                            }
+                            if line_has_nul {
+                                return err_res(
+                                    "local",
+                                    format!("{rel} appears to contain binary NUL bytes ({file_bytes} bytes). Use `fs_inspect_binary` for hex/magic/strings analysis."),
+                                    started,
+                                );
+                            }
+                            let line_str = String::from_utf8_lossy(&buf);
+                            let trimmed_nl = line_str.trim_end_matches(['\r', '\n']);
+                            let clipped = abliterated_platform::safe_truncate_prefix(trimmed_nl, 4000);
+                            if with_numbers {
+                                out_body.push_str(&format!("L{line_no}: {clipped}"));
+                            } else {
+                                out_body.push_str(&clipped);
+                            }
+                            if line_truncated {
+                                out_body.push_str(" ...[line truncated]");
+                            }
+                            out_body.push('\n');
+                            captured += 1;
+                            if out_body.len() >= MAX_STREAM_OUT_BYTES || total_scanned >= MAX_STREAM_SCAN_BYTES {
+                                more_lines = true;
+                                break;
                             }
                         }
                         let end_shown = if captured > 0 { s + captured - 1 } else { s };
@@ -4419,12 +4496,21 @@ pub async fn execute_tool(
                         );
                     }
                 }
-                // Lock both source and destination paths in canonical lexicographical order to prevent
-                // concurrent lost-update races without risking ABBA deadlocks on opposite moves.
-                let (lock_a, lock_b) = if full_from <= full_to {
-                    (file_mutation_lock_for(&full_from), (full_from != full_to).then(|| file_mutation_lock_for(&full_to)))
+                // Lock both source and destination paths in canonical platform-case order to prevent
+                // self-deadlocks on case-only renames (macOS/Windows) and ABBA deadlocks on opposite moves.
+                let key_from = file_mutation_lock_key(&full_from);
+                let key_to = file_mutation_lock_key(&full_to);
+                let (lock_a, lock_b) = if key_from <= key_to {
+                    let la = file_mutation_lock_for(&full_from);
+                    let lb = (key_from != key_to)
+                        .then(|| file_mutation_lock_for(&full_to))
+                        .filter(|lb| !Arc::ptr_eq(&la, lb));
+                    (la, lb)
                 } else {
-                    (file_mutation_lock_for(&full_to), Some(file_mutation_lock_for(&full_from)))
+                    let la = file_mutation_lock_for(&full_to);
+                    let lb = Some(file_mutation_lock_for(&full_from))
+                        .filter(|lb| !Arc::ptr_eq(&la, lb));
+                    (la, lb)
                 };
                 let _guard_a = lock_a.lock().unwrap_or_else(|p| p.into_inner());
                 let _guard_b = lock_b.as_ref().map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
@@ -4785,7 +4871,7 @@ pub async fn execute_tool(
             }
             if args.get("use_local_proxy").and_then(Value::as_bool).unwrap_or(false) {
                 let proxy_addr = match extras.live_proxy {
-                    Some(p) => p.running_bind_addr(),
+                    Some(p) => p.running_bind_addr_for_workspace(workspace_root),
                     None => extras.active_proxy_addr.map(str::to_string),
                 };
                 if let Some(addr) = proxy_addr {
@@ -6260,8 +6346,7 @@ pub async fn execute_tool(
                                 }
                             }
                         }
-                    }
-                    if let Ok(tg) = thread_http_sessions().lock() {
+                    } else if let Ok(tg) = thread_http_sessions().lock() {
                         if let Some(tm) = tg.get(thread_id) {
                             for (k, v) in tm {
                                 merged.insert(k.clone(), v.clone());
@@ -6384,17 +6469,6 @@ pub async fn execute_tool(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     let mut removed = 0usize;
-                    if let Ok(mut g) = thread_http_sessions().lock() {
-                        if let Some(m) = g.get_mut(thread_id) {
-                            let before = m.len();
-                            if let Some(wn) = want_name {
-                                m.retain(|(sn, _), _| sn != wn);
-                            } else {
-                                m.clear();
-                            }
-                            removed += before.saturating_sub(m.len());
-                        }
-                    }
                     if let Some(ws_key) = canonical_workspace_session_key(workspace_root) {
                         if let Ok(mut wg) = workspace_http_sessions().lock() {
                             if let Some(wm) = wg.get_mut(&ws_key) {
@@ -6404,8 +6478,18 @@ pub async fn execute_tool(
                                 } else {
                                     wm.clear();
                                 }
-                                removed = removed.max(before.saturating_sub(wm.len()));
+                                removed = before.saturating_sub(wm.len());
                             }
+                        }
+                    } else if let Ok(mut g) = thread_http_sessions().lock() {
+                        if let Some(m) = g.get_mut(thread_id) {
+                            let before = m.len();
+                            if let Some(wn) = want_name {
+                                m.retain(|(sn, _), _| sn != wn);
+                            } else {
+                                m.clear();
+                            }
+                            removed = before.saturating_sub(m.len());
                         }
                     }
                     ok_res(
@@ -6643,11 +6727,10 @@ pub async fn execute_tool(
                 .map(String::from)
                 .or_else(|| {
                     if matches!(tool_id.as_str(), "nuclei" | "httpx" | "katana") {
-                        let live_addr = extras
-                            .live_proxy
-                            .filter(|p| p.is_workspace_owner(workspace_root))
-                            .and_then(|p| p.running_bind_addr())
-                            .or_else(|| extras.active_proxy_addr.map(String::from));
+                        let live_addr = match extras.live_proxy {
+                            Some(p) => p.running_bind_addr_for_workspace(workspace_root),
+                            None => extras.active_proxy_addr.map(String::from),
+                        };
                         live_addr.map(|a| {
                             if a.starts_with("http://") || a.starts_with("https://") {
                                 a

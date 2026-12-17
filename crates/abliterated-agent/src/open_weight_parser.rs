@@ -3651,6 +3651,15 @@ impl InlineStreamTagFilter {
                             found = Some((j, 3));
                             break;
                         }
+                        // Hold 1–2 trailing backticks at line start so a triple-backtick fence
+                        // split across SSE chunks is buffered instead of misparsed as inline code.
+                        if j < bytes.len()
+                            && bytes[j] == b'`'
+                            && bytes.len() - j <= 2
+                            && bytes[j..].iter().all(|&b| b == b'`')
+                        {
+                            break;
+                        }
                         if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
                             line_start = false;
                         }

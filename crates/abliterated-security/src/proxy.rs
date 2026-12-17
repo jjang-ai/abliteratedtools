@@ -644,6 +644,13 @@ impl ProxyManager {
         })
     }
 
+    pub fn running_bind_addr_for_workspace(&self, workspace_root: &str) -> Option<String> {
+        if workspace_root.trim().is_empty() || !self.is_workspace_owner(workspace_root) {
+            return None;
+        }
+        self.running_bind_addr()
+    }
+
     /// Synchronously stops the proxy, failing CLOSED by dropping all held breakpoint requests
     /// and queueing the aborted accept task so a subsequent `start()` / `stop_async()` awaits full socket release.
     pub fn stop(&self) {
