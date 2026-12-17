@@ -820,6 +820,8 @@ export interface AppSettings {
   defaultPreserveReasoningInHistory?: boolean;
   defaultIncludeStreamUsage?: boolean;
   defaultSendStoreFalse?: boolean;
+  defaultModelByProvider?: Partial<Record<ProviderId, string>>;
+  desktopNotificationsEnabled?: boolean;
   mandatoryScopeAttestation: boolean;
   maxAgentRps: number;
   sandboxMode: "none" | "macos-sandbox-exec" | "container";

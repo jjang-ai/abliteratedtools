@@ -137,13 +137,19 @@ pub struct AppState {
     pub pty: Arc<PtyManager>,
     pub bg_processes: Arc<BgProcessManager>,
     pub agent_runs: Arc<AgentRunRegistry>,
-    pub db: Option<Arc<Database>>,
-    pub db_boot_error: Option<String>,
+    pub db: std::sync::RwLock<Option<Arc<Database>>>,
+    pub db_boot_error: Mutex<Option<String>>,
     pub proxy: Arc<ProxyManager>,
     pub mcp: Arc<McpRegistry>,
     pub watcher: Arc<WorkspaceWatcher>,
     pub native_menu_checks: Mutex<NativeMenuCheckMap>,
     pub lyber_signin_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+}
+
+impl AppState {
+    pub fn db_arc(&self) -> Option<Arc<Database>> {
+        self.db.read().ok().and_then(|g| g.as_ref().map(Arc::clone))
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -346,7 +352,29 @@ async fn list_workspace_files(root_path: String, limit: Option<usize>) -> Result
     let lim = limit.unwrap_or(500);
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&root_path)?;
-        fs_ops::list_workspace_files_flat(&root_path, lim).map_err(|e| e.to_string())
+        let mut files = fs_ops::list_workspace_files_flat(&root_path, lim).map_err(|e| e.to_string())?;
+        let mounts = abliterated_agent::tools::list_mounted_workspace_folders(&root_path);
+        if !mounts.is_empty() && files.len() < lim {
+            let mut seen: std::collections::HashSet<String> = files.iter().cloned().collect();
+            for m in mounts {
+                let rem = lim.saturating_sub(files.len());
+                if rem == 0 {
+                    break;
+                }
+                let m_str = m.path.to_string_lossy().to_string();
+                if let Ok(extra) = fs_ops::list_workspace_files_flat(&m_str, rem) {
+                    for f in extra {
+                        if seen.insert(f.clone()) {
+                            files.push(f);
+                            if files.len() >= lim {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(files)
     })
     .await
     .map_err(|e| format!("Workspace file listing task failed: {e}"))?
@@ -730,7 +758,24 @@ async fn reveal_in_file_manager(target_path: String) -> Result<(), String> {
 async fn search_workspace(query: SearchQuery) -> Result<Vec<SearchMatch>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&query.root_path)?;
-        search::search_workspace(&query)
+        let max_res = query.max_results.unwrap_or(150);
+        let mut matches = search::search_workspace(&query)?;
+        let mounts = abliterated_agent::tools::list_mounted_workspace_folders(&query.root_path);
+        if !mounts.is_empty() && matches.len() < max_res {
+            for m in mounts {
+                let rem = max_res.saturating_sub(matches.len());
+                if rem == 0 {
+                    break;
+                }
+                let mut mq = query.clone();
+                mq.root_path = m.path.to_string_lossy().to_string();
+                mq.max_results = Some(rem);
+                if let Ok(extra) = search::search_workspace(&mq) {
+                    matches.extend(extra);
+                }
+            }
+        }
+        Ok(matches)
     })
     .await
     .map_err(|e| format!("Workspace search task failed: {e}"))?
@@ -745,7 +790,21 @@ async fn search_workspace_symbols(
     let lim = limit.unwrap_or(60);
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&root_path)?;
-        symbols::search_workspace_symbols(&root_path, &query, lim)
+        let mut syms = symbols::search_workspace_symbols(&root_path, &query, lim)?;
+        let mounts = abliterated_agent::tools::list_mounted_workspace_folders(&root_path);
+        if !mounts.is_empty() && syms.len() < lim {
+            for m in mounts {
+                let rem = lim.saturating_sub(syms.len());
+                if rem == 0 {
+                    break;
+                }
+                let m_str = m.path.to_string_lossy().to_string();
+                if let Ok(extra) = symbols::search_workspace_symbols(&m_str, &query, rem) {
+                    syms.extend(extra);
+                }
+            }
+        }
+        Ok(syms)
     })
     .await
     .map_err(|e| format!("Symbol search task failed: {e}"))?
@@ -2414,7 +2473,7 @@ async fn start_agent_turn(
         .proxy
         .running_bind_addr_for_workspace(&req.workspace_root);
     let registry = Arc::clone(&state.agent_runs);
-    let db = state.db.clone();
+    let db = state.db_arc();
     let mcp = Some(Arc::clone(&state.mcp));
     let run_id = match req.run_id.as_deref().map(str::trim) {
         Some(cid)
@@ -2497,8 +2556,11 @@ fn resolve_tool_approval(
     state: State<'_, AppState>,
     approval_id: String,
     approved: bool,
+    feedback: Option<String>,
 ) -> bool {
-    state.agent_runs.resolve_approval(&approval_id, approved)
+    state
+        .agent_runs
+        .resolve_approval_with_feedback(&approval_id, approved, feedback)
 }
 
 #[tauri::command]
@@ -2680,7 +2742,7 @@ async fn save_workspace_snapshot(
     state: State<'_, AppState>,
     snap: WorkspaceSnapshot,
 ) -> Result<(), String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("SQLite database unavailable".into());
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -2696,7 +2758,7 @@ async fn load_workspace_snapshot(
     state: State<'_, AppState>,
     workspace_root: String,
 ) -> Result<Option<WorkspaceSnapshot>, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("SQLite database unavailable".into());
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -2711,7 +2773,7 @@ async fn load_workspace_snapshot(
 async fn list_workspace_snapshots(
     state: State<'_, AppState>,
 ) -> Result<Vec<WorkspaceSessionSummary>, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(Vec::new());
     };
     tauri::async_runtime::spawn_blocking(move || db.list_workspace_snapshots())
@@ -2781,6 +2843,101 @@ async fn list_mounted_folders(workspace_root: String) -> Result<Vec<serde_json::
     })
     .await
     .map_err(|e| format!("List mounted folders task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn mount_workspace_folder_ui(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_root: String,
+    folder_path: String,
+    writable: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let watcher = Arc::clone(&state.watcher);
+    let wr = writable.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mounted =
+            abliterated_agent::tools::mount_workspace_folder(&workspace_root, &folder_path, wr)?;
+        let all_mounts: Vec<std::path::PathBuf> =
+            abliterated_agent::tools::list_mounted_workspace_folders(&workspace_root)
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+        let _ = watcher.watch_with_mounts(&workspace_root, &all_mounts, None, move |ev| {
+            let _ = app.emit("fs:changed", ev);
+        });
+        Ok(serde_json::json!({
+            "path": mounted.path.to_string_lossy().to_string(),
+            "writable": mounted.writable,
+            "mode": if mounted.writable { "read_write" } else { "read_only" }
+        }))
+    })
+    .await
+    .map_err(|e| format!("Mount folder task failed: {e}"))?
+}
+
+#[tauri::command]
+fn list_role_sessions(
+    workspace_root: String,
+    thread_id: Option<String>,
+) -> Vec<abliterated_agent::tools::RoleSessionSummary> {
+    abliterated_agent::tools::list_role_sessions_for_workspace(
+        &workspace_root,
+        thread_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn delete_role_session(
+    workspace_root: String,
+    thread_id: Option<String>,
+    role_name: Option<String>,
+    origin: Option<String>,
+) -> usize {
+    abliterated_agent::tools::delete_role_session_for_workspace(
+        &workspace_root,
+        thread_id.as_deref(),
+        role_name.as_deref(),
+        origin.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn get_role_session_headers(
+    workspace_root: String,
+    thread_id: Option<String>,
+    role_name: String,
+    target_url: String,
+) -> Result<Vec<(String, String)>, String> {
+    abliterated_agent::tools::get_role_session_repeater_headers(
+        &workspace_root,
+        thread_id.as_deref(),
+        &role_name,
+        &target_url,
+    )
+}
+
+#[tauri::command]
+fn list_lab_browser_sessions() -> Vec<abliterated_security::browser::LabBrowserSession> {
+    abliterated_security::browser::list_lab_browser_sessions()
+}
+
+#[tauri::command]
+async fn kill_lab_browser_sessions(pid: Option<u32>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_security::browser::kill_lab_browser_sessions(pid)
+    })
+    .await
+    .map_err(|e| format!("Kill browser session task failed: {e}"))
+}
+
+#[tauri::command]
+async fn reset_lab_browser_profile(workspace_root: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_security::browser::reset_lab_browser_profile(workspace_root.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Reset browser profile task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2874,7 +3031,7 @@ async fn delete_workspace_snapshot(
     let pty = Arc::clone(&state.pty);
     let mcp = Arc::clone(&state.mcp);
     let agent_runs = Arc::clone(&state.agent_runs);
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             teardown_workspace_runtime_resources(&workspace_root, &[], &bg, &pty, &mcp, &agent_runs);
         })
@@ -2903,7 +3060,7 @@ async fn export_workspace_bundle(
     state: State<'_, AppState>,
     workspace_root: String,
 ) -> Result<String, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -2922,7 +3079,7 @@ async fn import_workspace_bundle(
     target_workspace_root: String,
     bundle_json: String,
 ) -> Result<WorkspaceSnapshot, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
     let bg = Arc::clone(&state.bg_processes);
@@ -2980,8 +3137,8 @@ struct DatabaseHealthStatus {
 #[tauri::command]
 fn get_database_health(state: State<'_, AppState>) -> DatabaseHealthStatus {
     DatabaseHealthStatus {
-        ok: state.db.is_some(),
-        error: state.db_boot_error.clone(),
+        ok: state.db_arc().is_some(),
+        error: state.db_boot_error.lock().ok().and_then(|g| g.clone()),
     }
 }
 
@@ -2991,9 +3148,106 @@ fn acknowledge_finding_deleted(
     workspace_root: String,
     finding_id: String,
 ) {
-    if let Some(db) = state.db.as_ref() {
+    if let Some(db) = state.db_arc() {
         db.acknowledge_finding_deleted(&workspace_root, &finding_id);
     }
+}
+
+#[tauri::command]
+async fn relocate_workspace(
+    state: State<'_, AppState>,
+    old_root: String,
+    new_root: String,
+) -> Result<bool, String> {
+    let Some(db) = state.db_arc() else {
+        return Err("Local SQLite database unavailable".into());
+    };
+    tauri::async_runtime::spawn_blocking(move || db.relocate_workspace(&old_root, &new_root))
+        .await
+        .map_err(|e| format!("Relocate workspace task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn backup_database(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<u64, String> {
+    let Some(db) = state.db_arc() else {
+        return Err("Local SQLite database unavailable".into());
+    };
+    tauri::async_runtime::spawn_blocking(move || db.backup_database_to(std::path::Path::new(&dest_path)))
+        .await
+        .map_err(|e| format!("Backup database task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn quarantine_and_reinit_database(state: State<'_, AppState>) -> Result<String, String> {
+    if let Some(db) = state.db_arc() {
+        let q_path = tauri::async_runtime::spawn_blocking(move || db.quarantine_and_reinit())
+            .await
+            .map_err(|e| format!("Quarantine database task failed: {e}"))??;
+        if let Ok(mut err_g) = state.db_boot_error.lock() {
+            *err_g = None;
+        }
+        return Ok(q_path);
+    }
+    let (fresh_db, q_path) =
+        tauri::async_runtime::spawn_blocking(Database::quarantine_default_db_and_open)
+            .await
+            .map_err(|e| format!("Quarantine database task failed: {e}"))??;
+    if let Ok(mut g) = state.db.write() {
+        *g = Some(Arc::new(fresh_db));
+    }
+    if let Ok(mut err_g) = state.db_boot_error.lock() {
+        *err_g = None;
+    }
+    Ok(q_path)
+}
+
+#[tauri::command]
+async fn save_editor_draft(
+    state: State<'_, AppState>,
+    workspace_root: String,
+    file_path: String,
+    content: String,
+) -> Result<(), String> {
+    let Some(db) = state.db_arc() else {
+        return Ok(());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        db.save_editor_draft(&workspace_root, &file_path, &content)
+    })
+    .await
+    .map_err(|e| format!("Save editor draft task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_editor_drafts(
+    state: State<'_, AppState>,
+    workspace_root: String,
+) -> Result<Vec<abliterated_db::EditorDraftRecord>, String> {
+    let Some(db) = state.db_arc() else {
+        return Ok(Vec::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || db.list_editor_drafts(&workspace_root))
+        .await
+        .map_err(|e| format!("List editor drafts task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_editor_draft(
+    state: State<'_, AppState>,
+    workspace_root: String,
+    file_path: Option<String>,
+) -> Result<usize, String> {
+    let Some(db) = state.db_arc() else {
+        return Ok(0);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        db.delete_editor_draft(&workspace_root, file_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Delete editor draft task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3004,7 +3258,7 @@ async fn search_global_index(
     kind: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<GlobalSearchHit>, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(Vec::new());
     };
     let lim = limit.unwrap_or(40);
@@ -3020,7 +3274,7 @@ async fn list_turn_checkpoints(
     state: State<'_, AppState>,
     workspace_root: String,
 ) -> Result<Vec<TurnCheckpointRecord>, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(Vec::new());
     };
     tauri::async_runtime::spawn_blocking(move || db.list_turn_checkpoints_for_workspace(&workspace_root))
@@ -3034,7 +3288,7 @@ async fn clear_turn_checkpoint(
     workspace_root: String,
     thread_id: String,
 ) -> Result<(), String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(());
     };
     tauri::async_runtime::spawn_blocking(move || db.clear_turn_checkpoint(&workspace_root, &thread_id))
@@ -3226,7 +3480,7 @@ async fn sweep_temp_artifacts(workspace_root: Option<String>) -> Result<serde_js
 
 #[tauri::command]
 async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
     tauri::async_runtime::spawn_blocking(move || db.storage_stats())
@@ -3241,7 +3495,7 @@ async fn prune_checkpoints(
     only_reverted: Option<bool>,
     workspace_root: Option<String>,
 ) -> Result<usize, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
     let keep = keep_latest.unwrap_or(30);
@@ -3255,7 +3509,7 @@ async fn prune_checkpoints(
 
 #[tauri::command]
 async fn compact_storage(state: State<'_, AppState>) -> Result<StorageStats, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
     tauri::async_runtime::spawn_blocking(move || db.compact_storage())
@@ -3269,7 +3523,7 @@ async fn list_checkpoints(
     limit: Option<usize>,
     workspace_root: Option<String>,
 ) -> Result<Vec<CheckpointRecord>, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(Vec::new());
     };
     let lim = limit.unwrap_or(40);
@@ -3285,7 +3539,7 @@ async fn delete_checkpoints_for_threads(
     state: State<'_, AppState>,
     thread_ids: Vec<String>,
 ) -> Result<usize, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(0);
     };
     tauri::async_runtime::spawn_blocking(move || db.delete_checkpoints_for_threads(&thread_ids))
@@ -3299,7 +3553,7 @@ async fn get_checkpoint(
     id: String,
     workspace_root: Option<String>,
 ) -> Result<Option<CheckpointRecord>, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Ok(None);
     };
     let Some(ws_clean) = workspace_root
@@ -3585,7 +3839,7 @@ async fn revert_checkpoint(
     workspace_root: Option<String>,
     force: Option<bool>,
 ) -> Result<CheckpointRecord, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("SQLite database unavailable".into());
     };
     let Some(ws_clean) = workspace_root
@@ -3821,7 +4075,7 @@ async fn reapply_checkpoint(
     workspace_root: Option<String>,
     force: Option<bool>,
 ) -> Result<CheckpointRecord, String> {
-    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+    let Some(db) = state.db_arc() else {
         return Err("SQLite database unavailable".into());
     };
     let Some(ws_clean) = workspace_root
@@ -4378,8 +4632,8 @@ pub fn run() {
             pty,
             bg_processes: Arc::clone(global_bg_process_manager()),
             agent_runs,
-            db,
-            db_boot_error,
+            db: std::sync::RwLock::new(db),
+            db_boot_error: Mutex::new(db_boot_error),
             proxy,
             mcp: Arc::new(McpRegistry::with_persistence(mcp_store_path)),
             watcher: Arc::new(WorkspaceWatcher::new()),
@@ -4547,7 +4801,14 @@ pub fn run() {
             delete_workspace_agent_blackboard_entry,
             prune_workspace_agent_blackboard_for_threads,
             list_mounted_folders,
+            mount_workspace_folder_ui,
             unmount_folder,
+            list_role_sessions,
+            delete_role_session,
+            get_role_session_headers,
+            list_lab_browser_sessions,
+            kill_lab_browser_sessions,
+            reset_lab_browser_profile,
             load_workspace_dag,
             sync_workspace_dag,
             evaluate_scope_target,
@@ -4623,6 +4884,12 @@ pub fn run() {
             get_storage_stats,
             prune_checkpoints,
             compact_storage,
+            relocate_workspace,
+            backup_database,
+            quarantine_and_reinit_database,
+            save_editor_draft,
+            list_editor_drafts,
+            delete_editor_draft,
             list_checkpoints,
             delete_checkpoints_for_threads,
             get_checkpoint,
@@ -4689,7 +4956,7 @@ pub fn run() {
                 state.bg_processes.kill_all();
                 state.mcp.shutdown_all_sessions();
                 abliterated_platform::kill_all_active_child_processes();
-                if let Some(db) = state.db.as_ref() {
+                if let Some(db) = state.db_arc() {
                     db.checkpoint_on_exit();
                 }
             }

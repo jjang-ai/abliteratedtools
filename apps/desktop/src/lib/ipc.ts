@@ -462,6 +462,34 @@ export interface LocalCaStatus {
   certPath: string;
   keyPath: string;
   fingerprintSha256: string | null;
+  spkiSha256Pin?: string | null;
+}
+
+export interface RoleSessionSummary {
+  scope: string;
+  roleName: string;
+  origin: string;
+  cookieCount: number;
+  cookieNames: string[];
+  headerNames: string[];
+  hasAuthHeader: boolean;
+  authHeaderPreview: string | null;
+}
+
+export interface LabBrowserSession {
+  pid: number;
+  browserName: string;
+  proxyUrl: string;
+  profileDir: string;
+  workspaceRoot: string | null;
+  startedAt: string;
+}
+
+export interface EditorDraftRecord {
+  workspaceRoot: string;
+  filePath: string;
+  content: string;
+  savedAt: string;
 }
 
 export interface McpServerConfig {
@@ -1434,9 +1462,17 @@ export const ipc = {
     return tauriInvoke("cancel_agent_turn", { runId });
   },
 
-  async resolveToolApproval(approvalId: string, approved: boolean): Promise<boolean> {
+  async resolveToolApproval(
+    approvalId: string,
+    approved: boolean,
+    feedback?: string | null
+  ): Promise<boolean> {
     if (!isTauriRuntime()) return true;
-    return tauriInvoke("resolve_tool_approval", { approvalId, approved });
+    return tauriInvoke("resolve_tool_approval", {
+      approvalId,
+      approved,
+      feedback: feedback?.trim() ? feedback.trim() : null,
+    });
   },
 
   async setThreadLivePolicy(threadId: string, policy: string): Promise<string[]> {
@@ -1600,9 +1636,77 @@ export const ipc = {
     return tauriInvoke("list_mounted_folders", { workspaceRoot });
   },
 
+  async mountWorkspaceFolderUi(
+    workspaceRoot: string,
+    folderPath: string,
+    writable = false
+  ): Promise<{ path: string; writable: boolean; mode: string }> {
+    if (!isTauriRuntime()) {
+      return { path: folderPath, writable, mode: writable ? "read_write" : "read_only" };
+    }
+    return tauriInvoke("mount_workspace_folder_ui", {
+      workspaceRoot,
+      folderPath,
+      writable,
+    });
+  },
+
   async unmountFolder(workspaceRoot: string, targetPath?: string | null): Promise<number> {
     if (!isTauriRuntime() || !workspaceRoot.trim()) return 0;
     return tauriInvoke("unmount_folder", { workspaceRoot, folderPath: targetPath ?? null });
+  },
+
+  async listRoleSessions(workspaceRoot: string, threadId?: string | null): Promise<RoleSessionSummary[]> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return [];
+    return tauriInvoke("list_role_sessions", {
+      workspaceRoot,
+      threadId: threadId?.trim() ? threadId.trim() : null,
+    });
+  },
+
+  async deleteRoleSession(
+    workspaceRoot: string,
+    opts?: { threadId?: string | null; roleName?: string | null; origin?: string | null }
+  ): Promise<number> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return 0;
+    return tauriInvoke("delete_role_session", {
+      workspaceRoot,
+      threadId: opts?.threadId ?? null,
+      roleName: opts?.roleName ?? null,
+      origin: opts?.origin ?? null,
+    });
+  },
+
+  async getRoleSessionHeaders(
+    workspaceRoot: string,
+    roleName: string,
+    targetUrl: string,
+    threadId?: string | null
+  ): Promise<Array<[string, string]>> {
+    if (!isTauriRuntime()) return [];
+    return tauriInvoke("get_role_session_headers", {
+      workspaceRoot,
+      threadId: threadId ?? null,
+      roleName,
+      targetUrl,
+    });
+  },
+
+  async listLabBrowserSessions(): Promise<LabBrowserSession[]> {
+    if (!isTauriRuntime()) return [];
+    return tauriInvoke("list_lab_browser_sessions");
+  },
+
+  async killLabBrowserSessions(pid?: number | null): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke("kill_lab_browser_sessions", { pid: pid ?? null });
+  },
+
+  async resetLabBrowserProfile(workspaceRoot?: string | null): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return tauriInvoke("reset_lab_browser_profile", {
+      workspaceRoot: workspaceRoot?.trim() ? workspaceRoot.trim() : null,
+    });
   },
 
   async loadWorkspaceDag(workspaceRoot: string): Promise<IntentNode[]> {
@@ -2038,6 +2142,39 @@ export const ipc = {
   async compactStorage(): Promise<StorageStats | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke("compact_storage");
+  },
+
+  async relocateWorkspace(oldRoot: string, newRoot: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return tauriInvoke("relocate_workspace", { oldRoot, newRoot });
+  },
+
+  async backupDatabase(destPath: string): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return tauriInvoke("backup_database", { destPath });
+  },
+
+  async quarantineAndReinitDatabase(): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return tauriInvoke("quarantine_and_reinit_database");
+  },
+
+  async saveEditorDraft(workspaceRoot: string, filePath: string, content: string): Promise<void> {
+    if (!isTauriRuntime() || !workspaceRoot.trim() || !filePath.trim()) return;
+    return tauriInvoke("save_editor_draft", { workspaceRoot, filePath, content });
+  },
+
+  async listEditorDrafts(workspaceRoot: string): Promise<EditorDraftRecord[]> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return [];
+    return tauriInvoke("list_editor_drafts", { workspaceRoot });
+  },
+
+  async deleteEditorDraft(workspaceRoot: string, filePath?: string | null): Promise<number> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return 0;
+    return tauriInvoke("delete_editor_draft", {
+      workspaceRoot,
+      filePath: filePath?.trim() ? filePath.trim() : null,
+    });
   },
 
   async getSandboxBrowserStatus(workspaceRoot?: string): Promise<SandboxBrowserStatus | null> {

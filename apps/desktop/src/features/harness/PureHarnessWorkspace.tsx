@@ -146,6 +146,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     refreshBgProcesses,
     revertCheckpointById,
     reapplyCheckpointById,
+    mountExternalFolder,
     unmountExternalFolder,
     addScopeRule,
     toggleScopeRule,
@@ -230,6 +231,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       refreshBgProcesses: s.refreshBgProcesses,
       revertCheckpointById: s.revertCheckpointById,
       reapplyCheckpointById: s.reapplyCheckpointById,
+      mountExternalFolder: s.mountExternalFolder,
       unmountExternalFolder: s.unmountExternalFolder,
       addScopeRule: s.addScopeRule,
       toggleScopeRule: s.toggleScopeRule,
@@ -2552,7 +2554,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                 </div>
 
                 {/* 1b. Mounted External Folders */}
-                {mountedFolders.length > 0 && (
+                {workspaceRoot && (
                   <div
                     style={{
                       padding: "8px",
@@ -2569,15 +2571,32 @@ export const PureHarnessWorkspace: React.FC = () => {
                         <FolderOpen size={11} aria-hidden="true" color="var(--accent-gold)" />
                         <span>Mounted Folders ({mountedFolders.length})</span>
                       </span>
-                      <button
-                        type="button"
-                        className="code-action-btn"
-                        onClick={() => void unmountExternalFolder(null)}
-                        title="Unmount all external directories"
-                      >
-                        Unmount All
-                      </button>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          onClick={() => void mountExternalFolder()}
+                          title="Mount an external folder into this workspace for search, files, and agent access"
+                        >
+                          + Mount…
+                        </button>
+                        {mountedFolders.length > 0 && (
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            onClick={() => void unmountExternalFolder(null)}
+                            title="Unmount all external directories"
+                          >
+                            Unmount All
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {mountedFolders.length === 0 ? (
+                      <div style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                        Mount another repo, SDK, or binary folder for cross-folder search &amp; agent tools.
+                      </div>
+                    ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                       {mountedFolders.map((m) => (
                         <div
@@ -2624,6 +2643,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                         </div>
                       ))}
                     </div>
+                    )}
                   </div>
                 )}
 

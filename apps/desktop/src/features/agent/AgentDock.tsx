@@ -61,6 +61,7 @@ import {
 } from "@abliterated/contracts";
 import { useShallow } from "zustand/react/shallow";
 import { isImageFilePath, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { ModelPickerPopover } from "@/components/ui/ModelPickerPopover";
 import { resolveMessageTimeline } from "@/lib/agentTimeline";
 import {
   canCompactThread,
@@ -448,9 +449,12 @@ export const AgentDock: React.FC<{
     setShellMode,
     setBottomOpen,
     queuedPromptsByThread,
+    queuedPromptItemsByThread,
     compactingThreadId,
     compactingThreads,
     setQueuedPrompt,
+    enqueueThreadPrompt,
+    removeQueuedThreadPrompt,
     clearQueuedPrompt,
     remoteModelsByProvider,
     syncingProviders,
@@ -550,9 +554,12 @@ export const AgentDock: React.FC<{
       setShellMode: s.setShellMode,
       setBottomOpen: s.setBottomOpen,
       queuedPromptsByThread: s.queuedPromptsByThread,
+      queuedPromptItemsByThread: s.queuedPromptItemsByThread,
       compactingThreadId: s.compactingThreadId,
       compactingThreads: s.compactingThreads,
       setQueuedPrompt: s.setQueuedPrompt,
+      enqueueThreadPrompt: s.enqueueThreadPrompt,
+      removeQueuedThreadPrompt: s.removeQueuedThreadPrompt,
       clearQueuedPrompt: s.clearQueuedPrompt,
       remoteModelsByProvider: s.remoteModelsByProvider,
       syncingProviders: s.syncingProviders,
@@ -866,6 +873,8 @@ export const AgentDock: React.FC<{
   }, [configOpen, ctxBreakdownOpen, refreshMcpServers]);
   const cfg = activeThread.config;
   const [confirmDeleteThread, setConfirmDeleteThread] = useState(false);
+  const [denyFeedbackApprovalId, setDenyFeedbackApprovalId] = useState<string | null>(null);
+  const [denyFeedbackText, setDenyFeedbackText] = useState("");
   const [maxTokensDraft, setMaxTokensDraft] = useState<string>(() =>
     cfg.maxTokens === null || cfg.maxTokens === undefined ? "" : String(cfg.maxTokens)
   );
@@ -2383,6 +2392,135 @@ export const AgentDock: React.FC<{
       runSlashCommand(slashMatches[safeSlashIdx]);
       return;
     }
+    // Parameterized interactive slash commands (`/clear`, `/model <id>`, `/mode <direct|plan|swarm>`,
+    // `/policy <ask|auto-in-scope|full-auto-lab>`, `/stop`, `/undo`, `/diff`, `/swarm <objective>`, `/help`)
+    if (trimmed.startsWith("/")) {
+      const [rawCmd, ...argParts] = trimmed.split(/\s+/);
+      const cmd = rawCmd.toLowerCase();
+      const argStr = argParts.join(" ").trim();
+      const clearInput = () => {
+        draftsByThreadRef.current[activeThread.id] = "";
+        setComposerText("");
+        setComposerCursor(0);
+        setMentionDismissed(false);
+        if (composerRef.current) composerRef.current.style.height = "auto";
+      };
+      if (cmd === "/clear" || cmd === "/new") {
+        clearInput();
+        createNewThread();
+        pushToast("info", "Started a fresh agent session");
+        return;
+      }
+      if (cmd === "/stop" || cmd === "/cancel") {
+        clearInput();
+        stopActiveRun();
+        pushToast("info", "Requested stop for active run");
+        return;
+      }
+      if (cmd === "/model") {
+        if (!argStr) {
+          pushToast("info", `Active model: ${cfg.provider}/${cfg.customModelOverride.trim() || cfg.modelId || "auto"} — pass /model <slug> to switch`);
+          clearInput();
+          return;
+        }
+        const match = liveModels.find(
+          (m) =>
+            m.id.toLowerCase() === argStr.toLowerCase() ||
+            m.id.toLowerCase().includes(argStr.toLowerCase()) ||
+            (m.label || "").toLowerCase().includes(argStr.toLowerCase())
+        );
+        if (match) {
+          updateActiveAgentConfig({ modelId: match.id, customModelOverride: "" });
+          pushToast("success", `Switched model to ${match.label || match.id}`);
+        } else {
+          updateActiveAgentConfig({ customModelOverride: argStr });
+          pushToast("info", `Set custom model override: ${argStr}`);
+        }
+        clearInput();
+        return;
+      }
+      if (cmd === "/mode") {
+        const lowerArg = argStr.toLowerCase();
+        const modeMap: Record<string, "direct" | "planner-workers"> = {
+          direct: "direct",
+          fast: "direct",
+          plan: "planner-workers",
+          planner: "planner-workers",
+          "planner-workers": "planner-workers",
+          swarm: "planner-workers",
+        };
+        const target = modeMap[lowerArg];
+        if (target) {
+          updateActiveAgentConfig({ orchestrationMode: target });
+          pushToast("success", `Orchestration mode set to ${target}`);
+        } else {
+          pushToast("info", "Usage: /mode direct | planner-workers");
+        }
+        clearInput();
+        return;
+      }
+      if (cmd === "/policy") {
+        const lowerArg = argStr.toLowerCase();
+        const polMap: Record<string, ExecutionPolicy> = {
+          ask: "ask",
+          "auto-in-scope": "auto-in-scope",
+          semi: "auto-in-scope",
+          "full-auto": "full-auto-lab",
+          "full-auto-lab": "full-auto-lab",
+          full: "full-auto-lab",
+        };
+        const target = polMap[lowerArg];
+        if (target) {
+          updateActiveAgentConfig({ policy: target });
+          pushToast("success", `Execution policy set to ${target}`);
+        } else {
+          pushToast("info", "Usage: /policy ask | auto-in-scope | full-auto-lab");
+        }
+        clearInput();
+        return;
+      }
+      if (cmd === "/undo") {
+        clearInput();
+        const latestRev = checkpoints.find((cp) => cp.threadId === activeThread.id && !cp.reverted);
+        if (latestRev) {
+          void revertCheckpointById(latestRev.id);
+        } else {
+          pushToast("info", "No active file checkpoints to revert in this session");
+        }
+        return;
+      }
+      if (cmd === "/diff") {
+        clearInput();
+        const latestCp = checkpoints.find((cp) => cp.threadId === activeThread.id);
+        if (latestCp) {
+          openCheckpointDiff(latestCp.id);
+        } else {
+          setActiveView("git");
+          pushToast("info", "Opened Source Control diff view");
+        }
+        return;
+      }
+      if (cmd === "/swarm" && argStr) {
+        clearInput();
+        openSpecialTab("graph", "special:graph", "Agent Swarm & DAG");
+        void useWorkbenchStore.getState().launchAgentSwarm({
+          objective: argStr,
+          desiredLanes: 3,
+          readOnlyLanes: false,
+        });
+        pushToast("info", "Launching parallel multi-lane Swarm…");
+        return;
+      }
+      if (cmd === "/help") {
+        clearInput();
+        pushToast(
+          "info",
+          "Slash commands: /clear · /model <id> · /mode direct|plan|swarm · /policy ask|auto-in-scope|full-auto-lab · /swarm <objective> · /undo · /diff · /stop",
+          { durationMs: 9000 }
+        );
+        return;
+      }
+    }
     if (revertingCheckpoints || revertingTurnRef.current) {
       const msg = "Wait for active checkpoint revert to finish before sending.";
       pushToast("info", msg);
@@ -2394,13 +2532,13 @@ export const AgentDock: React.FC<{
       return;
     }
     if (activeRunId) {
-      setQueuedPrompt(activeThread.id, trimmed);
+      enqueueThreadPrompt(activeThread.id, trimmed);
       draftsByThreadRef.current[activeThread.id] = "";
       setComposerText("");
       setComposerCursor(0);
       setMentionDismissed(false);
       if (composerRef.current) composerRef.current.style.height = "auto";
-      pushToast("info", "Queued follow-up — will send automatically when the current turn completes");
+      pushToast("info", "Queued follow-up — will dispatch FIFO when the current turn completes");
       announce("Queued follow-up prompt for after current turn");
       return;
     }
@@ -2413,7 +2551,12 @@ export const AgentDock: React.FC<{
     if (composerRef.current) composerRef.current.style.height = "auto";
   };
 
-  const activeQueuedPrompt = queuedPromptsByThread[activeThread.id] ?? "";
+  const activeQueuedItems =
+    queuedPromptItemsByThread[activeThread.id] ??
+    (queuedPromptsByThread[activeThread.id]
+      ? [{ id: "legacy-q", text: queuedPromptsByThread[activeThread.id] }]
+      : []);
+  const activeQueuedPrompt = activeQueuedItems[0]?.text ?? "";
 
   const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     draftsByThreadRef.current[activeThread.id] = e.target.value;
@@ -4138,11 +4281,12 @@ export const AgentDock: React.FC<{
                   Reset
                 </button>
               </div>
-            ) : modelDropdownOptions.length > 0 ? (
-              <Dropdown
+            ) : liveModels.length > 0 ? (
+              <ModelPickerPopover
+                providerId={cfg.provider}
+                models={remoteModelsByProvider[cfg.provider] ?? liveModels}
                 value={cfg.modelId}
                 onChange={(modelId) => updateActiveAgentConfig({ modelId, customModelOverride: "" })}
-                options={modelDropdownOptions}
                 ariaLabel="Model ID"
               />
             ) : (
@@ -5931,13 +6075,72 @@ export const AgentDock: React.FC<{
                                 aria-label={`Deny ${tc.toolName}`}
                                 onClick={() => {
                                   resolveToolApproval(tc.approvalId!, false);
+                                  setDenyFeedbackApprovalId(null);
+                                  setDenyFeedbackText("");
                                   restoreFocusRaf(() => composerRef.current);
                                 }}
                               >
                                 <X size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                                 <span>Deny</span>
                               </button>
+                              <button
+                                type="button"
+                                className={`pill-btn ${denyFeedbackApprovalId === tc.approvalId ? "active" : ""}`}
+                                aria-label={`Deny ${tc.toolName} with steering feedback`}
+                                title="Reject this tool call and tell the agent how to adjust its approach"
+                                onClick={() => {
+                                  setDenyFeedbackApprovalId((cur) =>
+                                    cur === tc.approvalId ? null : tc.approvalId!
+                                  );
+                                  setDenyFeedbackText("");
+                                }}
+                              >
+                                <span>Deny &amp; Steer…</span>
+                              </button>
                             </div>
+                            {denyFeedbackApprovalId === tc.approvalId && (
+                              <div style={{ display: "flex", gap: 5, marginTop: 6, alignItems: "center" }}>
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  className="field-input"
+                                  style={{ flex: 1, minWidth: 0, fontSize: "var(--fs-xs)" }}
+                                  placeholder="Explain why or what to do instead (Enter to send)…"
+                                  aria-label="Denial steering feedback"
+                                  value={denyFeedbackText}
+                                  onChange={(e) => setDenyFeedbackText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && !isImeComposing(e)) {
+                                      e.preventDefault();
+                                      resolveToolApproval(tc.approvalId!, false, {
+                                        feedback: denyFeedbackText.trim() || undefined,
+                                      });
+                                      setDenyFeedbackApprovalId(null);
+                                      setDenyFeedbackText("");
+                                      restoreFocusRaf(() => composerRef.current);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      setDenyFeedbackApprovalId(null);
+                                      setDenyFeedbackText("");
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="pill-btn danger"
+                                  onClick={() => {
+                                    resolveToolApproval(tc.approvalId!, false, {
+                                      feedback: denyFeedbackText.trim() || undefined,
+                                    });
+                                    setDenyFeedbackApprovalId(null);
+                                    setDenyFeedbackText("");
+                                    restoreFocusRaf(() => composerRef.current);
+                                  }}
+                                >
+                                  Send
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -8690,105 +8893,118 @@ export const AgentDock: React.FC<{
           </div>
         )}
 
-        {/* Queued Follow-Up Banner (auto-sends cleanly when current turn finishes) */}
-        {activeQueuedPrompt && (
+        {/* Queued Follow-Up Banner (multi-item FIFO queue; dispatches cleanly as each turn completes) */}
+        {activeQueuedItems.length > 0 && (
           <div
             role="status"
-            aria-label="Queued follow-up prompt"
+            aria-label={`Queued follow-up prompts (${activeQueuedItems.length})`}
             style={{
               display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              padding: "4px 7px",
+              flexDirection: "column",
+              gap: 4,
+              padding: "5px 7px",
               borderRadius: 4,
               background: "var(--accent-gold-wash)",
               border: "1px solid var(--accent-gold-edge)",
               minWidth: 0,
-              flexWrap: "wrap",
             }}
           >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                minWidth: 0,
-                flex: "1 1 min(calc(140px * var(--ui-zoom, 1)), 100%)",
-              }}
-            >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
               <span
                 className="mono"
                 style={{
                   fontSize: "var(--fs-2xs)",
                   fontWeight: 700,
                   color: "var(--accent-gold)",
-                  flexShrink: 0,
                   textTransform: "uppercase",
                 }}
               >
-                Queued
+                Queued ({activeQueuedItems.length})
               </span>
-              <span
-                title={activeQueuedPrompt}
+              {activeQueuedItems.length > 1 && (
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  onClick={() => clearQueuedPrompt(activeThread.id)}
+                  title="Clear all queued prompts"
+                >
+                  Clear All
+                </button>
+              )}
+            </div>
+            {activeQueuedItems.map((qItem, qIdx) => (
+              <div
+                key={qItem.id}
                 style={{
-                  fontSize: "var(--fs-xs)",
-                  color: "var(--ink-primary)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
                   minWidth: 0,
                 }}
               >
-                {activeQueuedPrompt}
-              </span>
-            </div>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-              <button
-                type="button"
-                className="code-action-btn"
-                aria-label="Edit queued follow-up prompt"
-                style={{ flexShrink: 0 }}
-                onClick={() => {
-                  const textToEdit = activeQueuedPrompt;
-                  clearQueuedPrompt(activeThread.id);
-                  draftsByThreadRef.current[activeThread.id] = textToEdit;
-                  setComposerText(textToEdit);
-                  const zoomScale = (settings.uiZoom ?? 100) / 100;
-                  const minH = Math.round(48 * zoomScale);
-                  const maxH = Math.round(150 * zoomScale);
-                  scheduleFocusRaf(() => {
-                    const ta = composerRef.current;
-                    if (!ta || !document.contains(ta) || ta.disabled || ta.getClientRects().length === 0) return;
-                    ta.style.height = "auto";
-                    ta.style.height = `${Math.min(maxH, Math.max(minH, ta.scrollHeight))}px`;
-                    ta.focus();
-                    const len = textToEdit.length;
-                    ta.setSelectionRange(len, len);
-                  });
-                }}
-                title="Move queued follow-up back into composer to edit"
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Remove queued follow-up"
-                title="Cancel queued follow-up"
-                style={{
-                  width: "calc(18px * var(--ui-zoom, 1))",
-                  height: "calc(18px * var(--ui-zoom, 1))",
-                  flexShrink: 0,
-                }}
-                onClick={() => {
-                  clearQueuedPrompt(activeThread.id);
-                  restoreFocusRaf(() => composerRef.current);
-                }}
-              >
-                <X size={10} aria-hidden="true" />
-              </button>
-            </div>
+                <span
+                  title={qItem.text}
+                  style={{
+                    fontSize: "var(--fs-xs)",
+                    color: "var(--ink-primary)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    minWidth: 0,
+                    flex: 1,
+                  }}
+                >
+                  {activeQueuedItems.length > 1 ? `${qIdx + 1}. ` : ""}
+                  {qItem.text}
+                </span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    aria-label="Edit queued follow-up prompt"
+                    onClick={() => {
+                      const textToEdit = qItem.text;
+                      removeQueuedThreadPrompt(activeThread.id, qItem.id);
+                      draftsByThreadRef.current[activeThread.id] = textToEdit;
+                      setComposerText(textToEdit);
+                      const zoomScale = (settings.uiZoom ?? 100) / 100;
+                      const minH = Math.round(48 * zoomScale);
+                      const maxH = Math.round(150 * zoomScale);
+                      scheduleFocusRaf(() => {
+                        const ta = composerRef.current;
+                        if (!ta || !document.contains(ta) || ta.disabled || ta.getClientRects().length === 0) return;
+                        ta.style.height = "auto";
+                        ta.style.height = `${Math.min(maxH, Math.max(minH, ta.scrollHeight))}px`;
+                        ta.focus();
+                        const len = textToEdit.length;
+                        ta.setSelectionRange(len, len);
+                      });
+                    }}
+                    title="Move queued follow-up back into composer to edit"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Remove queued follow-up"
+                    title="Remove queued follow-up"
+                    style={{
+                      width: "calc(18px * var(--ui-zoom, 1))",
+                      height: "calc(18px * var(--ui-zoom, 1))",
+                      flexShrink: 0,
+                    }}
+                    onClick={() => {
+                      removeQueuedThreadPrompt(activeThread.id, qItem.id);
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                  >
+                    <X size={10} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         )}
 
@@ -8949,7 +9165,29 @@ export const AgentDock: React.FC<{
                 it.type === "image/webp" ||
                 it.type === "image/gif"
             );
-            if (!imgItem) return;
+            if (!imgItem) {
+              // Collapse oversized (>4 KB) text pastes into a clean context chip so composer stays fast & crisp
+              const pastedText = e.clipboardData?.getData("text/plain") ?? "";
+              if (pastedText.length > 4000) {
+                e.preventDefault();
+                const kb = (new Blob([pastedText]).size / 1024).toFixed(1);
+                const linesCount = pastedText.split(/\r?\n/).length;
+                const uid = Math.random().toString(36).slice(2, 6);
+                const bounded =
+                  pastedText.length > 48000
+                    ? `${pastedText.slice(0, 48000)}\n...[truncated ${pastedText.length - 48000} chars]`
+                    : pastedText;
+                attachContextChip({
+                  id: `paste:${Date.now()}-${uid}`,
+                  kind: "file",
+                  label: `Pasted text (${linesCount}L · ${kb} KB)`,
+                  detail: `${linesCount} lines`,
+                  payload: `[Pasted text (${linesCount} lines, ${kb} KB)]\n\`\`\`\n${bounded}\n\`\`\``,
+                });
+                pushToast("info", `Collapsed ${kb} KB paste into context attachment chip`);
+              }
+              return;
+            }
             const file = imgItem.getAsFile();
             if (!file) return;
             if (file.size > 4 * 1024 * 1024) {

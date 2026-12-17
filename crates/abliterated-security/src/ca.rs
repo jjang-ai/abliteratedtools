@@ -238,6 +238,8 @@ pub struct LocalCaStatus {
     pub cert_path: String,
     pub key_path: String,
     pub fingerprint_sha256: Option<String>,
+    #[serde(default)]
+    pub spki_sha256_pin: Option<String>,
 }
 
 fn ca_paths() -> (PathBuf, PathBuf) {
@@ -264,11 +266,18 @@ pub fn get_local_ca_status() -> LocalCaStatus {
         None
     };
 
+    let spki_sha256_pin = if exists && fingerprint_sha256.is_some() {
+        local_ca_spki_sha256_pin()
+    } else {
+        None
+    };
+
     LocalCaStatus {
         exists: exists && fingerprint_sha256.is_some(),
         cert_path: cert_path.to_string_lossy().to_string(),
         key_path: key_path.to_string_lossy().to_string(),
         fingerprint_sha256,
+        spki_sha256_pin,
     }
 }
 

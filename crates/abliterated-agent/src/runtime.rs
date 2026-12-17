@@ -92,6 +92,7 @@ fn streaming_http_client_with_tls(allow_insecure_tls: bool) -> Result<&'static r
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(15))
         .tcp_keepalive_interval(Duration::from_secs(15))
+        .tcp_keepalive_retries(2)
         // Never auto-follow redirects: prevents cross-origin x-api-key exfiltration & SSRF pivots.
         .redirect(reqwest::redirect::Policy::none());
     if allow_insecure_tls {
@@ -1935,6 +1936,7 @@ pub(crate) fn is_retryable_mid_stream_error(err: &str) -> bool {
     lower.contains("stream read error")
         || lower.contains("unexpected eof")
         || lower.contains("timed out waiting for next chunk")
+        || lower.contains("sleep/wake")
         || lower.contains("overloaded")
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
@@ -2799,8 +2801,14 @@ pub enum AgentStreamEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub feedback: Option<String>,
+}
+
 struct PendingApprovalEntry {
-    tx: oneshot::Sender<bool>,
+    tx: oneshot::Sender<ApprovalDecision>,
     thread_id: String,
     tool_name: String,
     tool_args: Value,
@@ -3256,7 +3264,7 @@ impl AgentRunRegistry {
         for tx in compactions {
             let _ = tx.send(true);
         }
-        let approvals: Vec<oneshot::Sender<bool>> = match self.approval_state.lock() {
+        let approvals: Vec<oneshot::Sender<ApprovalDecision>> = match self.approval_state.lock() {
             Ok(mut st) => st.approvals.drain().map(|(_, entry)| entry.tx).collect(),
             Err(poisoned) => poisoned
                 .into_inner()
@@ -3266,7 +3274,10 @@ impl AgentRunRegistry {
                 .collect(),
         };
         for tx in approvals {
-            let _ = tx.send(false);
+            let _ = tx.send(ApprovalDecision {
+                approved: false,
+                feedback: None,
+            });
         }
         match self.steering_inbox.lock() {
             Ok(mut inbox) => inbox.clear(),
@@ -3718,7 +3729,7 @@ impl AgentRunRegistry {
         // Cascade live policy updates to all active child subagent threads so upgrading or tightening
         // policy on a parent immediately takes effect on running subagents (Fixes Settings C1 & Comms H6).
         let target_tids = self.collect_thread_and_descendants(thread_id);
-        let to_resolve: Vec<(String, oneshot::Sender<bool>)> = match self.approval_state.lock() {
+        let to_resolve: Vec<(String, oneshot::Sender<ApprovalDecision>)> = match self.approval_state.lock() {
             Ok(mut st) => {
                 for tid in &target_tids {
                     if st.live_policies.len() >= 256 && !st.live_policies.contains_key(tid) {
@@ -3753,7 +3764,13 @@ impl AgentRunRegistry {
         };
         let mut resolved_ids = Vec::with_capacity(to_resolve.len());
         for (aid, tx) in to_resolve {
-            if tx.send(true).is_ok() {
+            if tx
+                .send(ApprovalDecision {
+                    approved: true,
+                    feedback: None,
+                })
+                .is_ok()
+            {
                 resolved_ids.push(aid);
             }
         }
@@ -3773,7 +3790,7 @@ impl AgentRunRegistry {
         fallback.to_string()
     }
 
-    pub fn create_approval(&self, approval_id: &str) -> oneshot::Receiver<bool> {
+    pub fn create_approval(&self, approval_id: &str) -> oneshot::Receiver<ApprovalDecision> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut st) = self.approval_state.lock() {
             st.approvals.insert(
@@ -3799,7 +3816,7 @@ impl AgentRunRegistry {
         tool_name: &str,
         tool_args: &Value,
         fallback_policy: &str,
-    ) -> Option<(oneshot::Receiver<bool>, String)> {
+    ) -> Option<(oneshot::Receiver<ApprovalDecision>, String)> {
         let mut st = self.approval_state.lock().ok()?;
         let live_policy = st
             .live_policies
@@ -3879,15 +3896,86 @@ impl AgentRunRegistry {
     }
 
     pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {
+        self.resolve_approval_with_feedback(approval_id, approved, None)
+    }
+
+    pub fn resolve_approval_with_feedback(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        feedback: Option<String>,
+    ) -> bool {
         let tx_opt = match self.approval_state.lock() {
             Ok(mut st) => st.approvals.remove(approval_id).map(|e| e.tx),
             Err(_) => None,
         };
         if let Some(tx) = tx_opt {
-            let _ = tx.send(approved);
+            let clean_fb = feedback
+                .map(|s| s.trim().chars().take(1200).collect::<String>())
+                .filter(|s| !s.is_empty());
+            let _ = tx.send(ApprovalDecision {
+                approved,
+                feedback: clean_fb,
+            });
             return true;
         }
         false
+    }
+}
+
+enum SseChunkPoll<T, E> {
+    Cancelled,
+    Chunk(Option<Result<T, E>>),
+    Timeout(String),
+}
+
+/// Polls an SSE byte stream with cancellation, idle timeout, and wall-clock sleep/wake jump detection
+/// so waking a laptop from sleep immediately reconnects stale half-open TCP sockets cleanly.
+async fn next_sse_chunk_with_sleep_watchdog<S, T, E>(
+    stream: &mut S,
+    cancel_rx: &mut watch::Receiver<bool>,
+    idle_timeout: Duration,
+    stream_label: &str,
+) -> SseChunkPoll<T, E>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+{
+    let idle_deadline = Instant::now() + idle_timeout;
+    let mut last_wall = std::time::SystemTime::now();
+    let mut last_mono = Instant::now();
+    loop {
+        let remaining = idle_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return SseChunkPoll::Timeout(format!(
+                "{stream_label} timed out waiting for next chunk ({}s idle)",
+                idle_timeout.as_secs()
+            ));
+        }
+        let probe_wait = remaining.min(Duration::from_secs(5));
+        tokio::select! {
+            _ = wait_for_cancel(cancel_rx) => return SseChunkPoll::Cancelled,
+            item = tokio::time::timeout(probe_wait, stream.next()) => {
+                match item {
+                    Ok(v) => return SseChunkPoll::Chunk(v),
+                    Err(_) => {
+                        let now_wall = std::time::SystemTime::now();
+                        let now_mono = Instant::now();
+                        let mono_delta = now_mono.saturating_duration_since(last_mono);
+                        if let Ok(wall_delta) = now_wall.duration_since(last_wall) {
+                            if wall_delta > mono_delta + Duration::from_secs(20) {
+                                return SseChunkPoll::Timeout(format!(
+                                    "{stream_label} interrupted by system sleep/wake jump ({}s wall vs {}s mono) — reconnecting",
+                                    wall_delta.as_secs(),
+                                    mono_delta.as_secs(),
+                                ));
+                            }
+                        }
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -6371,6 +6459,19 @@ where
     );
 
     let db_for_chk = db.clone();
+    let emitted_any_stream_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_wrap = std::sync::Arc::clone(&emitted_any_stream_content);
+    let tracked_emit = |ev: AgentStreamEvent| {
+        if matches!(
+            ev,
+            AgentStreamEvent::TextDelta { .. }
+                | AgentStreamEvent::ReasoningDelta { .. }
+                | AgentStreamEvent::ToolStarted { .. }
+        ) {
+            flag_wrap.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        emit(ev);
+    };
     let result = match effective_wire {
         "anthropic-messages" => {
             run_anthropic_stream(
@@ -6382,7 +6483,7 @@ where
                 &registry,
                 db,
                 mcp,
-                &emit,
+                &tracked_emit,
             )
             .await
         }
@@ -6396,26 +6497,13 @@ where
                 &registry,
                 db,
                 mcp,
-                &emit,
+                &tracked_emit,
             )
             .await
         }
         _ => {
             let db_fb = db.clone();
             let mcp_fb = mcp.clone();
-            let emitted_any_stream_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let flag_wrap = std::sync::Arc::clone(&emitted_any_stream_content);
-            let tracked_emit = |ev: AgentStreamEvent| {
-                if matches!(
-                    ev,
-                    AgentStreamEvent::TextDelta { .. }
-                        | AgentStreamEvent::ReasoningDelta { .. }
-                        | AgentStreamEvent::ToolStarted { .. }
-                ) {
-                    flag_wrap.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                emit(ev);
-            };
             let first_res = run_openai_compat_loop(
                 &req,
                 &run_id,
@@ -6457,6 +6545,20 @@ where
     undrained_exit_guard.flush_now();
     let paused_for_resume = registry.take_run_paused_for_resume(&run_id);
     if let Err(err) = result {
+        if req.subagent_depth == 0
+            && emitted_any_stream_content.load(std::sync::atomic::Ordering::Relaxed)
+            && !*cancel_rx.borrow()
+        {
+            persist_turn_round_checkpoint(
+                &db_for_chk,
+                &req,
+                0,
+                &format!("Turn interrupted by error: {}", safe_truncate_prefix(&err, 400)),
+                0,
+                "error",
+            )
+            .await;
+        }
         emit(AgentStreamEvent::Error {
             run_id: run_id.clone(),
             thread_id: req.thread_id.clone(),
@@ -7447,19 +7549,19 @@ where
             let mut stream_aborted = false;
             let mut transport_err: Option<String> = None;
             loop {
-                let next_chunk = tokio::select! {
-                    _ = wait_for_cancel(cancel_rx) => return Ok(()),
-                    item = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()) => {
-                        match item {
-                            Ok(v) => v,
-                            Err(_) => {
-                                transport_err = Some(format!(
-                                    "Stream timed out waiting for next chunk ({}s idle)",
-                                    STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
-                                ));
-                                break;
-                            }
-                        }
+                let next_chunk = match next_sse_chunk_with_sleep_watchdog(
+                    &mut stream,
+                    cancel_rx,
+                    STREAM_CHUNK_IDLE_TIMEOUT,
+                    "Stream",
+                )
+                .await
+                {
+                    SseChunkPoll::Cancelled => return Ok(()),
+                    SseChunkPoll::Chunk(v) => v,
+                    SseChunkPoll::Timeout(msg) => {
+                        transport_err = Some(msg);
+                        break;
                     }
                 };
                 let Some(chunk_res) = next_chunk else {
@@ -10816,15 +10918,15 @@ where
             }
             timed = tokio::time::timeout(Duration::from_secs(600), rx) => {
                 match timed {
-                    Ok(Ok(true)) => Ok(true),
-                    Ok(Ok(false)) | Ok(Err(_)) => Ok(false),
+                    Ok(Ok(dec)) => Ok(dec),
+                    Ok(Err(_)) => Ok(ApprovalDecision { approved: false, feedback: None }),
                     Err(_) => Err("Approval timed out after 10 minutes".to_string()),
                 }
             }
         };
         drop(_approval_guard);
         match approved_outcome {
-            Ok(true) => {
+            Ok(ApprovalDecision { approved: true, .. }) => {
                 // Re-query live tool permissions & safety toggles AFTER the up-to-10-minute
                 // approval wait so mid-pause tool/MCP/sandbox disables or scope gates are strictly honored.
                 let (post_tools, post_mcp) = registry.effective_tools(req);
@@ -10895,12 +10997,26 @@ where
                     return Some(output);
                 }
             }
-            Ok(false) => {
+            Ok(ApprovalDecision { approved: false, feedback }) => {
                 tool_cache.last_round_operator_denied = true;
                 tool_cache.record_outcome(tool_name, &parsed_args, false, true);
-                let denial_msg = format!(
-                    "OPERATOR DENIED '{tool_name}': Do not retry or work around this action. Acknowledge the denial and ask the operator how to proceed."
-                );
+                let (denial_msg, preview_text) = if let Some(ref fb) = feedback {
+                    (
+                        format!(
+                            "OPERATOR DENIED '{tool_name}' WITH FEEDBACK: {fb}\nRespect this instruction strictly — adjust your approach accordingly without retrying the rejected action."
+                        ),
+                        format!("Denied with feedback: {fb}"),
+                    )
+                } else {
+                    (
+                        format!(
+                            "OPERATOR DENIED '{tool_name}': Do not retry or work around this action. Acknowledge the denial and ask the operator how to proceed."
+                        ),
+                        "Operator rejected tool execution.".to_string(),
+                    )
+                };
+                let (output_preview, output_truncated, output_total_chars) =
+                    preview_with_truncation(&preview_text, 420);
                 emit(AgentStreamEvent::ToolCompleted {
                     run_id: run_id.to_string(),
                     thread_id: req.thread_id.clone(),
@@ -10909,10 +11025,14 @@ where
                     tool_name: tool_name.to_string(),
                     status: "blocked".to_string(),
                     scope_status: "local".to_string(),
-                    summary: format!("Denied by operator ({tool_name})"),
-                    output_preview: "Operator rejected tool execution.".to_string(),
-                    output_truncated: false,
-                    output_total_chars: 33,
+                    summary: if feedback.is_some() {
+                        format!("Denied & steered by operator ({tool_name})")
+                    } else {
+                        format!("Denied by operator ({tool_name})")
+                    },
+                    output_preview,
+                    output_truncated,
+                    output_total_chars,
                     duration_ms: 0,
                     checkpoint_id: None,
                     file_path: None,
@@ -13912,19 +14032,19 @@ where
             let mut stream_aborted = false;
             let mut transport_err: Option<String> = None;
             loop {
-                let next_chunk = tokio::select! {
-                    _ = wait_for_cancel(cancel_rx) => return Ok(()),
-                    item = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()) => {
-                        match item {
-                            Ok(v) => v,
-                            Err(_) => {
-                                transport_err = Some(format!(
-                                    "Responses stream timed out waiting for next chunk ({}s idle)",
-                                    STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
-                                ));
-                                break;
-                            }
-                        }
+                let next_chunk = match next_sse_chunk_with_sleep_watchdog(
+                    &mut stream,
+                    cancel_rx,
+                    STREAM_CHUNK_IDLE_TIMEOUT,
+                    "Responses stream",
+                )
+                .await
+                {
+                    SseChunkPoll::Cancelled => return Ok(()),
+                    SseChunkPoll::Chunk(v) => v,
+                    SseChunkPoll::Timeout(msg) => {
+                        transport_err = Some(msg);
+                        break;
                     }
                 };
                 let Some(chunk_res) = next_chunk else {
@@ -15561,19 +15681,19 @@ where
             let mut stream_aborted = false;
             let mut transport_err: Option<String> = None;
             loop {
-                let next_chunk = tokio::select! {
-                    _ = wait_for_cancel(cancel_rx) => return Ok(()),
-                    item = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, stream.next()) => {
-                        match item {
-                            Ok(v) => v,
-                            Err(_) => {
-                                transport_err = Some(format!(
-                                    "Messages stream timed out waiting for next chunk ({}s idle)",
-                                    STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
-                                ));
-                                break;
-                            }
-                        }
+                let next_chunk = match next_sse_chunk_with_sleep_watchdog(
+                    &mut stream,
+                    cancel_rx,
+                    STREAM_CHUNK_IDLE_TIMEOUT,
+                    "Messages stream",
+                )
+                .await
+                {
+                    SseChunkPoll::Cancelled => return Ok(()),
+                    SseChunkPoll::Chunk(v) => v,
+                    SseChunkPoll::Timeout(msg) => {
+                        transport_err = Some(msg);
+                        break;
                     }
                 };
                 let Some(chunk_res) = next_chunk else {
@@ -21760,8 +21880,8 @@ mod live_tests {
             vec!["appr-br-headless".to_string(), "appr-write-1".to_string()]
         );
         assert_eq!(reg.effective_policy("t-live", "ask"), "auto-in-scope");
-        assert!(rx_write.await.expect("fs_write_file approval resolved under auto-in-scope"));
-        assert!(rx_browser_headless.await.expect("headless_browser(headless=true) resolved under auto-in-scope"));
+        assert!(rx_write.await.expect("fs_write_file approval resolved under auto-in-scope").approved);
+        assert!(rx_browser_headless.await.expect("headless_browser(headless=true) resolved under auto-in-scope").approved);
 
         // 2. Hot-swap t-live to Full Auto ("full-auto-lab") -> unblocks headed Chrome, sandbox_exec(run), proxy_pool(import), and pty_exec on t-live ONLY
         let mut resolved_full = reg.set_thread_policy_resolved_ids("t-live", "full-auto-lab");
@@ -21775,10 +21895,10 @@ mod live_tests {
                 "appr-sbx-1".to_string()
             ]
         );
-        assert!(rx_browser_headed.await.expect("headed browser resolved under full-auto-lab"));
-        assert!(rx_sbx_run.await.expect("sandbox_exec resolved under full-auto-lab"));
-        assert!(rx_px_mut.await.expect("proxy_pool(import) resolved under full-auto-lab"));
-        assert!(rx_pty.await.expect("pty_exec approval resolved under full-auto-lab"));
+        assert!(rx_browser_headed.await.expect("headed browser resolved under full-auto-lab").approved);
+        assert!(rx_sbx_run.await.expect("sandbox_exec resolved under full-auto-lab").approved);
+        assert!(rx_px_mut.await.expect("proxy_pool(import) resolved under full-auto-lab").approved);
+        assert!(rx_pty.await.expect("pty_exec approval resolved under full-auto-lab").approved);
         assert!(
             reg.register_approval_if_required("appr-none", "t-live", "pty_exec", &json!({}), "ask")
                 .is_none(),
@@ -24661,7 +24781,7 @@ mod live_tests {
             "Cascading parent policy to full-auto-lab must resolve child pending approval: {:?}",
             resolved
         );
-        assert!(child_rx.await.unwrap());
+        assert!(child_rx.await.unwrap().approved);
         reg.unregister_child_thread("t-parent-40", "t-child-40");
 
         // 2. Live runtime safety overrides take effect mid-turn

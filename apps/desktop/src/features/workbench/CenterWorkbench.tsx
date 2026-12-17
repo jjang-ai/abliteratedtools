@@ -4,6 +4,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import Editor, { DiffEditor, useMonaco } from "@monaco-editor/react";
+import { parseRepeaterPasteInput } from "@/lib/repeaterPaste";
 import {
   Activity,
   AlertTriangle,
@@ -54,7 +55,7 @@ import {
 import { THEMES, buildMonacoTheme, mergeCustomOverridesIntoPalette } from "@abliterated/theme";
 import type { FuzzResultRow, GitFileCommitEntry, IntentNode, Severity } from "@abliterated/contracts";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
-import { ipc, isTauriRuntime, type GitBlameLine, type SymbolReference, type WorkspaceSymbol } from "@/lib/ipc";
+import { ipc, isTauriRuntime, type GitBlameLine, type RoleSessionSummary, type SymbolReference, type WorkspaceSymbol } from "@/lib/ipc";
 import {
   decodeMonacoModelUri,
   isVirtualDiffPath,
@@ -627,6 +628,46 @@ const RepeaterAndDecoderView: React.FC = () => {
   const [repCtx, setRepCtx] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const [fuzzCtx, setFuzzCtx] = useState<{ x: number; y: number; row: FuzzResultRow } | null>(null);
   const [batchOpen, setBatchOpen] = useState(() => fuzzResults.length > 0 || fuzzRunning);
+  const [pasteImportOpen, setPasteImportOpen] = useState(false);
+  const [pasteImportText, setPasteImportText] = useState("");
+  const [roleSessionsOpen, setRoleSessionsOpen] = useState(false);
+  const [roleSessions, setRoleSessions] = useState<RoleSessionSummary[]>([]);
+  const activeThreadIdForRoles = useWorkbenchStore((s) => s.activeThreadId);
+
+  const refreshRoleSessions = () => {
+    if (!workspaceRoot) {
+      setRoleSessions([]);
+      return;
+    }
+    void ipc
+      .listRoleSessions(workspaceRoot, activeThreadIdForRoles)
+      .then((list) => {
+        if (mountedRef.current) setRoleSessions(list);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (roleSessionsOpen) {
+      refreshRoleSessions();
+    }
+  }, [roleSessionsOpen, workspaceRoot, activeThreadIdForRoles]);
+
+  const applyParsedRepeaterPaste = (raw: string): boolean => {
+    const parsed = parseRepeaterPasteInput(raw);
+    if (!parsed) return false;
+    setRepeaterDraft({
+      method: parsed.method,
+      url: parsed.url,
+      headersText: parsed.headersText,
+      body: parsed.body,
+    });
+    pushToast(
+      "success",
+      `Imported ${parsed.source === "curl" ? "cURL" : "Raw HTTP"} (${parsed.method} ${parsed.url.slice(0, 60)})`
+    );
+    return true;
+  };
   const [prettyResponse, setPrettyResponse] = useState(false);
   const payloadsText = fuzzPayloadsText;
   const setPayloadsText = setFuzzPayloadsText;
@@ -1216,13 +1257,19 @@ const RepeaterAndDecoderView: React.FC = () => {
           aria-label="HTTP Repeater target URL"
           value={repeaterDraft.url}
           onChange={(e) => setRepeaterDraft({ url: e.target.value })}
+          onPaste={(e) => {
+            const raw = e.clipboardData?.getData("text/plain") ?? "";
+            if (raw.trim() && applyParsedRepeaterPaste(raw)) {
+              e.preventDefault();
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e) && !sending) {
               e.preventDefault();
               void handleSend();
             }
           }}
-          placeholder="https://example.internal/api/..."
+          placeholder="https://example.internal/api/… (or paste cURL / raw HTTP)"
         />
 
         <div
@@ -1304,6 +1351,29 @@ const RepeaterAndDecoderView: React.FC = () => {
           title="Toggle Automate / Batch §FUZZ§ Runner"
         >
           <span>Automate</span>
+        </button>
+
+        <button
+          type="button"
+          className={`pill-btn ${pasteImportOpen ? "gold-outline" : ""}`}
+          aria-expanded={pasteImportOpen}
+          onClick={() => setPasteImportOpen((v) => !v)}
+          title="Paste a raw HTTP/1.1 request or cURL command to populate Repeater"
+        >
+          <span>Paste HTTP/cURL</span>
+        </button>
+
+        <button
+          type="button"
+          className={`pill-btn ${roleSessionsOpen ? "gold-outline" : ""}`}
+          aria-expanded={roleSessionsOpen}
+          onClick={() => {
+            setRoleSessionsOpen((v) => !v);
+            refreshRoleSessions();
+          }}
+          title="Inspect & inject active agent http_role_session auth jars (cookies + Authorization headers)"
+        >
+          <span>Roles{roleSessions.length > 0 ? ` (${roleSessions.length})` : ""}</span>
         </button>
 
         <Dropdown
@@ -1404,6 +1474,174 @@ const RepeaterAndDecoderView: React.FC = () => {
           <span>→ Agent</span>
         </button>
       </div>
+
+      {/* Optional Raw HTTP / cURL Paste Importer */}
+      {pasteImportOpen && (
+        <div
+          style={{
+            padding: 10,
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span className="eyebrow">Import Raw HTTP Request or cURL Command</span>
+            <button type="button" className="code-action-btn" onClick={() => setPasteImportOpen(false)}>
+              Close
+            </button>
+          </div>
+          <textarea
+            rows={4}
+            className="field-textarea selectable"
+            placeholder={"curl -X POST 'https://api.example/v1/login' -H 'Content-Type: application/json' -d '{\"u\":\"admin\"}'\n\n— or raw HTTP/1.1:\nPOST /api/v1/login HTTP/1.1\nHost: api.example"}
+            aria-label="Paste raw HTTP or cURL snippet"
+            value={pasteImportText}
+            onChange={(e) => setPasteImportText(e.target.value)}
+          />
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+            <button
+              type="button"
+              className="pill-btn gold-outline"
+              disabled={!pasteImportText.trim()}
+              onClick={() => {
+                if (applyParsedRepeaterPaste(pasteImportText)) {
+                  setPasteImportText("");
+                  setPasteImportOpen(false);
+                } else {
+                  pushToast("warning", "Could not recognize a cURL command or raw HTTP request");
+                }
+              }}
+            >
+              Parse into Repeater
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Optional Live Role Sessions Drawer (inspect & apply agent http_role_session jars) */}
+      {roleSessionsOpen && (
+        <div
+          style={{
+            padding: 10,
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            flexShrink: 0,
+            maxHeight: "28%",
+            overflowY: "auto",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span className="eyebrow">Active HTTP Role Sessions ({roleSessions.length})</span>
+            <div style={{ display: "inline-flex", gap: 6 }}>
+              <button type="button" className="code-action-btn" onClick={refreshRoleSessions}>
+                Refresh
+              </button>
+              {roleSessions.length > 0 && (
+                <button
+                  type="button"
+                  className="code-action-btn danger"
+                  onClick={async () => {
+                    await ipc.deleteRoleSession(workspaceRoot, { threadId: activeThreadIdForRoles });
+                    refreshRoleSessions();
+                    pushToast("info", "Cleared all HTTP role sessions for workspace");
+                  }}
+                >
+                  Clear All
+                </button>
+              )}
+              <button type="button" className="code-action-btn" onClick={() => setRoleSessionsOpen(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+          {roleSessions.length === 0 ? (
+            <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+              No active role session jars yet. Agents populate these automatically via <code>http_role_session</code> / <code>http_send_request(session_name)</code>.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {roleSessions.map((rs) => (
+                <div
+                  key={`${rs.scope}:${rs.roleName}:${rs.origin}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "5px 8px",
+                    borderRadius: 4,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-hairline)",
+                    fontSize: "var(--fs-xs)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
+                    <strong className="mono">{rs.roleName}</strong>
+                    <span className="mono" style={{ color: "var(--ink-muted)" }}>{rs.origin}</span>
+                    <span className="tag-pill">{rs.cookieCount} cookie{rs.cookieCount === 1 ? "" : "s"}</span>
+                    {rs.authHeaderPreview && <span className="tag-pill">{rs.authHeaderPreview}</span>}
+                  </div>
+                  <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="code-action-btn gold"
+                      onClick={async () => {
+                        const targetUrl = repeaterDraft.url.trim() || rs.origin;
+                        try {
+                          const hdrs = await ipc.getRoleSessionHeaders(
+                            workspaceRoot,
+                            rs.roleName,
+                            targetUrl,
+                            activeThreadIdForRoles
+                          );
+                          const existingLines = repeaterDraft.headersText
+                            .split(/\r?\n/)
+                            .filter((line) => {
+                              const k = line.split(":")[0]?.trim().toLowerCase();
+                              return k && !hdrs.some(([hk]) => hk.toLowerCase() === k);
+                            });
+                          const merged = [
+                            ...existingLines,
+                            ...hdrs.map(([hk, hv]) => `${hk}: ${hv}`),
+                          ].join("\n");
+                          setRepeaterDraft({ headersText: merged });
+                          pushToast("success", `Injected ${hdrs.length} header(s) from role '${rs.roleName}' into Repeater`);
+                        } catch (err) {
+                          pushToast("warning", String(err));
+                        }
+                      }}
+                    >
+                      Apply Auth
+                    </button>
+                    <button
+                      type="button"
+                      className="code-action-btn danger"
+                      onClick={async () => {
+                        await ipc.deleteRoleSession(workspaceRoot, {
+                          threadId: activeThreadIdForRoles,
+                          roleName: rs.roleName,
+                          origin: rs.origin,
+                        });
+                        refreshRoleSessions();
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Optional Automate / §FUZZ§ Batch Runner */}
       {batchOpen && (
@@ -4711,6 +4949,9 @@ export const CenterWorkbench: React.FC = () => {
     workspaceRoot,
     canonicalWorkspaceRoot,
     mountedFolders,
+    pendingEditorDrafts,
+    restoreEditorDrafts,
+    discardEditorDrafts,
     shellMode,
     openTabs,
     activeTabId,
@@ -4787,6 +5028,9 @@ export const CenterWorkbench: React.FC = () => {
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
       mountedFolders: s.mountedFolders,
+      pendingEditorDrafts: s.pendingEditorDrafts,
+      restoreEditorDrafts: s.restoreEditorDrafts,
+      discardEditorDrafts: s.discardEditorDrafts,
       shellMode: s.shellMode,
       openTabs: s.openTabs,
       activeTabId: s.activeTabId,
@@ -11709,6 +11953,43 @@ export const CenterWorkbench: React.FC = () => {
             </div>
           )}
 
+          {pendingEditorDrafts.length > 0 && (
+            <div
+              role="status"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "5px 10px",
+                background: "var(--accent-gold-wash)",
+                borderBottom: "1px solid var(--accent-gold-edge)",
+                fontSize: "var(--fs-xs)",
+                flexWrap: "wrap",
+              }}
+            >
+              <span>
+                Recovered <strong>{pendingEditorDrafts.length}</strong> unsaved editor draft{pendingEditorDrafts.length === 1 ? "" : "s"} from a prior session.
+              </span>
+              <div style={{ display: "inline-flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="pill-btn gold-outline"
+                  onClick={() => void restoreEditorDrafts()}
+                >
+                  Restore Drafts
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => void discardEditorDrafts()}
+                >
+                  Discard
+                </button>
+              </div>
+            </div>
+          )}
+
           <div
             ref={splitContainerRef}
             style={{
@@ -11738,7 +12019,12 @@ export const CenterWorkbench: React.FC = () => {
                   const mountedModel = editor.getModel();
                   const expectedContent = activeTab.content ?? "";
                   if (mountedModel && mountedModel.getValue() !== expectedContent) {
-                    mountedModel.setValue(expectedContent);
+                    // Use pushEditOperations so Cmd+Z undo history survives external reloads/syncs!
+                    mountedModel.pushEditOperations(
+                      [],
+                      [{ range: mountedModel.getFullModelRange(), text: expectedContent }],
+                      () => null
+                    );
                   }
                   restoreMonacoViewState(activeTab.filePath ? `primary:${activeTab.filePath}` : undefined, editor);
                   setPrimaryCursorLine(editor.getPosition()?.lineNumber ?? 1);
@@ -12191,7 +12477,15 @@ export const CenterWorkbench: React.FC = () => {
                   <Editor
                     height="100%"
                     keepCurrentModel={true}
-                    path={splitTab.filePath ? toMonacoFileUri(splitTab.filePath, true) : undefined}
+                    path={
+                      splitTab.filePath
+                        ? toMonacoFileUri(
+                            splitTab.filePath,
+                            // Share the exact same Monaco ITextModel when both panes edit the same file!
+                            splitTab.filePath !== activeTab.filePath
+                          )
+                        : undefined
+                    }
                     language={splitTab.language ?? "plaintext"}
                     value={splitTab.content ?? ""}
                     theme={`abliterated-${resolvedThemeId}`}
@@ -12201,7 +12495,11 @@ export const CenterWorkbench: React.FC = () => {
                       const mountedSplitModel = editor.getModel();
                       const expectedSplitContent = splitTab.content ?? "";
                       if (mountedSplitModel && mountedSplitModel.getValue() !== expectedSplitContent) {
-                        mountedSplitModel.setValue(expectedSplitContent);
+                        mountedSplitModel.pushEditOperations(
+                          [],
+                          [{ range: mountedSplitModel.getFullModelRange(), text: expectedSplitContent }],
+                          () => null
+                        );
                       }
                       restoreMonacoViewState(splitTab.filePath ? `split:${splitTab.filePath}` : undefined, editor);
                       setSplitMountNonce((n) => n + 1);

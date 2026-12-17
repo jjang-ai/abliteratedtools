@@ -197,6 +197,7 @@ export const SettingsPage: React.FC = () => {
     toggleScopeRule,
     removeScopeRule,
     mountedFolders,
+    mountExternalFolder,
     unmountExternalFolder,
     detectedTools,
     setDetectedTools,
@@ -275,6 +276,7 @@ export const SettingsPage: React.FC = () => {
       toggleScopeRule: s.toggleScopeRule,
       removeScopeRule: s.removeScopeRule,
       mountedFolders: s.mountedFolders,
+      mountExternalFolder: s.mountExternalFolder,
       unmountExternalFolder: s.unmountExternalFolder,
       detectedTools: s.detectedTools,
       setDetectedTools: s.setDetectedTools,
@@ -419,6 +421,21 @@ export const SettingsPage: React.FC = () => {
   const [openHeaderEditorProvider, setOpenHeaderEditorProvider] = useState<string | null>(null);
   const [headerDraftsByProvider, setHeaderDraftsByProvider] = useState<Record<string, string>>({});
   const [savingHeadersProvider, setSavingHeadersProvider] = useState<string | null>(null);
+  const [labBrowserSessions, setLabBrowserSessions] = useState<Array<{ pid: number; browserName: string; proxyUrl: string }>>([]);
+  const [confirmQuarantineDb, setConfirmQuarantineDb] = useState(false);
+
+  const refreshLabBrowserSessions = () => {
+    void ipc
+      .listLabBrowserSessions()
+      .then((list) => {
+        if (mountedRef.current) setLabBrowserSessions(list);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshLabBrowserSessions();
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -5709,6 +5726,16 @@ export const SettingsPage: React.FC = () => {
                     External directories granted to this workspace via agent <code className="inline-code">workbench_control(mount_folder)</code>.
                   </div>
                 </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="pill-btn gold-outline"
+                    disabled={!workspaceRoot}
+                    onClick={() => void mountExternalFolder()}
+                    title="Select an external directory to mount read-only into this workspace"
+                  >
+                    <span>+ Mount Folder…</span>
+                  </button>
                 {mountedFolders.length > 0 && (
                   confirmUnmountAll ? (
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -5743,6 +5770,7 @@ export const SettingsPage: React.FC = () => {
                     </button>
                   )
                 )}
+                </div>
               </div>
               {mountedFolders.length === 0 ? (
                 <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
@@ -5991,6 +6019,7 @@ export const SettingsPage: React.FC = () => {
                         if (mountedRef.current) {
                           if (res.ok) {
                             pushToast("success", `Launched isolated ${res.browserName} via ${res.proxyUrl}`);
+                            refreshLabBrowserSessions();
                           } else {
                             pushToast("error", res.error || "Failed launching lab browser");
                           }
@@ -6009,6 +6038,36 @@ export const SettingsPage: React.FC = () => {
                   >
                     <Globe size={10} aria-hidden="true" />
                     <span>{launchingLabBrowser ? "Launching…" : "Launch Lab Browser"}</span>
+                  </button>
+                  {labBrowserSessions.length > 0 && (
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      title={`Terminate ${labBrowserSessions.length} running Lab Browser instance(s)`}
+                      onClick={async () => {
+                        const killed = await ipc.killLabBrowserSessions(null).catch(() => 0);
+                        refreshLabBrowserSessions();
+                        pushToast("info", `Closed ${killed} Lab Browser instance${killed === 1 ? "" : "s"}`);
+                      }}
+                    >
+                      <span>Kill Browser ({labBrowserSessions.length})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    title="Close any active Lab Browser for this workspace and wipe its isolated cookies/storage profile"
+                    onClick={async () => {
+                      try {
+                        await ipc.resetLabBrowserProfile(workspaceRoot || null);
+                        refreshLabBrowserSessions();
+                        pushToast("success", "Reset isolated Lab Browser profile for active workspace");
+                      } catch (err) {
+                        pushToast("error", `Failed resetting browser profile: ${String(err)}`);
+                      }
+                    }}
+                  >
+                    <span>Reset Profile</span>
                   </button>
                 </div>
               </div>
@@ -6310,7 +6369,7 @@ export const SettingsPage: React.FC = () => {
                           typeof navigator !== "undefined" &&
                           /win/i.test(navigator.platform || navigator.userAgent);
                         const trustCmd = isMacPlatform()
-                          ? `security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db "${caStatus.certPath}"`
+                          ? `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "${caStatus.certPath}"`
                           : isWin
                             ? `certutil -user -addstore Root "${caStatus.certPath}"`
                             : `sudo cp "${caStatus.certPath}" /usr/local/share/ca-certificates/abliterated-local-ca.crt && sudo update-ca-certificates`;
@@ -6323,6 +6382,40 @@ export const SettingsPage: React.FC = () => {
                     >
                       <Shield size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                       <span>Copy Trust Cmd</span>
+                    </button>
+                    {caStatus.spkiSha256Pin && (
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        title={`Copy Chromium SPKI pin (--ignore-certificate-errors-spki-list=${caStatus.spkiSha256Pin})`}
+                        onClick={() => {
+                          void copyTextToClipboard(`--ignore-certificate-errors-spki-list=${caStatus.spkiSha256Pin}`).then((ok) => {
+                            if (mountedRef.current) {
+                              pushToast(ok ? "success" : "error", ok ? "Copied Chromium SPKI pin flag" : "Copy failed");
+                            }
+                          });
+                        }}
+                      >
+                        <Copy size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <span>Copy SPKI Pin</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      title="Copy curl --cacert & --proxy invocation for CLI testing through local MITM proxy"
+                      onClick={() => {
+                        const url = formatProxyUrlForShell(settings.proxyHost, settings.proxyPort);
+                        const cmd = `curl --proxy '${url}' --cacert "${caStatus.certPath}" https://example.com`;
+                        void copyTextToClipboard(cmd).then((ok) => {
+                          if (mountedRef.current) {
+                            pushToast(ok ? "success" : "error", ok ? "Copied curl --cacert command" : "Copy failed");
+                          }
+                        });
+                      }}
+                    >
+                      <Copy size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span>Copy curl --cacert</span>
                     </button>
                   </>
                 )}
@@ -7557,6 +7650,65 @@ export const SettingsPage: React.FC = () => {
                   <Database size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span>Compact SQLite (VACUUM)</span>
                 </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  disabled={storageBusy || !storageStats}
+                  title="Write a hot, WAL-consistent SQLite backup snapshot (.db) via VACUUM INTO"
+                  onClick={async () => {
+                    try {
+                      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+                      const dest = await ipc.pickSaveReportPath(
+                        `abliterated-backup-${stamp}.db`,
+                        "Save Hot SQLite Database Backup"
+                      );
+                      if (!dest) return;
+                      const bytes = await ipc.backupDatabase(dest);
+                      pushToast("success", `Saved SQLite backup (${formatBytes(bytes)})`);
+                    } catch (err) {
+                      pushToast("error", `SQLite backup failed: ${String(err)}`);
+                    }
+                  }}
+                >
+                  <Database size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>Hot Backup DB…</span>
+                </button>
+                {confirmQuarantineDb ? (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => setConfirmQuarantineDb(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      onClick={async () => {
+                        setConfirmQuarantineDb(false);
+                        try {
+                          const qPath = await ipc.quarantineAndReinitDatabase();
+                          await loadStorageStats(undefined, { manual: true });
+                          pushToast("success", `Quarantined DB to ${qPath.split(/[\\/]/).pop()} and initialized fresh SQLite cleanly`);
+                        } catch (err) {
+                          pushToast("error", `DB quarantine failed: ${String(err)}`);
+                        }
+                      }}
+                    >
+                      Confirm Quarantine &amp; Reset
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    title="Emergency recovery: quarantine corrupt SQLite DB to .corrupt-<timestamp> and reinitialize fresh DB live"
+                    onClick={() => setConfirmQuarantineDb(true)}
+                  >
+                    <span>Quarantine &amp; Re-init DB</span>
+                  </button>
+                )}
                 <button
                   ref={(el) => {
                     hygieneBtnRefs.current["prune-reverted"] = el;
@@ -8825,6 +8977,16 @@ export const SettingsPage: React.FC = () => {
                     </span>
                   </button>
                 </div>
+
+                <ToggleSwitch
+                  checked={settings.desktopNotificationsEnabled !== false}
+                  onChange={(next) => {
+                    updateSettings({ desktopNotificationsEnabled: next });
+                    announce(next ? "Unfocused desktop notifications enabled" : "Desktop notifications muted", "essential");
+                  }}
+                  label="Desktop notifications when window is unfocused"
+                  description="Notify natively when an autonomous agent awaits tool approval or finishes a long turn while the app is in the background."
+                />
 
                 <ToggleSwitch
                   checked={settings.autoCheckUpdates !== false}

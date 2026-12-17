@@ -89,6 +89,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
     openWorkspace,
     addWorkspaceFolders,
     removeWorkspaceFromList,
+    relocateSavedWorkspace,
     refreshWorkspaceCatalog,
     focusAgentStage,
     createNewThread,
@@ -129,6 +130,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
       openWorkspace: s.openWorkspace,
       addWorkspaceFolders: s.addWorkspaceFolders,
       removeWorkspaceFromList: s.removeWorkspaceFromList,
+      relocateSavedWorkspace: s.relocateSavedWorkspace,
       refreshWorkspaceCatalog: s.refreshWorkspaceCatalog,
       focusAgentStage: s.focusAgentStage,
       createNewThread: s.createNewThread,
@@ -1620,11 +1622,32 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                         {ws.name}
                       </span>
                       {!ws.existsOnDisk ? (
-                        <span
-                          className="mono"
-                          style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)", flexShrink: 0 }}
-                        >
-                          missing
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          <span
+                            className="mono"
+                            style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)" }}
+                          >
+                            missing
+                          </span>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className="code-action-btn"
+                            title="Locate moved folder on disk to preserve all saved threads, findings & scope rules"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void relocateSavedWorkspace(ws.root);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void relocateSavedWorkspace(ws.root);
+                              }
+                            }}
+                          >
+                            Locate…
+                          </span>
                         </span>
                       ) : totalChildCount > 0 ? (
                         <span

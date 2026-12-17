@@ -3193,9 +3193,7 @@ fn try_extract_gemma4_calls(
     known_tools: &HashSet<String>,
 ) -> Option<(String, Vec<RecoveredInlineToolCall>)> {
     const GEMMA4_OPENS: &[&str] = &["<|tool_call>call:", "<|call:"];
-    if find_first_any(text, GEMMA4_OPENS).is_none() {
-        return None;
-    }
+    find_first_any(text, GEMMA4_OPENS)?;
     let mut calls = Vec::new();
     let mut removed_spans: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;

@@ -7,6 +7,7 @@ import {
   isTauriRuntime,
   type AgentStreamEvent,
   type DatabaseHealthStatus,
+  type EditorDraftRecord,
   type InterceptResolution,
   type InterceptedRequest,
   type LiveRuntimeSafetyConfig,
@@ -879,6 +880,35 @@ const activePlanningRunIdBySwarm = new Map<string, string>();
 const recentlyStoppedRuns = new Map<string, number>();
 const STOPPED_RUN_GRACE_MS = 5_000;
 let proxyInsecureTlsSeq = 0;
+const editorDraftSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export interface QueuedPromptItem {
+  id: string;
+  text: string;
+}
+
+function notifyDesktopIfUnfocused(enabled: boolean | undefined, title: string, body: string): void {
+  if (enabled === false || typeof window === "undefined" || typeof document === "undefined") return;
+  if (!document.hidden && document.hasFocus()) return;
+  if (typeof Notification === "undefined") return;
+  try {
+    if (Notification.permission === "granted") {
+      new Notification(title, { body: body.slice(0, 180) });
+    } else if (Notification.permission === "default") {
+      void Notification.requestPermission().then((perm) => {
+        if (perm === "granted") {
+          try {
+            new Notification(title, { body: body.slice(0, 180) });
+          } catch {
+            // ignore
+          }
+        }
+      });
+    }
+  } catch {
+    // ignore unsupported webview notification APIs
+  }
+}
 
 function recordRecentlyStoppedRun(runId: string) {
   const now = Date.now();
@@ -1694,7 +1724,13 @@ export interface WorkbenchState {
   hydratedWorkspaceRoot: string | null;
   mountedFolders: MountedFolderEntry[];
   refreshMountedFolders: () => Promise<MountedFolderEntry[]>;
+  mountExternalFolder: (folderPath?: string, writable?: boolean) => Promise<boolean>;
   unmountExternalFolder: (targetPath?: string | null) => Promise<void>;
+  relocateSavedWorkspace: (oldRoot: string) => Promise<boolean>;
+  pendingEditorDrafts: EditorDraftRecord[];
+  refreshEditorDrafts: () => Promise<EditorDraftRecord[]>;
+  restoreEditorDrafts: () => Promise<number>;
+  discardEditorDrafts: () => Promise<void>;
   registeredWorkspaces: string[];
   workspaceCatalog: WorkspaceSessionSummary[];
   engagementName: string;
@@ -1771,6 +1807,7 @@ export interface WorkbenchState {
   activeRunIdsByThread: Record<string, string>;
   runStartedAtByThread: Record<string, number>;
   queuedPromptsByThread: Record<string, string>;
+  queuedPromptItemsByThread: Record<string, QueuedPromptItem[]>;
   compactingThreadId: string | null;
   compactingThreads: Record<string, boolean>;
   swarmSessions: SwarmSession[];
@@ -2151,6 +2188,8 @@ export interface WorkbenchState {
   stopAllRuns: () => void;
   steerActiveAgentRun: (note: string, threadId?: string) => Promise<boolean>;
   setQueuedPrompt: (threadId: string, prompt: string) => void;
+  enqueueThreadPrompt: (threadId: string, prompt: string) => void;
+  removeQueuedThreadPrompt: (threadId: string, itemId: string) => void;
   clearQueuedPrompt: (threadId: string) => void;
   launchAgentSwarm: (opts: {
     objective: string;
@@ -2174,7 +2213,7 @@ export interface WorkbenchState {
   resolveToolApproval: (
     approvalId: string,
     approved: boolean,
-    opts?: { silentIfAlreadyResolved?: boolean }
+    opts?: { silentIfAlreadyResolved?: boolean; feedback?: string }
   ) => void;
   handleAgentStreamEvent: (ev: AgentStreamEvent) => void;
   setProviderBaseUrl: (providerId: string, baseUrl: string) => void;
@@ -2437,6 +2476,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (!root) return;
     try {
       const removed = await ipc.unmountFolder(root, targetPath ?? null);
+      workspaceFileIndexCache = null;
       await get().refreshMountedFolders();
       if (removed > 0) {
         get().pushToast(
@@ -2448,6 +2488,109 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
     } catch (e) {
       get().pushToast("error", `Failed to unmount folder: ${String(e)}`);
+    }
+  },
+  mountExternalFolder: async (folderPath, writable = false) => {
+    const root = get().workspaceRoot;
+    if (!root) {
+      get().pushToast("warning", "Open a workspace folder before mounting external directories.");
+      return false;
+    }
+    try {
+      let target = folderPath?.trim() ?? "";
+      if (!target) {
+        const picked = await ipc.pickWorkspaceFolder();
+        if (!picked) return false;
+        target = picked.trim();
+      }
+      if (!target) return false;
+      const mounted = await ipc.mountWorkspaceFolderUi(root, target, writable);
+      workspaceFileIndexCache = null;
+      await get().refreshMountedFolders();
+      get().pushToast(
+        "success",
+        `Mounted "${pathBasename(mounted.path) || mounted.path}" (${mounted.writable ? "read-write" : "read-only"})`
+      );
+      return true;
+    } catch (e) {
+      get().pushToast("error", `Failed mounting folder: ${String(e)}`);
+      return false;
+    }
+  },
+  relocateSavedWorkspace: async (oldRoot) => {
+    try {
+      const picked = await ipc.pickWorkspaceFolder();
+      if (!picked) return false;
+      const moved = await ipc.relocateWorkspace(oldRoot, picked);
+      if (!moved) {
+        get().pushToast("info", "Workspace path unchanged.");
+        return false;
+      }
+      set((s) => ({
+        registeredWorkspaces: s.registeredWorkspaces.map((p) => (p === oldRoot ? picked : p)),
+      }));
+      await get().refreshWorkspaceCatalog();
+      await get().openWorkspace(picked);
+      get().pushToast("success", `Relocated engagement history to "${pathBasename(picked) || picked}"`);
+      return true;
+    } catch (e) {
+      get().pushToast("error", `Failed relocating workspace: ${String(e)}`);
+      return false;
+    }
+  },
+  pendingEditorDrafts: [],
+  refreshEditorDrafts: async () => {
+    const root = get().workspaceRoot;
+    if (!root || !isTauriRuntime()) {
+      set({ pendingEditorDrafts: [] });
+      return [];
+    }
+    const startEpoch = workspaceLifecycleSeq;
+    try {
+      const drafts = await ipc.listEditorDrafts(root);
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === root) {
+        set({ pendingEditorDrafts: drafts });
+      }
+      return drafts;
+    } catch {
+      return [];
+    }
+  },
+  restoreEditorDrafts: async () => {
+    const root = get().workspaceRoot;
+    const drafts = get().pendingEditorDrafts;
+    if (!root || drafts.length === 0) return 0;
+    let restored = 0;
+    for (const d of drafts) {
+      try {
+        const opened = await get().openWorkspaceFileRef(d.filePath);
+        if (!opened) continue;
+        const tab = get().openTabs.find(
+          (t) => t.kind === "editor" && t.filePath && t.filePath === d.filePath
+        );
+        if (tab) {
+          set((s) => ({
+            openTabs: s.openTabs.map((t) =>
+              t.id === tab.id ? { ...t, content: d.content, dirty: d.content !== t.savedContent } : t
+            ),
+          }));
+          restored += 1;
+        }
+      } catch {
+        // file may no longer exist on disk; skip gracefully
+      }
+    }
+    set({ pendingEditorDrafts: [] });
+    if (restored > 0) {
+      get().pushToast("success", `Restored ${restored} unsaved editor draft${restored === 1 ? "" : "s"}`);
+    }
+    return restored;
+  },
+  discardEditorDrafts: async () => {
+    const root = get().workspaceRoot;
+    set({ pendingEditorDrafts: [] });
+    if (root) {
+      await ipc.deleteEditorDraft(root, null).catch(() => {});
     }
   },
   registeredWorkspaces: loadRegisteredWorkspaces(),
@@ -2497,6 +2640,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   activeRunIdsByThread: {},
   runStartedAtByThread: {},
   queuedPromptsByThread: {},
+  queuedPromptItemsByThread: {},
   compactingThreadId: null,
   compactingThreads: {},
   swarmSessions: [],
@@ -3289,6 +3433,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           activeRunIdsByThread: {},
           runStartedAtByThread: {},
           queuedPromptsByThread: {},
+  queuedPromptItemsByThread: {},
           compactingThreadId: null,
           compactingThreads: {},
           recentFilesVersion: s.recentFilesVersion + 1,
@@ -3504,6 +3649,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         activeRunIdsByThread: {},
         runStartedAtByThread: {},
         queuedPromptsByThread: {},
+  queuedPromptItemsByThread: {},
         compactingThreadId: null,
         compactingThreads: {},
         revertingCheckpoints: false,
@@ -3616,6 +3762,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         pendingProblemsQuery: null,
         revertingCheckpoints: false,
         queuedPromptsByThread: {},
+  queuedPromptItemsByThread: {},
         workspaceMemories: [],
         blackboardEntries: [],
         sqliteCorruptColumns: [],
@@ -5920,16 +6067,45 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     get().announce("Cleared workspace bookmarks");
   },
 
-  updateTabContent: (id, content) =>
+  updateTabContent: (id, content) => {
+    let draftFilePath: string | null = null;
+    let isDirty = false;
     set((s) => {
-      const nextTabs = s.openTabs.map((t) =>
-        t.id === id ? { ...t, content, dirty: content !== t.savedContent } : t
-      );
+      const nextTabs = s.openTabs.map((t) => {
+        if (t.id !== id) return t;
+        const dirty = content !== t.savedContent;
+        if (t.kind === "editor" && t.filePath) {
+          draftFilePath = t.filePath;
+          isDirty = dirty;
+        }
+        return { ...t, content, dirty };
+      });
       return {
         openTabs: nextTabs,
         pendingCloseConfirm: prunePendingCloseConfirm(s.pendingCloseConfirm, nextTabs),
       };
-    }),
+    });
+    const root = get().workspaceRoot;
+    if (root && draftFilePath && isTauriRuntime()) {
+      const fp = draftFilePath;
+      const key = `${root}::${fp}`;
+      const existingTimer = editorDraftSaveTimers.get(key);
+      if (existingTimer) clearTimeout(existingTimer);
+      if (isDirty) {
+        editorDraftSaveTimers.set(
+          key,
+          setTimeout(() => {
+            editorDraftSaveTimers.delete(key);
+            if (get().workspaceRoot === root) {
+              void ipc.saveEditorDraft(root, fp, content).catch(() => {});
+            }
+          }, 900)
+        );
+      } else {
+        void ipc.deleteEditorDraft(root, fp).catch(() => {});
+      }
+    }
+  },
 
   setTabLanguage: (id, language) => {
     if (!isValidEditorLanguageId(language)) return;
@@ -5940,7 +6116,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }));
   },
 
-  markTabSaved: (id, content, replaceContent = false) =>
+  markTabSaved: (id, content, replaceContent = false) => {
+    const savedTab = get().openTabs.find((t) => t.id === id);
+    const root = get().workspaceRoot;
+    if (root && savedTab?.filePath && isTauriRuntime()) {
+      const key = `${root}::${savedTab.filePath}`;
+      const existingTimer = editorDraftSaveTimers.get(key);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        editorDraftSaveTimers.delete(key);
+      }
+      void ipc.deleteEditorDraft(root, savedTab.filePath).catch(() => {});
+    }
     set((s) => {
       let becameClean = false;
       const openTabs = s.openTabs.map((t) => {
@@ -5982,7 +6169,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             : null;
       }
       return { openTabs, pendingCloseConfirm };
-    }),
+    });
+  },
 
   setCursorPos: (cursorLine, cursorCol) => set({ cursorLine, cursorCol }),
   setActiveEditorSelection: (activeEditorSelection) => set({ activeEditorSelection }),
@@ -6628,11 +6816,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const nextActive = deletedSet.has(s.activeThreadId) ? remaining[0].id : s.activeThreadId;
       const nextCompacting = { ...s.compactingThreads };
       const nextQueued = { ...s.queuedPromptsByThread };
+      const nextQueuedItems = { ...s.queuedPromptItemsByThread };
       const nextThreadUnseen = { ...s.agentActivity.threadUnseen };
       const nextChipsCopy = { ...s.attachedChipsByThread };
       for (const delId of deletedIds) {
         delete nextCompacting[delId];
         delete nextQueued[delId];
+        delete nextQueuedItems[delId];
         delete nextThreadUnseen[delId];
         delete nextChipsCopy[delId];
       }
@@ -6700,6 +6890,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           (e) => !matchesDeletedBlackboard(e.authorThreadId) && !matchesDeletedBlackboard(e.targetThreadId)
         ),
         queuedPromptsByThread: nextQueued,
+        queuedPromptItemsByThread: nextQueuedItems,
         swarmSessions: nextSwarms,
         activeSwarmId: nextActiveSwarm,
         intentNodes: nextNodes,
@@ -7037,9 +7228,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (patch.chatTemplateKwargsJson === undefined) nextConfig.chatTemplateKwargsJson = "";
 
           const discovered = (s.remoteModelsByProvider[nextProv] ?? []).filter((m) => m.ready);
-          const requestedModel = patch.modelId?.trim();
+          const rememberedDefault = s.settings.defaultModelByProvider?.[nextProv]?.trim();
+          const requestedModel = patch.modelId?.trim() || rememberedDefault;
           const matched = requestedModel
-            ? discovered.find((m) => m.id === requestedModel)
+            ? discovered.find((m) => m.id === requestedModel) ?? discovered[0]
             : discovered[0];
           if (matched) {
             const applied = applyDiscoveredModelToConfig(nextConfig, matched, true);
@@ -7175,6 +7367,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       if (patch.sendStoreFalse !== undefined) {
         defaultsPatch.defaultSendStoreFalse = patch.sendStoreFalse;
+      }
+      if (patch.modelId !== undefined && patch.modelId.trim()) {
+        const latestThreadForDef = get().threads.find((t) => t.id === threadId);
+        if (latestThreadForDef) {
+          const prov = latestThreadForDef.config.provider;
+          const prevMap = get().settings.defaultModelByProvider ?? {};
+          if (prevMap[prov] !== patch.modelId.trim()) {
+            defaultsPatch.defaultModelByProvider = {
+              ...prevMap,
+              [prov]: patch.modelId.trim(),
+            };
+          }
+        }
       }
       if (Object.keys(defaultsPatch).length > 0) {
         const curSettings = get().settings;
@@ -7701,7 +7906,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         n.linkedThreadId === threadId && n.status === "active" ? { ...n, status: "queued" as const } : n
       );
       const nextQueued = { ...s.queuedPromptsByThread };
+      const nextQueuedItems = { ...s.queuedPromptItemsByThread };
       delete nextQueued[threadId];
+      delete nextQueuedItems[threadId];
       const nowStopMs = Date.now();
       const remainingRuns = Object.keys(runState.activeRunIdsByThread).length;
       const nextProbes =
@@ -7716,6 +7923,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         compactingThreads: nextCompacting,
         compactingThreadId: nextCompacting[s.activeThreadId] ? s.activeThreadId : null,
         queuedPromptsByThread: nextQueued,
+        queuedPromptItemsByThread: nextQueuedItems,
         swarmSessions: nextSessions,
         intentNodes: nextNodes,
         agentActivity: {
@@ -7745,21 +7953,60 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const clean = prompt.trim();
     set((s) => {
       const next = { ...s.queuedPromptsByThread };
+      const nextItems = { ...s.queuedPromptItemsByThread };
       if (!clean) {
         delete next[threadId];
+        delete nextItems[threadId];
       } else {
         next[threadId] = clean;
+        nextItems[threadId] = [{ id: generateClientId("qp"), text: clean }];
       }
-      return { queuedPromptsByThread: next };
+      return { queuedPromptsByThread: next, queuedPromptItemsByThread: nextItems };
     });
   },
 
+  enqueueThreadPrompt: (threadId, prompt) => {
+    const clean = prompt.trim();
+    if (!clean) return;
+    set((s) => {
+      const existing = s.queuedPromptItemsByThread[threadId] ?? (
+        s.queuedPromptsByThread[threadId]
+          ? [{ id: generateClientId("qp"), text: s.queuedPromptsByThread[threadId] }]
+          : []
+      );
+      if (existing.length >= 12) return s;
+      const updated = [...existing, { id: generateClientId("qp"), text: clean }];
+      return {
+        queuedPromptItemsByThread: { ...s.queuedPromptItemsByThread, [threadId]: updated },
+        queuedPromptsByThread: { ...s.queuedPromptsByThread, [threadId]: updated[0].text },
+      };
+    });
+  },
+
+  removeQueuedThreadPrompt: (threadId, itemId) =>
+    set((s) => {
+      const existing = s.queuedPromptItemsByThread[threadId] ?? [];
+      const updated = existing.filter((item) => item.id !== itemId);
+      const next = { ...s.queuedPromptsByThread };
+      const nextItems = { ...s.queuedPromptItemsByThread };
+      if (updated.length === 0) {
+        delete next[threadId];
+        delete nextItems[threadId];
+      } else {
+        nextItems[threadId] = updated;
+        next[threadId] = updated[0].text;
+      }
+      return { queuedPromptsByThread: next, queuedPromptItemsByThread: nextItems };
+    }),
+
   clearQueuedPrompt: (threadId) =>
     set((s) => {
-      if (!(threadId in s.queuedPromptsByThread)) return s;
+      if (!(threadId in s.queuedPromptsByThread) && !(threadId in s.queuedPromptItemsByThread)) return s;
       const next = { ...s.queuedPromptsByThread };
+      const nextItems = { ...s.queuedPromptItemsByThread };
       delete next[threadId];
-      return { queuedPromptsByThread: next };
+      delete nextItems[threadId];
+      return { queuedPromptsByThread: next, queuedPromptItemsByThread: nextItems };
     }),
 
   stopAllRuns: () => {
@@ -7885,11 +8132,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         : remainingThreads[0].id;
       const nextCompacting = { ...s.compactingThreads };
       const nextQueued = { ...s.queuedPromptsByThread };
+      const nextQueuedItems = { ...s.queuedPromptItemsByThread };
       const nextThreadUnseen = { ...s.agentActivity.threadUnseen };
       const nextChipsCopy = { ...s.attachedChipsByThread };
       for (const tid of ownedThreadIds) {
         delete nextCompacting[tid];
         delete nextQueued[tid];
+        delete nextQueuedItems[tid];
         delete nextThreadUnseen[tid];
         delete nextChipsCopy[tid];
       }
@@ -7935,6 +8184,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ),
         activeRunId: s.activeRunIdsByThread[nextActiveThread] ?? null,
         queuedPromptsByThread: nextQueued,
+        queuedPromptItemsByThread: nextQueuedItems,
         compactingThreads: nextCompacting,
         compactingThreadId: nextCompacting[nextActiveThread] ? nextActiveThread : null,
         composerDraftSeed:
@@ -8007,11 +8257,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     set((s) => {
       const nextQueued = { ...s.queuedPromptsByThread };
+      const nextQueuedItems = { ...s.queuedPromptItemsByThread };
       for (const tid of allSwarmThreadIds) {
         delete nextQueued[tid];
+        delete nextQueuedItems[tid];
       }
       return {
         queuedPromptsByThread: nextQueued,
+        queuedPromptItemsByThread: nextQueuedItems,
         swarmSessions: s.swarmSessions.map((sw) =>
           sw.id === swarmId
             ? {
@@ -8938,7 +9191,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }));
     };
     void ipc
-      .resolveToolApproval(approvalId, approved)
+      .resolveToolApproval(approvalId, approved, opts?.feedback ?? null)
       .then((resolved) => {
         if (!resolved && isTauriRuntime() && !opts?.silentIfAlreadyResolved) {
           markExpired("Approval request expired or agent turn ended");
@@ -9412,6 +9665,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         activeRunIdsByThread: {},
         runStartedAtByThread: {},
         queuedPromptsByThread: {},
+  queuedPromptItemsByThread: {},
         compactingThreadId: null,
         compactingThreads: {},
         revertingCheckpoints: false,
@@ -9444,6 +9698,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         set({ hydratedWorkspaceRoot: workspaceRoot });
         void get().refreshMountedFolders();
+        void get().refreshEditorDrafts();
         void ipc
           .loadWorkspaceDag(workspaceRoot)
           .then((diskNodes) => {
@@ -9600,6 +9855,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       await ipc.setActiveProxyWorkspace(workspaceRoot).catch(() => {});
       void get().refreshMountedFolders();
+      void get().refreshEditorDrafts();
       // Reconcile Rust Dual-Graph JSON (`workspace_dag.json`) with SQLite snapshot so agent-discovered
       // Assets & Intents never suffer SQLite vs JSON split-brain across restarts!
       void ipc
@@ -10368,6 +10624,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (!ownsRun(ev.runId, ev.threadId)) return;
       const targetThread = get().threads.find((t) => t.id === ev.threadId);
       const threadLabel = targetThread?.title ? ` (${targetThread.title})` : "";
+      notifyDesktopIfUnfocused(
+        get().settings.desktopNotificationsEnabled,
+        `Approval Required · ${ev.toolName}`,
+        `${ev.summary}${threadLabel}`
+      );
       set((s) => {
         const isActiveThread = s.activeThreadId === ev.threadId;
         const stageVisible =
@@ -11887,7 +12148,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const curRun = s.activeRunIdsByThread[ev.threadId];
         const clearRun = curRun === ev.runId;
         const nextQueued = { ...s.queuedPromptsByThread };
-        if (ev.threadId in nextQueued) {
+        const nextQueuedItems = { ...s.queuedPromptItemsByThread };
+        const itemsForThread = nextQueuedItems[ev.threadId];
+        if (itemsForThread && itemsForThread.length > 0) {
+          if (!ev.cancelled) {
+            queuedFollowUpToDispatch = itemsForThread[0].text;
+            const remaining = itemsForThread.slice(1);
+            if (remaining.length > 0) {
+              nextQueuedItems[ev.threadId] = remaining;
+              nextQueued[ev.threadId] = remaining[0].text;
+            } else {
+              delete nextQueuedItems[ev.threadId];
+              delete nextQueued[ev.threadId];
+            }
+          } else {
+            delete nextQueuedItems[ev.threadId];
+            delete nextQueued[ev.threadId];
+          }
+        } else if (ev.threadId in nextQueued) {
           if (!ev.cancelled) {
             queuedFollowUpToDispatch = nextQueued[ev.threadId];
           }
@@ -11998,10 +12276,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           doneActivity = withThreadUnseen({ ...s, agentActivity: doneActivity }, ev.threadId, "ok");
           doneActivity = withRailUnseen({ ...s, agentActivity: doneActivity }, "workspaces", "ok");
         }
+        if (!ev.cancelled) {
+          notifyDesktopIfUnfocused(
+            s.settings.desktopNotificationsEnabled,
+            `Agent Completed · ${completedThread?.title || "Session"}`,
+            excerpt || "Turn finished cleanly."
+          );
+        }
         return {
           ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
           turnCheckpointsByThread: nextTurnChks,
           queuedPromptsByThread: nextQueued,
+          queuedPromptItemsByThread: nextQueuedItems,
           swarmSessions: nextSessions,
           intentNodes: nextNodes,
           agentActivity: doneActivity,

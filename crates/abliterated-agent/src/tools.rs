@@ -71,6 +71,163 @@ pub(crate) struct HttpSessionJarSnapshot {
     pub extra_headers: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSessionSummary {
+    pub scope: String,
+    pub role_name: String,
+    pub origin: String,
+    pub cookie_count: usize,
+    pub cookie_names: Vec<String>,
+    pub header_names: Vec<String>,
+    pub has_auth_header: bool,
+    pub auth_header_preview: Option<String>,
+}
+
+fn mask_auth_preview(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() <= 14 {
+        return "••••••••".to_string();
+    }
+    if let Some((scheme, rest)) = t.split_once(' ') {
+        let rt = rest.trim();
+        let tail: String = rt.chars().rev().take(4).collect::<String>().chars().rev().collect();
+        return format!("{scheme} ••••{tail}");
+    }
+    let tail: String = t.chars().rev().take(4).collect::<String>().chars().rev().collect();
+    format!("••••{tail}")
+}
+
+/// Lists all live `http_role_session` jars visible to an operator in `workspace_root` (plus optional `thread_id`).
+pub fn list_role_sessions_for_workspace(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+) -> Vec<RoleSessionSummary> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(guard) = thread_http_sessions().lock() {
+            if let Some(map) = guard.get(tid) {
+                for ((role, origin), jar) in map {
+                    let mut cookie_names: Vec<String> = jar
+                        .cookies
+                        .keys()
+                        .map(|(_, _, name)| name.clone())
+                        .collect();
+                    cookie_names.sort();
+                    cookie_names.dedup();
+                    let mut header_names: Vec<String> = jar.extra_headers.keys().cloned().collect();
+                    header_names.sort();
+                    seen.insert((role.clone(), origin.clone()));
+                    out.push(RoleSessionSummary {
+                        scope: "thread".to_string(),
+                        role_name: role.clone(),
+                        origin: origin.clone(),
+                        cookie_count: jar.cookies.len(),
+                        cookie_names,
+                        header_names,
+                        has_auth_header: jar.auth_header.is_some(),
+                        auth_header_preview: jar.auth_header.as_deref().map(mask_auth_preview),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(ws_key) = canonical_workspace_session_key(workspace_root) {
+        if let Ok(guard) = workspace_http_sessions().lock() {
+            if let Some(map) = guard.get(&ws_key) {
+                for ((role, origin), jar) in map {
+                    if !seen.insert((role.clone(), origin.clone())) {
+                        continue;
+                    }
+                    let mut cookie_names: Vec<String> = jar
+                        .cookies
+                        .keys()
+                        .map(|(_, _, name)| name.clone())
+                        .collect();
+                    cookie_names.sort();
+                    cookie_names.dedup();
+                    let mut header_names: Vec<String> = jar.extra_headers.keys().cloned().collect();
+                    header_names.sort();
+                    out.push(RoleSessionSummary {
+                        scope: "workspace".to_string(),
+                        role_name: role.clone(),
+                        origin: origin.clone(),
+                        cookie_count: jar.cookies.len(),
+                        cookie_names,
+                        header_names,
+                        has_auth_header: jar.auth_header.is_some(),
+                        auth_header_preview: jar.auth_header.as_deref().map(mask_auth_preview),
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.role_name.cmp(&b.role_name).then_with(|| a.origin.cmp(&b.origin)));
+    out
+}
+
+/// Deletes one specific role session jar (by `role_name` + optional `origin`) or clears all role jars for the workspace.
+pub fn delete_role_session_for_workspace(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+    role_name: Option<&str>,
+    origin: Option<&str>,
+) -> usize {
+    let role_f = role_name.map(str::trim).filter(|s| !s.is_empty());
+    let origin_f = origin.map(str::trim).filter(|s| !s.is_empty());
+    let mut removed = 0usize;
+    let should_remove = |r: &str, o: &str| -> bool {
+        let role_ok = role_f.is_none_or(|rf| rf == r);
+        let orig_ok = origin_f.is_none_or(|of| of == o);
+        role_ok && orig_ok
+    };
+    if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut guard) = thread_http_sessions().lock() {
+            if let Some(map) = guard.get_mut(tid) {
+                let before = map.len();
+                map.retain(|(r, o), _| !should_remove(r, o));
+                removed += before.saturating_sub(map.len());
+            }
+        }
+    }
+    if let Some(ws_key) = canonical_workspace_session_key(workspace_root) {
+        if let Ok(mut guard) = workspace_http_sessions().lock() {
+            if let Some(map) = guard.get_mut(&ws_key) {
+                let before = map.len();
+                map.retain(|(r, o), _| !should_remove(r, o));
+                removed += before.saturating_sub(map.len());
+            }
+        }
+    }
+    removed
+}
+
+/// Builds HTTP headers (`Cookie`, `Authorization`, and stored session headers) from a role jar
+/// matching `target_url` so the operator can inject an agent role session directly into Repeater.
+pub fn get_role_session_repeater_headers(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+    role_name: &str,
+    target_url: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let role = role_name.trim();
+    if role.is_empty() {
+        return Err("role_name is required".into());
+    }
+    let tid = thread_id.unwrap_or("").trim();
+    let mut hdrs = HashMap::new();
+    let applied = apply_http_session_jar(workspace_root, tid, role, target_url, &mut hdrs);
+    if !applied {
+        return Err(format!(
+            "No matching cookies or auth headers in role session '{role}' for {target_url}"
+        ));
+    }
+    let mut pairs: Vec<(String, String)> = hdrs.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(pairs)
+}
+
 type ThreadHttpSessionsMap = HashMap<String, HashMap<(String, String), HttpRoleSessionJar>>;
 
 static THREAD_SHELL_CWDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();

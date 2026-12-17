@@ -25,6 +25,15 @@ pub struct TurnCheckpointRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EditorDraftRecord {
+    pub workspace_root: String,
+    pub file_path: String,
+    pub content: String,
+    pub saved_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GlobalSearchHit {
     pub workspace_root: String,
     pub entity_kind: String,
@@ -847,6 +856,14 @@ impl Database {
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (workspace_root, thread_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS editor_drafts (
+                    workspace_root TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    saved_at TEXT NOT NULL,
+                    PRIMARY KEY (workspace_root, file_path)
                 );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS abliterated_fts USING fts5(
@@ -3542,6 +3559,294 @@ impl Database {
         Ok(out)
     }
 
+    /// Saves an unsaved editor buffer draft to SQLite so dirty edits survive crashes or power loss.
+    pub fn save_editor_draft(
+        &self,
+        workspace_root: &str,
+        file_path: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        let ws = workspace_root.trim();
+        let fp = file_path.trim();
+        if ws.is_empty() || fp.is_empty() {
+            return Err("workspace_root and file_path are required".into());
+        }
+        const MAX_DRAFT_BYTES: usize = 4 * 1024 * 1024;
+        if content.len() > MAX_DRAFT_BYTES {
+            return Err("Editor draft exceeds 4 MiB safety limit".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workspace_root, file_path) DO UPDATE SET
+               content = excluded.content,
+               saved_at = excluded.saved_at",
+            params![ws, fp, content, now],
+        )
+        .map_err(|e| format!("Failed saving editor draft: {e}"))?;
+        // Keep at most 50 newest drafts per workspace
+        let _ = conn.execute(
+            "DELETE FROM editor_drafts
+             WHERE workspace_root = ?1
+               AND file_path NOT IN (
+                 SELECT file_path FROM editor_drafts
+                 WHERE workspace_root = ?1
+                 ORDER BY saved_at DESC
+                 LIMIT 50
+               )",
+            params![ws],
+        );
+        Ok(())
+    }
+
+    pub fn list_editor_drafts(&self, workspace_root: &str) -> Result<Vec<EditorDraftRecord>, String> {
+        let variants = workspace_root_variants(workspace_root);
+        if variants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for v in &variants {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_root, file_path, content, saved_at
+                     FROM editor_drafts
+                     WHERE workspace_root = ?1
+                     ORDER BY saved_at DESC
+                     LIMIT 50",
+                )
+                .map_err(|e| format!("Failed preparing editor drafts query: {e}"))?;
+            let rows = stmt
+                .query_map(params![v], |r| {
+                    Ok(EditorDraftRecord {
+                        workspace_root: r.get(0)?,
+                        file_path: r.get(1)?,
+                        content: r.get(2)?,
+                        saved_at: r.get(3)?,
+                    })
+                })
+                .map_err(|e| format!("Failed querying editor drafts: {e}"))?;
+            for row in rows {
+                let rec = row.map_err(|e| format!("Failed decoding editor draft: {e}"))?;
+                if seen.insert(rec.file_path.clone()) {
+                    out.push(rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_editor_draft(&self, workspace_root: &str, file_path: Option<&str>) -> Result<usize, String> {
+        let variants = workspace_root_variants(workspace_root);
+        if variants.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut total = 0usize;
+        for v in &variants {
+            let n = if let Some(fp) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+                conn.execute(
+                    "DELETE FROM editor_drafts WHERE workspace_root = ?1 AND file_path = ?2",
+                    params![v, fp],
+                )
+                .map_err(|e| format!("Failed deleting editor draft: {e}"))?
+            } else {
+                conn.execute("DELETE FROM editor_drafts WHERE workspace_root = ?1", params![v])
+                    .map_err(|e| format!("Failed clearing editor drafts: {e}"))?
+            };
+            total += n;
+        }
+        Ok(total)
+    }
+
+    /// Atomically relocates a moved/renamed workspace across `workspace_state`, `checkpoints`,
+    /// `turn_checkpoints`, `editor_drafts`, and `abliterated_fts` so engagement history survives
+    /// folder moves without losing threads, findings, scope rules, or checkpoints.
+    pub fn relocate_workspace(&self, old_root: &str, new_root: &str) -> Result<bool, String> {
+        let old_trimmed = old_root.trim();
+        let new_trimmed = new_root.trim();
+        if old_trimmed.is_empty() || new_trimmed.is_empty() {
+            return Err("Both old_root and new_root are required".into());
+        }
+        let new_path = Path::new(new_trimmed);
+        if abliterated_platform::is_protected_credential_path(new_path) {
+            return Err("Refusing to relocate workspace into a protected credential directory.".into());
+        }
+        if !new_path.is_dir() {
+            return Err(format!("Target folder does not exist on disk: {new_trimmed}"));
+        }
+        let canon_new = fs::canonicalize(new_path)
+            .unwrap_or_else(|_| new_path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        let old_variants = workspace_root_variants(old_trimmed);
+        let new_variants = workspace_root_variants(&canon_new);
+        if old_variants.iter().any(|ov| new_variants.iter().any(|nv| ov == nv)) {
+            return Ok(false);
+        }
+
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        // Ensure destination doesn't already hold a distinct workspace snapshot
+        for nv in &new_variants {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workspace_state WHERE workspace_root = ?1",
+                    params![nv],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                return Err(format!(
+                    "A saved engagement already exists for target folder {canon_new}."
+                ));
+            }
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed starting workspace relocation tx: {e}"))?;
+        let tx_res: Result<usize, String> = (|| {
+            let mut moved_ws = 0usize;
+            for ov in &old_variants {
+                moved_ws += conn
+                    .execute(
+                        "UPDATE workspace_state SET workspace_root = ?1, updated_at = ?2 WHERE workspace_root = ?3",
+                        params![&canon_new, Utc::now().to_rfc3339(), ov],
+                    )
+                    .map_err(|e| format!("Failed updating workspace_state: {e}"))?;
+                let _ = conn.execute(
+                    "UPDATE checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
+                    params![&canon_new, ov],
+                );
+                let _ = conn.execute(
+                    "UPDATE turn_checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
+                    params![&canon_new, ov],
+                );
+                let _ = conn.execute(
+                    "UPDATE editor_drafts SET workspace_root = ?1 WHERE workspace_root = ?2",
+                    params![&canon_new, ov],
+                );
+                let _ = conn.execute(
+                    "UPDATE abliterated_fts SET workspace_root = ?1 WHERE workspace_root = ?2",
+                    params![&canon_new, ov],
+                );
+            }
+            Ok(moved_ws)
+        })();
+
+        match tx_res {
+            Ok(moved) => {
+                conn.execute_batch("COMMIT")
+                    .map_err(|e| format!("Failed committing workspace relocation: {e}"))?;
+                Ok(moved > 0)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Creates a hot, WAL-consistent SQLite snapshot backup at `dest_path` using `VACUUM INTO`.
+    pub fn backup_database_to(&self, dest_path: &Path) -> Result<u64, String> {
+        if abliterated_platform::is_protected_credential_path(dest_path) {
+            return Err("Refusing to write database backup into a protected credential directory.".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing symlink target for database backup.".into());
+            }
+            if meta.is_file() {
+                fs::remove_file(dest_path)
+                    .map_err(|e| format!("Failed replacing existing backup file: {e}"))?;
+            } else {
+                return Err("Backup destination path is not a file.".into());
+            }
+        }
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating backup directory: {e}"))?;
+            }
+        }
+        let dest_str = dest_path.to_string_lossy().to_string();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(|e| format!("SQLite VACUUM INTO backup failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(0o600));
+        }
+        let bytes = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+        Ok(bytes)
+    }
+
+    /// Quarantines a corrupted SQLite DB (renaming `.db`/`.db-wal`/`.db-shm` to `.corrupt-<ts>`)
+    /// and re-initializes a fresh clean database in place on the SAME `Database` instance without
+    /// requiring an application restart.
+    pub fn quarantine_and_reinit(&self) -> Result<String, String> {
+        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let quarantine_path = self.db_path.with_extension(format!("db.corrupt-{ts}"));
+        let mut conn_guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+
+        // Temporarily swap to an in-memory connection so OS file handles on the corrupt DB are closed
+        // (essential on Windows before renaming files).
+        let mem_conn = Connection::open_in_memory()
+            .map_err(|e| format!("Failed preparing temporary recovery handle: {e}"))?;
+        let old_conn = std::mem::replace(&mut *conn_guard, mem_conn);
+        drop(old_conn);
+
+        if self.db_path.exists() {
+            fs::rename(&self.db_path, &quarantine_path)
+                .map_err(|e| format!("Failed quarantining corrupt database: {e}"))?;
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", self.db_path.display()));
+            if sidecar.exists() {
+                let q_sidecar = PathBuf::from(format!("{}{suffix}", quarantine_path.display()));
+                let _ = fs::rename(&sidecar, &q_sidecar);
+            }
+        }
+
+        let reopened = Self::open_at(self.db_path.clone())?;
+        let fresh_conn = reopened
+            .conn
+            .into_inner()
+            .map_err(|_| "Reopened DB lock poisoned".to_string())?;
+        *conn_guard = fresh_conn;
+        if let Ok(mut recent) = self.recent_agent_findings.lock() {
+            recent.clear();
+        }
+        Ok(quarantine_path.to_string_lossy().to_string())
+    }
+
+    /// Quarantines a corrupt default database on disk when initial boot `Database::open_default()`
+    /// failed (so no live `Database` handle exists yet) and opens a clean fresh database.
+    pub fn quarantine_default_db_and_open() -> Result<(Self, String), String> {
+        let info = platform_info();
+        let dir = PathBuf::from(&info.app_data_dir);
+        abliterated_platform::ensure_private_dir(&dir, "SQLite app data directory")?;
+        let db_path = dir.join("abliterated.db");
+        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let quarantine_path = db_path.with_extension(format!("db.corrupt-{ts}"));
+        if db_path.exists() {
+            fs::rename(&db_path, &quarantine_path)
+                .map_err(|e| format!("Failed quarantining corrupt database: {e}"))?;
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            if sidecar.exists() {
+                let q_sidecar = PathBuf::from(format!("{}{suffix}", quarantine_path.display()));
+                let _ = fs::rename(&sidecar, &q_sidecar);
+            }
+        }
+        let db = Self::open_at(db_path)?;
+        Ok((db, quarantine_path.to_string_lossy().to_string()))
+    }
+
     /// Best-effort truncating WAL checkpoint invoked during desktop application exit
     /// so committed transactions are flushed out of `-wal` into the main DB file cleanly.
     pub fn checkpoint_on_exit(&self) {
@@ -4405,6 +4710,34 @@ mod tests {
         assert!(db.get_checkpoint_for_workspace(&src_c.id, Some("/tmp/other-ws"), &[]).is_err());
         assert!(db.claim_checkpoint_for_revert(&src_c.id).unwrap());
         assert!(db.claim_checkpoint_for_reapply(&src_c.id).unwrap());
+
+        // 8. M9-3: Editor drafts, hot VACUUM INTO backup, workspace relocation, and live quarantine+reinit
+        db.save_editor_draft(ws, "/tmp/ws-m8-test/a.rs", "fn draft_v1() {}").expect("save draft");
+        let drafts = db.list_editor_drafts(ws).expect("list drafts");
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].content, "fn draft_v1() {}");
+
+        let backup_file = std::env::temp_dir().join(format!("abliterated-m9-bak-{}.db", Uuid::new_v4()));
+        let bak_bytes = db.backup_database_to(&backup_file).expect("backup db");
+        assert!(bak_bytes > 0 && backup_file.is_file());
+        let _ = fs::remove_file(&backup_file);
+
+        let moved_dir = std::env::temp_dir().join(format!("abliterated-m9-moved-{}", Uuid::new_v4()));
+        fs::create_dir_all(&moved_dir).unwrap();
+        let moved_str = moved_dir.to_string_lossy().to_string();
+        assert!(db.relocate_workspace(ws, &moved_str).expect("relocate"));
+        let moved_canon = fs::canonicalize(&moved_dir).unwrap().to_string_lossy().to_string();
+        assert!(db.load_workspace_snapshot(&moved_canon).unwrap().is_some());
+        assert_eq!(db.list_editor_drafts(&moved_canon).unwrap().len(), 1);
+        assert!(db.delete_editor_draft(&moved_canon, None).unwrap() >= 1);
+        let _ = fs::remove_dir_all(&moved_dir);
+
+        let q_path = db.quarantine_and_reinit().expect("quarantine and reinit");
+        assert!(Path::new(&q_path).is_file());
+        assert!(db.list_workspace_snapshots().unwrap().is_empty());
+        let _ = fs::remove_file(&q_path);
+        let _ = fs::remove_file(format!("{q_path}-wal"));
+        let _ = fs::remove_file(format!("{q_path}-shm"));
 
         drop(db);
         let _ = fs::remove_file(&tmp);

@@ -3,6 +3,7 @@
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -150,10 +151,12 @@ fn decode_jwt(token: &str) -> DecodeResult {
     match (decode_part(parts[0]), decode_part(parts[1])) {
         (Ok(header), Ok(payload)) => {
             let sig = parts.get(2).copied().unwrap_or("");
+            let security_audit = analyze_jwt_security(&header, &payload, sig);
             let pretty = serde_json::json!({
                 "header": header,
                 "payload": payload,
                 "signature": sig,
+                "securityAudit": security_audit,
             });
             match serialize_json_bounded(&pretty, MAX_DECODER_OUTPUT_BYTES) {
                 Ok(rendered) => ok("jwt_decode", rendered),
@@ -162,6 +165,144 @@ fn decode_jwt(token: &str) -> DecodeResult {
         }
         (Err(e), _) | (_, Err(e)) => err("jwt_decode", e),
     }
+}
+
+fn format_jwt_timestamp(ts: i64) -> Option<String> {
+    DateTime::<Utc>::from_timestamp(ts, 0).map(|dt| dt.to_rfc3339())
+}
+
+fn format_human_delta_secs(delta_secs: i64) -> String {
+    let abs = delta_secs.unsigned_abs();
+    if abs < 60 {
+        format!("{abs}s")
+    } else if abs < 3600 {
+        format!("{}m {}s", abs / 60, abs % 60)
+    } else if abs < 86_400 {
+        format!("{}h {}m", abs / 3600, (abs % 3600) / 60)
+    } else {
+        format!("{}d {}h", abs / 86_400, (abs % 86_400) / 3600)
+    }
+}
+
+fn analyze_jwt_security(
+    header: &serde_json::Value,
+    payload: &serde_json::Value,
+    signature: &str,
+) -> serde_json::Value {
+    let mut warnings: Vec<serde_json::Value> = Vec::new();
+    let alg = header
+        .get("alg")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    if alg.is_empty() {
+        warnings.push(serde_json::json!({
+            "severity": "high",
+            "code": "JWT_MISSING_ALG",
+            "message": "Header is missing `alg` claim."
+        }));
+    } else if alg.eq_ignore_ascii_case("none") {
+        warnings.push(serde_json::json!({
+            "severity": "critical",
+            "code": "JWT_ALG_NONE",
+            "message": "Token uses `alg: none` (unsigned JWT). Verify server rejects unsigned tokens."
+        }));
+    } else if matches!(alg.to_ascii_uppercase().as_str(), "HS256" | "HS384" | "HS512") {
+        warnings.push(serde_json::json!({
+            "severity": "info",
+            "code": "JWT_HMAC_ALG",
+            "message": format!("Symmetric HMAC ({alg}): test for weak secret brute-force and RS256->HS256 key confusion.")
+        }));
+    }
+
+    if signature.trim().is_empty() {
+        warnings.push(serde_json::json!({
+            "severity": "critical",
+            "code": "JWT_EMPTY_SIGNATURE",
+            "message": "Token carries an empty signature segment."
+        }));
+    }
+
+    for dangerous_hdr in ["jku", "x5u", "jwk", "x5c"] {
+        if header.get(dangerous_hdr).is_some() {
+            warnings.push(serde_json::json!({
+                "severity": "high",
+                "code": format!("JWT_HEADER_{}", dangerous_hdr.to_ascii_uppercase()),
+                "message": format!("Header includes `{dangerous_hdr}` — test for SSRF / attacker-controlled key injection.")
+            }));
+        }
+    }
+    if let Some(kid) = header.get("kid").and_then(serde_json::Value::as_str) {
+        if kid.contains('/') || kid.contains("..") || kid.contains('\'') || kid.contains(';') {
+            warnings.push(serde_json::json!({
+                "severity": "high",
+                "code": "JWT_SUSPICIOUS_KID",
+                "message": format!("`kid` contains path/SQL/command characters (`{kid}`) — test for traversal/SQLi.")
+            }));
+        } else {
+            warnings.push(serde_json::json!({
+                "severity": "info",
+                "code": "JWT_HAS_KID",
+                "message": format!("Header carries `kid` (`{kid}`): test for path traversal, SQLi, or JWKS spoofing.")
+            }));
+        }
+    }
+
+    let now_ts = Utc::now().timestamp();
+    let iat_raw = payload.get("iat").and_then(serde_json::Value::as_i64);
+    let nbf_raw = payload.get("nbf").and_then(serde_json::Value::as_i64);
+    let exp_raw = payload.get("exp").and_then(serde_json::Value::as_i64);
+
+    let (expiry_status, expiry_detail) = if let Some(exp) = exp_raw {
+        if now_ts >= exp {
+            let ago = format_human_delta_secs(now_ts.saturating_sub(exp));
+            warnings.push(serde_json::json!({
+                "severity": "info",
+                "code": "JWT_EXPIRED",
+                "message": format!("Token expired {ago} ago — verify whether server still accepts expired tokens.")
+            }));
+            ("expired", format!("Expired {ago} ago"))
+        } else {
+            let rem = format_human_delta_secs(exp.saturating_sub(now_ts));
+            if exp.saturating_sub(now_ts) > 30 * 86_400 {
+                warnings.push(serde_json::json!({
+                    "severity": "low",
+                    "code": "JWT_LONG_TTL",
+                    "message": format!("Long-lived JWT expires in {rem} (>30d) — increases stolen token blast radius.")
+                }));
+            }
+            ("valid", format!("Expires in {rem}"))
+        }
+    } else {
+        warnings.push(serde_json::json!({
+            "severity": "medium",
+            "code": "JWT_NO_EXP",
+            "message": "Token has no `exp` expiration claim (non-expiring session token)."
+        }));
+        ("no_exp", "No expiration claim".to_string())
+    };
+
+    if let Some(nbf) = nbf_raw {
+        if now_ts < nbf {
+            let rem = format_human_delta_secs(nbf.saturating_sub(now_ts));
+            warnings.push(serde_json::json!({
+                "severity": "info",
+                "code": "JWT_NOT_YET_VALID",
+                "message": format!("Token `nbf` is {rem} in the future.")
+            }));
+        }
+    }
+
+    serde_json::json!({
+        "alg": if alg.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(alg.to_string()) },
+        "expiryStatus": expiry_status,
+        "expiryDetail": expiry_detail,
+        "iatUtc": iat_raw.and_then(format_jwt_timestamp),
+        "nbfUtc": nbf_raw.and_then(format_jwt_timestamp),
+        "expUtc": exp_raw.and_then(format_jwt_timestamp),
+        "warnings": warnings,
+    })
 }
 
 fn url_decode_str(input: &str) -> Result<String, String> {
@@ -248,6 +389,25 @@ mod tests {
         assert!(!trunc.ok);
         let pct_only = run_transform("url_decode", "hello%");
         assert!(!pct_only.ok);
+
+        // Enriched JWT lint: alg:none + empty sig + missing exp + jku header injection
+        let bad_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","jku":"https://evil.example/jwks.json"}"#);
+        let bad_pay = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":1600000000}"#);
+        let bad_jwt = format!("{bad_hdr}.{bad_pay}.");
+        let audit_res = run_transform("jwt_decode", &bad_jwt);
+        assert!(audit_res.ok);
+        let audit_json: serde_json::Value = serde_json::from_str(&audit_res.output).unwrap();
+        assert_eq!(audit_json["securityAudit"]["expiryStatus"], "expired");
+        let codes: Vec<String> = audit_json["securityAudit"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w.get("code").and_then(|c| c.as_str()).map(String::from))
+            .collect();
+        assert!(codes.contains(&"JWT_ALG_NONE".to_string()));
+        assert!(codes.contains(&"JWT_EMPTY_SIGNATURE".to_string()));
+        assert!(codes.contains(&"JWT_HEADER_JKU".to_string()));
+        assert!(codes.contains(&"JWT_EXPIRED".to_string()));
         let ok_url = run_transform("url_decode", "hello+world%21");
         assert!(ok_url.ok);
         assert_eq!(ok_url.output, "hello world!");
