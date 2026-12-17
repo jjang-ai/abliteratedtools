@@ -8,6 +8,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static CACHED_OS_LOCALE: OnceLock<Option<String>> = OnceLock::new();
+#[cfg(not(test))]
+static CACHED_PLATFORM_INFO: OnceLock<PlatformInfo> = OnceLock::new();
+#[cfg(not(test))]
+static CACHED_PROTECTED_CREDENTIAL_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Win32 process creation flag suppressing flashing `conhost.exe` console windows in GUI builds.
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Configures a `std::process::Command` with `CREATE_NO_WINDOW` on Windows (no-op on Unix)
+/// so non-interactive child processes never flash black console windows over the desktop GUI.
+pub fn configure_no_window_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[derive(Default)]
 struct ActiveChildRegistry {
@@ -355,7 +373,9 @@ pub fn kill_all_active_child_processes() {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("taskkill")
+            let mut tk = std::process::Command::new("taskkill");
+            configure_no_window_std(&mut tk);
+            let _ = tk
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -363,17 +383,35 @@ pub fn kill_all_active_child_processes() {
                 .status();
         }
     }
+    // Run container `rm -f` cleanup with a strict bounded deadline so a hung/exited
+    // Docker/Podman daemon can never stall `RunEvent::Exit` or block SQLite WAL checkpointing.
+    let container_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut container_children: Vec<std::process::Child> = Vec::with_capacity(containers.len());
     for (name, runtime_bin) in containers {
         let mut cmd = std::process::Command::new(&runtime_bin);
+        configure_no_window_std(&mut cmd);
         if let Some(host_uri) = detect_container_socket_host(&runtime_bin) {
             cmd.env(container_socket_env_var(&runtime_bin), host_uri);
         }
-        let _ = cmd
+        if let Ok(child) = cmd
             .args(["rm", "-f", &name])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .spawn()
+        {
+            container_children.push(child);
+        }
+    }
+    while !container_children.is_empty() && std::time::Instant::now() < container_deadline {
+        container_children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+        if !container_children.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    for mut child in container_children {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -996,7 +1034,9 @@ pub fn detect_os_locale() -> Option<String> {
 
             #[cfg(target_os = "windows")]
             {
-                if let Ok(out) = std::process::Command::new("reg.exe")
+                let mut reg_cmd = std::process::Command::new("reg.exe");
+                configure_no_window_std(&mut reg_cmd);
+                if let Ok(out) = reg_cmd
                     .args([
                         "query",
                         r"HKCU\Control Panel\International",
@@ -1044,7 +1084,19 @@ pub fn resolve_home_dir() -> String {
 }
 
 /// Returns cross-platform host details. macOS-first, with explicit Windows parity paths.
+/// Cached per process in non-test builds so hot-path checks never re-scan `$PATH` or spawn OS tools.
 pub fn platform_info() -> PlatformInfo {
+    #[cfg(not(test))]
+    {
+        CACHED_PLATFORM_INFO.get_or_init(compute_platform_info).clone()
+    }
+    #[cfg(test)]
+    {
+        compute_platform_info()
+    }
+}
+
+fn compute_platform_info() -> PlatformInfo {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
     let is_macos = cfg!(target_os = "macos");
@@ -1475,8 +1527,21 @@ fn resolve_path_inner(
 
 /// Returns the canonicalized, prefix-normalized list of protected credential directories
 /// (app data vault / SQLite / CA keys, `~/.config/lyber`, and host keystores `~/.ssh`, `~/.aws`,
-/// `~/.gnupg`, `~/.kube`).
+/// `~/.gnupg`, `~/.kube`). Cached per process in production builds to avoid repeated `canonicalize()` syscalls.
 pub fn protected_credential_dirs() -> Vec<PathBuf> {
+    #[cfg(not(test))]
+    {
+        CACHED_PROTECTED_CREDENTIAL_DIRS
+            .get_or_init(compute_protected_credential_dirs)
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        compute_protected_credential_dirs()
+    }
+}
+
+fn compute_protected_credential_dirs() -> Vec<PathBuf> {
     let info = platform_info();
     let home = PathBuf::from(&info.home_dir);
     [

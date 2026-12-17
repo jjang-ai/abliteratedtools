@@ -117,6 +117,8 @@ fn apply_safe_container_socket_env(cmd: &mut Command, is_docker: bool) {
 
 async fn check_daemon_reachable(bin: &Path, subcmd: &[&str], is_docker: bool) -> bool {
     let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
     cmd.env_clear();
     for (k, v) in scrubbed_worker_env(true) {
         cmd.env(k, v);
@@ -189,10 +191,6 @@ pub async fn detect_sandbox_browser_status(
         "/Applications/Docker.app/Contents/Resources/bin",
     ];
     let docker_path = find_safe_binary("docker", docker_dirs);
-    let docker_running = match docker_path.as_deref() {
-        Some(p) => check_daemon_reachable(p, &["info", "--format", "{{.ServerVersion}}"], true).await,
-        None => false,
-    };
     #[cfg(target_os = "windows")]
     let podman_dirs: &[&str] = &[
         r"C:\Program Files\RedHat\Podman",
@@ -201,10 +199,20 @@ pub async fn detect_sandbox_browser_status(
     #[cfg(not(target_os = "windows"))]
     let podman_dirs: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/podman/bin"];
     let podman_path = find_safe_binary("podman", podman_dirs);
-    let podman_running = match podman_path.as_deref() {
-        Some(p) => check_daemon_reachable(p, &["info", "--format", "json"], false).await,
-        None => false,
-    };
+    let (docker_running, podman_running) = tokio::join!(
+        async {
+            match docker_path.as_deref() {
+                Some(p) => check_daemon_reachable(p, &["info", "--format", "{{.ServerVersion}}"], true).await,
+                None => false,
+            }
+        },
+        async {
+            match podman_path.as_deref() {
+                Some(p) => check_daemon_reachable(p, &["info", "--format", "json"], false).await,
+                None => false,
+            }
+        }
+    );
 
     #[cfg(target_os = "macos")]
     let seatbelt_available = Path::new("/usr/bin/sandbox-exec").is_file();
@@ -500,22 +508,37 @@ impl PgKillGuard {
         let pid = self.pid.take();
         let dir = self.cleanup_dir.take();
         if let Some(mut child) = self.child.take() {
-            let _ = std::thread::Builder::new()
-                .name("ablit-headed-reap".into())
-                .spawn(move || {
-                    loop {
-                        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
                     if let Some(p) = pid {
                         abliterated_platform::unregister_active_child_pgid(p);
                     }
                     if let Some(d) = dir {
-                        let _ = fs::remove_dir_all(&d);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = fs::remove_dir_all(&d);
+                        })
+                        .await;
                     }
                 });
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("ablit-headed-reap".into())
+                    .spawn(move || {
+                        loop {
+                            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        if let Some(p) = pid {
+                            abliterated_platform::unregister_active_child_pgid(p);
+                        }
+                        if let Some(d) = dir {
+                            let _ = fs::remove_dir_all(&d);
+                        }
+                    });
+            }
         }
     }
 }
@@ -532,7 +555,9 @@ impl Drop for PgKillGuard {
             }
             #[cfg(windows)]
             if pid > 0 {
-                let _ = std::process::Command::new("taskkill")
+                let mut tk = std::process::Command::new("taskkill");
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -569,6 +594,7 @@ impl Drop for PgKillGuard {
                 .name("ablit-container-rm".into())
                 .spawn(move || {
                     let mut rm_cmd = std::process::Command::new(&bin);
+                    abliterated_platform::configure_no_window_std(&mut rm_cmd);
                     let bin_str = bin.to_string_lossy().to_ascii_lowercase();
                     let is_docker = bin_str.contains("docker");
                     let runtime_hint = if is_docker { "docker" } else { "podman" };
@@ -703,6 +729,7 @@ fn build_macos_seatbelt_profile(
     scratch_tmp: &Path,
     read_only_workspace: bool,
     allow_network: bool,
+    mounted_folders: &[crate::tools::MountedWorkspaceFolder],
 ) -> Result<String, String> {
     let canonical_ws = fs::canonicalize(confined_ws)
         .map(|p| p.to_string_lossy().to_string())
@@ -789,6 +816,18 @@ fn build_macos_seatbelt_profile(
         sb.push_str(&format!("(allow file-write* (subpath \"{canonical_ws}\"))\n"));
         // Prevent sandboxed writes from poisoning .git/hooks or .git/config (SBX-H3)
         sb.push_str(&format!("(deny file-write* (subpath \"{canonical_ws}/.git\"))\n"));
+        for m in mounted_folders {
+            if !m.writable {
+                continue;
+            }
+            let canon_m = fs::canonicalize(&m.path)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| m.path.to_string_lossy().to_string());
+            if is_safe_sbpl_path(&canon_m) {
+                sb.push_str(&format!("(allow file-write* (subpath \"{canon_m}\"))\n"));
+                sb.push_str(&format!("(deny file-write* (subpath \"{canon_m}/.git\"))\n"));
+            }
+        }
     } else {
         sb.push_str(&format!("(deny file-write* (subpath \"{canonical_ws}\"))\n"));
     }
@@ -798,7 +837,9 @@ fn build_macos_seatbelt_profile(
         sb.push_str(&format!("(deny file-write* (subpath \"{p}\"))\n"));
     }
     // Permit read-only access to the single PUBLIC MITM CA cert (never the private key!)
-    let public_ca = PathBuf::from(platform_info().app_data_dir).join("abliterated-ca.pem");
+    let public_ca = PathBuf::from(platform_info().app_data_dir)
+        .join("ca")
+        .join("abliterated-ca.pem");
     if let Ok(canon_ca) = fs::canonicalize(&public_ca) {
         let ca_str = canon_ca.to_string_lossy().to_string();
         if is_safe_sbpl_path(&ca_str) {
@@ -1138,6 +1179,8 @@ async fn exec_sandbox_tool(
             let mem_arg = format!("{memory_mb}m");
 
             let mut cmd = Command::new(&bin);
+            #[cfg(windows)]
+            cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
             cmd.env_clear();
             for (k, v) in abliterated_platform::scrubbed_non_tty_worker_env(true) {
                 cmd.env(k, v);
@@ -1177,6 +1220,35 @@ async fn exec_sandbox_tool(
                         docker_args.push(format!("{}:/workspace/.git:ro", git_dir.to_string_lossy()));
                     }
                     Err(_) => {}
+                }
+            }
+            // Also bind-mount any operator/agent-mounted external workspace folders (honoring ro/rw + .git protection)
+            for m in crate::tools::list_mounted_workspace_folders(workspace_root) {
+                let Ok(canon_m) = std::fs::canonicalize(&m.path) else {
+                    continue;
+                };
+                if is_protected_credential_path(&canon_m)
+                    || is_ancestor_of_any_dir(&canon_m, &protected)
+                {
+                    continue;
+                }
+                let host_m = canon_m.to_string_lossy().to_string();
+                #[cfg(unix)]
+                if host_m.contains(':') {
+                    continue;
+                }
+                let m_ro = read_only_ws || !m.writable;
+                let container_m = host_m.replace('\\', "/");
+                docker_args.push("-v".into());
+                docker_args.push(format!("{host_m}:{container_m}:{}", if m_ro { "ro" } else { "rw" }));
+                if !m_ro {
+                    let m_git = canon_m.join(".git");
+                    if let Ok(meta) = std::fs::symlink_metadata(&m_git) {
+                        if !meta.file_type().is_symlink() {
+                            docker_args.push("-v".into());
+                            docker_args.push(format!("{}:{container_m}/.git:ro", m_git.to_string_lossy()));
+                        }
+                    }
                 }
             }
             docker_args.extend([
@@ -1294,11 +1366,13 @@ async fn exec_sandbox_tool(
                 }
                 let _tmp_guard = TempPathGuard(scratch_tmp.clone());
 
+                let mounted_folders = crate::tools::list_mounted_workspace_folders(workspace_root);
                 let profile = match build_macos_seatbelt_profile(
                     &confined_ws,
                     &scratch_tmp,
                     read_only_ws,
                     allow_network,
+                    &mounted_folders,
                 ) {
                     Ok(p) => p,
                     Err(e) => return err_res(e, true, "local", started),
@@ -2501,6 +2575,10 @@ async fn spawn_chromium_cdp(
     ensure_private_dir(&profile_dir, "browser ephemeral profile")?;
 
     let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    if headless {
+        cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
+    }
     cmd.env_clear();
     for (k, v) in scrubbed_worker_env(true) {
         cmd.env(k, v);

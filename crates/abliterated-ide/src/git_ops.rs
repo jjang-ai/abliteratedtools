@@ -42,6 +42,20 @@ fn kill_git_process_group(child: &mut Child) {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            let mut tk = Command::new("taskkill");
+            abliterated_platform::configure_no_window_std(&mut tk);
+            let _ = tk
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -81,6 +95,7 @@ fn build_hardened_git_command(root_path: &str) -> Result<Command, String> {
     let git_bin = resolve_in_path("git")
         .ok_or_else(|| "Git executable was not found in trusted absolute PATH directories".to_string())?;
     let mut cmd = Command::new(&git_bin);
+    abliterated_platform::configure_no_window_std(&mut cmd);
     // Hydrate PATH so macOS Finder .app launches can still locate Homebrew git helpers (e.g. git-lfs)
     let safe_path = abliterated_platform::augmented_safe_path();
     if !safe_path.is_empty() {

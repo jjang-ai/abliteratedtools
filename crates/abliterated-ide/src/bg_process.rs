@@ -91,6 +91,7 @@ struct BgProcessEntry {
     label: String,
     command: String,
     cwd: String,
+    cwd_canon: PathBuf,
     pid: Option<u32>,
     started_by: String,
     started_at_epoch_ms: u64,
@@ -305,7 +306,9 @@ fn terminate_os_process_tree(mut child: Child, pid: Option<u32>, force: bool) ->
         let _ = force;
         if let Some(p) = pid {
             if let Some(taskkill) = resolve_in_path("taskkill.exe") {
-                let _ = Command::new(taskkill)
+                let mut tk = Command::new(taskkill);
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
                     .args(["/T", "/F", "/PID", &p.to_string()])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -447,11 +450,16 @@ impl BgProcessManager {
             *g
         };
 
+        let cwd_canon = {
+            let p = Path::new(&cwd_str);
+            normalize_path_for_compare(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        };
         let entry = BgProcessEntry {
             id: id.clone(),
             label,
             command: cmd_trimmed.to_string(),
             cwd: cwd_str,
+            cwd_canon,
             pid,
             started_by,
             started_at_epoch_ms,
@@ -515,13 +523,28 @@ impl BgProcessManager {
         &self,
         workspace_root: Option<&str>,
     ) -> Result<Vec<BgProcessInfo>, String> {
-        let canon_ws = workspace_root
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|ws| {
-                let p = Path::new(ws);
-                normalize_path_for_compare(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
-            });
+        self.list_for_workspace_and_mounts(workspace_root, &[])
+    }
+
+    pub fn list_for_workspace_and_mounts(
+        &self,
+        workspace_root: Option<&str>,
+        extra_roots: &[PathBuf],
+    ) -> Result<Vec<BgProcessInfo>, String> {
+        let mut allowed_roots: Vec<PathBuf> = Vec::new();
+        if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = Path::new(ws);
+            allowed_roots.push(normalize_path_for_compare(
+                &std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+            ));
+        }
+        if !allowed_roots.is_empty() {
+            for r in extra_roots {
+                allowed_roots.push(normalize_path_for_compare(
+                    &std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()),
+                ));
+            }
+        }
         let mut map = self
             .entries
             .lock()
@@ -529,14 +552,12 @@ impl BgProcessManager {
         let mut items: Vec<(u64, BgProcessInfo)> = Vec::with_capacity(map.len());
         for entry in map.values_mut() {
             refresh_entry_status(entry);
-            if let Some(ref ws_path) = canon_ws {
-                let p = Path::new(&entry.cwd);
-                let cwd_norm = normalize_path_for_compare(
-                    &std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
-                );
-                if !abliterated_platform::path_starts_with_platform(&cwd_norm, ws_path) {
-                    continue;
-                }
+            if !allowed_roots.is_empty()
+                && !allowed_roots
+                    .iter()
+                    .any(|root| abliterated_platform::path_starts_with_platform(&entry.cwd_canon, root))
+            {
+                continue;
             }
             items.push((entry.seq, entry_to_info(entry)));
         }
@@ -595,7 +616,9 @@ impl BgProcessManager {
             )
         };
 
-        let decoded = String::from_utf8_lossy(&raw_bytes);
+        let decoded = abliterated_platform::strip_ansi_escape_sequences(&String::from_utf8_lossy(
+            &raw_bytes,
+        ));
         let needle = grep
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -863,7 +886,9 @@ fn signal_force_kill_pid(pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(p) = pid {
         if let Some(taskkill) = resolve_in_path("taskkill.exe") {
-            let _ = Command::new(taskkill)
+            let mut tk = Command::new(taskkill);
+            abliterated_platform::configure_no_window_std(&mut tk);
+            let _ = tk
                 .args(["/T", "/F", "/PID", &p.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -889,6 +914,7 @@ fn build_shell_command(
             .map(|s| s.eq_ignore_ascii_case("powershell.exe"))
             .unwrap_or(false);
         let mut cmd = Command::new(&shell_bin);
+        abliterated_platform::configure_no_window_std(&mut cmd);
         if is_ps {
             cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]);
         } else {

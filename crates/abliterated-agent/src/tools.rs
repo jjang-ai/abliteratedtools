@@ -4143,6 +4143,8 @@ pub async fn execute_tool(
                             .join("powershell.exe")
                     });
                 let mut c = Command::new(ps_bin);
+                #[cfg(windows)]
+                c.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
                 c.args(["-NoProfile", "-Command", command_str]);
                 c
             } else {
@@ -4228,7 +4230,13 @@ pub async fn execute_tool(
             let (stderr_buf, stderr_task) = spawn_head_tail_drainer(child.stderr.take());
             match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
                 Ok(Ok(status)) => {
+                    // On Unix, kill(-pgid) is non-blocking and cleans stray subshell descendants.
+                    // On Windows, the process already exited cleanly: disarm to avoid PID-reuse
+                    // kills and synchronous `taskkill.exe` stalls on Tokio worker threads.
+                    #[cfg(unix)]
                     pg_guard.kill_now();
+                    #[cfg(not(unix))]
+                    pg_guard.disarm();
                     let _ = tokio::time::timeout(Duration::from_millis(800), stdout_task).await;
                     let _ = tokio::time::timeout(Duration::from_millis(800), stderr_task).await;
                     let (raw_stdout, out_trunc) = stdout_buf
@@ -6503,6 +6511,13 @@ impl ProcessGroupGuard {
         Self(pid)
     }
 
+    #[allow(dead_code)]
+    fn disarm(&mut self) {
+        if let Some(pid) = self.0.take() {
+            abliterated_platform::unregister_active_child_pgid(pid);
+        }
+    }
+
     fn kill_now(&mut self) {
         if let Some(pid) = self.0.take() {
             abliterated_platform::unregister_active_child_pgid(pid);
@@ -6514,12 +6529,18 @@ impl ProcessGroupGuard {
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let _ = std::thread::Builder::new()
+                    .name("ablit-win-kill".into())
+                    .spawn(move || {
+                        let mut tk = std::process::Command::new("taskkill");
+                        abliterated_platform::configure_no_window_std(&mut tk);
+                        let _ = tk
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    });
             }
         }
     }

@@ -43,10 +43,11 @@ const TOOL_CATALOG: &[(&str, &str, &str, &str)] = &[
 ];
 
 pub fn discover_local_tools() -> Vec<DetectedTool> {
+    let search_dirs = augmented_safe_path_dirs();
     TOOL_CATALOG
         .iter()
         .map(|(bin, name, cat, desc)| {
-            let resolved = find_binary(bin);
+            let resolved = find_binary_in_dirs(bin, &search_dirs);
             DetectedTool {
                 id: (*bin).to_string(),
                 name: (*name).to_string(),

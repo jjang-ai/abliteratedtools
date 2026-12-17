@@ -507,7 +507,9 @@ fn signal_kill_child(child: &mut Box<dyn Child + Send + Sync>) {
     #[cfg(windows)]
     if let Some(pid) = child.process_id() {
         if pid > 0 {
-            let _ = std::process::Command::new("taskkill")
+            let mut tk = std::process::Command::new("taskkill");
+            abliterated_platform::configure_no_window_std(&mut tk);
+            let _ = tk
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

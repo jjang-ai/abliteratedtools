@@ -47,7 +47,9 @@ pub fn cancel_active_scanners() -> usize {
         }
         #[cfg(windows)]
         if pid > 0 {
-            let _ = std::process::Command::new("taskkill")
+            let mut tk = std::process::Command::new("taskkill");
+            abliterated_platform::configure_no_window_std(&mut tk);
+            let _ = tk
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -713,6 +715,8 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     };
     let command_preview = format!("{bin} {}", args.join(" "));
     let mut cmd = Command::new(&resolved_bin);
+    #[cfg(windows)]
+    cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
     cmd.args(&args)
         .current_dir(&canon_ws)
         .stdin(Stdio::null())
@@ -908,7 +912,9 @@ impl ProcessGroupGuard {
             }
             #[cfg(windows)]
             if pid > 0 {
-                let _ = std::process::Command::new("taskkill")
+                let mut tk = std::process::Command::new("taskkill");
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -946,7 +952,9 @@ async fn kill_scanner_process_group(child_pid: Option<u32>, child: &mut tokio::p
     #[cfg(windows)]
     if let Some(pid) = child_pid {
         if pid > 0 {
-            let _ = tokio::process::Command::new("taskkill")
+            let mut tk = tokio::process::Command::new("taskkill");
+            tk.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
+            let _ = tk
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

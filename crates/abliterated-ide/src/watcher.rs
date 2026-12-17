@@ -160,6 +160,7 @@ struct ActiveWatch {
     worker: Option<JoinHandle<()>>,
     watched_root: PathBuf,
     display_root: String,
+    extra_roots: Vec<PathBuf>,
 }
 
 impl Drop for ActiveWatch {
@@ -242,6 +243,20 @@ impl WorkspaceWatcher {
     where
         F: Fn(FsChangedEvent) + Send + 'static,
     {
+        self.watch_with_mounts(workspace_root, &[], seq, on_change)
+    }
+
+    /// Starts (or switches) watching on `workspace_root` plus optional mounted external folders.
+    pub fn watch_with_mounts<F>(
+        &self,
+        workspace_root: &str,
+        extra_roots: &[PathBuf],
+        seq: Option<u64>,
+        on_change: F,
+    ) -> Result<String, String>
+    where
+        F: Fn(FsChangedEvent) + Send + 'static,
+    {
         let trimmed = workspace_root.trim();
         if trimmed.is_empty() {
             return Err("Workspace root cannot be empty".into());
@@ -261,12 +276,30 @@ impl WorkspaceWatcher {
             return Err("Refusing to watch protected credential directory".into());
         }
 
+        let mut norm_extras: Vec<PathBuf> = Vec::new();
+        for extra in extra_roots {
+            if let Ok(canon_extra_raw) = std::fs::canonicalize(extra) {
+                let canon_extra = normalize_path_for_compare(&canon_extra_raw);
+                if canon_extra.is_dir()
+                    && !abliterated_platform::paths_equal_platform(&canon_extra, &canon_root)
+                    && !is_path_in_protected_dirs(&canon_extra, &denied_dirs)
+                    && !is_ancestor_of_any_dir(&canon_extra, &denied_dirs)
+                    && !norm_extras
+                        .iter()
+                        .any(|e| abliterated_platform::paths_equal_platform(e, &canon_extra))
+                {
+                    norm_extras.push(canon_extra);
+                }
+            }
+        }
+        norm_extras.sort();
+
         // Preserve caller's normalized display root (e.g. non-canonicalized macOS /tmp or symlinked workspace)
         // so frontend FsChangedEvent.workspace_root always matches Zustand workspaceRoot.
         let display_root = normalize_path_for_compare(Path::new(trimmed));
         let root_str = display_root.to_string_lossy().to_string();
 
-        // Short lock #1: validate seq, fast-path reuse if identical root, and reserve a generation token.
+        // Short lock #1: validate seq, fast-path reuse if identical root & mounts, and reserve a generation token.
         let (effective_seq, my_gen) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let effective_seq = match seq {
@@ -285,7 +318,10 @@ impl WorkspaceWatcher {
             };
 
             let reused = if let Some(ref mut existing) = guard.active {
-                if existing.watched_root == canon_root && existing.display_root == root_str {
+                if existing.watched_root == canon_root
+                    && existing.display_root == root_str
+                    && existing.extra_roots == norm_extras
+                {
                     // Keep existing OS watcher alive to avoid FSEvents churn; advance seq for cleanup matching.
                     existing.seq = effective_seq;
                     true
@@ -333,7 +369,20 @@ impl WorkspaceWatcher {
             .watch(&canon_root, watch_mode)
             .map_err(|e| format!("Failed watching '{}': {e}", canon_root.display()))?;
 
+        let mut active_extra_roots: Vec<PathBuf> = Vec::new();
+        for extra in &norm_extras {
+            let extra_mode = if should_use_non_recursive(extra, &home_canon, &denied_dirs) {
+                RecursiveMode::NonRecursive
+            } else {
+                RecursiveMode::Recursive
+            };
+            if watcher.watch(extra, extra_mode).is_ok() {
+                active_extra_roots.push(extra.clone());
+            }
+        }
+
         let worker_root = canon_root.clone();
+        let worker_extras = active_extra_roots.clone();
         let worker_root_str = root_str.clone();
         let worker = std::thread::Builder::new()
             .name("abliterated-fs-watcher".into())
@@ -390,21 +439,38 @@ impl WorkspaceWatcher {
                             if !matches!(event.kind, notify::EventKind::Access(_)) {
                                 for p in event.paths {
                                     let norm_p = normalize_path_for_compare(&p);
-                                    let (ignore, is_git) =
-                                        classify_event_path(&norm_p, &worker_root, &denied_dirs);
-                                    if ignore {
-                                        continue;
-                                    }
-                                    if is_git {
-                                        pending_git = true;
-                                    }
                                     if let Some(rel_pb) = strip_prefix_cross_platform(&norm_p, &worker_root) {
+                                        let (ignore, is_git) =
+                                            classify_event_path(&norm_p, &worker_root, &denied_dirs);
+                                        if ignore {
+                                            continue;
+                                        }
+                                        if is_git {
+                                            pending_git = true;
+                                        }
                                         let rel = rel_pb.to_string_lossy().replace('\\', "/");
                                         if !rel.is_empty() {
                                             if pending_paths.len() < MAX_REPORTED_PATHS {
                                                 pending_paths.insert(rel);
                                             } else if !pending_paths.contains(&rel) {
                                                 // Batch cap reached: emit wildcard marker so the IDE reloads all open tabs cleanly.
+                                                pending_paths.insert(".".to_string());
+                                            }
+                                        }
+                                    } else if let Some(extra_root) = worker_extras
+                                        .iter()
+                                        .find(|er| strip_prefix_cross_platform(&norm_p, er).is_some())
+                                    {
+                                        let (ignore, _) =
+                                            classify_event_path(&norm_p, extra_root, &denied_dirs);
+                                        if ignore {
+                                            continue;
+                                        }
+                                        let abs_s = norm_p.to_string_lossy().to_string();
+                                        if !abs_s.is_empty() {
+                                            if pending_paths.len() < MAX_REPORTED_PATHS {
+                                                pending_paths.insert(abs_s);
+                                            } else if !pending_paths.contains(&abs_s) {
                                                 pending_paths.insert(".".to_string());
                                             }
                                         }
@@ -441,6 +507,7 @@ impl WorkspaceWatcher {
             worker: Some(worker),
             watched_root: canon_root,
             display_root: root_str.clone(),
+            extra_roots: norm_extras,
         };
 
         // Short lock #2: install only if no newer watch() or stop() superseded our generation.

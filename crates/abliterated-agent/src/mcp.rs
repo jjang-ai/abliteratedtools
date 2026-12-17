@@ -46,7 +46,9 @@ impl ProcessGroupGuard {
             }
             #[cfg(windows)]
             if pid > 0 {
-                let _ = std::process::Command::new("taskkill")
+                let mut tk = std::process::Command::new("taskkill");
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -210,6 +212,8 @@ impl PooledMcpSession {
             .map_err(|e| format!("Failed resolving MCP command: {e}"))??;
 
         let mut cmd = Command::new(&resolved_cmd);
+        #[cfg(windows)]
+        cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1148,7 +1152,9 @@ impl McpRegistry {
                         }
                         #[cfg(windows)]
                         if pid > 0 {
-                            let _ = std::process::Command::new("taskkill")
+                            let mut tk = std::process::Command::new("taskkill");
+                            abliterated_platform::configure_no_window_std(&mut tk);
+                            let _ = tk
                                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                                 .stdout(Stdio::null())
                                 .stderr(Stdio::null())
@@ -1406,6 +1412,8 @@ async fn run_stdio_mcp_request(
     .map_err(|e| format!("Failed resolving MCP command/cwd: {e}"))??;
 
     let mut cmd = Command::new(&resolved_cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
     cmd.args(&cfg.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

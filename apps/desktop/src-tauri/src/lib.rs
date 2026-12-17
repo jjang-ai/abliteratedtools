@@ -347,6 +347,104 @@ async fn list_workspace_files(root_path: String, limit: Option<usize>) -> Result
     .map_err(|e| format!("Workspace file listing task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedWindowState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+fn window_state_file_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(platform_info().app_data_dir).join("window_state.json")
+}
+
+fn save_main_window_state(window: &tauri::Window) {
+    let maximized = window.is_maximized().unwrap_or(false);
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let Ok(size) = window.inner_size() else {
+        return;
+    };
+    if size.width < 640 || size.height < 420 {
+        return;
+    }
+    let state = PersistedWindowState {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized,
+    };
+    let path = window_state_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = abliterated_platform::ensure_private_dir(parent, "window state dir");
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn restore_main_window_state(window: &tauri::WebviewWindow) {
+    let path = window_state_file_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(saved) = serde_json::from_str::<PersistedWindowState>(&raw) else {
+        return;
+    };
+    if saved.width < 640 || saved.height < 420 || saved.width > 16_384 || saved.height > 16_384 {
+        return;
+    }
+    let Ok(monitors) = window.available_monitors() else {
+        return;
+    };
+    if monitors.is_empty() {
+        return;
+    }
+    // Verify saved position intersects at least one currently connected display; otherwise clamp onto primary.
+    let target_monitor = monitors
+        .iter()
+        .find(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            let rx = saved.x.saturating_add(saved.width as i32);
+            let by = saved.y.saturating_add(saved.height as i32);
+            let mrx = mp.x.saturating_add(ms.width as i32);
+            let mby = mp.y.saturating_add(ms.height as i32);
+            saved.x < mrx - 80 && rx > mp.x + 80 && saved.y < mby - 80 && by > mp.y + 80
+        })
+        .or_else(|| monitors.first());
+    if let Some(m) = target_monitor {
+        let mp = m.position();
+        let ms = m.size();
+        let max_w = ms.width.max(800);
+        let max_h = ms.height.max(600);
+        let w = saved.width.clamp(800, max_w);
+        let h = saved.height.clamp(600, max_h);
+        let max_x = mp.x.saturating_add((ms.width.saturating_sub(w)) as i32);
+        let max_y = mp.y.saturating_add((ms.height.saturating_sub(h)) as i32);
+        let x = saved.x.clamp(mp.x, max_x.max(mp.x));
+        let y = saved.y.clamp(mp.y, max_y.max(mp.y));
+        let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        if saved.maximized {
+            let _ = window.maximize();
+        }
+    }
+}
+
 #[tauri::command]
 async fn watch_workspace(
     app: AppHandle,
@@ -357,7 +455,12 @@ async fn watch_workspace(
     let watcher = Arc::clone(&state.watcher);
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&workspace_root)?;
-        watcher.watch(&workspace_root, seq, move |ev| {
+        let extra_mounts: Vec<std::path::PathBuf> =
+            abliterated_agent::tools::list_mounted_workspace_folders(&workspace_root)
+                .into_iter()
+                .map(|m| m.path)
+                .collect();
+        watcher.watch_with_mounts(&workspace_root, &extra_mounts, seq, move |ev| {
             let _ = app.emit("fs:changed", ev);
         })
     })
@@ -1082,7 +1185,16 @@ async fn list_bg_processes(
 ) -> Result<Vec<BgProcessInfo>, String> {
     let mgr = Arc::clone(&state.bg_processes);
     tauri::async_runtime::spawn_blocking(move || {
-        mgr.list_for_workspace(workspace_root.as_deref())
+        let extra_mounts: Vec<std::path::PathBuf> = workspace_root
+            .as_deref()
+            .map(|ws| {
+                abliterated_agent::tools::list_mounted_workspace_folders(ws)
+                    .into_iter()
+                    .map(|m| m.path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        mgr.list_for_workspace_and_mounts(workspace_root.as_deref(), &extra_mounts)
     })
     .await
     .map_err(|e| format!("List background processes task failed: {e}"))?
@@ -1700,8 +1812,10 @@ fn cancel_http_batch() -> bool {
 }
 
 #[tauri::command]
-fn cancel_active_scanners() -> usize {
-    scanner_runner::cancel_active_scanners()
+async fn cancel_active_scanners() -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(scanner_runner::cancel_active_scanners)
+        .await
+        .map_err(|e| format!("Cancel active scanners task failed: {e}"))
 }
 
 #[tauri::command]
@@ -1810,17 +1924,23 @@ fn list_mcp_servers(state: State<'_, AppState>) -> Vec<McpServerConfig> {
 }
 
 #[tauri::command]
-fn set_mcp_server_enabled(
+async fn set_mcp_server_enabled(
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
-) -> Vec<McpServerConfig> {
-    state.mcp.set_server_enabled(&id, enabled)
+) -> Result<Vec<McpServerConfig>, String> {
+    let mcp = Arc::clone(&state.mcp);
+    tauri::async_runtime::spawn_blocking(move || mcp.set_server_enabled(&id, enabled))
+        .await
+        .map_err(|e| format!("Update MCP server task failed: {e}"))
 }
 
 #[tauri::command]
-fn remove_mcp_server(state: State<'_, AppState>, id: String) {
-    state.mcp.remove_server(&id);
+async fn remove_mcp_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let mcp = Arc::clone(&state.mcp);
+    tauri::async_runtime::spawn_blocking(move || mcp.remove_server(&id))
+        .await
+        .map_err(|e| format!("Remove MCP server task failed: {e}"))
 }
 
 // ---- M2 Agent Keychain & Live Streaming Commands ----
@@ -3421,13 +3541,30 @@ pub fn run() {
                 Err(p) => p.into_inner(),
             };
             *guard = checks;
+            if let Some(main_win) = app.get_webview_window("main") {
+                restore_main_window_state(&main_win);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                QUIT_GUARD_READY.store(false, Ordering::SeqCst);
-                let state = window.state::<AppState>();
-                state.mcp.shutdown_all_sessions();
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        save_main_window_state(window);
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        save_main_window_state(window);
+                        QUIT_GUARD_READY.store(false, Ordering::SeqCst);
+                        // Close auxiliary Lyber auth window if still open so the process doesn't linger
+                        // with a torn-down MCP registry.
+                        if let Some(auth_win) = window.app_handle().get_webview_window("lyber-auth") {
+                            let _ = auth_win.close();
+                        }
+                        let state = window.state::<AppState>();
+                        state.mcp.shutdown_all_sessions();
+                    }
+                    _ => {}
+                }
             }
         })
         .on_menu_event(|app, event| {

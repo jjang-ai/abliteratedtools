@@ -621,6 +621,7 @@ impl Database {
             "
             PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
+            PRAGMA journal_size_limit = 67108864;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
@@ -2242,10 +2243,15 @@ impl Database {
         self.storage_stats()
     }
 
-    /// Best-effort passive WAL checkpoint invoked during desktop application exit.
+    /// Best-effort truncating WAL checkpoint invoked during desktop application exit
+    /// so committed transactions are flushed out of `-wal` into the main DB file cleanly.
     pub fn checkpoint_on_exit(&self) {
         if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            if conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_err() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+            #[cfg(unix)]
+            let _ = enforce_owner_only_sqlite_files(&self.db_path);
         }
     }
 }
