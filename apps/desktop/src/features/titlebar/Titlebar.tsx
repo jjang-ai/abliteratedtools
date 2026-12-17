@@ -49,7 +49,6 @@ export const Titlebar: React.FC = () => {
     proxyPoolSnapshot,
     interceptQueue,
     pendingApprovalCount,
-    firstApprovalThreadId,
     activeSwarmCount,
     shellMode,
     agentActivity,
@@ -87,20 +86,7 @@ export const Titlebar: React.FC = () => {
       proxyMitmEnabled: s.proxyMitmEnabled,
       proxyPoolSnapshot: s.proxyPoolSnapshot,
       interceptQueue: s.interceptQueue,
-      pendingApprovalCount: s.threads.reduce(
-        (acc, thr) =>
-          acc +
-          thr.messages.reduce(
-            (mAcc, msg) =>
-              mAcc + (msg.toolCalls?.filter((tc) => tc.status === "awaiting-approval").length ?? 0),
-            0
-          ),
-        0
-      ),
-      firstApprovalThreadId:
-        s.threads.find((thr) =>
-          thr.messages.some((msg) => msg.toolCalls?.some((tc) => tc.status === "awaiting-approval"))
-        )?.id ?? null,
+      pendingApprovalCount: s.pendingApprovalCount,
       activeSwarmCount: s.swarmSessions.filter(
         (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
       ).length,

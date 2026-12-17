@@ -4015,8 +4015,15 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
 /* ---------------- Main Center Workbench ---------------- */
 // Preserves Monaco cursor, scroll, selection, and fold state per pane+filePath across IDE <-> Pure Harness switches
 const MONACO_VIEW_STATE_CACHE = new Map<string, unknown>();
+const MONACO_VIEW_STATE_TIMERS = new Map<string, ReturnType<typeof setTimeout>>();
+const WORKSPACE_POLICY_FILE_RE = /(?:^|[\\/])(\.abliteratedrules|\.abliteratedignore)$/i;
 function saveMonacoViewState(key: string | undefined, ed: { saveViewState?: () => unknown } | null) {
   if (!key || !ed?.saveViewState) return;
+  const pending = MONACO_VIEW_STATE_TIMERS.get(key);
+  if (pending) {
+    clearTimeout(pending);
+    MONACO_VIEW_STATE_TIMERS.delete(key);
+  }
   try {
     const vs = ed.saveViewState();
     if (vs) {
@@ -4029,6 +4036,18 @@ function saveMonacoViewState(key: string | undefined, ed: { saveViewState?: () =
   } catch {
     // ignore disposed editor errors
   }
+}
+function scheduleSaveMonacoViewState(
+  key: string | undefined,
+  ed: { saveViewState?: () => unknown } | null
+) {
+  if (!key || !ed?.saveViewState) return;
+  if (MONACO_VIEW_STATE_TIMERS.has(key)) return;
+  const t = setTimeout(() => {
+    MONACO_VIEW_STATE_TIMERS.delete(key);
+    saveMonacoViewState(key, ed);
+  }, 200);
+  MONACO_VIEW_STATE_TIMERS.set(key, t);
 }
 function restoreMonacoViewState(
   key: string | undefined,
@@ -4380,15 +4399,21 @@ export const CenterWorkbench: React.FC = () => {
         }
       }
     }
+    const isCacheKeyStale = (cacheKey: string) =>
+      cacheKey.startsWith("primary:")
+        ? !matchesAny(activePrimaryPaths, cacheKey.slice(8))
+        : cacheKey.startsWith("split:")
+          ? !matchesAny(activeSplitPaths, cacheKey.slice(6))
+          : false;
     for (const cacheKey of Array.from(MONACO_VIEW_STATE_CACHE.keys())) {
-      if (cacheKey.startsWith("primary:")) {
-        if (!matchesAny(activePrimaryPaths, cacheKey.slice(8))) {
-          MONACO_VIEW_STATE_CACHE.delete(cacheKey);
-        }
-      } else if (cacheKey.startsWith("split:")) {
-        if (!matchesAny(activeSplitPaths, cacheKey.slice(6))) {
-          MONACO_VIEW_STATE_CACHE.delete(cacheKey);
-        }
+      if (isCacheKeyStale(cacheKey)) {
+        MONACO_VIEW_STATE_CACHE.delete(cacheKey);
+      }
+    }
+    for (const [timerKey, handle] of Array.from(MONACO_VIEW_STATE_TIMERS.entries())) {
+      if (isCacheKeyStale(timerKey)) {
+        clearTimeout(handle);
+        MONACO_VIEW_STATE_TIMERS.delete(timerKey);
       }
     }
   }, [monaco, openTabs, splitTabId, workspaceRoot]);
@@ -4621,7 +4646,9 @@ export const CenterWorkbench: React.FC = () => {
     activeFileSast.length > 0 ? activeFileSast[sastCursorIdx % activeFileSast.length] : null;
   const activePolicyLint = useMemo(
     () =>
-      activeTab?.kind === "editor" && activeTab.filePath
+      activeTab?.kind === "editor" &&
+      activeTab.filePath &&
+      WORKSPACE_POLICY_FILE_RE.test(activeTab.filePath)
         ? lintWorkspacePolicyBuffer(activeTab.filePath, activeTab.content ?? "", workspaceRoot)
         : null,
     [activeTab?.kind, activeTab?.filePath, activeTab?.content, workspaceRoot]
@@ -7011,16 +7038,18 @@ export const CenterWorkbench: React.FC = () => {
   useEffect(() => {
     if (!monaco) return;
     const editorTabs: Array<{ filePath: string; content: string; isActive: boolean }> = [];
-    if (activeTab?.kind === "editor" && activeTab.filePath) {
+    if (activeTab?.kind === "editor" && activeTab.filePath && WORKSPACE_POLICY_FILE_RE.test(activeTab.filePath)) {
       editorTabs.push({ filePath: activeTab.filePath, content: activeTab.content ?? "", isActive: true });
     }
     if (
       splitTab?.kind === "editor" &&
       splitTab.filePath &&
+      WORKSPACE_POLICY_FILE_RE.test(splitTab.filePath) &&
       !editorTabs.some((t) => pathsEqualCrossPlatform(t.filePath, splitTab.filePath!))
     ) {
       editorTabs.push({ filePath: splitTab.filePath, content: splitTab.content ?? "", isActive: false });
     }
+    if (editorTabs.length === 0) return;
 
     const timer = window.setTimeout(() => {
       const models = monaco.editor.getModels();
@@ -10984,13 +11013,13 @@ export const CenterWorkbench: React.FC = () => {
                     const curFile = useWorkbenchStore
                       .getState()
                       .openTabs.find((t) => t.id === useWorkbenchStore.getState().activeTabId)?.filePath;
-                    saveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
+                    scheduleSaveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
                   });
                   const d1 = editor.onDidChangeCursorPosition((ev) => {
                     setPrimaryCursorLine(ev.position.lineNumber);
                     const st = useWorkbenchStore.getState();
                     const curFile = st.openTabs.find((t) => t.id === st.activeTabId)?.filePath;
-                    saveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
+                    scheduleSaveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
                     if (st.focusedEditorPane !== "split") {
                       st.setCursorPos(ev.position.lineNumber, ev.position.column);
                     }
@@ -11444,12 +11473,12 @@ export const CenterWorkbench: React.FC = () => {
                       const dSplitScroll = editor.onDidScrollChange(() => {
                         const st = useWorkbenchStore.getState();
                         const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
-                        saveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
+                        scheduleSaveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
                       });
                       const dPos = editor.onDidChangeCursorPosition((e) => {
                         const st = useWorkbenchStore.getState();
                         const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
-                        saveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
+                        scheduleSaveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
                         if (st.focusedEditorPane === "split") {
                           st.setCursorPos(e.position.lineNumber, e.position.column);
                         }

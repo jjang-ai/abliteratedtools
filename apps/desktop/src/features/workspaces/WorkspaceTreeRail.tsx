@@ -41,7 +41,6 @@ import { isImeComposing } from "@/lib/ime";
 import { pathBasename, pathsEqualCrossPlatform } from "@/lib/pathUtils";
 import { revealInFileManagerLabel } from "@/lib/platform";
 import { sortThreadsPinnedFirst } from "@/lib/agentTelemetry";
-import { getPendingApprovalForThread } from "@/lib/toolPresentation";
 
 // Preserve sidebar expansion & search state seamlessly across IDE <-> Pure Harness switches
 const WORKSPACE_RAIL_MEMORY: {
@@ -77,6 +76,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
     registeredWorkspaces,
     workspaceCatalog,
     threads,
+    pendingApprovalsByThread,
     activeThreadId,
     activeRunIdsByThread,
     compactingThreads,
@@ -116,6 +116,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
       registeredWorkspaces: s.registeredWorkspaces,
       workspaceCatalog: s.workspaceCatalog,
       threads: s.threads,
+      pendingApprovalsByThread: s.pendingApprovalsByThread,
       activeThreadId: s.activeThreadId,
       activeRunIdsByThread: s.activeRunIdsByThread,
       compactingThreads: s.compactingThreads,
@@ -866,7 +867,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
   };
 
   const threadHasPendingApproval = (t: AgentThread): boolean =>
-    Boolean(getPendingApprovalForThread(t.id, threads));
+    (pendingApprovalsByThread[t.id] ?? 0) > 0;
 
   const submitPeerNote = () => {
     if (!peerNoteTarget || !peerNoteDraft.trim() || sendingNote) return;

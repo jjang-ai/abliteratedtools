@@ -43,7 +43,6 @@ export const StatusBar: React.FC = () => {
     activeSwarmCount,
     compactingCount,
     pendingApprovalCount,
-    firstPendingApprovalThreadId,
     activeRuntimeProbes,
     runningBgCount,
     proxyRunning,
@@ -108,21 +107,6 @@ export const StatusBar: React.FC = () => {
       const compactingIds = Object.keys(s.compactingThreads);
       const firstCompactingTid =
         compactingIds.find((tid) => tid !== s.activeThreadId) ?? compactingIds[0] ?? null;
-      let pendingApprovals = 0;
-      let firstApprovalTid: string | null = null;
-      for (const thr of s.threads) {
-        let thrHasPending = false;
-        for (const msg of thr.messages) {
-          if (!msg.toolCalls) continue;
-          for (const tc of msg.toolCalls) {
-            if (tc.status === "awaiting-approval") {
-              pendingApprovals += 1;
-              thrHasPending = true;
-            }
-          }
-        }
-        if (thrHasPending && !firstApprovalTid) firstApprovalTid = thr.id;
-      }
       return {
         gitSummary: s.gitSummary,
         findings: s.findings,
@@ -134,8 +118,7 @@ export const StatusBar: React.FC = () => {
         firstCompactingThreadId: firstCompactingTid,
         activeSwarmCount: liveSwarms,
         compactingCount: compactingIds.length,
-        pendingApprovalCount: pendingApprovals,
-        firstPendingApprovalThreadId: firstApprovalTid,
+        pendingApprovalCount: s.pendingApprovalCount,
         activeRuntimeProbes: s.agentActivity.activeRuntimeProbes,
         runningBgCount: s.bgProcesses.filter((p) => p.status === "running").length,
         proxyRunning: s.proxyRunning,

@@ -280,7 +280,7 @@ const CodeBlock: React.FC<{
   streaming?: boolean;
   onInsertInEditor?: (code: string) => void;
   onSendToTerminal?: (code: string) => void;
-}> = ({ lang, code, streaming = false, onInsertInEditor, onSendToTerminal }) => {
+}> = React.memo(({ lang, code, streaming = false, onInsertInEditor, onSendToTerminal }) => {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [expanded, setExpanded] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -508,7 +508,216 @@ const CodeBlock: React.FC<{
       )}
     </div>
   );
-};
+});
+CodeBlock.displayName = "CodeBlock";
+
+const MarkdownTextBlock: React.FC<{
+  text: string;
+  blockIdx: number;
+  onOpenFileRef?: OpenFileRefHandler;
+}> = React.memo(({ text, blockIdx: idx, onOpenFileRef }) => {
+  const lines = text.split("\n");
+  const elements: React.ReactNode[] = [];
+  let ulBuffer: React.ReactNode[] = [];
+  let olBuffer: React.ReactNode[] = [];
+  let quoteBuffer: React.ReactNode[] = [];
+  let tableBuffer: Array<{ raw: string; cells: string[] }> = [];
+
+  const flushUl = (keyBase: string) => {
+    if (ulBuffer.length > 0) {
+      elements.push(
+        <ul
+          key={`ul-${keyBase}`}
+          style={{ margin: "2px 0", paddingLeft: 16, display: "flex", flexDirection: "column", gap: 2 }}
+        >
+          {ulBuffer}
+        </ul>
+      );
+      ulBuffer = [];
+    }
+  };
+
+  const flushOl = (keyBase: string) => {
+    if (olBuffer.length > 0) {
+      elements.push(
+        <ol
+          key={`ol-${keyBase}`}
+          style={{ margin: "2px 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}
+        >
+          {olBuffer}
+        </ol>
+      );
+      olBuffer = [];
+    }
+  };
+
+  const flushQuote = (keyBase: string) => {
+    if (quoteBuffer.length > 0) {
+      elements.push(
+        <blockquote key={`bq-${keyBase}`} className="md-blockquote">
+          {quoteBuffer}
+        </blockquote>
+      );
+      quoteBuffer = [];
+    }
+  };
+
+  const flushTable = (keyBase: string) => {
+    if (tableBuffer.length === 0) return;
+    if (tableBuffer.length < 2) {
+      elements.push(<div key={`tbl-raw-${keyBase}`}>{renderInlineMarkdown(tableBuffer[0].raw, onOpenFileRef)}</div>);
+      tableBuffer = [];
+      return;
+    }
+    const [header, ...rest] = tableBuffer;
+    const bodyRows = rest.filter(
+      (row) => !row.cells.every((cell) => /^:?-{2,}:?$/.test(cell.trim()))
+    );
+    elements.push(
+      <div
+        key={`tbl-${keyBase}`}
+        className="ide-table-wrap"
+        tabIndex={0}
+        role="region"
+        aria-label="Markdown table"
+        style={{
+          margin: "4px 0",
+          maxWidth: "100%",
+          minWidth: 0,
+          background: "var(--bg-canvas)",
+          border: "1px solid var(--border-hairline)",
+          borderRadius: 4,
+          overflowWrap: "normal",
+          wordBreak: "normal",
+        }}
+      >
+        <table className="ide-table">
+          <thead>
+            <tr>
+              {header.cells.map((cell, ci) => (
+                <th key={ci} scope="col">{renderInlineMarkdown(cell.trim(), onOpenFileRef)}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {bodyRows.map((row, ri) => (
+              <tr key={ri}>
+                {row.cells.map((cell, ci) => (
+                  <td key={ci}>{renderInlineMarkdown(cell.trim(), onOpenFileRef)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+    tableBuffer = [];
+  };
+
+  const flushAll = (keyBase: string) => {
+    flushUl(keyBase);
+    flushOl(keyBase);
+    flushQuote(keyBase);
+    flushTable(keyBase);
+  };
+
+  lines.forEach((line, li) => {
+    const trimmed = line.trim();
+    const tableCells = splitMarkdownTableCells(trimmed);
+    if (tableCells) {
+      flushUl(`${idx}-${li}`);
+      flushOl(`${idx}-${li}`);
+      flushQuote(`${idx}-${li}`);
+      tableBuffer.push({ raw: line, cells: tableCells });
+      return;
+    }
+    flushTable(`${idx}-${li}`);
+
+    if (trimmed === ">" || trimmed.startsWith("> ")) {
+      flushUl(`${idx}-${li}`);
+      flushOl(`${idx}-${li}`);
+      const quoteText = trimmed.length > 1 ? trimmed.slice(2) : "";
+      quoteBuffer.push(
+        <div key={li}>
+          {quoteText ? renderInlineMarkdown(quoteText, onOpenFileRef) : <span style={{ display: "inline-block", height: 4 }} />}
+        </div>
+      );
+      return;
+    }
+    flushQuote(`${idx}-${li}`);
+
+    if (isHorizontalRuleLine(trimmed)) {
+      flushAll(`${idx}-${li}`);
+      elements.push(<hr key={li} className="md-hr" />);
+      return;
+    }
+
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      flushOl(`${idx}-${li}`);
+      ulBuffer.push(
+        <li key={li} style={{ color: "var(--ink-primary)" }}>
+          {renderInlineMarkdown(trimmed.slice(2), onOpenFileRef)}
+        </li>
+      );
+      return;
+    }
+    const olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+    if (olMatch) {
+      flushUl(`${idx}-${li}`);
+      olBuffer.push(
+        <li key={li} style={{ color: "var(--ink-primary)" }}>
+          {renderInlineMarkdown(olMatch[1], onOpenFileRef)}
+        </li>
+      );
+      return;
+    }
+    flushAll(`${idx}-${li}`);
+
+    if (!trimmed) {
+      elements.push(<div key={li} style={{ height: 3 }} />);
+      return;
+    }
+    if (trimmed.startsWith("### ")) {
+      elements.push(
+        <h4
+          key={li}
+          style={{
+            margin: "5px 0 1px",
+            fontWeight: 700,
+            fontSize: "var(--fs-md)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          {renderInlineMarkdown(trimmed.slice(4), onOpenFileRef)}
+        </h4>
+      );
+      return;
+    }
+    if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
+      const heading = trimmed.replace(/^#+\s+/, "");
+      elements.push(
+        <h3
+          key={li}
+          style={{
+            margin: "6px 0 2px",
+            fontWeight: 700,
+            fontSize: "var(--fs-md)",
+            color: "var(--accent-gold)",
+            fontFamily: "var(--font-display)",
+          }}
+        >
+          {renderInlineMarkdown(heading, onOpenFileRef)}
+        </h3>
+      );
+      return;
+    }
+    elements.push(<div key={li}>{renderInlineMarkdown(line, onOpenFileRef)}</div>);
+  });
+  flushAll(`${idx}-end`);
+
+  return <>{elements}</>;
+});
+MarkdownTextBlock.displayName = "MarkdownTextBlock";
 
 export interface RichMarkdownProps {
   content: string;
@@ -553,207 +762,14 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(({
             />
           );
         }
-
-        const lines = block.text.split("\n");
-        const elements: React.ReactNode[] = [];
-        let ulBuffer: React.ReactNode[] = [];
-        let olBuffer: React.ReactNode[] = [];
-        let quoteBuffer: React.ReactNode[] = [];
-        let tableBuffer: Array<{ raw: string; cells: string[] }> = [];
-
-        const flushUl = (keyBase: string) => {
-          if (ulBuffer.length > 0) {
-            elements.push(
-              <ul
-                key={`ul-${keyBase}`}
-                style={{ margin: "2px 0", paddingLeft: 16, display: "flex", flexDirection: "column", gap: 2 }}
-              >
-                {ulBuffer}
-              </ul>
-            );
-            ulBuffer = [];
-          }
-        };
-
-        const flushOl = (keyBase: string) => {
-          if (olBuffer.length > 0) {
-            elements.push(
-              <ol
-                key={`ol-${keyBase}`}
-                style={{ margin: "2px 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}
-              >
-                {olBuffer}
-              </ol>
-            );
-            olBuffer = [];
-          }
-        };
-
-        const flushQuote = (keyBase: string) => {
-          if (quoteBuffer.length > 0) {
-            elements.push(
-              <blockquote key={`bq-${keyBase}`} className="md-blockquote">
-                {quoteBuffer}
-              </blockquote>
-            );
-            quoteBuffer = [];
-          }
-        };
-
-        const flushTable = (keyBase: string) => {
-          if (tableBuffer.length === 0) return;
-          if (tableBuffer.length < 2) {
-            elements.push(<div key={`tbl-raw-${keyBase}`}>{renderInlineMarkdown(tableBuffer[0].raw, onOpenFileRef)}</div>);
-            tableBuffer = [];
-            return;
-          }
-          const [header, ...rest] = tableBuffer;
-          const bodyRows = rest.filter(
-            (row) => !row.cells.every((cell) => /^:?-{2,}:?$/.test(cell.trim()))
-          );
-          elements.push(
-            <div
-              key={`tbl-${keyBase}`}
-              className="ide-table-wrap"
-              tabIndex={0}
-              role="region"
-              aria-label="Markdown table"
-              style={{
-                margin: "4px 0",
-                maxWidth: "100%",
-                minWidth: 0,
-                background: "var(--bg-canvas)",
-                border: "1px solid var(--border-hairline)",
-                borderRadius: 4,
-                overflowWrap: "normal",
-                wordBreak: "normal",
-              }}
-            >
-              <table className="ide-table">
-                <thead>
-                  <tr>
-                    {header.cells.map((cell, ci) => (
-                      <th key={ci} scope="col">{renderInlineMarkdown(cell.trim(), onOpenFileRef)}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {bodyRows.map((row, ri) => (
-                    <tr key={ri}>
-                      {row.cells.map((cell, ci) => (
-                        <td key={ci}>{renderInlineMarkdown(cell.trim(), onOpenFileRef)}</td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-          tableBuffer = [];
-        };
-
-        const flushAll = (keyBase: string) => {
-          flushUl(keyBase);
-          flushOl(keyBase);
-          flushQuote(keyBase);
-          flushTable(keyBase);
-        };
-
-        lines.forEach((line, li) => {
-          const trimmed = line.trim();
-          const tableCells = splitMarkdownTableCells(trimmed);
-          if (tableCells) {
-            flushUl(`${idx}-${li}`);
-            flushOl(`${idx}-${li}`);
-            flushQuote(`${idx}-${li}`);
-            tableBuffer.push({ raw: line, cells: tableCells });
-            return;
-          }
-          flushTable(`${idx}-${li}`);
-
-          if (trimmed === ">" || trimmed.startsWith("> ")) {
-            flushUl(`${idx}-${li}`);
-            flushOl(`${idx}-${li}`);
-            const quoteText = trimmed.length > 1 ? trimmed.slice(2) : "";
-            quoteBuffer.push(
-              <div key={li}>
-                {quoteText ? renderInlineMarkdown(quoteText, onOpenFileRef) : <span style={{ display: "inline-block", height: 4 }} />}
-              </div>
-            );
-            return;
-          }
-          flushQuote(`${idx}-${li}`);
-
-          if (isHorizontalRuleLine(trimmed)) {
-            flushAll(`${idx}-${li}`);
-            elements.push(<hr key={li} className="md-hr" />);
-            return;
-          }
-
-          if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-            flushOl(`${idx}-${li}`);
-            ulBuffer.push(
-              <li key={li} style={{ color: "var(--ink-primary)" }}>
-                {renderInlineMarkdown(trimmed.slice(2), onOpenFileRef)}
-              </li>
-            );
-            return;
-          }
-          const olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
-          if (olMatch) {
-            flushUl(`${idx}-${li}`);
-            olBuffer.push(
-              <li key={li} style={{ color: "var(--ink-primary)" }}>
-                {renderInlineMarkdown(olMatch[1], onOpenFileRef)}
-              </li>
-            );
-            return;
-          }
-          flushAll(`${idx}-${li}`);
-
-          if (!trimmed) {
-            elements.push(<div key={li} style={{ height: 3 }} />);
-            return;
-          }
-          if (trimmed.startsWith("### ")) {
-            elements.push(
-              <h4
-                key={li}
-                style={{
-                  margin: "5px 0 1px",
-                  fontWeight: 700,
-                  fontSize: "var(--fs-md)",
-                  color: "var(--ink-primary)",
-                }}
-              >
-                {renderInlineMarkdown(trimmed.slice(4), onOpenFileRef)}
-              </h4>
-            );
-            return;
-          }
-          if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
-            const heading = trimmed.replace(/^#+\s+/, "");
-            elements.push(
-              <h3
-                key={li}
-                style={{
-                  margin: "6px 0 2px",
-                  fontWeight: 700,
-                  fontSize: "var(--fs-md)",
-                  color: "var(--accent-gold)",
-                  fontFamily: "var(--font-display)",
-                }}
-              >
-                {renderInlineMarkdown(heading, onOpenFileRef)}
-              </h3>
-            );
-            return;
-          }
-          elements.push(<div key={li}>{renderInlineMarkdown(line, onOpenFileRef)}</div>);
-        });
-        flushAll(`${idx}-end`);
-
-        return <React.Fragment key={idx}>{elements}</React.Fragment>;
+        return (
+          <MarkdownTextBlock
+            key={idx}
+            blockIdx={idx}
+            text={block.text}
+            onOpenFileRef={onOpenFileRef}
+          />
+        );
       })}
     </div>
   );

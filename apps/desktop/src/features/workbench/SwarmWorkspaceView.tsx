@@ -140,10 +140,16 @@ interface SwarmViewMemoryEntry {
   scrollByThread: Record<string, { scrollTop: number; nearBottom: boolean }>;
 }
 const SWARM_VIEW_MEMORY_BY_WORKSPACE = new Map<string, SwarmViewMemoryEntry>();
+const MAX_SWARM_VIEW_MEMORY_ENTRIES = 12;
 function readSwarmViewMemory(wsRoot: string): SwarmViewMemoryEntry {
   const key = wsRoot.trim() || "__default__";
   const existing = SWARM_VIEW_MEMORY_BY_WORKSPACE.get(key);
-  if (existing) return existing;
+  if (existing) {
+    // Refresh LRU order
+    SWARM_VIEW_MEMORY_BY_WORKSPACE.delete(key);
+    SWARM_VIEW_MEMORY_BY_WORKSPACE.set(key, existing);
+    return existing;
+  }
   const fresh: SwarmViewMemoryEntry = {
     viewMode: "lanes",
     selectedThreadId: null,
@@ -153,6 +159,10 @@ function readSwarmViewMemory(wsRoot: string): SwarmViewMemoryEntry {
     inspectorCollapsed: false,
     scrollByThread: {},
   };
+  if (SWARM_VIEW_MEMORY_BY_WORKSPACE.size >= MAX_SWARM_VIEW_MEMORY_ENTRIES) {
+    const oldestKey = SWARM_VIEW_MEMORY_BY_WORKSPACE.keys().next().value;
+    if (oldestKey !== undefined) SWARM_VIEW_MEMORY_BY_WORKSPACE.delete(oldestKey);
+  }
   SWARM_VIEW_MEMORY_BY_WORKSPACE.set(key, fresh);
   return fresh;
 }
@@ -580,10 +590,26 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       activeSession.coordinatorThreadId,
       ...activeSession.lanes.map((l) => l.threadId),
     ]);
+    let grewValid = true;
+    while (grewValid) {
+      grewValid = false;
+      for (const t of threads) {
+        if (t.parentThreadId && validIds.has(t.parentThreadId) && !validIds.has(t.id)) {
+          validIds.add(t.id);
+          grewValid = true;
+        }
+      }
+    }
     if (!selectedThreadId || !validIds.has(selectedThreadId)) {
       setSelectedThreadId(activeSession.lanes[0]?.threadId ?? activeSession.coordinatorThreadId);
     }
-  }, [activeSession, selectedThreadId]);
+  }, [activeSession, selectedThreadId, threads]);
+
+  const checkpointById = useMemo(() => {
+    const map = new Map<string, (typeof checkpoints)[number]>();
+    for (const cp of checkpoints) map.set(cp.id, cp);
+    return map;
+  }, [checkpoints]);
 
   const inspectedThread = useMemo(
     () => (selectedThreadId ? threads.find((t) => t.id === selectedThreadId) ?? null : null),
@@ -4517,7 +4543,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                             : null;
                                         if (!safeFile && !tc.checkpointId) return null;
                                         const chkId = tc.checkpointId ?? null;
-                                        const chkRecord = chkId ? checkpoints.find((c) => c.id === chkId) : undefined;
+                                        const chkRecord = chkId ? checkpointById.get(chkId) : undefined;
                                         const isReverted = !!chkRecord?.reverted;
                                         const isConfirmingRevert =
                                           !!chkId &&

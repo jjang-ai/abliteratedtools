@@ -1573,6 +1573,9 @@ export interface WorkbenchState {
 
   // Agent
   threads: AgentThread[];
+  pendingApprovalCount: number;
+  pendingApprovalsByThread: Record<string, number>;
+  totalAgentToolCalls: number;
   activeThreadId: string;
   attachedChips: ContextChip[];
   attachedChipsByThread: Record<string, ContextChip[]>;
@@ -2045,7 +2048,106 @@ function nowHHMM(): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
+const toolCallsStatCache = new WeakMap<
+  NonNullable<AgentMessage["toolCalls"]>,
+  { pendingApprovals: number; toolCalls: number }
+>();
+const msgStatCache = new WeakMap<AgentMessage, { pendingApprovals: number; toolCalls: number }>();
+const threadStatCache = new WeakMap<AgentThread, { pendingApprovals: number; toolCalls: number }>();
+
+function getThreadStatsCached(thr: AgentThread): { pendingApprovals: number; toolCalls: number } {
+  const hit = threadStatCache.get(thr);
+  if (hit) return hit;
+  let pendingApprovals = 0;
+  let toolCalls = 0;
+  for (const msg of thr.messages) {
+    let mHit = msgStatCache.get(msg);
+    if (!mHit) {
+      let mPend = 0;
+      let mTc = 0;
+      if (msg.toolCalls && msg.toolCalls.length > 0) {
+        let tcHit = toolCallsStatCache.get(msg.toolCalls);
+        if (!tcHit) {
+          let pend = 0;
+          for (const tc of msg.toolCalls) {
+            if (tc.status === "awaiting-approval") pend += 1;
+          }
+          tcHit = { pendingApprovals: pend, toolCalls: msg.toolCalls.length };
+          toolCallsStatCache.set(msg.toolCalls, tcHit);
+        }
+        mPend = tcHit.pendingApprovals;
+        mTc = tcHit.toolCalls;
+      }
+      mHit = { pendingApprovals: mPend, toolCalls: mTc };
+      msgStatCache.set(msg, mHit);
+    }
+    pendingApprovals += mHit.pendingApprovals;
+    toolCalls += mHit.toolCalls;
+  }
+  const out = { pendingApprovals, toolCalls };
+  threadStatCache.set(thr, out);
+  return out;
+}
+
+function deriveThreadAggregateCounters(
+  threads: readonly AgentThread[],
+  prevByThread: Record<string, number>
+): {
+  pendingApprovalCount: number;
+  pendingApprovalsByThread: Record<string, number>;
+  totalAgentToolCalls: number;
+} {
+  let pendingApprovalCount = 0;
+  let totalAgentToolCalls = 0;
+  let nextByThread: Record<string, number> = {};
+  let nextCount = 0;
+  for (const thr of threads) {
+    const st = getThreadStatsCached(thr);
+    totalAgentToolCalls += st.toolCalls;
+    if (st.pendingApprovals > 0) {
+      pendingApprovalCount += st.pendingApprovals;
+      nextByThread[thr.id] = st.pendingApprovals;
+      nextCount += 1;
+    }
+  }
+  const prevKeys = Object.keys(prevByThread);
+  if (
+    prevKeys.length === nextCount &&
+    prevKeys.every((k) => prevByThread[k] === nextByThread[k])
+  ) {
+    nextByThread = prevByThread;
+  }
+  return { pendingApprovalCount, pendingApprovalsByThread: nextByThread, totalAgentToolCalls };
+}
+
+export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
+  const set: typeof rawSet = (partial, replace) => {
+    if (replace) {
+      return rawSet(partial as never, true as never);
+    }
+    return rawSet((prev) => {
+      const patch = typeof partial === "function" ? partial(prev) : partial;
+      if (!patch || patch === prev) return patch;
+      if ("threads" in patch && patch.threads && patch.threads !== prev.threads) {
+        const derived = deriveThreadAggregateCounters(
+          patch.threads,
+          prev.pendingApprovalsByThread
+        );
+        if (
+          derived.pendingApprovalCount !== prev.pendingApprovalCount ||
+          derived.pendingApprovalsByThread !== prev.pendingApprovalsByThread ||
+          derived.totalAgentToolCalls !== prev.totalAgentToolCalls
+        ) {
+          return { ...patch, ...derived };
+        }
+      }
+      return patch;
+    });
+  };
+  return {
+  pendingApprovalCount: 0,
+  pendingApprovalsByThread: {},
+  totalAgentToolCalls: 0,
   leftOpen: INITIAL_LAYOUT.leftOpen,
   leftWidth: INITIAL_LAYOUT.leftWidth,
   bottomOpen: INITIAL_LAYOUT.bottomOpen,
@@ -2811,6 +2913,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         cancelledPendingSeqByThread.clear();
         lifecycleCancelSeqByThread.clear();
         activeTurnRecoveryByThread.clear();
+        lastFatalCompactionErrorByThread.clear();
         activeSynthesisRunIdBySwarm.clear();
         deferredAutoSynthSwarms.clear();
         reloadSeqByTab.clear();
@@ -3038,6 +3141,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         cancelledPendingSeqByThread.clear();
         lifecycleCancelSeqByThread.clear();
         activeTurnRecoveryByThread.clear();
+        lastFatalCompactionErrorByThread.clear();
         activeSynthesisRunIdBySwarm.clear();
         deferredAutoSynthSwarms.clear();
         reloadSeqByTab.clear();
@@ -5149,7 +5253,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  closeTab: (id) =>
+  closeTab: (id) => {
+    reloadSeqByTab.delete(id);
     set((s) => {
       const idx = s.openTabs.findIndex((t) => t.id === id);
       const closing = idx >= 0 ? s.openTabs[idx] : undefined;
@@ -5185,7 +5290,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         agentActivity: pruneTouchedTabs(s.agentActivity, next),
         ...(next.length === 0 && !s.newFilePromptOpen ? { harnessPeekOpen: false } : {}),
       };
-    }),
+    });
+  },
 
   setActiveTab: (activeTabId) =>
     set((s) => {
@@ -6033,6 +6139,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       clearThreadPendingDeltas(delId);
       lifecycleCancelSeqByThread.set(delId, (lifecycleCancelSeqByThread.get(delId) ?? 0) + 1);
       activeDispatchSeqByThread.delete(delId);
+      lastFatalCompactionErrorByThread.delete(delId);
       cancelledPendingSeqByThread.delete(delId);
       activeTurnRecoveryByThread.delete(delId);
     }
@@ -14369,4 +14476,5 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (s.settings.srVerbosity === "essential" && level === "verbose") return s;
       return { srAnnouncement };
     }),
-}));
+  };
+});

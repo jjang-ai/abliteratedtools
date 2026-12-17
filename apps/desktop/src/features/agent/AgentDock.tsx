@@ -1167,6 +1167,13 @@ export const AgentDock: React.FC<{
     setPendingRevertKey(null);
   }, [workspaceRoot, activeRunId, anyAgentRunning, revertingCheckpoints]);
 
+  // Prebuild O(1) checkpoint lookup Map across all ToolCall cards in the active conversation
+  const checkpointById = React.useMemo(() => {
+    const map = new Map<string, (typeof checkpoints)[number]>();
+    for (const cp of checkpoints) map.set(cp.id, cp);
+    return map;
+  }, [checkpoints]);
+
   // Precompute per-turn file summaries with O(1) per-message cache hit across keystrokes/250ms ticks/streaming
   const turnFileChangesByMsgId = React.useMemo(() => {
     const out = new Map<string, TurnFileChangesSummary>();
@@ -5398,7 +5405,7 @@ export const AgentDock: React.FC<{
                         )
                       : null;
                     const cpRecord = tc.checkpointId
-                      ? checkpoints.find((c) => c.id === tc.checkpointId)
+                      ? checkpointById.get(tc.checkpointId)
                       : undefined;
                     const isReverted = Boolean(cpRecord?.reverted);
                     const revertKey = tc.checkpointId ? `tc:${tc.id}` : "";

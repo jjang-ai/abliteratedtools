@@ -321,7 +321,7 @@ const SinglePtyView: React.FC<{
             return;
           }
           if (window.confirm(`Open external URL from terminal output?\n\n${parsed.href}`)) {
-            void ipc.openExternalUrl(parsed.href).catch(() => {
+            void ipc.openUserConfirmedUrl(parsed.href).catch(() => {
               useWorkbenchStore.getState().pushToast("error", "Failed to open external URL");
             });
           }
@@ -886,12 +886,6 @@ export const BottomDrawer: React.FC = () => {
     announce,
   } = useWorkbenchStore(
     useShallow((s) => {
-      let toolCallCount = 0;
-      for (const t of s.threads) {
-        for (const m of t.messages) {
-          if (m.toolCalls?.length) toolCallCount += m.toolCalls.length;
-        }
-      }
       const needThreads =
         s.shellMode === "ide" && s.bottomOpen && s.activeBottomTab === "tool-runs";
       return {
@@ -914,7 +908,7 @@ export const BottomDrawer: React.FC = () => {
         engagementName: s.engagementName,
         scopeRules: s.scopeRules,
         threads: needThreads ? s.threads : EMPTY_DRAWER_THREADS,
-        totalAgentToolCalls: toolCallCount,
+        totalAgentToolCalls: s.totalAgentToolCalls,
         activeThreadId: s.activeThreadId,
         pendingTerminalPaste: s.pendingTerminalPaste,
         pendingProblemsSeverity: s.pendingProblemsSeverity,
