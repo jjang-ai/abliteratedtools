@@ -4942,6 +4942,7 @@ async fn exec_http_security_audit(
             mandatory_scope_attestation: extras.mandatory_scope_attestation,
             insecure_tls,
             timeout_secs: None,
+            ..Default::default()
         },
         use_proxy_pool,
     )
@@ -5163,6 +5164,7 @@ async fn exec_http_security_audit(
                     mandatory_scope_attestation: extras.mandatory_scope_attestation,
                     insecure_tls,
                     timeout_secs: Some(10),
+                    ..Default::default()
                 },
                 use_proxy_pool,
             )

@@ -6595,6 +6595,7 @@ pub async fn execute_tool(
                                 mandatory_scope_attestation: extras.mandatory_scope_attestation,
                                 insecure_tls,
                                 timeout_secs: Some(20),
+                                ..Default::default()
                             },
                             use_proxy_pool,
                         )
@@ -6758,6 +6759,13 @@ pub async fn execute_tool(
                     timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
                     max_rate,
                     proxy_url: effective_proxy_url,
+                    include_info: args.get("include_info").and_then(Value::as_bool),
+                    follow_redirects: args.get("follow_redirects").and_then(Value::as_bool),
+                    headers: args.get("headers").and_then(Value::as_object).map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    }),
                 },
             )
             .await;
@@ -6935,6 +6943,7 @@ pub async fn execute_tool(
                         mandatory_scope_attestation: extras.mandatory_scope_attestation,
                         insecure_tls,
                         timeout_secs,
+                        ..Default::default()
                     },
                     use_proxy_pool,
                 )

@@ -19583,6 +19583,7 @@ mod live_tests {
                 mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
+                ..Default::default()
             },
             true,
         )
@@ -20993,6 +20994,7 @@ mod live_tests {
                 mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
+                ..Default::default()
             },
         )
         .await;

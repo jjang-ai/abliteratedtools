@@ -11,15 +11,16 @@ use abliterated_platform::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use url::Url;
+use uuid::Uuid;
 
 static ACTIVE_SCANNER_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
@@ -109,6 +110,12 @@ pub struct ScannerRunRequest {
     pub max_rate: Option<u32>,
     #[serde(default)]
     pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub include_info: Option<bool>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +408,27 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "BLOCKED proxy_url host '{host}': scanner proxy_url is restricted strictly to loopback (127.0.0.1 / ::1 / localhost) to prevent RoE/SSRF bypass"
             ));
         }
+        let port = u
+            .port_or_known_default()
+            .ok_or_else(|| "proxy_url missing valid port".to_string())?;
+        let matches_local_mitm = crate::proxy::active_local_proxy_port() == Some(port);
+        let matches_pool_loopback = crate::proxy_pool::global_proxy_pool()
+            .snapshot()
+            .entries
+            .iter()
+            .any(|e| {
+                e.enabled
+                    && e.port == port
+                    && matches!(
+                        e.host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase().as_str(),
+                        "127.0.0.1" | "::1" | "localhost"
+                    )
+            });
+        if !matches_local_mitm && !matches_pool_loopback {
+            return Err(format!(
+                "BLOCKED proxy_url port {port}: must match the active local MITM proxy or an enabled loopback proxy in Proxy Pool"
+            ));
+        }
         Ok(Some(u.to_string()))
     };
     let validated_proxy_url = match sanitize_proxy_url(req.proxy_url.as_deref()) {
@@ -419,6 +447,18 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             };
         }
     };
+    // RAII cleanup guard for temp JSON reports written by gitleaks / aderyn
+    struct TempReportGuard(Option<PathBuf>);
+    impl Drop for TempReportGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut temp_report_guard = TempReportGuard(None);
+    let mut extra_warnings: Vec<String> = Vec::new();
+    let mut redacted_header_values: Vec<String> = Vec::new();
     let local_scan_target = if !is_network {
         req.target
             .as_deref()
@@ -440,10 +480,92 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         canon_ws_str.clone()
     };
 
+    let sanitize_scanner_headers = |hdrs: Option<&HashMap<String, String>>| -> Vec<(String, String)> {
+        let Some(map) = hdrs else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (k, v) in map.iter().take(16) {
+            let kt: String = k.trim().chars().filter(|c| !matches!(c, '\r' | '\n' | '\0' | ':')).collect();
+            let vt: String = v.trim().chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect();
+            if !kt.is_empty() && !vt.is_empty() && kt.len() <= 128 && vt.len() <= 4096 {
+                out.push((kt, vt));
+            }
+        }
+        out
+    };
+
     let (bin, args): (&str, Vec<String>) = match req.tool_id.as_str() {
         "semgrep" => {
-            let cfg = sanitize_flag_token(req.config.as_deref(), true)
-                .unwrap_or_else(|| "auto".to_string());
+            let cfg = match req.config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => "auto".to_string(),
+                Some(raw_cfg) => {
+                    let is_safe_registry = raw_cfg == "auto"
+                        || ((raw_cfg.starts_with("p/") || raw_cfg.starts_with("r/"))
+                            && !raw_cfg.contains("..")
+                            && raw_cfg.len() <= 160
+                            && raw_cfg.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')
+                            }));
+                    if is_safe_registry {
+                        raw_cfg.to_string()
+                    } else if raw_cfg.contains("://") || raw_cfg.starts_with('-') {
+                        let reason = format!(
+                            "BLOCKED semgrep --config '{raw_cfg}': remote URLs and flag arguments are forbidden; use 'auto', 'p/<ruleset>', 'r/<rule>', or a workspace .yml/.yaml rules file"
+                        );
+                        return ScannerRunResult {
+                            ok: false,
+                            blocked_by_scope: true,
+                            tool_id: req.tool_id,
+                            command_preview: format!("BLOCKED semgrep config ({reason})"),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            rows: Vec::new(),
+                            raw_summary: reason.clone(),
+                            error: Some(reason),
+                            partial: false,
+                        };
+                    } else {
+                        let cand = if Path::new(raw_cfg).is_absolute() {
+                            PathBuf::from(raw_cfg)
+                        } else {
+                            canon_ws.join(raw_cfg)
+                        };
+                        let lower_ext = cand
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase());
+                        let valid_yaml = matches!(lower_ext.as_deref(), Some("yml" | "yaml"));
+                        let canon_cfg = std::fs::canonicalize(&cand).ok().filter(|p| {
+                            valid_yaml
+                                && p.is_file()
+                                && !is_protected_credential_path(p)
+                                && abliterated_platform::path_starts_with_platform(
+                                    &normalize_path_for_compare(p),
+                                    &canon_ws,
+                                )
+                        });
+                        match canon_cfg {
+                            Some(p) => normalize_path_for_compare(&p).to_string_lossy().to_string(),
+                            None => {
+                                let reason = format!(
+                                    "BLOCKED semgrep --config '{raw_cfg}': only 'auto', 'p/*', 'r/*', or a .yml/.yaml rules file inside the active workspace is permitted"
+                                );
+                                return ScannerRunResult {
+                                    ok: false,
+                                    blocked_by_scope: true,
+                                    tool_id: req.tool_id,
+                                    command_preview: format!("BLOCKED semgrep config ({reason})"),
+                                    duration_ms: started.elapsed().as_millis() as u64,
+                                    rows: Vec::new(),
+                                    raw_summary: reason.clone(),
+                                    error: Some(reason),
+                                    partial: false,
+                                };
+                            }
+                        }
+                    }
+                }
+            };
             (
                 "semgrep",
                 vec![
@@ -458,6 +580,13 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             )
         }
         "gitleaks" => {
+            let report_file = std::env::temp_dir().join(format!(
+                "ablit-gitleaks-{}-{}.json",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            let report_str = report_file.to_string_lossy().to_string();
+            temp_report_guard.0 = Some(report_file);
             let mut g_args = vec!["detect".into(), "--source".into(), local_scan_target.clone()];
             if !req.scan_git.unwrap_or(false) {
                 g_args.push("--no-git".into());
@@ -466,7 +595,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "--report-format".into(),
                 "json".into(),
                 "--report-path".into(),
-                "-".into(),
+                report_str,
             ]);
             ("gitleaks", g_args)
         }
@@ -490,19 +619,50 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "-".into(),
             ],
         ),
-        "aderyn" => (
-            "aderyn",
-            vec![
-                "--stdout".into(),
-                "--output".into(),
-                "report.json".into(),
-                local_scan_target.clone(),
-            ],
-        ),
-        "forge" => (
-            "forge",
-            vec!["test".into(), "--json".into()],
-        ),
+        "aderyn" => {
+            let report_file = std::env::temp_dir().join(format!(
+                "ablit-aderyn-{}-{}.json",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            let report_str = report_file.to_string_lossy().to_string();
+            temp_report_guard.0 = Some(report_file);
+            (
+                "aderyn",
+                vec![
+                    "--output".into(),
+                    report_str,
+                    local_scan_target.clone(),
+                ],
+            )
+        }
+        "forge" => {
+            // Check foundry.toml for `ffi = true` and neutralize via FOUNDRY_FFI=false below!
+            if let Ok(toml_txt) = std::fs::read_to_string(canon_ws.join("foundry.toml")) {
+                let has_ffi_true = toml_txt.lines().any(|l| {
+                    let clean = l.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+                    clean.starts_with("ffi")
+                        && clean.contains('=')
+                        && clean.split('=').nth(1).is_some_and(|v| v.trim() == "true")
+                });
+                if has_ffi_true {
+                    extra_warnings.push(
+                        "Neutralized untrusted `ffi = true` in foundry.toml via FOUNDRY_FFI=false".into(),
+                    );
+                }
+            }
+            let mut f_args = vec!["test".into(), "--json".into()];
+            if local_scan_target != canon_ws_str && local_scan_target.ends_with(".sol") {
+                if let Ok(rel) = Path::new(&local_scan_target).strip_prefix(&canon_ws) {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_s.is_empty() && !rel_s.starts_with('-') {
+                        f_args.push("--match-path".into());
+                        f_args.push(rel_s);
+                    }
+                }
+            }
+            ("forge", f_args)
+        }
         "nmap" => {
             let host = validated_host.unwrap_or_default();
             let raw_target = req.target.as_deref().unwrap_or("");
@@ -531,12 +691,24 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                     };
                 }
             };
-            if let Some(custom_ports) = sanitize_flag_token(req.ports.as_deref(), true) {
-                if port_args.first().map(String::as_str) == Some("--top-ports")
-                    && !crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
-                    && custom_ports.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
-                {
-                    port_args = vec!["-p".into(), custom_ports];
+            if let Some(raw_ports) = req.ports.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let sanitized = sanitize_flag_token(Some(raw_ports), true);
+                if let Some(custom_ports) = sanitized.filter(|p| {
+                    p.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+                }) {
+                    if port_args.first().map(String::as_str) == Some("--top-ports")
+                        && !crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
+                    {
+                        port_args = vec!["-p".into(), custom_ports];
+                    } else {
+                        extra_warnings.push(format!(
+                            "Ignored custom ports '{raw_ports}' because target/RoE restricts allowed ports"
+                        ));
+                    }
+                } else {
+                    extra_warnings.push(format!(
+                        "Ignored invalid custom ports spec '{raw_ports}' (expected digits, commas, and ranges like 80,443,8000-8080)"
+                    ));
                 }
             }
             let mut nmap_args = vec!["-sT".into(), "-Pn".into()];
@@ -577,16 +749,33 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 };
             }
             let safe_url = validated_url.map(|u| u.to_string()).unwrap_or_default();
+            let sev_arg = if req.include_info.unwrap_or(false) {
+                "info,low,medium,high,critical"
+            } else {
+                "low,medium,high,critical"
+            };
             let mut n_args = vec![
                 "-u".into(),
                 safe_url,
                 "-jsonl".into(),
                 "-silent".into(),
                 "-duc".into(),
-                "-disable-redirects".into(),
                 "-severity".into(),
-                "low,medium,high,critical".into(),
+                sev_arg.into(),
             ];
+            if !req.follow_redirects.unwrap_or(false) {
+                n_args.push("-disable-redirects".into());
+            } else {
+                n_args.push("-follow-host-redirects".into());
+                n_args.push("-max-redirects".into());
+                n_args.push("5".into());
+            }
+            for (hk, hv) in sanitize_scanner_headers(req.headers.as_ref()) {
+                n_args.push("-H".into());
+                let pair = format!("{hk}: {hv}");
+                redacted_header_values.push(pair.clone());
+                n_args.push(pair);
+            }
             if let Some(tags) = sanitize_flag_token(req.tags.as_deref(), true) {
                 n_args.push("-tags".into());
                 n_args.push(tags);
@@ -602,6 +791,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             ("nuclei", n_args)
         }
         "httpx" => {
+            let host = validated_host.unwrap_or_default();
             let safe_url = validated_url.map(|u| u.to_string()).unwrap_or_default();
             let mut h_args = vec![
                 "-u".into(),
@@ -613,6 +803,19 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "-title".into(),
                 "-tech-detect".into(),
             ];
+            if req.follow_redirects.unwrap_or(false)
+                && !crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
+            {
+                h_args.push("-follow-host-redirects".into());
+                h_args.push("-max-redirects".into());
+                h_args.push("5".into());
+            }
+            for (hk, hv) in sanitize_scanner_headers(req.headers.as_ref()) {
+                h_args.push("-H".into());
+                let pair = format!("{hk}: {hv}");
+                redacted_header_values.push(pair.clone());
+                h_args.push(pair);
+            }
             if let Some(rl) = req.max_rate.filter(|&r| r > 0) {
                 h_args.push("-rl".into());
                 h_args.push(rl.clamp(1, 150).to_string());
@@ -664,6 +867,12 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "-d".into(),
                 "2".into(),
             ];
+            for (hk, hv) in sanitize_scanner_headers(req.headers.as_ref()) {
+                k_args.push("-H".into());
+                let pair = format!("{hk}: {hv}");
+                redacted_header_values.push(pair.clone());
+                k_args.push(pair);
+            }
             if let Some(rl) = req.max_rate.filter(|&r| r > 0) {
                 k_args.push("-rl".into());
                 k_args.push(rl.clamp(1, 150).to_string());
@@ -713,7 +922,18 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             );
         }
     };
-    let command_preview = format!("{bin} {}", args.join(" "));
+    let preview_args: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if redacted_header_values.contains(a) {
+                let key = a.split(':').next().unwrap_or("Header");
+                format!("{key}: [redacted]")
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    let command_preview = format!("{bin} {}", preview_args.join(" "));
     let mut cmd = Command::new(&resolved_bin);
     #[cfg(windows)]
     cmd.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
@@ -733,6 +953,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     cmd.env("CLICOLOR", "0");
     cmd.env("TERM", "dumb");
     cmd.env("CI", "true");
+    if bin == "forge" {
+        // Hard-neutralize untrusted `ffi = true` in repo foundry.toml so `forge test` cannot execute arbitrary shell code
+        cmd.env("FOUNDRY_FFI", "false");
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -809,13 +1033,19 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
 
     let stdout = abliterated_platform::strip_ansi_escape_sequences(&String::from_utf8_lossy(&stdout_bytes));
     let stderr = abliterated_platform::strip_ansi_escape_sequences(&String::from_utf8_lossy(&stderr_bytes));
+    let temp_report_text: Option<String> = temp_report_guard
+        .0
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .filter(|b| !b.is_empty() && b.len() <= MAX_SCANNER_STDOUT_BYTES)
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
 
     let rows = match req.tool_id.as_str() {
         "semgrep" => parse_semgrep_json(&stdout),
-        "gitleaks" => parse_gitleaks_json(&stdout),
+        "gitleaks" => parse_gitleaks_json(temp_report_text.as_deref().unwrap_or(&stdout)),
         "trivy" => parse_trivy_json(&stdout),
         "slither" => parse_slither_json(&stdout),
-        "aderyn" => parse_aderyn_json(&stdout),
+        "aderyn" => parse_aderyn_json(temp_report_text.as_deref().unwrap_or(&stdout)),
         "forge" => parse_forge_test_json(&stdout),
         "nmap" => parse_nmap_greppable(&stdout),
         "nuclei" => parse_nuclei_jsonl(&stdout),
@@ -825,7 +1055,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         _ => Vec::new(),
     };
 
-    let summary_text = if !rows.is_empty() {
+    let mut summary_text = if !rows.is_empty() {
         if timed_out {
             format!(
                 "Parsed {} partial finding(s) from {} before {}s timeout",
@@ -845,6 +1075,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     } else {
         format!("{bin} completed with 0 findings")
     };
+    if !extra_warnings.is_empty() {
+        summary_text.push_str(" · Note: ");
+        summary_text.push_str(&extra_warnings.join("; "));
+    }
 
     let error_msg = if timed_out {
         Some(format!(
@@ -1080,9 +1314,21 @@ pub fn parse_nmap_greppable(raw: &str) -> Vec<ScannerFindingRow> {
                     let port = fields[0];
                     let proto = fields[2];
                     let svc = fields[4];
-                    let title_raw = format!("Open Port {port}/{proto} ({svc})");
+                    let version = fields.get(6).copied().unwrap_or("").trim();
+                    let title_raw = if version.is_empty() {
+                        format!("Open Port {port}/{proto} ({svc})")
+                    } else {
+                        format!("Open Port {port}/{proto} ({svc} — {version})")
+                    };
                     let target_raw = format!("{host}:{port}");
-                    let detail_raw = format!("Service '{}' listening on {host}:{port}/{proto}", svc);
+                    let detail_raw = if version.is_empty() {
+                        format!("Service '{}' listening on {host}:{port}/{proto}", svc)
+                    } else {
+                        format!(
+                            "Service '{}' ({version}) listening on {host}:{port}/{proto}",
+                            svc
+                        )
+                    };
                     out.push(ScannerFindingRow {
                         id: clip_scanner_field(&format!("nmap-{host}-{port}"), 256),
                         tool: "nmap".into(),
@@ -1294,7 +1540,13 @@ fn parse_aderyn_json(raw: &str) -> Vec<ScannerFindingRow> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (bucket, sev) in [("high_issues", "high"), ("low_issues", "low")] {
+    for (bucket, sev) in [
+        ("critical_issues", "critical"),
+        ("high_issues", "high"),
+        ("medium_issues", "medium"),
+        ("low_issues", "low"),
+        ("nc_issues", "info"),
+    ] {
         if let Some(issues) = val.get(bucket).and_then(|b| b.get("issues")).and_then(Value::as_array) {
             for issue in issues {
                 let title = issue.get("title").and_then(Value::as_str).unwrap_or("Aderyn finding");
@@ -1665,5 +1917,48 @@ mod tests {
         assert!(parsed[0].title.chars().count() <= 512);
         assert!(parsed[0].target.chars().count() <= 512);
         assert!(parsed[0].detail.chars().count() <= 2048);
+
+        // Nmap parser preserves fields[6] service version banner
+        let nmap_v = "Host: 127.0.0.1 ()\tPorts: 22/open/tcp//ssh//OpenSSH 9.6p1/\n";
+        let nmap_rows = parse_nmap_greppable(nmap_v);
+        assert_eq!(nmap_rows.len(), 1);
+        assert!(nmap_rows[0].title.contains("OpenSSH 9.6p1"));
+        assert!(nmap_rows[0].detail.contains("OpenSSH 9.6p1"));
+
+        // Aderyn parser reads all 5 severity buckets (critical/high/medium/low/nc)
+        let aderyn_raw = serde_json::json!({
+            "critical_issues": { "issues": [{ "title": "Crit", "description": "d", "instances": [{ "contract_path": "Vault.sol", "line_no": 12 }] }] },
+            "medium_issues": { "issues": [{ "title": "Med", "description": "d", "instances": [{ "contract_path": "Vault.sol", "line_no": 24 }] }] },
+            "nc_issues": { "issues": [{ "title": "NC", "description": "d", "instances": [{ "contract_path": "Vault.sol", "line_no": 36 }] }] }
+        })
+        .to_string();
+        let aderyn_rows = parse_aderyn_json(&aderyn_raw);
+        assert_eq!(aderyn_rows.len(), 3);
+        assert_eq!(aderyn_rows[0].severity, "critical");
+        assert_eq!(aderyn_rows[1].severity, "medium");
+        assert_eq!(aderyn_rows[2].severity, "info");
+
+        // Semgrep blocks remote URL and out-of-workspace --config (SSRF/file-read prevention)
+        let tmp_ws = std::env::temp_dir().join(format!("ablit-semgrep-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_ws);
+        let blocked_cfg = run_structured_scanner(ScannerRunRequest {
+            tool_id: "semgrep".into(),
+            workspace_root: tmp_ws.to_string_lossy().to_string(),
+            config: Some("https://evil.example/rules.yaml".into()),
+            scrub_env: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(blocked_cfg.blocked_by_scope);
+        let blocked_etc = run_structured_scanner(ScannerRunRequest {
+            tool_id: "semgrep".into(),
+            workspace_root: tmp_ws.to_string_lossy().to_string(),
+            config: Some("/etc/passwd".into()),
+            scrub_env: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(blocked_etc.blocked_by_scope);
+        let _ = std::fs::remove_dir_all(&tmp_ws);
     }
 }

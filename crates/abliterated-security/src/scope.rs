@@ -165,11 +165,20 @@ fn ip_is_forbidden_agent_allow(ip: IpAddr) -> bool {
         Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
         Ipv4Net::new(std::net::Ipv4Addr::new(100, 100, 100, 200), 32).unwrap(),
         Ipv4Net::new(std::net::Ipv4Addr::new(0, 0, 0, 0), 8).unwrap(),
+        Ipv4Net::new(std::net::Ipv4Addr::new(224, 0, 0, 0), 4).unwrap(),
     ];
     let blocked_v6: &[Ipv6Net] = &[
         Ipv6Net::new(std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128).unwrap(),
         Ipv6Net::new(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
         Ipv6Net::new(std::net::Ipv6Addr::UNSPECIFIED, 128).unwrap(),
+        // NAT64 (RFC 6052 well-known & RFC 8215 local-use), 6to4 (RFC 3056), Teredo (RFC 4380),
+        // SIIT IPv4-translated (RFC 2765), and IPv6 multicast (ff00::/8)
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 0), 32).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).unwrap(),
     ];
     match ip {
         IpAddr::V4(v4) => blocked_v4.iter().any(|net| net.contains(&v4)),
@@ -178,6 +187,11 @@ fn ip_is_forbidden_agent_allow(ip: IpAddr) -> bool {
                 if blocked_v4.iter().any(|net| net.contains(&mapped)) {
                     return true;
                 }
+            }
+            // Deprecated IPv4-compatible IPv6 (`::/96`, e.g. `::169.254.169.254`), excluding `::1` loopback
+            let segs = v6.segments();
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() {
+                return true;
             }
             blocked_v6.iter().any(|net| net.contains(&v6))
         }
@@ -189,11 +203,18 @@ fn net_intersects_forbidden_agent_allow(net: IpNet) -> Result<(), String> {
         Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
         Ipv4Net::new(std::net::Ipv4Addr::new(100, 100, 100, 200), 32).unwrap(),
         Ipv4Net::new(std::net::Ipv4Addr::new(0, 0, 0, 0), 8).unwrap(),
+        Ipv4Net::new(std::net::Ipv4Addr::new(224, 0, 0, 0), 4).unwrap(),
     ];
     let blocked_v6: &[Ipv6Net] = &[
         Ipv6Net::new(std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128).unwrap(),
         Ipv6Net::new(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
         Ipv6Net::new(std::net::Ipv6Addr::UNSPECIFIED, 128).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 0), 32).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).unwrap(),
     ];
     match net {
         IpNet::V4(v4net) => {
@@ -206,7 +227,7 @@ fn net_intersects_forbidden_agent_allow(net: IpNet) -> Result<(), String> {
             for b in blocked_v4 {
                 if v4net.contains(&b.addr()) || b.contains(&v4net.addr()) {
                     return Err(
-                        "Refusing CIDR overlapping cloud metadata, link-local, or unspecified space in agent ALLOW rule."
+                        "Refusing CIDR overlapping cloud metadata, link-local, multicast, or unspecified space in agent ALLOW rule."
                             .to_string(),
                     );
                 }
@@ -219,25 +240,44 @@ fn net_intersects_forbidden_agent_allow(net: IpNet) -> Result<(), String> {
                     v6net.prefix_len()
                 ));
             }
-            if let Some(mapped) = v6net.addr().to_ipv4_mapped() {
-                if ip_is_forbidden_agent_allow(IpAddr::V4(mapped)) {
-                    return Err(
-                        "Refusing IPv4-mapped IPv6 CIDR overlapping cloud metadata or unspecified space in agent ALLOW rule."
-                            .to_string(),
-                    );
-                }
-            }
             let v4_mapped_prefix =
                 Ipv6Net::new(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96).unwrap();
-            if v6net.contains(&v4_mapped_prefix.addr()) {
+            // Project any sub-/96 IPv4-mapped IPv6 CIDR (e.g. `::ffff:169.0.0.0/104`) into an
+            // equivalent IPv4 CIDR and recurse so sub-prefix overlaps with IMDS/link-local are caught!
+            if v6net.prefix_len() >= 96 && v4_mapped_prefix.contains(&v6net.network()) {
+                if let Some(mapped_v4) = v6net.network().to_ipv4_mapped() {
+                    let v4_prefix = v6net.prefix_len() - 96;
+                    if let Ok(projected) = Ipv4Net::new(mapped_v4, v4_prefix) {
+                        net_intersects_forbidden_agent_allow(IpNet::V4(projected))?;
+                    } else {
+                        return Err(
+                            "Refusing invalid IPv4-mapped IPv6 CIDR in agent ALLOW rule."
+                                .to_string(),
+                        );
+                    }
+                }
+            } else if v6net.contains(&v4_mapped_prefix.network()) {
                 return Err(
                     "Refusing broad IPv4-mapped IPv6 CIDR in agent ALLOW rule.".to_string(),
                 );
             }
+            // Block any CIDR intersecting deprecated IPv4-compatible `::/96` except exact loopback `::1/128`.
+            let v4_compat_prefix =
+                Ipv6Net::new(std::net::Ipv6Addr::UNSPECIFIED, 96).unwrap();
+            let exact_loopback_v6 =
+                Ipv6Net::new(std::net::Ipv6Addr::LOCALHOST, 128).unwrap();
+            if v6net != exact_loopback_v6
+                && (v6net.contains(&v4_compat_prefix.network())
+                    || v4_compat_prefix.contains(&v6net.network()))
+            {
+                return Err(
+                    "Refusing IPv4-compatible IPv6 CIDR in agent ALLOW rule.".to_string(),
+                );
+            }
             for b in blocked_v6 {
-                if v6net.contains(&b.addr()) || b.contains(&v6net.addr()) {
+                if v6net.contains(&b.network()) || b.contains(&v6net.network()) {
                     return Err(
-                        "Refusing IPv6 CIDR overlapping cloud metadata, link-local, or unspecified space in agent ALLOW rule."
+                        "Refusing IPv6 CIDR overlapping cloud metadata, link-local, transition, multicast, or unspecified space in agent ALLOW rule."
                             .to_string(),
                     );
                 }
@@ -322,6 +362,43 @@ pub fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<Str
                         let clean_dom = dom.trim_end_matches('.');
                         if clean_dom.is_empty() || clean_dom == "*" || clean_dom == "*.*" {
                             return Err("Refusing blanket wildcard host in agent ALLOW scope rule.".to_string());
+                        }
+                        if let Some(wild_suffix) = clean_dom.strip_prefix("*.") {
+                            let labels: Vec<&str> = wild_suffix
+                                .split('.')
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            let is_multi_label_public_suffix = matches!(
+                                wild_suffix,
+                                "co.uk"
+                                    | "org.uk"
+                                    | "gov.uk"
+                                    | "ac.uk"
+                                    | "com.au"
+                                    | "net.au"
+                                    | "org.au"
+                                    | "co.jp"
+                                    | "ne.jp"
+                                    | "or.jp"
+                                    | "com.br"
+                                    | "com.cn"
+                                    | "com.hk"
+                                    | "com.sg"
+                                    | "co.kr"
+                                    | "co.in"
+                                    | "com.mx"
+                                    | "com.tr"
+                                    | "co.nz"
+                                    | "co.za"
+                            );
+                            if labels.len() < 2
+                                || labels.iter().any(|l| l.contains('*'))
+                                || is_multi_label_public_suffix
+                            {
+                                return Err(format!(
+                                    "Refusing overly broad TLD/public-suffix wildcard '*.{wild_suffix}' in agent ALLOW scope rule; specify a concrete target domain."
+                                ));
+                            }
                         }
                         if matches!(
                             clean_dom,
@@ -488,7 +565,7 @@ pub fn evaluate_connect_scope(
     }
 
     for rule in allow_rules {
-        if matches_pattern(&host, target_scheme.as_deref(), target_port, "/", &rule.pattern, false) {
+        if matches_pattern_inner(&host, target_scheme.as_deref(), target_port, "/", &rule.pattern, false, true) {
             return ScopeDecision {
                 allowed: true,
                 target: target_url,
@@ -517,7 +594,7 @@ pub fn evaluate_connect_scope(
             let (rule_auth, pat_path_opt) = split_rule_authority_and_path(body);
             if pat_path_opt.is_some() {
                 let host_only_pat = format!("{scheme_prefix}{rule_auth}");
-                if matches_pattern(&host, target_scheme.as_deref(), target_port, "/", &host_only_pat, false) {
+                if matches_pattern_inner(&host, target_scheme.as_deref(), target_port, "/", &host_only_pat, false, true) {
                     return ScopeDecision {
                         allowed: true,
                         target: target_url,
@@ -593,6 +670,16 @@ pub fn validate_resolved_ips_against_scope(
                 return false;
             }
             let pat = r.pattern.trim();
+            // Require an EXACT single-host IP allow (`/32`, `/128`, or literal IP) to override
+            // cloud metadata / link-local SSRF blocks — never allow a broad CIDR like `169.0.0.0/8`
+            // or `0.0.0.0/0` to silently permit IMDS!
+            if let Ok(net) = pat.parse::<IpNet>() {
+                let is_single_host = match net {
+                    IpNet::V4(v4) => v4.prefix_len() == 32,
+                    IpNet::V6(v6) => v6.prefix_len() == 128,
+                };
+                return is_single_host && matches_pattern(&ip_str, None, target_port, "/", pat, true);
+            }
             let host_only = pat
                 .strip_prefix("http://")
                 .or_else(|| pat.strip_prefix("https://"))
@@ -604,13 +691,19 @@ pub fn validate_resolved_ips_against_scope(
                 .unwrap_or(pat)
                 .trim_start_matches('[')
                 .trim_end_matches(']');
-            let is_ip_or_cidr = host_only.parse::<IpAddr>().is_ok()
-                || host_only.parse::<IpNet>().is_ok()
+            let is_exact_ip = host_only.parse::<IpAddr>().is_ok()
                 || host_only
                     .rsplit_once(':')
-                    .map(|(h, p)| h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() && p.chars().all(|c| c.is_ascii_digit()))
+                    .map(|(h, p)| {
+                        h.trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .parse::<IpAddr>()
+                            .is_ok()
+                            && !p.is_empty()
+                            && p.chars().all(|c| c.is_ascii_digit())
+                    })
                     .unwrap_or(false);
-            is_ip_or_cidr && matches_pattern(&ip_str, None, target_port, "/", pat, true)
+            is_exact_ip && matches_pattern(&ip_str, None, target_port, "/", pat, true)
         })
     };
     for ip in ips {
@@ -944,6 +1037,18 @@ fn matches_pattern(
     pattern: &str,
     is_deny: bool,
 ) -> bool {
+    matches_pattern_inner(host, target_scheme, target_port, norm_path, pattern, is_deny, false)
+}
+
+fn matches_pattern_inner(
+    host: &str,
+    target_scheme: Option<&str>,
+    target_port: Option<u16>,
+    norm_path: &str,
+    pattern: &str,
+    is_deny: bool,
+    is_connect: bool,
+) -> bool {
     let pat = pattern.trim().to_lowercase();
     if pat.is_empty() {
         return false;
@@ -985,7 +1090,8 @@ fn matches_pattern(
 
     // Parse optional http://, https://, ws://, or wss:// scheme.
     // DENY rules remain scheme-broad (fail-closed across http/https/ws/wss); ALLOW rules with an explicit
-    // scheme enforce transport security (https allows https+wss; http allows http+ws; ws/wss match strictly).
+    // scheme enforce transport security (https allows https+wss; http allows http+ws; ws/wss match strictly,
+    // and wss:// also authorizes TLS CONNECT tunnels since wss upgrades occur inside CONNECT).
     let (rule_scheme, body) = if let Some(rest) = pat.strip_prefix("http://") {
         (Some("http"), rest)
     } else if let Some(rest) = pat.strip_prefix("https://") {
@@ -1003,6 +1109,13 @@ fn matches_pattern(
         if let Some(req_scheme) = rule_scheme {
             let scheme_matches = match req_scheme {
                 "https" => matches!(target_scheme, Some("https" | "wss")),
+                "wss" => {
+                    if is_connect {
+                        matches!(target_scheme, Some("https" | "wss"))
+                    } else {
+                        target_scheme == Some("wss")
+                    }
+                }
                 "http" => matches!(target_scheme, Some("http" | "ws")),
                 other => target_scheme == Some(other),
             };
@@ -1016,7 +1129,20 @@ fn matches_pattern(
     let (authority, pat_path_opt) = split_rule_authority_and_path(body);
 
     let pat_port = parse_explicit_authority_port(authority);
-    if let Some(req_port) = pat_port {
+    let effective_req_port = if let Some(req_port) = pat_port {
+        Some(req_port)
+    } else if is_connect && !is_deny {
+        // On CONNECT, bind scheme-only ALLOW rules (e.g. `https://api.target.com`) to their
+        // canonical default port (443/80) so an HTTPS web rule cannot open arbitrary TCP ports like :22!
+        match rule_scheme {
+            Some("https" | "wss") => Some(443),
+            Some("http" | "ws") => Some(80),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(req_port) = effective_req_port {
         if target_port != Some(req_port) {
             return false;
         }
@@ -1353,5 +1479,68 @@ mod tests {
             enforce_dns_deny_scope("fd00:ec2::254", 80, &wildcard_allow).await.is_err(),
             "AWS IPv6 IMDS must be blocked under wildcard ALLOW rules"
         );
+    }
+
+    #[test]
+    fn milestone8_hardens_ipv6_transition_tld_wildcards_imds_cidr_and_connect_ports() {
+        // Sub-/96 IPv4-mapped IPv6 CIDR overlapping IMDS must be rejected
+        assert!(validate_agent_scope_pattern("::ffff:169.0.0.0/104", "allow").is_err());
+        assert!(validate_agent_scope_pattern("::ffff:100.100.100.0/120", "allow").is_err());
+        assert!(validate_agent_scope_pattern("::ffff:10.0.0.0/104", "allow").is_ok());
+
+        // NAT64, 6to4, Teredo, SIIT, IPv4-compat (non-loopback), and multicast must be blocked
+        assert!(validate_agent_scope_pattern("64:ff9b::169.254.169.254", "allow").is_err());
+        assert!(validate_agent_scope_pattern("2002:a9fe:a9fe::1", "allow").is_err());
+        assert!(validate_agent_scope_pattern("2001:0000::1", "allow").is_err());
+        assert!(validate_agent_scope_pattern("ff02::1", "allow").is_err());
+        assert!(validate_agent_scope_pattern("224.0.0.1", "allow").is_err());
+        assert!(validate_agent_scope_pattern("::1/128", "allow").is_ok());
+
+        // TLD and public-suffix wildcards must be rejected in agent ALLOW rules
+        assert!(validate_agent_scope_pattern("*.com", "allow").is_err());
+        assert!(validate_agent_scope_pattern("*.internal", "allow").is_err());
+        assert!(validate_agent_scope_pattern("*.co.uk", "allow").is_err());
+        assert!(validate_agent_scope_pattern("*.target.example.com", "allow").is_ok());
+
+        // Broad CIDR must NOT override IMDS SSRF guard in validate_resolved_ips_against_scope; exact /32 must
+        let broad_imds = vec![ScopeRule {
+            id: "b1".into(),
+            pattern: "169.254.0.0/16".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        let imds: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(validate_resolved_ips_against_scope(&[imds], Some(80), &broad_imds).is_err());
+        let exact_imds = vec![ScopeRule {
+            id: "e1".into(),
+            pattern: "169.254.169.254/32".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(validate_resolved_ips_against_scope(&[imds], Some(80), &exact_imds).is_ok());
+
+        // CONNECT binds scheme-only rules to default ports (443) and permits wss:// CONNECT
+        let scheme_connect = vec![
+            ScopeRule {
+                id: "s1".into(),
+                pattern: "https://api.acme.local".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "s2".into(),
+                pattern: "wss://ws.acme.local".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+        ];
+        assert!(evaluate_connect_scope("api.acme.local:443", &scheme_connect, true).allowed);
+        assert!(!evaluate_connect_scope("api.acme.local:22", &scheme_connect, true).allowed);
+        assert!(evaluate_connect_scope("ws.acme.local:443", &scheme_connect, true).allowed);
+        assert!(!evaluate_connect_scope("ws.acme.local:8443", &scheme_connect, true).allowed);
     }
 }

@@ -380,13 +380,22 @@ struct LeafCertCache {
 }
 
 impl LeafCertCache {
-    fn get(&self, host: &str) -> Option<Arc<ServerConfig>> {
-        self.map.get(host).cloned()
+    fn get(&mut self, host: &str) -> Option<Arc<ServerConfig>> {
+        let cfg = self.map.get(host).cloned()?;
+        if let Some(pos) = self.order.iter().position(|h| h == host) {
+            self.order.remove(pos);
+            self.order.push_back(host.to_string());
+        }
+        Some(cfg)
     }
 
     fn insert(&mut self, host: String, cfg: Arc<ServerConfig>) {
         if let Some(slot) = self.map.get_mut(&host) {
             *slot = cfg;
+            if let Some(pos) = self.order.iter().position(|h| h == &host) {
+                self.order.remove(pos);
+                self.order.push_back(host);
+            }
             return;
         }
         while self.map.len() >= LEAF_CERT_CACHE_CAP {
@@ -403,11 +412,15 @@ impl LeafCertCache {
 
 /// Pure-Rust dynamic TLS leaf certificate signer backed by the local `abliterated.tools` CA.
 /// Used by the loopback HTTPS MITM proxy to sign per-host leaf certs on the fly and cache
-/// bounded `rustls::ServerConfig` instances (FIFO-evicted, max 256 hosts).
+/// bounded `rustls::ServerConfig` instances (LRU-evicted, max 256 hosts) using an ephemeral
+/// per-session leaf signing keypair for fast sub-millisecond signing.
 pub struct LocalCaSigner {
     ca_cert: Certificate,
     ca_der: CertificateDer<'static>,
     ca_key: KeyPair,
+    session_leaf_key: KeyPair,
+    session_leaf_key_pkcs8_der: Vec<u8>,
+    crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     cache: Mutex<LeafCertCache>,
 }
 
@@ -450,11 +463,18 @@ impl LocalCaSigner {
             );
         }
         let ca_der = CertificateDer::from(ca_der_bytes);
+        let session_leaf_key =
+            KeyPair::generate().map_err(|e| format!("Failed generating ephemeral leaf key: {e}"))?;
+        let session_leaf_key_pkcs8_der = session_leaf_key.serialize_der();
+        let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         Ok(Self {
             ca_cert,
             ca_der,
             ca_key,
+            session_leaf_key,
+            session_leaf_key_pkcs8_der,
+            crypto_provider,
             cache: Mutex::new(LeafCertCache::default()),
         })
     }
@@ -462,13 +482,13 @@ impl LocalCaSigner {
     /// Fast cache-only lookup for an already-signed host `ServerConfig` (non-blocking, safe on async worker threads).
     pub fn cached_server_config(&self, raw_host: &str) -> Result<Option<Arc<ServerConfig>>, String> {
         let host = normalize_connect_host(raw_host)?;
-        Ok(self.cache.lock().ok().and_then(|guard| guard.get(&host)))
+        Ok(self.cache.lock().ok().and_then(|mut guard| guard.get(&host)))
     }
 
     /// Generates (or retrieves cached) `rustls::ServerConfig` for a target host (DNS or IP).
     pub fn server_config_for_host(&self, raw_host: &str) -> Result<Arc<ServerConfig>, String> {
         let host = normalize_connect_host(raw_host)?;
-        if let Ok(guard) = self.cache.lock() {
+        if let Ok(mut guard) = self.cache.lock() {
             if let Some(cfg) = guard.get(&host) {
                 return Ok(cfg);
             }
@@ -496,16 +516,16 @@ impl LocalCaSigner {
             leaf_params.subject_alt_names = vec![SanType::DnsName(ia5)];
         }
 
-        let leaf_key = KeyPair::generate().map_err(|e| format!("Leaf keygen failed: {e}"))?;
         let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &self.ca_cert, &self.ca_key)
+            .signed_by(&self.session_leaf_key, &self.ca_cert, &self.ca_key)
             .map_err(|e| format!("Leaf cert signing failed: {e}"))?;
 
         let leaf_der = leaf_cert.der().clone();
-        let leaf_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let leaf_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            self.session_leaf_key_pkcs8_der.clone(),
+        ));
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut server_cfg = ServerConfig::builder_with_provider(provider)
+        let mut server_cfg = ServerConfig::builder_with_provider(Arc::clone(&self.crypto_provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("Failed to select TLS protocol versions: {e}"))?
             .with_no_client_auth()

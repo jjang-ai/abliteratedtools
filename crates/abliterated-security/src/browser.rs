@@ -3,6 +3,7 @@
 
 use abliterated_platform::{resolve_home_dir, scrubbed_worker_env};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Command;
 use url::Url;
@@ -237,13 +238,22 @@ pub fn find_chromium_browser() -> Option<(&'static str, PathBuf)> {
     None
 }
 
-/// Launches an isolated Chromium-based browser profile pre-wired to the local abliterated.tools proxy.
-/// Keeps the untrusted browser profile in OS temp dir (completely outside credential `app_data_dir`)
-/// and scrubs API keys/secrets from the spawned browser environment.
+/// Launches an isolated Chromium-based browser profile pre-wired to the local abliterated.tools proxy,
+/// scoped per active engagement workspace so cookies/localStorage never leak across client engagements.
 pub fn launch_lab_browser(
     proxy_host: &str,
     proxy_port: u16,
     start_url: Option<&str>,
+) -> LabBrowserLaunchResult {
+    let active_ws = crate::proxy::current_active_proxy_workspace_str();
+    launch_lab_browser_for_workspace(proxy_host, proxy_port, start_url, active_ws.as_deref())
+}
+
+pub fn launch_lab_browser_for_workspace(
+    proxy_host: &str,
+    proxy_port: u16,
+    start_url: Option<&str>,
+    workspace_root: Option<&str>,
 ) -> LabBrowserLaunchResult {
     let clean_host = proxy_host.trim();
     if !matches!(clean_host, "127.0.0.1" | "localhost" | "::1") {
@@ -289,8 +299,19 @@ pub fn launch_lab_browser(
     };
 
     // Place untrusted browser profile inside a user-private cache directory (separate from credential app_data_dir),
-    // rejecting pre-existing symlinks/non-directories and enforcing owner UID + 0700 permissions on Unix.
-    let profile_dir = resolve_private_lab_browser_dir();
+    // partitioned per workspace hash so cookies/sessions never bleed across client engagements.
+    let base_profile_dir = resolve_private_lab_browser_dir();
+    let profile_dir = if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut h = Sha256::new();
+        h.update(ws.as_bytes());
+        let tag = hex::encode(h.finalize());
+        base_profile_dir.join(format!("ws-{}", &tag[..12]))
+    } else {
+        base_profile_dir
+    };
+    if let Some(parent) = profile_dir.parent() {
+        let _ = abliterated_platform::ensure_private_dir(parent, "lab browser cache root");
+    }
     if let Err(err) =
         abliterated_platform::ensure_private_dir(&profile_dir, "lab browser profile directory")
     {
@@ -326,6 +347,7 @@ pub fn launch_lab_browser(
     cmd.args([
         &format!("--proxy-server={proxy_url}"),
         "--proxy-bypass-list=<-loopback>",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
         "--no-first-run",
         "--no-default-browser-check",

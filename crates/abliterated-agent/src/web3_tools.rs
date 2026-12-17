@@ -4115,6 +4115,7 @@ async fn exec_web3_rpc_call(
             mandatory_scope_attestation: extras.mandatory_scope_attestation,
             insecure_tls,
             timeout_secs,
+            ..Default::default()
         },
         use_proxy_pool,
     )

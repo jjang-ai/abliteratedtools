@@ -63,6 +63,8 @@ pub struct StoredProxyEntry {
     pub latency_ms: Option<u64>,
     pub success_count: u64,
     pub failure_count: u64,
+    pub consecutive_failures: u32,
+    pub unhealthy_until: Option<std::time::SystemTime>,
     pub last_error: Option<String>,
 }
 
@@ -129,6 +131,7 @@ pub struct SelectedProxy {
 fn is_forbidden_proxy_ipv4(v4: Ipv4Addr) -> bool {
     v4.is_link_local()
         || v4.is_unspecified()
+        || v4.is_multicast()
         || v4 == Ipv4Addr::new(100, 100, 100, 200)
 }
 
@@ -136,7 +139,21 @@ pub(crate) fn is_forbidden_proxy_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_proxy_ipv4(v4),
         IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local_v6 = (segs[0] & 0xffc0) == 0xfe80;
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback();
+            let is_v4_translated = segs[0..6] == [0, 0, 0, 0, 0xffff, 0];
             v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local_v6
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_v4_compat
+                || is_v4_translated
                 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
                 || v6.to_ipv4_mapped().is_some_and(is_forbidden_proxy_ipv4)
         }
@@ -151,8 +168,12 @@ fn is_forbidden_proxy_host(parsed: &Url) -> bool {
             let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
             matches!(
                 norm.as_str(),
-                "metadata.google.internal" | "metadata" | "metadata.goog" | "instance-data"
-            )
+                "metadata.google.internal"
+                    | "metadata.azure.internal"
+                    | "metadata"
+                    | "metadata.goog"
+                    | "instance-data"
+            ) || norm.ends_with(".metadata.google.internal")
         }
         None => true,
     }
@@ -269,9 +290,7 @@ pub fn parse_proxy_line(raw: &str) -> Result<StoredProxyEntry, String> {
         host.clone()
     };
     let masked_url = if has_auth {
-        let user = parsed.username();
-        let user_hint = if user.is_empty() { "auth" } else { user };
-        format!("{scheme}://{user_hint}:••••@{host_disp}:{port}")
+        format!("{scheme}://••••:••••@{host_disp}:{port}")
     } else {
         format!("{scheme}://{host_disp}:{port}")
     };
@@ -289,6 +308,8 @@ pub fn parse_proxy_line(raw: &str) -> Result<StoredProxyEntry, String> {
         latency_ms: None,
         success_count: 0,
         failure_count: 0,
+        consecutive_failures: 0,
+        unhealthy_until: None,
         last_error: None,
     })
 }
@@ -537,6 +558,14 @@ pub fn sanitize_proxy_error(raw: &str, selected: &SelectedProxy) -> String {
         cleaned = cleaned.replace(trimmed_raw, &selected.masked_url);
     }
     if let Ok(parsed) = Url::parse(&selected.raw_url) {
+        let user = parsed.username();
+        if user.len() >= 3 {
+            cleaned = cleaned.replace(user, "••••");
+            let decoded_user = percent_decode_lossy(user);
+            if decoded_user.len() >= 3 && decoded_user != user {
+                cleaned = cleaned.replace(&decoded_user, "••••");
+            }
+        }
         if let Some(pw) = parsed.password() {
             if !pw.is_empty() {
                 cleaned = cleaned.replace(pw, "••••");
@@ -726,10 +755,14 @@ impl ProxyPoolManager {
         if eligible.is_empty() {
             return None;
         }
+        let now = std::time::SystemTime::now();
         let healthy_pool: Vec<&StoredProxyEntry> = eligible
             .iter()
             .copied()
-            .filter(|e| e.healthy != Some(false))
+            .filter(|e| {
+                e.healthy != Some(false)
+                    || e.unhealthy_until.is_some_and(|until| now >= until)
+            })
             .collect();
         let candidates = if healthy_pool.is_empty() {
             &eligible
@@ -770,6 +803,8 @@ impl ProxyPoolManager {
             if ok {
                 entry.healthy = Some(true);
                 entry.success_count = entry.success_count.saturating_add(1);
+                entry.consecutive_failures = 0;
+                entry.unhealthy_until = None;
                 entry.latency_ms = latency_ms;
                 entry.last_error = None;
             } else {
@@ -785,6 +820,14 @@ impl ProxyPoolManager {
                 });
                 entry.healthy = Some(false);
                 entry.failure_count = entry.failure_count.saturating_add(1);
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                let backoff_secs: u64 = match entry.consecutive_failures {
+                    0 | 1 => 15,
+                    2 => 60,
+                    _ => 300,
+                };
+                entry.unhealthy_until =
+                    Some(std::time::SystemTime::now() + Duration::from_secs(backoff_secs));
                 entry.last_error = scrubbed;
             }
         }
@@ -895,9 +938,11 @@ mod tests {
         let (list, skipped) = parse_proxy_list_text(raw);
         assert_eq!(list.len(), 4);
         assert_eq!(skipped, 8);
-        assert!(list[0].masked_url.contains("alice:••••@127.0.0.1:8080"));
+        assert!(list[0].masked_url.contains("••••:••••@127.0.0.1:8080"));
+        assert!(!list[0].masked_url.contains("alice"));
         assert!(!list[0].masked_url.contains("p%40ss"));
-        assert!(list[2].masked_url.contains("bob:••••@10.0.0.5:3128"));
+        assert!(list[2].masked_url.contains("••••:••••@10.0.0.5:3128"));
+        assert!(!list[2].masked_url.contains("bob"));
         assert!(!list[2].masked_url.contains("pw999"));
         assert_eq!(list[1].scheme, "socks5");
 
@@ -909,9 +954,10 @@ mod tests {
             has_auth: list[0].has_auth,
         };
         let scrubbed = sanitize_proxy_error(
-            "connect error via http://alice:p@ss#1@127.0.0.1:8080 (raw=p%40ss%231 decoded=p@ss#1 other=socks5://u:secret@10.0.0.1:1080)",
+            "connect error via http://alice:p@ss#1@127.0.0.1:8080 (user=alice raw=p%40ss%231 decoded=p@ss#1 other=socks5://u:secret@10.0.0.1:1080)",
             &sel,
         );
+        assert!(!scrubbed.contains("alice"));
         assert!(!scrubbed.contains("p@ss#1"));
         assert!(!scrubbed.contains("p%40ss%231"));
         assert!(!scrubbed.contains("secret"));

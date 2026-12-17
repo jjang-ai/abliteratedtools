@@ -7,13 +7,110 @@ use abliterated_platform::{
     try_resolve_path_for_security_check,
 };
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static REPORT_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static REPORT_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+static REPORT_HOME_PATH_RE: OnceLock<Regex> = OnceLock::new();
+
+fn report_secret_regex() -> &'static Regex {
+    REPORT_SECRET_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?s:-----BEGIN\ [A-Z0-9\ ]{0,32}PRIVATE\ KEY-----.*?-----END\ [A-Z0-9\ ]{0,32}PRIVATE\ KEY-----)",
+            r"|\bsk-(?:ant|proj|or|live|test)-[A-Za-z0-9_-]{12,}",
+            r"|\bsk-[A-Za-z0-9]{20,}",
+            r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+            r"|\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"|\bAKIA[0-9A-Z]{16}\b",
+            r"|\bxox[baprs]-[A-Za-z0-9-]{12,}",
+            r"|\bAIza[0-9A-Za-z_-]{30,}",
+            r"|\blyb_[A-Za-z0-9_-]{16,}",
+            r"|\bpypi-[A-Za-z0-9_-]{24,}",
+            r"|\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}",
+            r"|(?i:\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,})",
+            r"|(?i:\b(?:cookie|set-cookie|x-api-key)\s*:\s*[^\r\n']{12,})"
+        ))
+        .expect("valid report secret redaction regex")
+    })
+}
+
+fn report_home_path_regex() -> &'static Regex {
+    REPORT_HOME_PATH_RE.get_or_init(|| {
+        Regex::new(r"(?:/Users/[^/\s'\x22`]+|/home/[^/\s'\x22`]+|[A-Za-z]:\\Users\\[^\\\s'\x22`]+)")
+            .expect("valid home path redaction regex")
+    })
+}
+
+fn relativize_workspace_display(workspace_root: &str) -> String {
+    let norm = strip_windows_verbatim_slashes(workspace_root);
+    let trimmed = norm.trim().trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+fn scrub_report_text(raw: &str, workspace_root: &str, redact_secrets: bool) -> String {
+    let mut s = raw.to_string();
+    let trimmed_root = workspace_root.trim().trim_end_matches(['/', '\\']);
+    if trimmed_root.len() >= 4 {
+        s = s.replace(trimmed_root, ".");
+        let slash_root = trimmed_root.replace('\\', "/");
+        if slash_root != trimmed_root {
+            s = s.replace(&slash_root, ".");
+        }
+    }
+    s = report_home_path_regex().replace_all(&s, "~").into_owned();
+    if redact_secrets {
+        s = report_secret_regex()
+            .replace_all(&s, "[REDACTED_SECRET]")
+            .into_owned();
+    }
+    s
+}
+
+fn sanitize_report_request_for_export(req: &ExportReportRequest) -> ExportReportRequest {
+    let redact = !req.include_raw_secrets;
+    let ws_root = &req.workspace_root;
+    let mut cloned = req.clone();
+    cloned.workspace_root = relativize_workspace_display(ws_root);
+    cloned.findings = req
+        .findings
+        .iter()
+        .map(|f| {
+            let mut nf = f.clone();
+            nf.file_path = f.file_path.as_deref().map(|fp| {
+                let rel = normalize_sarif_uri(fp, ws_root);
+                report_home_path_regex().replace_all(&rel, "~").into_owned()
+            });
+            nf.description = scrub_report_text(&f.description, ws_root, redact);
+            nf.poc = scrub_report_text(&f.poc, ws_root, redact);
+            nf.remediation = scrub_report_text(&f.remediation, ws_root, redact);
+            nf.snippet = f
+                .snippet
+                .as_deref()
+                .map(|sn| scrub_report_text(sn, ws_root, redact));
+            nf.poc_command = f
+                .poc_command
+                .as_deref()
+                .map(|c| scrub_report_text(c, ws_root, redact));
+            nf.source_sink_trace = f
+                .source_sink_trace
+                .iter()
+                .map(|step| scrub_report_text(step, ws_root, redact))
+                .collect();
+            nf
+        })
+        .collect();
+    cloned
+}
 
 fn sanitize_cvss(cvss: f64) -> f64 {
     if cvss.is_finite() {
@@ -62,6 +159,8 @@ pub struct ExportReportRequest {
     pub output_path: String,
     pub scope_rules: Vec<ScopeRule>,
     pub findings: Vec<ReportFindingInput>,
+    #[serde(default)]
+    pub include_raw_secrets: bool,
 }
 
 fn is_git_metadata_component(name: &std::ffi::OsStr) -> bool {
@@ -144,10 +243,11 @@ pub fn export_engagement_report(req: &ExportReportRequest) -> Result<String, Str
         return Err("Refusing to write engagement report inside .git metadata".into());
     }
     ensure_writable_regular_or_missing(out)?;
-    let content = match req.format.as_str() {
-        "html" => render_html(req),
-        "sarif" => render_sarif(req)?,
-        _ => render_markdown(req),
+    let safe_req = sanitize_report_request_for_export(req);
+    let content = match safe_req.format.as_str() {
+        "html" => render_html(&safe_req),
+        "sarif" => render_sarif(&safe_req)?,
+        _ => render_markdown(&safe_req),
     };
     if content.len() > MAX_REPORT_BYTES {
         return Err(format!(
@@ -769,6 +869,7 @@ mod tests {
             format: "sarif".into(),
             output_path: "/tmp/out.sarif".into(),
             scope_rules: vec![],
+            include_raw_secrets: false,
             findings: vec![ReportFindingInput {
                 id: "f-001".into(),
                 title: "JWT Alg None".into(),
@@ -828,6 +929,7 @@ mod tests {
             format: "markdown".into(),
             output_path: "/tmp/out.md".into(),
             scope_rules: vec![],
+            include_raw_secrets: false,
             findings: vec![ReportFindingInput {
                 id: "f-002".into(),
                 title: "Quote 'test'".into(),
@@ -996,5 +1098,18 @@ mod tests {
         let sarif_json = render_sarif(&sarif_req).expect("render sarif");
         assert!(sarif_json.contains("CWE-89"), "SARIF must carry CWE tag");
         assert!(sarif_json.contains("db.query(user_input)"), "SARIF must carry code snippet");
+
+        // Client-ready report sanitization scrubs secrets and relativizes workspace/home paths
+        let mut leak_req = sarif_req.clone();
+        leak_req.workspace_root = "/Users/alice/clients/acme-app".into();
+        leak_req.findings[0].file_path = Some("/Users/alice/clients/acme-app/src/pay.ts".into());
+        leak_req.findings[0].poc = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk12345\nKey: sk-proj-secret1234567890abcdef\nPath: /Users/alice/clients/acme-app/src/pay.ts".into();
+        let sanitized = sanitize_report_request_for_export(&leak_req);
+        assert_eq!(sanitized.workspace_root, "acme-app");
+        assert_eq!(sanitized.findings[0].file_path.as_deref(), Some("src/pay.ts"));
+        assert!(!sanitized.findings[0].poc.contains("sk-proj-secret"));
+        assert!(!sanitized.findings[0].poc.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!sanitized.findings[0].poc.contains("/Users/alice"));
+        assert!(sanitized.findings[0].poc.contains("[REDACTED_SECRET]"));
     }
 }

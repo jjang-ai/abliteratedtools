@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -32,10 +32,193 @@ const MAX_CONCURRENT_PROXY_CONNS: usize = 128;
 const MAX_PENDING_INTERCEPTS: usize = 64;
 const MAX_CAPTURED_BODY_CHARS: usize = 16_000;
 const MAX_LIVE_CAPTURE_RING: usize = 200;
+const MAX_PINNED_CLIENT_CACHE: usize = 64;
+const PINNED_CLIENT_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PinnedClientKey {
+    insecure_tls: bool,
+    http1_only: bool,
+    proxy_url: Option<String>,
+    pin_host: Option<String>,
+    pin_addrs: Vec<SocketAddr>,
+}
+
+struct PinnedClientCache {
+    map: HashMap<PinnedClientKey, (reqwest::Client, Instant)>,
+    order: VecDeque<PinnedClientKey>,
+}
+
+impl PinnedClientCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(MAX_PINNED_CLIENT_CACHE),
+            order: VecDeque::with_capacity(MAX_PINNED_CLIENT_CACHE),
+        }
+    }
+
+    fn get(&mut self, key: &PinnedClientKey) -> Option<reqwest::Client> {
+        let now = Instant::now();
+        if let Some((client, created)) = self.map.get(key) {
+            if now.duration_since(*created) <= PINNED_CLIENT_TTL {
+                let cloned = client.clone();
+                if let Some(pos) = self.order.iter().position(|k| k == key) {
+                    self.order.remove(pos);
+                    self.order.push_back(key.clone());
+                }
+                return Some(cloned);
+            }
+        }
+        self.map.remove(key);
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: PinnedClientKey, client: reqwest::Client) {
+        let now = Instant::now();
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = (client, now);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
+            return;
+        }
+        while self.map.len() >= MAX_PINNED_CLIENT_CACHE {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, (client, now));
+    }
+}
+
+static PINNED_CLIENT_CACHE: OnceLock<Mutex<PinnedClientCache>> = OnceLock::new();
+
+/// Retrieves or constructs a pooled `reqwest::Client` pinned to verified DNS `SocketAddr`s
+/// (and optional upstream proxy / HTTP/1.1 mode), avoiding per-request TLS root-store reloads
+/// and preserving HTTP connection keep-alive across requests.
+pub(crate) fn get_or_build_pinned_client(
+    insecure_tls: bool,
+    http1_only: bool,
+    proxy_url: Option<&str>,
+    pin_host: Option<&str>,
+    pin_addrs: &[SocketAddr],
+) -> Result<reqwest::Client, reqwest::Error> {
+    let key = PinnedClientKey {
+        insecure_tls,
+        http1_only,
+        proxy_url: proxy_url.map(String::from),
+        pin_host: pin_host.map(String::from),
+        pin_addrs: pin_addrs.to_vec(),
+    };
+    let cache = PINNED_CLIENT_CACHE.get_or_init(|| Mutex::new(PinnedClientCache::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(existing);
+        }
+    }
+    let mut cb = reqwest::Client::builder()
+        .danger_accept_invalid_certs(insecure_tls)
+        .connect_timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(8);
+    if http1_only {
+        cb = cb.http1_only();
+    }
+    if let Some(px_url) = proxy_url {
+        cb = cb.proxy(reqwest::Proxy::all(px_url)?);
+    } else {
+        cb = cb.no_proxy();
+    }
+    if let (Some(h), false) = (pin_host, pin_addrs.is_empty()) {
+        cb = cb.resolve_to_addrs(h, pin_addrs);
+    }
+    let built = cb.build()?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, built.clone());
+    }
+    Ok(built)
+}
+
+fn is_sensitive_capture_header(name: &str) -> bool {
+    let lk = name.trim().to_ascii_lowercase();
+    matches!(
+        lk.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
+    ) || lk.contains("token")
+        || lk.contains("secret")
+        || lk.contains("cookie")
+        || lk.contains("api-key")
+        || lk.contains("apikey")
+        || lk.contains("auth")
+}
+
+fn redact_query_secrets(raw: &str) -> String {
+    let Some((prefix, query)) = raw.split_once('?') else {
+        return raw.to_string();
+    };
+    let mut changed = false;
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                let lk = k.to_ascii_lowercase();
+                if !v.is_empty()
+                    && (lk.contains("token")
+                        || lk.contains("secret")
+                        || lk.contains("password")
+                        || lk.contains("passwd")
+                        || lk == "api_key"
+                        || lk == "apikey"
+                        || lk == "key"
+                        || lk == "auth")
+                {
+                    changed = true;
+                    return format!("{k}=[redacted]");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    if changed {
+        format!("{prefix}?{}", parts.join("&"))
+    } else {
+        raw.to_string()
+    }
+}
+
+fn redact_captured_http_record(mut rec: CapturedHttpRecord) -> CapturedHttpRecord {
+    for (k, v) in rec.req_headers.iter_mut() {
+        if is_sensitive_capture_header(k) {
+            *v = "[redacted]".to_string();
+        }
+    }
+    for (k, v) in rec.res_headers.iter_mut() {
+        if is_sensitive_capture_header(k) {
+            *v = "[redacted]".to_string();
+        }
+    }
+    rec.url = redact_query_secrets(&rec.url);
+    rec.path = redact_query_secrets(&rec.path);
+    rec
+}
 
 type LiveCaptureEntry = (Option<std::path::PathBuf>, CapturedHttpRecord);
 static LIVE_PROXY_CAPTURES: OnceLock<Mutex<VecDeque<LiveCaptureEntry>>> = OnceLock::new();
 static ACTIVE_PROXY_WORKSPACE: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+static ACTIVE_LOCAL_PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Returns the currently bound local MITM proxy loopback port if the proxy is running.
+pub fn active_local_proxy_port() -> Option<u16> {
+    let p = ACTIVE_LOCAL_PROXY_PORT.load(Ordering::SeqCst);
+    if p > 0 { Some(p) } else { None }
+}
 
 fn live_capture_ring() -> &'static Mutex<VecDeque<LiveCaptureEntry>> {
     LIVE_PROXY_CAPTURES.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LIVE_CAPTURE_RING)))
@@ -71,6 +254,10 @@ fn current_active_proxy_workspace() -> Option<std::path::PathBuf> {
         .lock()
         .ok()
         .and_then(|g| g.clone())
+}
+
+pub(crate) fn current_active_proxy_workspace_str() -> Option<String> {
+    current_active_proxy_workspace().map(|p| p.to_string_lossy().to_string())
 }
 
 /// Records an HTTP capture (from either the MITM proxy or direct agent HTTP tools like
@@ -654,6 +841,7 @@ impl ProxyManager {
     /// Synchronously stops the proxy, failing CLOSED by dropping all held breakpoint requests
     /// and queueing the aborted accept task so a subsequent `start()` / `stop_async()` awaits full socket release.
     pub fn stop(&self) {
+        ACTIVE_LOCAL_PROXY_PORT.store(0, Ordering::SeqCst);
         self.drop_all_and_disable_intercept();
         if let Ok(mut guard) = self.running.lock() {
             if let Some(prev) = guard.take() {
@@ -670,6 +858,7 @@ impl ProxyManager {
     }
 
     async fn stop_locked(&self) {
+        ACTIVE_LOCAL_PROXY_PORT.store(0, Ordering::SeqCst);
         self.drop_all_and_disable_intercept();
         // Always take `self.running` BEFORE draining `self.draining` to match `stop()`'s
         // lock order (`running` -> `draining`) and eliminate the race window where a concurrent
@@ -796,6 +985,7 @@ impl ProxyManager {
         let local_addr = listener.local_addr().ok();
         let bound_port = local_addr.map(|a| a.port()).unwrap_or(port);
         let bound_addr = local_addr.map(|a| a.to_string()).unwrap_or(addr);
+        ACTIVE_LOCAL_PROXY_PORT.store(bound_port, Ordering::SeqCst);
 
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -830,8 +1020,9 @@ impl ProxyManager {
             }
         }
         let cb = Arc::new(move |rec: CapturedHttpRecord| {
-            record_live_proxy_capture(&rec);
-            on_capture(rec);
+            let safe_rec = redact_captured_http_record(rec);
+            record_live_proxy_capture(&safe_rec);
+            on_capture(safe_rec);
         });
         let intercept_cb = Arc::new(on_intercept);
         let resolved_cb = Arc::new(on_intercept_resolved);
@@ -1457,28 +1648,39 @@ impl rustls::client::danger::ServerCertVerifier for InsecureUpstreamCertVerifier
     }
 }
 
-fn build_upstream_tls_connector(allow_insecure: bool) -> Result<TlsConnector, String> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = if allow_insecure {
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS protocol config failed: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureUpstreamCertVerifier))
-            .with_no_client_auth()
+static UPSTREAM_TLS_STRICT: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+static UPSTREAM_TLS_INSECURE: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+
+pub(crate) fn build_upstream_tls_connector(allow_insecure: bool) -> Result<TlsConnector, String> {
+    let cell = if allow_insecure {
+        &UPSTREAM_TLS_INSECURE
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS protocol config failed: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        &UPSTREAM_TLS_STRICT
     };
-    Ok(TlsConnector::from(Arc::new(cfg)))
+    cell.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = if allow_insecure {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol config failed: {e}"))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(InsecureUpstreamCertVerifier))
+                .with_no_client_auth()
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol config failed: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        Ok(TlsConnector::from(Arc::new(cfg)))
+    })
+    .clone()
 }
 
-enum UpstreamTunnelStream {
+pub(crate) enum UpstreamTunnelStream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
@@ -1725,12 +1927,21 @@ async fn perform_socks5_connect_handshake(
 /// Proxy Pool (`http://`, TLS-wrapped `https://`, or `socks5://`/`socks5h://`) with failover across
 /// up to 3 proxies, credential percent-decoding, self-loop protection, and DNS/CIDR DENY validation.
 /// Fails CLOSED if the upstream proxy pool is active and all candidates fail (never leaking egress IP).
-async fn connect_tcp_via_optional_pool(
+pub(crate) async fn connect_tcp_via_optional_pool(
     target_authority: &str,
     bound_port: u16,
     scope_rules: &[ScopeRule],
     allow_insecure_tls: bool,
 ) -> Result<UpstreamTunnelStream, String> {
+    // Validate literal target IPs against DENY CIDR & IMDS SSRF guards BEFORE consulting any proxy pool!
+    let (target_host_str, target_port_num) = split_authority_host_port(target_authority, 443)?;
+    let clean_target_host = target_host_str
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = clean_target_host.parse::<IpAddr>() {
+        validate_resolved_ips_against_scope(&[ip], Some(target_port_num), scope_rules)?;
+    }
+
     let target_is_loopback = is_loopback_url(&format!("https://{target_authority}"));
     let mut tried_proxy_ids: Vec<String> = Vec::new();
     let mut attempted_pool = false;
@@ -1744,6 +1955,21 @@ async fn connect_tcp_via_optional_pool(
         ) else {
             break;
         };
+        // For non-socks5h proxies (where local DNS does not defeat remote-DNS OPSEC), also reject
+        // domain targets that resolve locally to forbidden IMDS or RoE DENY CIDR ranges.
+        if sel.scheme != "socks5h" && clean_target_host.parse::<IpAddr>().is_err() {
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tokio::net::lookup_host((clean_target_host, target_port_num)),
+            )
+            .await
+            {
+                let ips: Vec<IpAddr> = addrs.map(|s| s.ip()).collect();
+                if !ips.is_empty() {
+                    validate_resolved_ips_against_scope(&ips, Some(target_port_num), scope_rules)?;
+                }
+            }
+        }
         attempted_pool = true;
         tried_proxy_ids.push(sel.id.clone());
 
@@ -2069,6 +2295,7 @@ where
                 };
                 let keep_alive = process_http_exchange(
                     &mut tls_stream,
+                    &mut tls_leftover,
                     bound_port,
                     inner_head,
                     inner_body,
@@ -2107,6 +2334,12 @@ where
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
             .map_err(|e| e.to_string())?;
+        if !plain_leftover.is_empty() {
+            let pending = std::mem::take(&mut plain_leftover);
+            if upstream.write_all(&pending).await.is_err() {
+                return Ok(());
+            }
+        }
         tokio::select! {
             _ = shutdown_rx.changed() => {}
             _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(&mut stream, &mut upstream)) => {}
@@ -2140,6 +2373,7 @@ where
         };
         let keep_alive = process_http_exchange(
             &mut stream,
+            &mut plain_leftover,
             bound_port,
             h,
             b,
@@ -2169,6 +2403,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn process_http_exchange<S, F, G, H>(
     stream: &mut S,
+    leftover: &mut Vec<u8>,
     bound_port: u16,
     head_part: String,
     mut body_bytes: Vec<u8>,
@@ -2518,6 +2753,37 @@ where
                 write_simple_http_error(stream, "403 Forbidden", &msg).await;
                 return Ok(false);
             }
+            // If operator modified `Host` during Intercept, verify the modified Host is not denied by RoE / SSRF rules!
+            if intercept_edited_headers {
+                if let Some((_, edited_host_raw)) = req_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                {
+                    let edited_host = edited_host_raw.trim();
+                    if !edited_host.is_empty() {
+                        if let Ok(parsed_for_host) = url::Url::parse(&url) {
+                            let scheme_str = parsed_for_host.scheme();
+                            if validate_request_authority(edited_host, scheme_str).is_ok() {
+                                let host_check_url =
+                                    format!("{scheme_str}://{edited_host}{}", parsed_for_host.path());
+                                let host_decision = evaluate_scope_with_policy(
+                                    &host_check_url,
+                                    &latest_rules,
+                                    mandatory_scope_attestation.load(Ordering::SeqCst),
+                                );
+                                if !host_decision.allowed {
+                                    let msg = format!(
+                                        "Blocked by RoE Scope Broker: intercept-modified Host '{}' is out of scope ({})",
+                                        edited_host, host_decision.reason
+                                    );
+                                    write_simple_http_error(stream, "403 Forbidden", &msg).await;
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2557,6 +2823,25 @@ where
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade"));
     if is_ws_upgrade && matches!(parsed.scheme(), "http" | "https") {
+        // RFC 6455 / HTTP request smuggling defense: WebSocket upgrade handshakes MUST NOT carry
+        // a request body, non-zero Content-Length, or Transfer-Encoding. Rejecting here prevents
+        // writing smuggled HTTP bytes after stripping framing headers!
+        let has_ws_te = req_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("transfer-encoding"));
+        let has_nonzero_ws_cl = req_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-length")
+                && v.trim().parse::<usize>().map(|n| n > 0).unwrap_or(true)
+        });
+        if !body_bytes.is_empty() || has_ws_te || has_nonzero_ws_cl {
+            write_simple_http_error(
+                stream,
+                "400 Bad Request",
+                "WebSocket upgrade requests must not contain a request body, non-zero Content-Length, or Transfer-Encoding",
+            )
+            .await;
+            return Ok(false);
+        }
         let port = parsed.port_or_known_default().unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
         let upstream_auth = if raw_host.contains(':') && !raw_host.starts_with('[') {
             format!("[{raw_host}]:{port}")
@@ -2638,9 +2923,6 @@ where
                         {
                             Ok(Ok(mut wss_upstream)) => {
                                 if wss_upstream.write_all(raw_upgrade.as_bytes()).await.is_ok() {
-                                    if !body_bytes.is_empty() {
-                                        let _ = wss_upstream.write_all(&body_bytes).await;
-                                    }
                                     match read_ws_upgrade_response(&mut wss_upstream).await {
                                         Ok((ws_status, ws_res_headers, raw_resp_bytes)) => {
                                             let write_ok = stream.write_all(&raw_resp_bytes).await.is_ok()
@@ -2657,7 +2939,7 @@ where
                                                 tags: vec!["HTTPS-MITM".into(), "WEBSOCKET".into()],
                                                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                                                 req_headers,
-                                                req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                                                req_body: String::new(),
                                                 res_headers: ws_res_headers,
                                                 res_body: if ws_status == 101 {
                                                     "[WSS WebSocket upgrade tunnelled]".into()
@@ -2667,9 +2949,15 @@ where
                                                 workspace_root: origin_workspace_root.clone(),
                                             });
                                             if write_ok && ws_status == 101 {
-                                                tokio::select! {
-                                                    _ = shutdown_rx.changed() => {}
-                                                    _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut wss_upstream)) => {}
+                                                // Forward any client WebSocket frames coalesced behind the HTTP upgrade headers
+                                                let pending_frames = std::mem::take(leftover);
+                                                if pending_frames.is_empty()
+                                                    || wss_upstream.write_all(&pending_frames).await.is_ok()
+                                                {
+                                                    tokio::select! {
+                                                        _ = shutdown_rx.changed() => {}
+                                                        _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut wss_upstream)) => {}
+                                                    }
                                                 }
                                             }
                                         }
@@ -2691,9 +2979,6 @@ where
                         }
                     }
                 } else if base_upstream.write_all(raw_upgrade.as_bytes()).await.is_ok() {
-                    if !body_bytes.is_empty() {
-                        let _ = base_upstream.write_all(&body_bytes).await;
-                    }
                     match read_ws_upgrade_response(&mut base_upstream).await {
                         Ok((ws_status, ws_res_headers, raw_resp_bytes)) => {
                             let write_ok = stream.write_all(&raw_resp_bytes).await.is_ok()
@@ -2710,7 +2995,7 @@ where
                                 tags: vec!["WEBSOCKET".into()],
                                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                                 req_headers,
-                                req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                                req_body: String::new(),
                                 res_headers: ws_res_headers,
                                 res_body: if ws_status == 101 {
                                     "[WebSocket upgrade tunnelled]".into()
@@ -2720,9 +3005,14 @@ where
                                 workspace_root: origin_workspace_root.clone(),
                             });
                             if write_ok && ws_status == 101 {
-                                tokio::select! {
-                                    _ = shutdown_rx.changed() => {}
-                                    _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut base_upstream)) => {}
+                                let pending_frames = std::mem::take(leftover);
+                                if pending_frames.is_empty()
+                                    || base_upstream.write_all(&pending_frames).await.is_ok()
+                                {
+                                    tokio::select! {
+                                        _ = shutdown_rx.changed() => {}
+                                        _ = tokio::time::timeout(PASSTHROUGH_CONNECT_TIMEOUT, tokio::io::copy_bidirectional(stream, &mut base_upstream)) => {}
+                                    }
                                 }
                             }
                         }
@@ -2762,12 +3052,37 @@ where
     let req_body_preview = preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS);
     let started = Instant::now();
 
+    // Validate literal target IPs against RoE DENY CIDR & IMDS SSRF rules BEFORE connecting
+    // (applies both to direct connections AND upstream proxy pool paths!)
+    let latest_rules_ingress = scope_rules.read().map(|g| g.clone()).unwrap_or_default();
+    let clean_target_host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let target_port_ingress = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(ip) = clean_target_host.parse::<IpAddr>() {
+        if let Err(deny_reason) =
+            validate_resolved_ips_against_scope(&[ip], Some(target_port_ingress), &latest_rules_ingress)
+        {
+            write_simple_http_error(
+                stream,
+                "403 Forbidden",
+                &format!("Blocked by RoE Scope Broker (IP check): {deny_reason}"),
+            )
+            .await;
+            return Ok(false);
+        }
+    }
+
     // Chain outbound proxy traffic through active Upstream Proxy Pool (with automatic failover
     // and smart loopback bypass) so operators never leak their egress IP when using Local MITM.
     let mut tried_proxy_ids: Vec<String> = Vec::new();
     let mut send_result: Option<Result<reqwest::Response, String>> = None;
     let mut via_proxy_tag: Option<String> = None;
     let mut active_proxy: Option<SelectedProxy> = None;
+    let force_http1_for_host = intercept_edited_headers
+        && req_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("host")
+                && !v.trim().is_empty()
+                && !v.trim().eq_ignore_ascii_case(&host)
+        });
     for attempt in 0..3 {
         let selected_proxy: Option<SelectedProxy> =
             global_proxy_pool().select_next_excluding_for_target(false, target_is_loopback, &tried_proxy_ids);
@@ -2784,6 +3099,32 @@ where
                 global_proxy_pool().record_outcome(&sel.id, false, None, Some(msg.clone()));
                 send_result = Some(Err(msg));
                 continue;
+            }
+            // For non-socks5h proxies, also check local DNS against RoE DENY CIDR / IMDS rules
+            if sel.scheme != "socks5h" && clean_target_host.parse::<IpAddr>().is_err() {
+                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    tokio::net::lookup_host((clean_target_host, target_port_ingress)),
+                )
+                .await
+                {
+                    let ips: Vec<IpAddr> = addrs.map(|s| s.ip()).collect();
+                    if !ips.is_empty() {
+                        if let Err(deny_reason) = validate_resolved_ips_against_scope(
+                            &ips,
+                            Some(target_port_ingress),
+                            &latest_rules_ingress,
+                        ) {
+                            write_simple_http_error(
+                                stream,
+                                "403 Forbidden",
+                                &format!("Blocked by RoE Scope Broker (DNS IP check): {deny_reason}"),
+                            )
+                            .await;
+                            return Ok(false);
+                        }
+                    }
+                }
             }
             // Resolve upstream proxy hostname & block cloud-metadata / link-local / unspecified IPs before connecting
             let mut proxy_pin: Option<(String, Vec<SocketAddr>)> = None;
@@ -2856,17 +3197,17 @@ where
                 }
                 proxy_pin = Some((clean_ph.to_string(), resolved_px));
             }
-            match reqwest::Proxy::all(&sel.raw_url).and_then(|px| {
-                let mut cb = reqwest::Client::builder()
-                    .proxy(px)
-                    .danger_accept_invalid_certs(insecure_tls)
-                    .connect_timeout(Duration::from_secs(12))
-                    .redirect(reqwest::redirect::Policy::none());
-                if let Some((ref host_to_pin, ref pinned_addrs)) = proxy_pin {
-                    cb = cb.resolve_to_addrs(host_to_pin, pinned_addrs);
-                }
-                cb.build()
-            }) {
+            let (pin_h, pin_a) = match proxy_pin.as_ref() {
+                Some((h, a)) => (Some(h.as_str()), a.as_slice()),
+                None => (None, &[][..]),
+            };
+            match get_or_build_pinned_client(
+                insecure_tls,
+                force_http1_for_host,
+                Some(&sel.raw_url),
+                pin_h,
+                pin_a,
+            ) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     let clean = sanitize_proxy_error(&e.to_string(), sel);
@@ -2876,14 +3217,11 @@ where
                 }
             }
         } else {
-            // Direct request DNS rebinding / CIDR DENY & IMDS SSRF check + pinned SocketAddr (fail-closed!)
-            let latest_rules = scope_rules.read().map(|g| g.clone()).unwrap_or_default();
-            let clean_th = raw_host.trim_start_matches('[').trim_end_matches(']');
-            let target_port = parsed.port_or_known_default().unwrap_or(80);
-            if clean_th.parse::<IpAddr>().is_err() {
+            // Direct request DNS rebinding / CIDR DENY & IMDS SSRF check + pooled pinned SocketAddr (fail-closed!)
+            if clean_target_host.parse::<IpAddr>().is_err() {
                 let resolved: Vec<SocketAddr> = match tokio::time::timeout(
                     Duration::from_secs(4),
-                    tokio::net::lookup_host((clean_th, target_port)),
+                    tokio::net::lookup_host((clean_target_host, target_port_ingress)),
                 )
                 .await
                 {
@@ -2917,9 +3255,11 @@ where
                     return Ok(false);
                 }
                 let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
-                if let Err(deny_reason) =
-                    validate_resolved_ips_against_scope(&ips, Some(target_port), &latest_rules)
-                {
+                if let Err(deny_reason) = validate_resolved_ips_against_scope(
+                    &ips,
+                    Some(target_port_ingress),
+                    &latest_rules_ingress,
+                ) {
                     write_simple_http_error(
                         stream,
                         "403 Forbidden",
@@ -2928,14 +3268,13 @@ where
                     .await;
                     return Ok(false);
                 }
-                match reqwest::Client::builder()
-                    .no_proxy()
-                    .resolve_to_addrs(clean_th, &resolved)
-                    .danger_accept_invalid_certs(insecure_tls)
-                    .connect_timeout(Duration::from_secs(12))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                {
+                match get_or_build_pinned_client(
+                    insecure_tls,
+                    force_http1_for_host,
+                    None,
+                    Some(clean_target_host),
+                    &resolved,
+                ) {
                     Ok(c) => {
                         pinned_direct_client = Some(c);
                     }
@@ -2948,6 +3287,10 @@ where
                         .await;
                         return Ok(false);
                     }
+                }
+            } else if force_http1_for_host {
+                if let Ok(c) = get_or_build_pinned_client(insecure_tls, true, None, None, &[]) {
+                    pinned_direct_client = Some(c);
                 }
             }
             None
@@ -3035,7 +3378,7 @@ where
         }
     }
 
-    const MAX_PROXY_RESP_BYTES: usize = 10 * 1024 * 1024;
+    const STREAM_THRESHOLD_BYTES: usize = 512 * 1024;
     let mut keep_alive_ok = false;
     match send_result.unwrap_or_else(|| Err("No upstream transport available".to_string())) {
         Ok(mut resp) => {
@@ -3112,17 +3455,31 @@ where
                 }
             }
 
-            // Live SSE (`text/event-stream`) pass-through using chunked framing so streaming apps never hang
-            if is_sse_stream && !is_head_request {
+            let bodyless_status = (100..=199).contains(&status) || status == 204 || status == 304;
+            let declared_large = upstream_content_length
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|n| n as usize > STREAM_THRESHOLD_BYTES);
+
+            // Live streaming pass-through (`text/event-stream` or known >512 KiB downloads/streams):
+            // forwards chunks directly to client with bounded 256 KiB capture tap (zero 502 OOM crashes)
+            // and enforces both a 60s idle chunk timeout AND a total 300s max stream cap.
+            if !bodyless_status && !is_head_request && (is_sse_stream || declared_large) {
                 raw_resp.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
                 let _ = stream.write_all(raw_resp.as_bytes()).await;
                 let _ = stream.flush().await;
-                let mut preview_buf = Vec::new();
+                let mut capture_buf = Vec::new();
                 let mut total_bytes = 0usize;
+                let stream_deadline = tokio::time::Instant::now() + PASSTHROUGH_CONNECT_TIMEOUT;
                 loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= stream_deadline {
+                        break;
+                    }
+                    let wait_for = Duration::from_secs(60).min(stream_deadline.saturating_duration_since(now));
                     let next_chunk = tokio::select! {
                         _ = shutdown_rx.changed() => break,
-                        c = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => c,
+                        c = tokio::time::timeout(wait_for, resp.chunk()) => c,
                     };
                     match next_chunk {
                         Ok(Ok(Some(chunk))) => {
@@ -3130,9 +3487,9 @@ where
                                 continue;
                             }
                             total_bytes = total_bytes.saturating_add(chunk.len());
-                            let rem = MAX_CAPTURED_BODY_CHARS.saturating_mul(2).saturating_sub(preview_buf.len());
+                            let rem = MAX_PASSIVE_SCAN_BYTES.saturating_sub(capture_buf.len());
                             if rem > 0 {
-                                preview_buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                                capture_buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
                             }
                             let hdr = format!("{:x}\r\n", chunk.len());
                             if stream.write_all(hdr.as_bytes()).await.is_err()
@@ -3149,9 +3506,9 @@ where
                 let _ = stream.write_all(b"0\r\n\r\n").await;
                 let _ = stream.flush().await;
                 let _ = stream.shutdown().await;
-                let passive_body = preview_bytes_utf8_bounded(&preview_buf, MAX_PASSIVE_SCAN_BYTES);
+                let passive_body = preview_bytes_utf8_bounded(&capture_buf, MAX_PASSIVE_SCAN_BYTES);
                 let mut tags = run_passive_workflows(&path, &req_headers, &res_headers, &passive_body, status);
-                tags.push("SSE".into());
+                tags.push(if is_sse_stream { "SSE".into() } else { "STREAMED".into() });
                 if default_scheme == "https" && !tags.iter().any(|t| t == "HTTPS-MITM") {
                     tags.insert(0, "HTTPS-MITM".into());
                 }
@@ -3172,40 +3529,130 @@ where
                     req_headers,
                     req_body: req_body_preview,
                     res_headers,
-                    res_body: preview_bytes_utf8_chars(&preview_buf, MAX_CAPTURED_BODY_CHARS),
+                    res_body: preview_bytes_utf8_chars(&capture_buf, MAX_CAPTURED_BODY_CHARS),
                     workspace_root: origin_workspace_root.clone(),
                 });
                 return Ok(false);
             }
 
+            // Hybrid response handling: buffer up to 512 KiB to preserve exact Content-Length + HTTP/1.1
+            // keep-alive for normal API/HTML responses, and seamlessly switch to chunked streaming
+            // pass-through if an unknown-length response grows past 512 KiB (eliminating 10 MiB 502 errors!).
             let mut body_bytes = Vec::new();
-            let mut body_truncated = false;
+            let mut switched_to_streaming = false;
+            let mut total_streamed_bytes = 0usize;
             let mut stream_err: Option<String> = None;
-            loop {
-                match tokio::time::timeout(Duration::from_secs(20), resp.chunk()).await {
-                    Ok(Ok(Some(chunk))) => {
-                        let remaining = MAX_PROXY_RESP_BYTES.saturating_sub(body_bytes.len());
-                        if remaining == 0 {
-                            body_truncated = true;
-                            break;
+            let stream_deadline = tokio::time::Instant::now() + PASSTHROUGH_CONNECT_TIMEOUT;
+            if !bodyless_status && !is_head_request {
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= stream_deadline {
+                        if !switched_to_streaming {
+                            stream_err = Some("Upstream response exceeded 300s max stream duration".to_string());
                         }
-                        if chunk.len() > remaining {
-                            body_bytes.extend_from_slice(&chunk[..remaining]);
-                            body_truncated = true;
-                            break;
-                        }
-                        body_bytes.extend_from_slice(&chunk);
-                    }
-                    Ok(Ok(None)) => break,
-                    Ok(Err(e)) => {
-                        stream_err = Some(e.to_string());
                         break;
                     }
-                    Err(_) => {
-                        stream_err = Some("Upstream response body read timed out after 20s".to_string());
-                        break;
+                    let wait_for = Duration::from_secs(if switched_to_streaming { 60 } else { 20 })
+                        .min(stream_deadline.saturating_duration_since(now));
+                    let next_chunk = tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        c = tokio::time::timeout(wait_for, resp.chunk()) => c,
+                    };
+                    match next_chunk {
+                        Ok(Ok(Some(chunk))) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if switched_to_streaming {
+                                total_streamed_bytes = total_streamed_bytes.saturating_add(chunk.len());
+                                let rem = MAX_PASSIVE_SCAN_BYTES.saturating_sub(body_bytes.len());
+                                if rem > 0 {
+                                    body_bytes.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                                }
+                                let hdr = format!("{:x}\r\n", chunk.len());
+                                if stream.write_all(hdr.as_bytes()).await.is_err()
+                                    || stream.write_all(&chunk).await.is_err()
+                                    || stream.write_all(b"\r\n").await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            } else if body_bytes.len().saturating_add(chunk.len()) > STREAM_THRESHOLD_BYTES {
+                                // Seamlessly transition to chunked pass-through!
+                                switched_to_streaming = true;
+                                raw_resp.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+                                let mut write_ok = stream.write_all(raw_resp.as_bytes()).await.is_ok();
+                                if write_ok && !body_bytes.is_empty() {
+                                    let hdr0 = format!("{:x}\r\n", body_bytes.len());
+                                    write_ok = stream.write_all(hdr0.as_bytes()).await.is_ok()
+                                        && stream.write_all(&body_bytes).await.is_ok()
+                                        && stream.write_all(b"\r\n").await.is_ok();
+                                }
+                                if write_ok {
+                                    let hdr1 = format!("{:x}\r\n", chunk.len());
+                                    write_ok = stream.write_all(hdr1.as_bytes()).await.is_ok()
+                                        && stream.write_all(&chunk).await.is_ok()
+                                        && stream.write_all(b"\r\n").await.is_ok()
+                                        && stream.flush().await.is_ok();
+                                }
+                                total_streamed_bytes = body_bytes.len().saturating_add(chunk.len());
+                                body_bytes.truncate(MAX_PASSIVE_SCAN_BYTES);
+                                if !write_ok {
+                                    break;
+                                }
+                            } else {
+                                body_bytes.extend_from_slice(&chunk);
+                            }
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                        Err(_) => {
+                            stream_err = Some("Upstream response body read timed out".to_string());
+                            break;
+                        }
                     }
                 }
+            }
+
+            if switched_to_streaming {
+                if stream_err.is_none() {
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                    let _ = stream.flush().await;
+                }
+                let _ = stream.shutdown().await;
+                let passive_body = preview_bytes_utf8_bounded(&body_bytes, MAX_PASSIVE_SCAN_BYTES);
+                let mut tags = run_passive_workflows(&path, &req_headers, &res_headers, &passive_body, status);
+                tags.push("STREAMED".into());
+                if stream_err.is_some() && !tags.iter().any(|t| t == "BODY-STREAM-ERR") {
+                    tags.push("BODY-STREAM-ERR".into());
+                }
+                if default_scheme == "https" && !tags.iter().any(|t| t == "HTTPS-MITM") {
+                    tags.insert(0, "HTTPS-MITM".into());
+                }
+                if let Some(t) = via_proxy_tag {
+                    tags.push(t);
+                }
+                on_capture(CapturedHttpRecord {
+                    id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                    method,
+                    host,
+                    path,
+                    url,
+                    status,
+                    length: total_streamed_bytes,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    tags,
+                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                    req_headers,
+                    req_body: req_body_preview,
+                    res_headers,
+                    res_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                    workspace_root: origin_workspace_root.clone(),
+                });
+                return Ok(false);
             }
 
             if let Some(raw_err_msg) = stream_err {
@@ -3256,49 +3703,6 @@ where
                 return Ok(false);
             }
 
-            if body_truncated {
-                let gw_body = format!(
-                    "Upstream response exceeded {} MiB proxy capture safety limit",
-                    MAX_PROXY_RESP_BYTES / (1024 * 1024)
-                );
-                let gw_msg = format!(
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    gw_body.len(),
-                    gw_body
-                );
-                let _ = stream.write_all(gw_msg.as_bytes()).await;
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
-
-                let passive_body = preview_bytes_utf8_bounded(&body_bytes, MAX_PASSIVE_SCAN_BYTES);
-                let mut tags = run_passive_workflows(&path, &req_headers, &res_headers, &passive_body, status);
-                if !tags.iter().any(|t| t == "BODY-TRUNCATED-10MB") {
-                    tags.push("BODY-TRUNCATED-10MB".into());
-                }
-                if default_scheme == "https" && !tags.iter().any(|t| t == "HTTPS-MITM") {
-                    tags.insert(0, "HTTPS-MITM".into());
-                }
-                on_capture(CapturedHttpRecord {
-                    id: format!("req-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                    method,
-                    host,
-                    path,
-                    url,
-                    status: 502,
-                    length: body_bytes.len(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    tags,
-                    timestamp: Local::now().format("%H:%M:%S").to_string(),
-                    req_headers,
-                    req_body: req_body_preview.clone(),
-                    res_headers,
-                    res_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
-                    workspace_root: origin_workspace_root.clone(),
-                });
-                return Ok(false);
-            }
-
-            let bodyless_status = (100..=199).contains(&status) || status == 204 || status == 304;
             let conn_hdr = if !client_wants_close && !bodyless_status {
                 "keep-alive"
             } else {
