@@ -3,7 +3,7 @@
 
 import type { CheckpointRecord, ToolCallCard } from "@abliterated/contracts";
 import { buildUnifiedDiffPatch, computeLineDiffStats } from "./diffStats";
-import { pathBasename, relativeToRoot, resolvePathWithinWorkspace } from "./pathUtils";
+import { pathBasename, relativeToRoot, resolvePathWithinWorkspaceOrMounts } from "./pathUtils";
 
 export type TurnFileActionKind = "created" | "modified" | "deleted";
 
@@ -112,7 +112,8 @@ export function summarizeTurnFileChanges(
   workspaceRoot: string,
   expectedThreadId?: string,
   prebuiltCpById?: ReadonlyMap<string, CheckpointRecord>,
-  canonicalWorkspaceRoot?: string | null
+  canonicalWorkspaceRoot?: string | null,
+  mountedFolders?: readonly { path: string }[] | null
 ): TurnFileChangesSummary {
   if (!toolCalls || toolCalls.length === 0 || !workspaceRoot.trim()) {
     return {
@@ -152,9 +153,10 @@ export function summarizeTurnFileChanges(
 
     const rawPath = cp?.filePath ?? tc.filePath;
     if (!rawPath) continue;
-    const confinedPath = resolvePathWithinWorkspace(
+    const confinedPath = resolvePathWithinWorkspaceOrMounts(
       workspaceRoot,
       canonicalWorkspaceRoot,
+      mountedFolders,
       rawPath
     );
     if (!confinedPath) continue;

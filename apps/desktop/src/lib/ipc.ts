@@ -152,7 +152,10 @@ export interface RepeaterResponse {
   scopeReason: string;
   status: number;
   headers: Record<string, string>;
+  orderedHeaders?: Array<[string, string]>;
   body: string;
+  isBinary?: boolean;
+  bodyBase64?: string | null;
   durationMs: number;
   sizeBytes: number;
   error: string | null;
@@ -184,6 +187,7 @@ export type AgentStreamEvent =
   | { kind: "reasoningDelta"; runId: string; threadId: string; messageId: string; delta: string }
   | { kind: "reasoningReset"; runId: string; threadId: string; messageId: string }
   | { kind: "steeringApplied"; runId: string; threadId: string; messageId: string; notes: string[] }
+  | { kind: "undrainedSteeringReturned"; runId: string; threadId: string; messageId: string; notes: string[] }
   | { kind: "textDelta"; runId: string; threadId: string; messageId: string; delta: string }
   | { kind: "textReplaced"; runId: string; threadId: string; messageId: string; content: string }
   | {
@@ -341,6 +345,7 @@ export type AgentStreamEvent =
       bindAddr: string | null;
       mitmEnabled: boolean;
       interceptEnabled: boolean;
+      allowInsecureTls?: boolean;
     }
   | {
       kind: "scopeRulesUpdated";
@@ -392,6 +397,8 @@ export type AgentStreamEvent =
       objective: string;
       providerId: string;
       modelId: string;
+      wireFormat?: string;
+      reasoningEffort?: string;
       requestedModelId?: string | null;
       fallbackReason?: string | null;
       readOnly: boolean;
@@ -1171,7 +1178,8 @@ export const ipc = {
       scopeRules: ScopeRule[];
       insecureTls?: boolean;
     },
-    mandatoryScopeAttestation?: boolean
+    mandatoryScopeAttestation?: boolean,
+    followRedirects?: boolean
   ): Promise<RepeaterResponse> {
     if (!isTauriRuntime()) {
       return {
@@ -1189,6 +1197,7 @@ export const ipc = {
     return tauriInvoke("send_http_repeater", {
       req: payload,
       mandatoryScopeAttestation: mandatoryScopeAttestation ?? null,
+      followRedirects: followRedirects ?? null,
     });
   },
 
@@ -1295,6 +1304,9 @@ export const ipc = {
     desiredLanes: number;
     readOnlyLanes: boolean;
     runId?: string;
+    zdrEnabled?: boolean;
+    maxOutputTokensLimit?: number | null;
+    allowInsecureTls?: boolean;
   }): Promise<SwarmPlanResponseDto> {
     if (!isTauriRuntime()) {
       const count = Math.max(2, Math.min(4, req.desiredLanes || 3));
@@ -1348,6 +1360,11 @@ export const ipc = {
     return tauriInvoke("set_thread_live_policy", { threadId, policy });
   },
 
+  async setThreadLiveOrchestration(threadId: string, orchestrationMode: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return tauriInvoke("set_thread_live_orchestration", { threadId, orchestrationMode });
+  },
+
   async updateLiveRuntimeSafety(cfg: LiveRuntimeSafetyConfig): Promise<void> {
     if (!isTauriRuntime()) return;
     return tauriInvoke("update_live_runtime_safety", { cfg });
@@ -1399,11 +1416,16 @@ export const ipc = {
     return tauriInvoke("get_checkpoint", { id });
   },
 
-  async revertCheckpoint(id: string, workspaceRoot?: string | null): Promise<CheckpointRecord | null> {
+  async revertCheckpoint(
+    id: string,
+    workspaceRoot?: string | null,
+    force?: boolean
+  ): Promise<CheckpointRecord | null> {
     if (!isTauriRuntime()) return null;
     return tauriInvoke("revert_checkpoint", {
       id,
       workspaceRoot: workspaceRoot?.trim() ? workspaceRoot : null,
+      force: force ?? null,
     });
   },
 
@@ -1437,12 +1459,14 @@ export const ipc = {
       scopeRules: ScopeRule[];
       insecureTls?: boolean;
     },
-    mandatoryScopeAttestation?: boolean
+    mandatoryScopeAttestation?: boolean,
+    maxRps?: number | null
   ): Promise<FuzzResultRow[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("run_http_batch", {
       req,
       mandatoryScopeAttestation: mandatoryScopeAttestation ?? null,
+      maxRps: typeof maxRps === "number" && maxRps > 0 ? Math.round(maxRps) : null,
     });
   },
 
@@ -1903,6 +1927,13 @@ export const ipc = {
       return { strategy: "off", total: 0, enabledCount: 0, healthyCount: 0, entries: [] };
     }
     return tauriInvoke("clear_proxy_pool");
+  },
+
+  async readDroppedImageDataUrl(filePath: string): Promise<string> {
+    if (!isTauriRuntime()) {
+      throw new Error("Reading OS-dropped images requires desktop Tauri runtime.");
+    }
+    return tauriInvoke("read_dropped_image_data_url", { filePath });
   },
 
   async readWorkspaceImageDataUrl(workspaceRoot: string, filePath: string): Promise<string> {

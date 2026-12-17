@@ -227,19 +227,19 @@ function extractLatestAssistantFields(thread: AgentThread | undefined): {
   latestReasoning: string;
 } {
   if (!thread) return { latestOutput: "", latestReasoning: "" };
-  let latestOutput = "";
+  const outputs: string[] = [];
   let latestReasoning = "";
-  for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
-    const m = thread.messages[i];
+  for (const m of thread.messages) {
     if (m.role !== "assistant") continue;
-    if (!latestOutput && m.content.trim()) {
-      latestOutput = m.content.trim();
-    }
-    if (!latestReasoning && m.reasoningTrace?.trim()) {
-      latestReasoning = m.reasoningTrace.trim();
-    }
-    if (latestOutput && latestReasoning) break;
+    const text = m.content.trim();
+    if (text) outputs.push(text);
+    const reason = m.reasoningTrace?.trim();
+    if (reason) latestReasoning = reason;
   }
+  const latestOutput =
+    outputs.length <= 1
+      ? (outputs[0] ?? "")
+      : outputs.map((c, idx) => `[Turn ${idx + 1}]\n${c}`).join("\n\n---\n\n");
   return { latestOutput, latestReasoning };
 }
 

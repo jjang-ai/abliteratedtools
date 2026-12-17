@@ -119,6 +119,27 @@ export function formatAsCurl(
   return parts.join(" ");
 }
 
+export function formatAsHttpie(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body?: string
+): string {
+  const safeMethod = sanitizeHttpMethod(method);
+  const safeUrl = sanitizeHttpUrl(url);
+  const cleanHeaders = sanitizeHttpHeaders(headers);
+  const headerArgs = Object.entries(cleanHeaders).map(
+    ([ck, cv]) => `'${escapeSingleQuoteSh(`${ck}:${cv}`)}'`
+  );
+  const rawBody = typeof body === "string" ? body : "";
+  const hasVisibleBody = rawBody.replace(ANSI_ESCAPE_RE, "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().length > 0;
+  const cmdParts = ["http", "--print=HhBb", safeMethod, `'${escapeSingleQuoteSh(safeUrl)}'`, ...headerArgs];
+  if (hasVisibleBody) {
+    return `printf %s ${formatCurlDataArg(rawBody)} | ${cmdParts.join(" ")}`;
+  }
+  return cmdParts.join(" ");
+}
+
 export function formatAsPythonRequests(
   method: string,
   url: string,
@@ -138,7 +159,8 @@ export function formatAsPythonRequests(
     `    headers=${JSON.stringify(cleanHeaders, null, 4)},`,
   ];
   if (safeBody.trim()) {
-    lines.push(`    data=${JSON.stringify(safeBody)},`);
+    const hasNonAscii = /[^\x00-\x7f]/.test(safeBody);
+    lines.push(`    data=${JSON.stringify(safeBody)}${hasNonAscii ? '.encode("utf-8")' : ""},`);
   }
   lines.push("    allow_redirects=False,");
   lines.push("    timeout=20,");

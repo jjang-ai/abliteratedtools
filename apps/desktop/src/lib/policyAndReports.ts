@@ -220,7 +220,7 @@ export function parseAbliteratedIgnore(raw: string): AbliteratedIgnoreValidation
       } else {
         ruleScopedCount += 1;
       }
-    } else if (/^(?:sec-\d+|web3-[a-z]+-\d+)$/i.test(trimmed)) {
+    } else if (/^(?:sec-\d+|web3-[a-z]+-\d+|cwe-\d+)$/i.test(trimmed)) {
       const dedupKey = `${trimmed.toUpperCase()}:*`;
       if (seen.has(dedupKey)) {
         warnings.push({

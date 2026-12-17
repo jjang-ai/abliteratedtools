@@ -319,14 +319,28 @@ export function appendExchangeToMessageTimeline(
 
 export function applyReasoningResetToMessage(msg: AgentMessage): AgentMessage {
   const blocks = ensureMutableTimeline(msg);
-  let lastBarrierIdx = -1;
+  let lastStrictBarrierIdx = -1;
+  let lastToolOrExchangeIdx = -1;
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
-    if (blocks[i].kind === "tool" || blocks[i].kind === "text" || blocks[i].kind === "exchange") {
-      lastBarrierIdx = i;
+    const k = blocks[i].kind;
+    if (lastStrictBarrierIdx === -1 && (k === "tool" || k === "text" || k === "exchange")) {
+      lastStrictBarrierIdx = i;
+    }
+    if (lastToolOrExchangeIdx === -1 && (k === "tool" || k === "exchange")) {
+      lastToolOrExchangeIdx = i;
       break;
     }
   }
-  const nextBlocks = blocks.filter((b, idx) => !(idx > lastBarrierIdx && b.kind === "reasoning"));
+  // If there is a reasoning block after the latest text/tool/exchange barrier (normal retry or
+  // tool-less continuation retry), clear ONLY that trailing reasoning block.
+  // Otherwise, if the round already emitted text before inline `<think>` reconciliation emitted
+  // ReasoningReset (`[...tool, reasoning, text]`), clear the current round's reasoning after the
+  // latest tool/exchange barrier without disturbing prior rounds or the reconciled text block.
+  const hasTrailingReasoning = blocks.some(
+    (b, idx) => idx > lastStrictBarrierIdx && b.kind === "reasoning"
+  );
+  const barrierIdx = hasTrailingReasoning ? lastStrictBarrierIdx : lastToolOrExchangeIdx;
+  const nextBlocks = blocks.filter((b, idx) => !(idx > barrierIdx && b.kind === "reasoning"));
   const joined = joinReasoningBlocks(nextBlocks);
   const totalDur = sumReasoningDurationSec(nextBlocks);
   return {

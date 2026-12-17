@@ -79,6 +79,29 @@ export function computeSwarmContextStats(
   activeRunIdsByThread: Readonly<Record<string, string>>
 ): SwarmAggregateStats {
   const threadById = new Map<string, AgentThread>(threads.map((t) => [t.id, t]));
+  const subagentsByParent = new Map<string, AgentThread[]>();
+  for (const t of threads) {
+    if (t.parentThreadId) {
+      const list = subagentsByParent.get(t.parentThreadId) ?? [];
+      list.push(t);
+      subagentsByParent.set(t.parentThreadId, list);
+    }
+  }
+  const collectDescendantThreads = (rootTid: string): AgentThread[] => {
+    const out: AgentThread[] = [];
+    const seen = new Set<string>([rootTid]);
+    const queue = [rootTid];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const child of subagentsByParent.get(cur) ?? []) {
+        if (seen.has(child.id)) continue;
+        seen.add(child.id);
+        out.push(child);
+        queue.push(child.id);
+      }
+    }
+    return out;
+  };
 
   const plannerTok = finiteNonNeg(session.plannerTokens, 0);
   let runningLanes = 0;
@@ -129,15 +152,32 @@ export function computeSwarmContextStats(
         laneCompletion += finiteNonNeg(m.completionTokens, 0);
       }
     }
-    const laneTotal = finiteNonNeg(tel.totalTokens, 0) || lanePrompt + laneCompletion;
-    const laneCached = finiteNonNeg(tel.totalCachedTokens, 0);
-    const compactions = finiteNonNeg(thread?.compactionCount, 0);
+    let laneTotal = finiteNonNeg(tel.totalTokens, 0) || lanePrompt + laneCompletion;
+    let laneCached = finiteNonNeg(tel.totalCachedTokens, 0);
+    let laneToolCalls = tel.toolCallsCount;
+    let compactions = finiteNonNeg(thread?.compactionCount, 0);
+    for (const sub of collectDescendantThreads(lane.threadId)) {
+      const subTel = computeThreadTelemetry(sub);
+      let subPrompt = 0;
+      let subCompletion = 0;
+      for (const m of sub.messages) {
+        if (m.role !== "assistant") continue;
+        subPrompt += finiteNonNeg(m.promptTokens, 0);
+        subCompletion += finiteNonNeg(m.completionTokens, 0);
+      }
+      lanePrompt += subPrompt;
+      laneCompletion += subCompletion;
+      laneTotal += finiteNonNeg(subTel.totalTokens, 0) || subPrompt + subCompletion;
+      laneCached += finiteNonNeg(subTel.totalCachedTokens, 0);
+      laneToolCalls += subTel.toolCallsCount;
+      compactions += finiteNonNeg(sub.compactionCount, 0);
+    }
 
     totalPromptTokens += lanePrompt;
     totalCompletionTokens += laneCompletion;
     totalCachedTokens += laneCached;
     totalTokens += laneTotal;
-    totalToolCalls += tel.toolCallsCount;
+    totalToolCalls += laneToolCalls;
     totalCompactions += compactions;
     sumContextPct += health.pct;
 
@@ -162,7 +202,7 @@ export function computeSwarmContextStats(
       completionTokens: laneCompletion,
       cachedTokens: laneCached,
       totalTokens: laneTotal,
-      toolCalls: tel.toolCallsCount,
+      toolCalls: laneToolCalls,
       compactionCount: compactions,
       avgTtftMs: tel.avgTtftMs,
       avgTokPerSec: tel.avgTokPerSec,
@@ -174,16 +214,19 @@ export function computeSwarmContextStats(
   const coordThread = threadById.get(session.coordinatorThreadId);
   const coordinatorRunning = !!activeRunIdsByThread[session.coordinatorThreadId];
   if (coordThread) {
-    const coordTel = computeThreadTelemetry(coordThread);
-    for (const m of coordThread.messages) {
-      if (m.role !== "assistant") continue;
-      totalPromptTokens += finiteNonNeg(m.promptTokens, 0);
-      totalCompletionTokens += finiteNonNeg(m.completionTokens, 0);
+    const coordFamily = [coordThread, ...collectDescendantThreads(session.coordinatorThreadId)];
+    for (const ct of coordFamily) {
+      const coordTel = computeThreadTelemetry(ct);
+      for (const m of ct.messages) {
+        if (m.role !== "assistant") continue;
+        totalPromptTokens += finiteNonNeg(m.promptTokens, 0);
+        totalCompletionTokens += finiteNonNeg(m.completionTokens, 0);
+      }
+      totalCachedTokens += finiteNonNeg(coordTel.totalCachedTokens, 0);
+      totalTokens += finiteNonNeg(coordTel.totalTokens, 0);
+      totalToolCalls += coordTel.toolCallsCount;
+      totalCompactions += finiteNonNeg(ct.compactionCount, 0);
     }
-    totalCachedTokens += finiteNonNeg(coordTel.totalCachedTokens, 0);
-    totalTokens += finiteNonNeg(coordTel.totalTokens, 0);
-    totalToolCalls += coordTel.toolCallsCount;
-    totalCompactions += finiteNonNeg(coordThread.compactionCount, 0);
   }
 
   return {
@@ -265,11 +308,11 @@ export function buildBoundedSynthesisPrompt(
   for (const lane of session.lanes) {
     const thread = threadById.get(lane.threadId);
     const assistantMsgs = (thread?.messages ?? []).filter((m) => m.role === "assistant");
+    const nonEmptyTurns = assistantMsgs.map((m) => m.content.trim()).filter((c) => c.length > 0);
     const lastContent =
-      [...assistantMsgs]
-        .reverse()
-        .map((m) => m.content.trim())
-        .find((c) => c.length > 0) ?? "";
+      nonEmptyTurns.length <= 1
+        ? (nonEmptyTurns[0] ?? "")
+        : nonEmptyTurns.map((c, idx) => `[Turn ${idx + 1}]\n${c}`).join("\n\n---\n\n");
     const toolSummaries = assistantMsgs
       .flatMap((m) => m.toolCalls ?? [])
       .slice(-6)
@@ -393,10 +436,14 @@ export function exportSwarmToMarkdown(
       }
       lines.push("");
     }
-    const finalReply = [...assistantMsgs]
-      .reverse()
-      .find((msg) => msg.content.trim().length > 0);
-    lines.push(finalReply ? safeMdCodeFence(finalReply.content.trim(), "markdown") : "_No completed output yet._", "");
+    const nonEmptyReplies = assistantMsgs
+      .map((msg) => msg.content.trim())
+      .filter((c) => c.length > 0);
+    const combinedReply =
+      nonEmptyReplies.length <= 1
+        ? (nonEmptyReplies[0] ?? "")
+        : nonEmptyReplies.map((c, idx) => `### Turn ${idx + 1}\n\n${c}`).join("\n\n---\n\n");
+    lines.push(combinedReply ? safeMdCodeFence(combinedReply, "markdown") : "_No completed output yet._", "");
   }
 
   return lines.join("\n");
@@ -621,7 +668,14 @@ export function exportSwarmToJson(
       const t = threadById.get(lane.threadId);
       const m = stats.perLane.find((x) => x.laneId === lane.id);
       const assistantMsgs = (t?.messages ?? []).filter((msg) => msg.role === "assistant");
-      const finalReply = [...assistantMsgs].reverse().find((msg) => msg.content.trim().length > 0);
+      const nonEmptyReplies = assistantMsgs
+        .map((msg) => msg.content.trim())
+        .filter((c) => c.length > 0);
+      const combinedReply =
+        nonEmptyReplies.length <= 1
+          ? (nonEmptyReplies[0] ?? "")
+          : nonEmptyReplies.map((c, idx) => `[Turn ${idx + 1}]\n${c}`).join("\n\n---\n\n");
+      const finalReply = combinedReply ? { content: combinedReply } : undefined;
       return {
         index: lane.index,
         id: lane.id,

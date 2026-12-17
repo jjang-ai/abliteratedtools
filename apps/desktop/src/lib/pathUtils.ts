@@ -240,6 +240,35 @@ export function resolvePathWithinRoot(workspaceRoot: string, rawPath: string): s
 }
 
 /**
+ * Converts an OS filesystem path (POSIX or Windows drive/UNC) into a valid RFC 8089 `file://` URI
+ * safe for Monaco Editor's `path` prop (percent-encoding `#`, `?`, `%`, and spaces so paths like
+ * `C:\repo\src\issue#1.ts` or `/tmp/c#/foo.cs` never break URI parsing or model lookup).
+ * Pass `isSplit = true` to use an isolated `abliterated-split://` scheme with identical `.path`
+ * so split panes keep independent models while `decodeMonacoModelPath(uri.path)` stays identical.
+ */
+export function toMonacoFileUri(filePath: string, isSplit = false): string {
+  const clean = stripWindowsVerbatimPrefix(filePath.trim()).replace(/\\/g, "/");
+  const scheme = isSplit ? "abliterated-split" : "file";
+  const encodeSeg = (seg: string) =>
+    encodeURIComponent(seg).replace(/%3A/gi, (m, offset, str) => (offset === 1 && /^[A-Za-z]%3A$/.test(str) ? ":" : m));
+  if (/^[A-Za-z]:(\/|$)/.test(clean)) {
+    const drive = clean.slice(0, 2);
+    const rest = clean.slice(2).replace(/^\/+/, "");
+    const encoded = rest ? rest.split("/").map((s) => encodeURIComponent(s)).join("/") : "";
+    return `${scheme}:///${drive}/${encoded}`;
+  }
+  if (clean.startsWith("//")) {
+    const parts = clean.slice(2).split("/");
+    const host = parts[0] ?? "";
+    const rest = parts.slice(1).map((s) => encodeURIComponent(s)).join("/");
+    return `${scheme}://${host}/${rest}`;
+  }
+  const trimmedLeading = clean.replace(/^\/+/, "");
+  const encoded = trimmedLeading ? trimmedLeading.split("/").map(encodeSeg).join("/") : "";
+  return `${scheme}:///${encoded}`;
+}
+
+/**
  * Resolves `rawPath` inside `workspaceRoot`, falling back to `canonicalWorkspaceRoot`
  * (e.g. macOS `/private/var/...` or symlinked workspace directories) and remapping matched
  * canonical paths back onto `workspaceRoot` so clicks & editor tabs always stay unified.
@@ -258,4 +287,26 @@ export function resolvePathWithinWorkspace(
   const rel = relativeToRoot(cleanCanon, viaCanon);
   if (!rel || rel === viaCanon) return viaCanon;
   return resolvePathWithinRoot(workspaceRoot, rel) ?? viaCanon;
+}
+
+/**
+ * Resolves `rawPath` inside `workspaceRoot`, `canonicalWorkspaceRoot`, OR any currently
+ * mounted external folder (`mountedFolders`), so citations, checkpoints, diffs, and SAST
+ * navigation work seamlessly across mounted external folders too.
+ */
+export function resolvePathWithinWorkspaceOrMounts(
+  workspaceRoot: string,
+  canonicalWorkspaceRoot: string | null | undefined,
+  mountedFolders: readonly { path: string }[] | null | undefined,
+  rawPath: string
+): string | null {
+  const inWs = resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, rawPath);
+  if (inWs) return inWs;
+  if (!mountedFolders || mountedFolders.length === 0) return null;
+  for (const m of mountedFolders) {
+    if (!m?.path) continue;
+    const inMount = resolvePathWithinRoot(m.path, rawPath);
+    if (inMount) return inMount;
+  }
+  return null;
 }
