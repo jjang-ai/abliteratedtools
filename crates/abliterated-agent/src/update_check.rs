@@ -13,9 +13,9 @@ const PRIMARY_MANIFEST_URL: &str = "https://abliterated.tools/version.json";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/jjang-ai/abliteratedtools/releases/latest";
 const GITHUB_RELEASES_LIST_URL: &str =
-    "https://api.github.com/repos/jjang-ai/abliteratedtools/releases?per_page=5";
+    "https://api.github.com/repos/jjang-ai/abliteratedtools/releases?per_page=20";
 const MAX_UPDATE_MANIFEST_BYTES: usize = 64 * 1024;
-const MAX_GITHUB_RELEASES_LIST_BYTES: usize = 256 * 1024;
+const MAX_GITHUB_RELEASES_LIST_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -297,26 +297,75 @@ fn extract_manifest_entry(
         .or_else(|| Some("https://abliterated.tools/#platforms".to_string()));
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("macosArm64DmgUrl", "macosDmgUrl", "macosArm64Sha256");
+    let (arch_dl_key, platform_dl_key, arch_sha_key, fallback_sha_key) =
+        ("macosArm64DmgUrl", Some("macosDmgUrl"), "macosArm64Sha256", Some("sha256"));
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("macosX64DmgUrl", "macosDmgUrl", "macosX64Sha256");
+    let (arch_dl_key, platform_dl_key, arch_sha_key, fallback_sha_key) =
+        ("macosX64DmgUrl", Some("macosDmgUrl"), "macosX64Sha256", None);
     #[cfg(all(target_os = "macos", not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
-    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("macosDmgUrl", "macosDmgUrl", "sha256");
+    let (arch_dl_key, platform_dl_key, arch_sha_key, fallback_sha_key) =
+        ("macosDmgUrl", None, "sha256", None);
     #[cfg(target_os = "windows")]
-    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("windowsX64Url", "windowsUrl", "windowsX64Sha256");
+    let (arch_dl_key, platform_dl_key, arch_sha_key, fallback_sha_key) =
+        ("windowsX64Url", Some("windowsUrl"), "windowsX64Sha256", Some("windowsSha256"));
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let (arch_dl_key, platform_dl_key, arch_sha_key) = ("linuxUrl", "downloadUrl", "linuxSha256");
+    let (arch_dl_key, platform_dl_key, arch_sha_key, fallback_sha_key) =
+        ("linuxUrl", None, "linuxSha256", None);
 
-    let download_url = entry
+    let url_matches_host_os = |u: &str| -> bool {
+        let low = u.to_ascii_lowercase();
+        #[cfg(target_os = "macos")]
+        {
+            !low.ends_with(".exe") && !low.ends_with(".msi") && !low.ends_with(".appimage") && !low.ends_with(".deb")
+        }
+        #[cfg(target_os = "windows")]
+        {
+            !low.ends_with(".dmg") && !low.ends_with(".appimage") && !low.ends_with(".deb")
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            !low.ends_with(".dmg") && !low.ends_with(".exe") && !low.ends_with(".msi")
+        }
+    };
+
+    let matched_arch_dl = entry
         .get(arch_dl_key)
-        .or_else(|| entry.get(platform_dl_key))
-        .or_else(|| entry.get("downloadUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| is_safe_update_url(u) && url_matches_host_os(u))
+        .map(String::from);
+    let matched_platform_dl = platform_dl_key
+        .and_then(|k| entry.get(k))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| is_safe_update_url(u) && url_matches_host_os(u))
+        .map(String::from);
+    let matched_generic_dl = entry
+        .get("downloadUrl")
         .or_else(|| entry.get("download_url"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|u| is_safe_update_url(u))
-        .map(String::from)
-        .or_else(|| release_url.clone());
+        .filter(|u| is_safe_update_url(u) && url_matches_host_os(u))
+        .map(String::from);
+
+    let (download_url, sha256) = if let Some(u) = matched_arch_dl {
+        let s = sanitize_sha256(
+            entry
+                .get(arch_sha_key)
+                .or_else(|| fallback_sha_key.and_then(|fk| entry.get(fk)))
+                .and_then(Value::as_str),
+        );
+        (Some(u), s)
+    } else if let Some(u) = matched_platform_dl.or(matched_generic_dl) {
+        let s = sanitize_sha256(
+            fallback_sha_key
+                .and_then(|fk| entry.get(fk))
+                .and_then(Value::as_str),
+        );
+        (Some(u), s)
+    } else {
+        (release_url.clone(), None)
+    };
 
     let release_notes = entry
         .get("notes")
@@ -329,13 +378,6 @@ fn extract_manifest_entry(
         .or_else(|| entry.get("published_at"))
         .and_then(Value::as_str)
         .and_then(|s| sanitize_update_text(s, 48));
-
-    let sha256 = sanitize_sha256(
-        entry
-            .get(arch_sha_key)
-            .or_else(|| entry.get("sha256"))
-            .and_then(Value::as_str),
-    );
 
     Ok(AppUpdateCheckResult {
         current_version: current_version.to_string(),
@@ -447,16 +489,18 @@ fn parse_github_release_obj(
                     .and_then(Value::as_str)
                     .and_then(|d| d.trim().strip_prefix("sha256:"))
                     .and_then(|hex_str| sanitize_sha256(Some(hex_str)));
+                let is_arm64_name = name.contains("arm64") || name.contains("aarch64");
+                let is_x64_name = name.contains("x86_64") || name.contains("x64") || name.contains("amd64");
                 #[cfg(target_arch = "aarch64")]
-                let matches_arch = name.contains("arm64") || name.contains("aarch64");
+                let (matches_arch, conflicts_arch) = (is_arm64_name, is_x64_name && !name.contains("universal"));
                 #[cfg(target_arch = "x86_64")]
-                let matches_arch = name.contains("x86_64") || name.contains("x64") || name.contains("amd64");
+                let (matches_arch, conflicts_arch) = (is_x64_name, is_arm64_name && !name.contains("universal"));
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                let matches_arch = false;
+                let (matches_arch, conflicts_arch) = (false, is_arm64_name || is_x64_name);
                 if matches_arch {
                     return Some((dl.to_string(), digest_sha));
                 }
-                if fallback.is_none() {
+                if !conflicts_arch && fallback.is_none() {
                     fallback = Some((dl.to_string(), digest_sha));
                 }
             }
@@ -564,9 +608,28 @@ pub async fn check_for_app_update(include_prereleases: bool) -> AppUpdateCheckRe
     let effective_beta = include_prereleases;
     let default_channel = if effective_beta { "beta" } else { "stable" }.to_string();
 
+    let is_safe_update_feed_redirect = |u: &Url| -> bool {
+        if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
+            return false;
+        }
+        match u.host_str() {
+            Some("abliterated.tools" | "www.abliterated.tools") => true,
+            Some("api.github.com") => u.path().starts_with("/repos/jjang-ai/abliteratedtools/") || u.path().starts_with("/repositories/"),
+            _ => false,
+        }
+    };
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            attempt.error("Too many redirects on update feed")
+        } else if is_safe_update_feed_redirect(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("Blocked redirect to untrusted host on update feed")
+        }
+    });
     let client = match reqwest::Client::builder()
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(6))
         .user_agent(format!("abliterated.tools/{current}"))

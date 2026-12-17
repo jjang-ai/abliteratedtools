@@ -7,15 +7,16 @@ use crate::runtime::{
     compact_anthropic_trajectory_with_projection, compact_openai_trajectory_with_projection,
     compact_responses_trajectory_with_projection, emergency_shrink_anthropic_tool_outputs,
     emergency_shrink_openai_tool_outputs, emergency_shrink_responses_tool_outputs,
-    extract_openai_reasoning_field, extract_responses_output_text, is_context_length_error,
-    is_open_weight_thinking_model_id, is_openai_reasoning_model, is_retryable_status,
-    normalize_provider_openai_base_url, normalize_reasoning_effort_for_provider, param_cache_key,
-    parse_retry_after_ms, prune_old_anthropic_tool_outputs, prune_old_openai_tool_outputs,
+    extract_openai_reasoning_field, extract_responses_output_text, extract_sse_stream_error,
+    is_context_length_error, is_open_weight_thinking_model_id, is_openai_reasoning_model,
+    is_retryable_mid_stream_error, is_retryable_status, normalize_provider_openai_base_url,
+    normalize_reasoning_effort_for_provider, param_cache_key, parse_retry_after_ms,
+    prune_old_anthropic_tool_outputs, prune_old_openai_tool_outputs,
     prune_old_responses_tool_outputs, read_response_text_capped, read_response_text_capped_strict,
     retry_backoff_with_jitter_ms, run_openai_compat_single_text, should_emit_responses_reasoning,
     streaming_http_client_for, strip_rejected_optional_params_zdr, validate_provider_base_url,
-    wait_for_cancel, AgentRunRegistry, AgentRunRequest, AgentStreamEvent, TurnToolCache,
-    MAX_ERROR_BODY_BYTES,
+    wait_for_cancel, AgentRunRegistry, AgentRunRequest, AgentStreamEvent, MidTurnPeerCommitGuard,
+    TurnToolCache, MAX_ERROR_BODY_BYTES,
 };
 use crate::secrets::get_provider_key_async;
 use crate::tools::{
@@ -27,6 +28,7 @@ use abliterated_ide::fs_ops;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -101,7 +103,7 @@ pub async fn plan_swarm_lanes_cancellable(
         return Err("No model selected for Swarm planner. Configure an API key and sync live models in Settings → Providers.".into());
     }
     let api_key = get_provider_key_async(&req.provider_id).await;
-    if api_key.is_none() && req.provider_id != "ollama" && req.provider_id != "custom" {
+    if api_key.is_none() && !matches!(req.provider_id.as_str(), "ollama" | "lmstudio" | "custom") {
         return Err(format!(
             "No API key stored for provider '{}'. Open Settings → Providers & Keychain.",
             req.provider_id
@@ -507,7 +509,7 @@ where
     F: Fn(AgentStreamEvent) + Send + Sync,
 {
     let api_key = get_provider_key_async(&req.provider_id).await;
-    if api_key.is_none() && req.provider_id != "ollama" && req.provider_id != "custom" {
+    if api_key.is_none() && !matches!(req.provider_id.as_str(), "ollama" | "lmstudio" | "custom") {
         return Err(format!(
             "No API key stored for provider '{}'. Open Settings → Providers & Keychain.",
             req.provider_id
@@ -569,7 +571,7 @@ where
 
     // 2. Ask Planner LLM for structured JSON intents informed by the live Dual-Graph (Assets Map + Exploration)
     let ws_for_graph = req.workspace_root.clone();
-    let (_, _, quar_flag, _, _) = registry.effective_safety(req);
+    let quar_flag = registry.effective_safety(req).quarantine_target_data;
     let dual_graph_ctx = tokio::task::spawn_blocking(move || {
         crate::autonomous_tools::format_dual_graph_summary(&ws_for_graph, quar_flag)
     })
@@ -731,6 +733,7 @@ where
             &Uuid::new_v4().simple().to_string()[..6]
         );
         registry.begin_thread_run(&worker_thread_id);
+        registry.register_child_thread(&req.thread_id, &worker_thread_id);
         if let Ok(mut g) = active_worker_ids.lock() {
             g.push(worker_thread_id.clone());
         }
@@ -741,6 +744,7 @@ where
             Some(&req.model_id),
         );
         let cleanup = WorkerPeerCleanup {
+            parent_thread_id: req.thread_id.clone(),
             thread_id: worker_thread_id.clone(),
             registry: Arc::clone(registry),
             active_worker_ids: Arc::clone(&active_worker_ids),
@@ -761,6 +765,7 @@ where
                 // Keep cleanup guard bound for the entire duration of this worker task.
                 let _guard = _worker_peer_guard;
                 let started = Instant::now();
+                let token_totals = Arc::new(WorkerTokenTotals::default());
                 if *lane_cancel.borrow() {
                     return WorkerOutcome {
                         ok: false,
@@ -773,25 +778,26 @@ where
                 }
                 let res = tokio::select! {
                     _ = wait_for_cancel(&mut lane_cancel) => Err("Worker cancelled.".to_string()),
-                    r = execute_single_worker(req, run_id, message_id, api_key_ref, worker_idx, &worker_thread_id, intent, registry, db_clone, &active_ids_ref, emit) => r,
+                    r = execute_single_worker(req, run_id, message_id, api_key_ref, worker_idx, &worker_thread_id, intent, registry, db_clone, &active_ids_ref, &token_totals, emit) => r,
                 };
                 let duration_ms = started.elapsed().as_millis() as u64;
+                let (p_tok, c_tok, cache_tok) = token_totals.snapshot();
                 match res {
-                    Ok((txt, p_tok, c_tok, cache_tok)) => WorkerOutcome {
+                    Ok(txt) => WorkerOutcome {
                         ok: true,
                         summary_text: txt,
                         duration_ms,
                         prompt_tokens: p_tok,
                         completion_tokens: c_tok,
-                        cached_tokens: cache_tok,
+                        cached_tokens: cache_tok.min(p_tok),
                     },
                     Err(e) => WorkerOutcome {
                         ok: false,
                         summary_text: format!("Worker error: {e}"),
                         duration_ms,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        cached_tokens: 0,
+                        prompt_tokens: p_tok,
+                        completion_tokens: c_tok,
+                        cached_tokens: cache_tok.min(p_tok),
                     },
                 }
             }
@@ -859,14 +865,16 @@ where
     }
 
     let mut worker_reports: Vec<String> = Vec::new();
-    let mut total_prompt_tokens = (planner_prompt.len() as u64) / 4;
-    let mut total_completion_tokens = (planner_raw.len() as u64) / 4;
-    let mut total_cached_tokens = 0u64;
+    let mut parent_prompt_tokens = (planner_prompt.len() as u64) / 4;
+    let mut parent_completion_tokens = (planner_raw.len() as u64) / 4;
+    let mut worker_prompt_tokens = 0u64;
+    let mut worker_completion_tokens = 0u64;
+    let mut worker_cached_tokens = 0u64;
 
     for (idx, ((wid, intent, y), outcome)) in worker_nodes.into_iter().zip(outcomes).enumerate() {
-        total_prompt_tokens += outcome.prompt_tokens;
-        total_completion_tokens += outcome.completion_tokens;
-        total_cached_tokens += outcome.cached_tokens;
+        worker_prompt_tokens += outcome.prompt_tokens;
+        worker_completion_tokens += outcome.completion_tokens;
+        worker_cached_tokens += outcome.cached_tokens;
 
         emit_node(
             emit,
@@ -944,7 +952,7 @@ where
         MAX_SYNTH_PROMPT_CHARS.saturating_sub(2_200),
     );
     // Drain any steering or peer handoffs that arrived after workers finished so the Synthesizer sees them!
-    let synth_extra_note = drain_parent_steering_and_peer_for_synth(
+    let (synth_extra_note, mut synth_peer_guard) = drain_parent_steering_and_peer_for_synth(
         req,
         run_id,
         message_id,
@@ -996,29 +1004,60 @@ where
         return Ok(());
     }
     let (final_summary, synth_succeeded) = match synth_res {
-        Ok(s) => (s, true),
+        Ok(s) => {
+            if let Some(g) = synth_peer_guard.as_mut() {
+                g.commit();
+            }
+            (s, true)
+        }
         Err(e) => (
             format!("Synthesis failed: {e}\n\n{}", bounded_reports.join("\n\n")),
             false,
         ),
     };
 
-    total_prompt_tokens += (synth_prompt.len() as u64) / 4;
+    parent_prompt_tokens += (synth_prompt.len() as u64) / 4;
     if synth_succeeded {
-        total_completion_tokens += (final_summary.len() as u64) / 4;
+        parent_completion_tokens += (final_summary.len() as u64) / 4;
     }
     let total_ms = swarm_started.elapsed().as_millis().max(1) as u64;
+    // Emit worker rollup usage separately as `is_subagent: true` so parallel worker spend is
+    // accounted in session totals without inflating the parent thread's context-window meter.
+    if worker_prompt_tokens > 0 || worker_completion_tokens > 0 {
+        emit(AgentStreamEvent::UsageUpdated {
+            run_id: run_id.to_string(),
+            thread_id: req.thread_id.clone(),
+            message_id: message_id.to_string(),
+            prompt_tokens: worker_prompt_tokens,
+            completion_tokens: worker_completion_tokens,
+            cached_tokens: worker_cached_tokens.min(worker_prompt_tokens),
+            reasoning_tokens: None,
+            cache_creation_tokens: None,
+            ttft_ms: None,
+            total_ms: Some(total_ms),
+            tokens_per_sec: if worker_completion_tokens > 0 {
+                Some((((worker_completion_tokens as f64) / (total_ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+            } else {
+                None
+            },
+            effective_max_tokens: None,
+            lyber_revision: None,
+            is_subagent: true,
+        });
+    }
     emit(AgentStreamEvent::UsageUpdated {
         run_id: run_id.to_string(),
         thread_id: req.thread_id.clone(),
         message_id: message_id.to_string(),
-        prompt_tokens: total_prompt_tokens,
-        completion_tokens: total_completion_tokens,
-        cached_tokens: total_cached_tokens,
+        prompt_tokens: parent_prompt_tokens,
+        completion_tokens: parent_completion_tokens,
+        cached_tokens: 0,
+        reasoning_tokens: None,
+        cache_creation_tokens: None,
         ttft_ms: None,
         total_ms: Some(total_ms),
-        tokens_per_sec: if total_completion_tokens > 0 {
-            Some((((total_completion_tokens as f64) / (total_ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+        tokens_per_sec: if parent_completion_tokens > 0 {
+            Some((((parent_completion_tokens as f64) / (total_ms as f64 / 1000.0)) * 10.0).round() / 10.0)
         } else {
             None
         },
@@ -1077,6 +1116,29 @@ where
     Ok(())
 }
 
+#[derive(Default)]
+struct WorkerTokenTotals {
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+}
+
+impl WorkerTokenTotals {
+    fn add(&self, prompt: u64, completion: u64, cached: u64) {
+        self.prompt_tokens.fetch_add(prompt, Ordering::Relaxed);
+        self.completion_tokens.fetch_add(completion, Ordering::Relaxed);
+        self.cached_tokens.fetch_add(cached.min(prompt), Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.prompt_tokens.load(Ordering::Relaxed),
+            self.completion_tokens.load(Ordering::Relaxed),
+            self.cached_tokens.load(Ordering::Relaxed),
+        )
+    }
+}
+
 struct WorkerOutcome {
     ok: bool,
     summary_text: String,
@@ -1113,8 +1175,7 @@ where
         }
     }
     let live_scope = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
-    let (live_mand_scope, live_rps, live_quarantine, live_scrub, live_sandbox) =
-        registry.effective_safety(req);
+    let safety = registry.effective_safety(req);
     let host_svcs = registry.host_services_snapshot();
     let live_proxy_addr = match host_svcs.proxy.as_ref() {
         Some(p) => p.running_bind_addr_for_workspace(&req.workspace_root),
@@ -1129,15 +1190,15 @@ where
         read_only_tools,
         true,
         &live_scope,
-        live_quarantine,
-        live_scrub,
+        safety.quarantine_target_data,
+        safety.scrub_worker_env,
         db.clone(),
         ToolExecutionExtras {
             terminal_snapshots: &req.terminal_snapshots,
-            mandatory_scope_attestation: live_mand_scope,
-            max_agent_rps: live_rps,
+            mandatory_scope_attestation: safety.mandatory_scope_attestation,
+            max_agent_rps: safety.max_agent_rps,
             active_proxy_addr: live_proxy_addr.as_deref(),
-            default_sandbox_runtime: live_sandbox.as_deref(),
+            default_sandbox_runtime: safety.default_sandbox_runtime.as_deref(),
             live_pty: host_svcs.pty.as_deref(),
             live_proxy: host_svcs.proxy.as_ref(),
         },
@@ -1178,11 +1239,11 @@ fn drain_parent_steering_and_peer_for_synth<F>(
     message_id: &str,
     registry: &Arc<AgentRunRegistry>,
     emit: &F,
-) -> Option<String>
+) -> (Option<String>, Option<MidTurnPeerCommitGuard>)
 where
     F: Fn(AgentStreamEvent) + Send + Sync,
 {
-    let (_, _, live_quarantine, _, _) = registry.effective_safety(req);
+    let live_quarantine = registry.effective_safety(req).quarantine_target_data;
     let mut parts: Vec<String> = Vec::new();
     let parent_steer = registry.drain_steering_notes(&req.thread_id);
     if !parent_steer.is_empty() {
@@ -1194,11 +1255,13 @@ where
         });
         parts.push(crate::runtime::format_steering_message(&parent_steer));
     }
-    let parent_inbox = crate::autonomous_tools::drain_peer_inbox_with_workspace(
-        &req.workspace_root,
-        &req.thread_id,
-    );
-    if !parent_inbox.is_empty() {
+    let (raw_parent_inbox, parent_dropped) =
+        crate::autonomous_tools::drain_peer_inbox_deferred(&req.thread_id);
+    let parent_inbox: Vec<crate::autonomous_tools::PeerMessageEnvelope> = raw_parent_inbox
+        .into_iter()
+        .filter(|env| env.from_thread_id != req.thread_id)
+        .collect();
+    let guard = if !parent_inbox.is_empty() || parent_dropped > 0 {
         for env in &parent_inbox {
             emit(AgentStreamEvent::PeerExchangeRecorded {
                 run_id: run_id.to_string(),
@@ -1219,15 +1282,30 @@ where
                 timestamp: env.timestamp.clone(),
             });
         }
-        parts.push(crate::runtime::format_peer_inbox_message(
-            &parent_inbox,
-            live_quarantine,
-        ));
-    }
-    if parts.is_empty() {
-        None
+        if parent_dropped > 0 {
+            parts.push(format!(
+                "[PeerBus notice: {parent_dropped} earlier peer message(s) overflowed this thread's live inbox; call `agent_blackboard` action=\"read\" to inspect missed entries.]"
+            ));
+        }
+        if !parent_inbox.is_empty() {
+            parts.push(crate::runtime::format_peer_inbox_message(
+                &parent_inbox,
+                live_quarantine,
+            ));
+        }
+        Some(MidTurnPeerCommitGuard::new(
+            req.workspace_root.clone(),
+            req.thread_id.clone(),
+            parent_inbox,
+            parent_dropped,
+        ))
     } else {
-        Some(parts.join("\n\n"))
+        None
+    };
+    if parts.is_empty() {
+        (None, guard)
+    } else {
+        (Some(parts.join("\n\n")), guard)
     }
 }
 
@@ -1239,13 +1317,15 @@ fn drain_worker_peer_and_steering<F>(
     message_id: &str,
     registry: &Arc<AgentRunRegistry>,
     active_worker_ids: &Arc<std::sync::Mutex<Vec<String>>>,
+    seen_peer_ids: &mut std::collections::HashSet<String>,
     emit: &F,
-) -> Option<String>
+) -> (Option<String>, Vec<MidTurnPeerCommitGuard>)
 where
     F: Fn(AgentStreamEvent) + Send + Sync,
 {
-    let (_, _, live_quarantine, _, _) = registry.effective_safety(req);
+    let live_quarantine = registry.effective_safety(req).quarantine_target_data;
     let mut parts: Vec<String> = Vec::new();
+    let mut guards: Vec<MidTurnPeerCommitGuard> = Vec::new();
     let sibling_ids: Vec<String> = active_worker_ids
         .lock()
         .map(|g| {
@@ -1278,16 +1358,26 @@ where
         parts.push(crate::runtime::format_steering_message(&direct_steer));
     }
 
-    // 2. Drain BOTH parent peer inbox AND worker peer inbox, emit live PeerExchangeRecorded onto
-    // parent thread, broadcast parent peer notes to siblings, and quarantine strictly via
-    // `format_peer_inbox_message` (Fixes Comms C2 quarantine & parent-inbox black hole!).
+    // 2. Drain BOTH parent peer inbox AND worker peer inbox via two-phase commit guards, filter out
+    // self-originated broadcasts (`env.from_thread_id == worker_thread_id`) to eliminate worker
+    // self-echo, emit live PeerExchangeRecorded onto parent thread, and quarantine strictly.
     let mut all_envelopes: Vec<crate::autonomous_tools::PeerMessageEnvelope> = Vec::new();
-    let parent_inbox = crate::autonomous_tools::drain_peer_inbox_with_workspace(
-        &req.workspace_root,
-        &req.thread_id,
-    );
-    if !parent_inbox.is_empty() {
-        for env in &parent_inbox {
+    let mut total_dropped = 0usize;
+    let (raw_parent_inbox, parent_dropped) =
+        crate::autonomous_tools::drain_peer_inbox_deferred(&req.thread_id);
+    total_dropped += parent_dropped;
+    if !raw_parent_inbox.is_empty() || parent_dropped > 0 {
+        let mut parent_deliverable = Vec::new();
+        for env in raw_parent_inbox {
+            // Forward to sibling workers that did not author this envelope.
+            for sib_id in &sibling_ids {
+                if sib_id != &env.from_thread_id {
+                    crate::autonomous_tools::enqueue_peer_envelope_for_thread(sib_id, env.clone());
+                }
+            }
+            if env.from_thread_id == worker_thread_id || !seen_peer_ids.insert(env.id.clone()) {
+                continue;
+            }
             emit(AgentStreamEvent::PeerExchangeRecorded {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -1306,18 +1396,27 @@ where
                 delivered_live: true,
                 timestamp: env.timestamp.clone(),
             });
-            for sib_id in &sibling_ids {
-                crate::autonomous_tools::enqueue_peer_envelope_for_thread(sib_id, env.clone());
-            }
+            parent_deliverable.push(env);
         }
-        all_envelopes.extend(parent_inbox);
+        if !parent_deliverable.is_empty() || parent_dropped > 0 {
+            all_envelopes.extend(parent_deliverable.iter().cloned());
+            guards.push(MidTurnPeerCommitGuard::new(
+                req.workspace_root.clone(),
+                req.thread_id.clone(),
+                parent_deliverable,
+                parent_dropped,
+            ));
+        }
     }
-    let worker_inbox = crate::autonomous_tools::drain_peer_inbox_with_workspace(
-        &req.workspace_root,
-        worker_thread_id,
-    );
-    if !worker_inbox.is_empty() {
-        for env in &worker_inbox {
+    let (raw_worker_inbox, worker_dropped) =
+        crate::autonomous_tools::drain_peer_inbox_deferred(worker_thread_id);
+    total_dropped += worker_dropped;
+    if !raw_worker_inbox.is_empty() || worker_dropped > 0 {
+        let mut worker_deliverable = Vec::new();
+        for env in raw_worker_inbox {
+            if env.from_thread_id == worker_thread_id || !seen_peer_ids.insert(env.id.clone()) {
+                continue;
+            }
             emit(AgentStreamEvent::PeerExchangeRecorded {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -1336,8 +1435,22 @@ where
                 delivered_live: true,
                 timestamp: env.timestamp.clone(),
             });
+            worker_deliverable.push(env);
         }
-        all_envelopes.extend(worker_inbox);
+        if !worker_deliverable.is_empty() || worker_dropped > 0 {
+            all_envelopes.extend(worker_deliverable.iter().cloned());
+            guards.push(MidTurnPeerCommitGuard::new(
+                req.workspace_root.clone(),
+                worker_thread_id.to_string(),
+                worker_deliverable,
+                worker_dropped,
+            ));
+        }
+    }
+    if total_dropped > 0 {
+        parts.push(format!(
+            "[PeerBus notice: {total_dropped} earlier peer message(s) overflowed live inbox; call `agent_blackboard` action=\"read\" to inspect missed entries.]"
+        ));
     }
     if !all_envelopes.is_empty() {
         parts.push(crate::runtime::format_peer_inbox_message(
@@ -1346,9 +1459,17 @@ where
         ));
     }
     if parts.is_empty() {
-        None
+        (None, guards)
     } else {
-        Some(parts.join("\n\n"))
+        (Some(parts.join("\n\n")), guards)
+    }
+}
+
+fn should_prune_worker_context(est_chars: usize, max_context_tokens: Option<u64>) -> bool {
+    let est_tokens = (est_chars as u64) / 4;
+    match max_context_tokens {
+        Some(max_ctx) if max_ctx > 0 => est_tokens >= (max_ctx.saturating_mul(80)) / 100,
+        _ => est_chars >= 320_000,
     }
 }
 
@@ -1361,6 +1482,7 @@ fn parse_worker_tool_args(
 }
 
 struct WorkerPeerCleanup {
+    parent_thread_id: String,
     thread_id: String,
     registry: Arc<AgentRunRegistry>,
     active_worker_ids: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1371,6 +1493,8 @@ impl Drop for WorkerPeerCleanup {
         if let Ok(mut g) = self.active_worker_ids.lock() {
             g.retain(|id| id != &self.thread_id);
         }
+        self.registry
+            .unregister_child_thread(&self.parent_thread_id, &self.thread_id);
         self.registry.end_thread_run(&self.thread_id);
         crate::autonomous_tools::mark_peer_stream_idle(&self.thread_id);
         crate::autonomous_tools::cleanup_thread_tool_state(std::slice::from_ref(&self.thread_id));
@@ -1403,6 +1527,18 @@ where
                     let body_text = read_response_text_capped_strict(resp, 4 * 1024 * 1024).await?;
                     let v = serde_json::from_str(&body_text)
                         .map_err(|e| format!("Invalid worker JSON: {e}"))?;
+                    if let Some(err_msg) = extract_sse_stream_error(&v) {
+                        if is_context_length_error(200, &err_msg) {
+                            return Ok(WorkerSendOutcome::ContextExceeded(err_msg));
+                        }
+                        if is_retryable_mid_stream_error(&err_msg) && transient_attempt + 1 < MAX_ATTEMPTS {
+                            transient_attempt += 1;
+                            let wait_ms = retry_backoff_with_jitter_ms(transient_attempt, None);
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            continue;
+                        }
+                        return Err(err_msg);
+                    }
                     return Ok(WorkerSendOutcome::Json(v));
                 }
                 let status = resp.status();
@@ -1464,8 +1600,9 @@ async fn execute_single_worker<F>(
     registry: &Arc<AgentRunRegistry>,
     db: Option<Arc<Database>>,
     active_worker_ids: &Arc<std::sync::Mutex<Vec<String>>>,
+    token_totals: &Arc<WorkerTokenTotals>,
     emit: &F,
-) -> Result<(String, u64, u64, u64), String>
+) -> Result<String, String>
 where
     F: Fn(AgentStreamEvent) + Send + Sync,
 {
@@ -1489,9 +1626,13 @@ where
     );
     let user_task = format!("Intent: {}\nInstruction: {}", intent.title, intent.instruction);
     let mut tool_cache = TurnToolCache::default();
-    let mut p_tok = 0u64;
-    let mut c_tok = 0u64;
-    let mut cache_tok = 0u64;
+    let mut seen_peer_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sticky_include_web3 = crate::tools::request_needs_web3(
+        &req.workspace_root,
+        &req.prompt,
+        &req.persona,
+        &req.history,
+    );
 
     // Respect user's explicit `max_tokens` or Auto budget up to 16,384 (clamped to discovered model limit)
     // so reasoning/open-weight workers never starve mid-thought or overflow small 4k/8k models.
@@ -1513,11 +1654,12 @@ where
         let supports_cache = anthropic_supports_ephemeral_cache(&req.provider_id);
         let mut msgs = vec![json!({ "role": "user", "content": user_task })];
         let mut last_narrative = String::new();
+        let mut carried_peer_guards: Vec<MidTurnPeerCommitGuard> = Vec::new();
         for round_idx in 0..worker_rounds {
             let (live_read_only_tools, _) = registry.effective_tools(req);
-            let (_, _, _, _, live_sbx) = registry.effective_safety(req);
+            let live_sbx = registry.effective_safety(req).default_sandbox_runtime;
             let allow_sandbox = crate::runtime::sandbox_enabled_for_request(req, live_sbx.as_deref());
-            let include_web3 = crate::tools::request_needs_web3(
+            sticky_include_web3 |= crate::tools::request_needs_web3(
                 &req.workspace_root,
                 &req.prompt,
                 &req.persona,
@@ -1525,7 +1667,7 @@ where
             );
             let mut defs = crate::runtime::anthropic_tool_definitions_for_workspace_web3(
                 &live_read_only_tools,
-                include_web3,
+                sticky_include_web3,
                 true,
                 &None,
                 None,
@@ -1536,18 +1678,34 @@ where
                 let n = d.get("name").and_then(Value::as_str);
                 n != Some("workbench_control") && (allow_sandbox || n != Some("sandbox_exec"))
             });
+            // Re-apply Anthropic ephemeral cache breakpoint on the final retained tool definition
+            // so `defs.retain(...)` never drops the prompt-cache marker!
+            if supports_cache {
+                for def in &mut defs {
+                    if let Some(obj) = def.as_object_mut() {
+                        obj.remove("cache_control");
+                    }
+                }
+                if let Some(last_obj) = defs.last_mut().and_then(Value::as_object_mut) {
+                    last_obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+                }
+            }
             let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
             let known_tools: std::collections::HashSet<String> =
                 param_schemas.keys().cloned().collect();
-            if let Some(peer_note) = drain_worker_peer_and_steering(
+            let mut round_peer_guards = std::mem::take(&mut carried_peer_guards);
+            let (peer_note_opt, mut new_guards) = drain_worker_peer_and_steering(
                 worker_thread_id,
                 req,
                 run_id,
                 message_id,
                 registry,
                 active_worker_ids,
+                &mut seen_peer_ids,
                 emit,
-            ) {
+            );
+            round_peer_guards.append(&mut new_guards);
+            if let Some(peer_note) = peer_note_opt {
                 if let Some(last) = msgs.last_mut() {
                     if last.get("role").and_then(Value::as_str) == Some("user") {
                         match last.get_mut("content") {
@@ -1569,7 +1727,8 @@ where
                     msgs.push(json!({ "role": "user", "content": peer_note }));
                 }
             }
-            if round_idx > 2 {
+            let est_chars: usize = msgs.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
+            if round_idx > 2 && should_prune_worker_context(est_chars, req.max_context_tokens) {
                 let _ = prune_old_anthropic_tool_outputs(&mut msgs, 4);
             }
             if let Some(max_ctx) = req.max_context_tokens {
@@ -1577,7 +1736,7 @@ where
                     let threshold = req.auto_compact_threshold_pct.unwrap_or(82).clamp(50, 95) as u64;
                     let est_chars: usize = msgs.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
                     if (est_chars as u64 / 4) > (max_ctx.saturating_mul(threshold)) / 100 {
-                        let (_, _, live_q, _, _) = registry.effective_safety(req);
+                        let live_q = registry.effective_safety(req).quarantine_target_data;
                         let _ = compact_anthropic_trajectory_with_projection(
                             &mut msgs,
                             worker_thread_id,
@@ -1646,7 +1805,7 @@ where
                     WorkerSendOutcome::ContextExceeded(ctx_err) => {
                         if overflow_retries < 2 {
                             overflow_retries += 1;
-                            let (live_quarantine, _, _, _, _) = registry.effective_safety(req);
+                            let live_quarantine = registry.effective_safety(req).quarantine_target_data;
                             let pruned = prune_old_anthropic_tool_outputs(&mut msgs, 2);
                             let compacted = compact_anthropic_trajectory_with_projection(
                                 &mut msgs,
@@ -1672,11 +1831,13 @@ where
                     }
                 }
             };
+            for g in &mut round_peer_guards {
+                g.commit();
+            }
             if let Some(u) = body.get("usage") {
                 let (in_tok, read_tok) = crate::runtime::parse_anthropic_input_tokens(u);
-                p_tok += in_tok;
-                c_tok += u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                cache_tok += read_tok;
+                let out_tok = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                token_totals.add(in_tok, out_tok, read_tok);
             }
             let blocks = body.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
             let (mut clean_blocks, mut tool_uses) = normalize_anthropic_worker_blocks(blocks);
@@ -1709,15 +1870,18 @@ where
                 );
                 if norm.recovered_calls.is_empty() {
                     if round_idx + 1 < worker_rounds {
-                        if let Some(trailing) = drain_worker_peer_and_steering(
+                        let (trailing_opt, trailing_guards) = drain_worker_peer_and_steering(
                             worker_thread_id,
                             req,
                             run_id,
                             message_id,
                             registry,
                             active_worker_ids,
+                            &mut seen_peer_ids,
                             emit,
-                        ) {
+                        );
+                        if let Some(trailing) = trailing_opt {
+                            carried_peer_guards = trailing_guards;
                             msgs.push(json!({
                                 "role": "assistant",
                                 "content": if norm.cleaned_text.is_empty() { "(continuing)" } else { &norm.cleaned_text }
@@ -1726,16 +1890,11 @@ where
                             continue;
                         }
                     }
-                    return Ok((
-                        if norm.cleaned_text.is_empty() {
-                            "(no worker output)".into()
-                        } else {
-                            norm.cleaned_text
-                        },
-                        p_tok,
-                        c_tok,
-                        cache_tok,
-                    ));
+                    return Ok(if norm.cleaned_text.is_empty() {
+                        "(no worker output)".into()
+                    } else {
+                        norm.cleaned_text
+                    });
                 }
                 clean_blocks.retain(|b| b.get("type").and_then(Value::as_str) != Some("text"));
                 if !norm.cleaned_text.is_empty() {
@@ -1797,16 +1956,11 @@ where
             msgs.push(json!({ "role": "assistant", "content": clean_blocks }));
             msgs.push(json!({ "role": "user", "content": results }));
         }
-        return Ok((
-            if last_narrative.is_empty() {
-                "Worker reached max tool rounds without a final narrative summary.".into()
-            } else {
-                format!("{last_narrative}\n\n*[Worker reached max tool rounds; partial findings above preserved.]*")
-            },
-            p_tok,
-            c_tok,
-            cache_tok,
-        ));
+        return Ok(if last_narrative.is_empty() {
+            "Worker reached max tool rounds without a final narrative summary.".into()
+        } else {
+            format!("{last_narrative}\n\n*[Worker reached max tool rounds; partial findings above preserved.]*")
+        });
     }
 
     if req.wire_format == "openai-responses" {
@@ -1814,11 +1968,12 @@ where
         let endpoint = format!("{base}/responses");
         let mut input_items = vec![json!({ "role": "user", "content": user_task })];
         let mut last_narrative = String::new();
+        let mut carried_peer_guards: Vec<MidTurnPeerCommitGuard> = Vec::new();
         for round_idx in 0..worker_rounds {
             let (live_read_only_tools, _) = registry.effective_tools(req);
-            let (_, _, _, _, live_sbx) = registry.effective_safety(req);
+            let live_sbx = registry.effective_safety(req).default_sandbox_runtime;
             let allow_sandbox = crate::runtime::sandbox_enabled_for_request(req, live_sbx.as_deref());
-            let include_web3 = crate::tools::request_needs_web3(
+            sticky_include_web3 |= crate::tools::request_needs_web3(
                 &req.workspace_root,
                 &req.prompt,
                 &req.persona,
@@ -1826,7 +1981,7 @@ where
             );
             let mut defs = crate::runtime::responses_tool_definitions_for_workspace_web3(
                 &live_read_only_tools,
-                include_web3,
+                sticky_include_web3,
                 true,
                 &None,
                 None,
@@ -1838,18 +1993,23 @@ where
             let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
             let known_tools: std::collections::HashSet<String> =
                 param_schemas.keys().cloned().collect();
-            if let Some(peer_note) = drain_worker_peer_and_steering(
+            let mut round_peer_guards = std::mem::take(&mut carried_peer_guards);
+            let (peer_note_opt, mut new_guards) = drain_worker_peer_and_steering(
                 worker_thread_id,
                 req,
                 run_id,
                 message_id,
                 registry,
                 active_worker_ids,
+                &mut seen_peer_ids,
                 emit,
-            ) {
+            );
+            round_peer_guards.append(&mut new_guards);
+            if let Some(peer_note) = peer_note_opt {
                 input_items.push(json!({ "role": "user", "content": peer_note }));
             }
-            if round_idx > 2 {
+            let est_chars: usize = input_items.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
+            if round_idx > 2 && should_prune_worker_context(est_chars, req.max_context_tokens) {
                 let _ = prune_old_responses_tool_outputs(&mut input_items, 4);
             }
             if let Some(max_ctx) = req.max_context_tokens {
@@ -1857,7 +2017,7 @@ where
                     let threshold = req.auto_compact_threshold_pct.unwrap_or(82).clamp(50, 95) as u64;
                     let est_chars: usize = input_items.iter().map(|m| m.to_string().len()).sum::<usize>() + sys_prompt.len();
                     if (est_chars as u64 / 4) > (max_ctx.saturating_mul(threshold)) / 100 {
-                        let (_, _, live_q, _, _) = registry.effective_safety(req);
+                        let live_q = registry.effective_safety(req).quarantine_target_data;
                         let _ = compact_responses_trajectory_with_projection(
                             &mut input_items,
                             worker_thread_id,
@@ -1940,7 +2100,7 @@ where
                     WorkerSendOutcome::ContextExceeded(ctx_err) => {
                         if overflow_retries < 2 {
                             overflow_retries += 1;
-                            let (live_quarantine, _, _, _, _) = registry.effective_safety(req);
+                            let live_quarantine = registry.effective_safety(req).quarantine_target_data;
                             let pruned = prune_old_responses_tool_outputs(&mut input_items, 2);
                             let compacted = compact_responses_trajectory_with_projection(
                                 &mut input_items,
@@ -1963,14 +2123,18 @@ where
                     }
                 }
             };
+            for g in &mut round_peer_guards {
+                g.commit();
+            }
             if let Some(u) = body.get("usage") {
-                p_tok += u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                c_tok += u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                cache_tok += u
+                let in_tok = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let out_tok = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let read_tok = u
                     .get("input_tokens_details")
                     .and_then(|d| d.get("cached_tokens"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                token_totals.add(in_tok, out_tok, read_tok);
             }
             let reasoning_items: Vec<Value> = body
                 .get("output")
@@ -2010,15 +2174,18 @@ where
                 );
                 if norm.recovered_calls.is_empty() {
                     if round_idx + 1 < worker_rounds {
-                        if let Some(trailing) = drain_worker_peer_and_steering(
+                        let (trailing_opt, trailing_guards) = drain_worker_peer_and_steering(
                             worker_thread_id,
                             req,
                             run_id,
                             message_id,
                             registry,
                             active_worker_ids,
+                            &mut seen_peer_ids,
                             emit,
-                        ) {
+                        );
+                        if let Some(trailing) = trailing_opt {
+                            carried_peer_guards = trailing_guards;
                             input_items.push(json!({
                                 "role": "assistant",
                                 "content": if norm.cleaned_text.is_empty() { "(continuing)" } else { &norm.cleaned_text }
@@ -2027,16 +2194,11 @@ where
                             continue;
                         }
                     }
-                    return Ok((
-                        if norm.cleaned_text.is_empty() {
-                            "(no worker output)".into()
-                        } else {
-                            norm.cleaned_text
-                        },
-                        p_tok,
-                        c_tok,
-                        cache_tok,
-                    ));
+                    return Ok(if norm.cleaned_text.is_empty() {
+                        "(no worker output)".into()
+                    } else {
+                        norm.cleaned_text
+                    });
                 }
                 if norm.recovered_calls.len() > MAX_WORKER_TOOL_CALLS_PER_ROUND {
                     return Err(format!(
@@ -2140,16 +2302,11 @@ where
                 }));
             }
         }
-        return Ok((
-            if last_narrative.is_empty() {
-                "Worker reached max tool rounds without a final narrative summary.".into()
-            } else {
-                format!("{last_narrative}\n\n*[Worker reached max tool rounds; partial findings above preserved.]*")
-            },
-            p_tok,
-            c_tok,
-            cache_tok,
-        ));
+        return Ok(if last_narrative.is_empty() {
+            "Worker reached max tool rounds without a final narrative summary.".into()
+        } else {
+            format!("{last_narrative}\n\n*[Worker reached max tool rounds; partial findings above preserved.]*")
+        });
     }
 
     let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
@@ -2162,11 +2319,12 @@ where
     ];
 
     let mut last_narrative = String::new();
+    let mut carried_peer_guards: Vec<MidTurnPeerCommitGuard> = Vec::new();
     for round_idx in 0..worker_rounds {
         let (live_read_only_tools, _) = registry.effective_tools(req);
-        let (_, _, _, _, live_sbx) = registry.effective_safety(req);
+        let live_sbx = registry.effective_safety(req).default_sandbox_runtime;
         let allow_sandbox = crate::runtime::sandbox_enabled_for_request(req, live_sbx.as_deref());
-        let include_web3 = crate::tools::request_needs_web3(
+        sticky_include_web3 |= crate::tools::request_needs_web3(
             &req.workspace_root,
             &req.prompt,
             &req.persona,
@@ -2175,7 +2333,7 @@ where
         let mut defs = crate::tools::openai_tool_definitions_for_workspace_web3(
             &live_read_only_tools,
             true,
-            include_web3,
+            sticky_include_web3,
         );
         defs.retain(|d| {
             let n = d
@@ -2187,18 +2345,23 @@ where
         let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
         let known_tools: std::collections::HashSet<String> =
             param_schemas.keys().cloned().collect();
-        if let Some(peer_note) = drain_worker_peer_and_steering(
+        let mut round_peer_guards = std::mem::take(&mut carried_peer_guards);
+        let (peer_note_opt, mut new_guards) = drain_worker_peer_and_steering(
             worker_thread_id,
             req,
             run_id,
             message_id,
             registry,
             active_worker_ids,
+            &mut seen_peer_ids,
             emit,
-        ) {
+        );
+        round_peer_guards.append(&mut new_guards);
+        if let Some(peer_note) = peer_note_opt {
             crate::runtime::inject_openai_mid_turn_message(&mut messages, &peer_note);
         }
-        if round_idx > 2 {
+        let est_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
+        if round_idx > 2 && should_prune_worker_context(est_chars, req.max_context_tokens) {
             let _ = prune_old_openai_tool_outputs(&mut messages, 4);
         }
         if let Some(max_ctx) = req.max_context_tokens {
@@ -2206,7 +2369,7 @@ where
                 let threshold = req.auto_compact_threshold_pct.unwrap_or(82).clamp(50, 95) as u64;
                 let est_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
                 if (est_chars as u64 / 4) > (max_ctx.saturating_mul(threshold)) / 100 {
-                    let (_, _, live_q, _, _) = registry.effective_safety(req);
+                    let live_q = registry.effective_safety(req).quarantine_target_data;
                     let _ = compact_openai_trajectory_with_projection(
                         &mut messages,
                         worker_thread_id,
@@ -2309,7 +2472,7 @@ where
                 WorkerSendOutcome::ContextExceeded(ctx_err) => {
                     if overflow_retries < 2 {
                         overflow_retries += 1;
-                        let (live_quarantine, _, _, _, _) = registry.effective_safety(req);
+                        let live_quarantine = registry.effective_safety(req).quarantine_target_data;
                         let pruned = prune_old_openai_tool_outputs(&mut messages, 2);
                         let compacted = compact_openai_trajectory_with_projection(
                             &mut messages,
@@ -2332,14 +2495,18 @@ where
                 }
             }
         };
+        for g in &mut round_peer_guards {
+            g.commit();
+        }
         if let Some(u) = body.get("usage") {
-            p_tok += u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-            c_tok += u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
-            cache_tok += u
+            let in_tok = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let out_tok = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let read_tok = u
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            token_totals.add(in_tok, out_tok, read_tok);
         }
         let msg = body
             .get("choices")
@@ -2427,15 +2594,18 @@ where
         }
         if normalized_calls.is_empty() {
             if round_idx + 1 < worker_rounds {
-                if let Some(trailing) = drain_worker_peer_and_steering(
+                let (trailing_opt, trailing_guards) = drain_worker_peer_and_steering(
                     worker_thread_id,
                     req,
                     run_id,
                     message_id,
                     registry,
                     active_worker_ids,
+                    &mut seen_peer_ids,
                     emit,
-                ) {
+                );
+                if let Some(trailing) = trailing_opt {
+                    carried_peer_guards = trailing_guards;
                     let cont_msg = json!({
                         "role": "assistant",
                         "content": if msg_content.is_empty() { "(continuing)" } else { &msg_content }
@@ -2445,16 +2615,11 @@ where
                     continue;
                 }
             }
-            return Ok((
-                if msg_content.is_empty() {
-                    "(no worker output)".into()
-                } else {
-                    msg_content
-                },
-                p_tok,
-                c_tok,
-                cache_tok,
-            ));
+            return Ok(if msg_content.is_empty() {
+                "(no worker output)".into()
+            } else {
+                msg_content
+            });
         }
 
         let assistant_tool_calls: Vec<Value> = normalized_calls
@@ -2500,16 +2665,11 @@ where
         }
     }
 
-    Ok((
-        if last_narrative.is_empty() {
-            "Worker reached max tool rounds without a final narrative summary.".to_string()
-        } else {
-            format!("{last_narrative}\n\n*[Worker reached max tool rounds; partial findings above preserved.]*")
-        },
-        p_tok,
-        c_tok,
-        cache_tok,
-    ))
+    Ok(if last_narrative.is_empty() {
+        "Worker reached max tool rounds without a final narrative summary.".to_string()
+    } else {
+        format!("{last_narrative}\n\n*[Worker reached max tool rounds; partial findings above preserved.]*")
+    })
 }
 
 const MAX_WORKER_TOOL_CALLS_PER_ROUND: usize = 64;

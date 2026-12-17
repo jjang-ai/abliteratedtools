@@ -34,10 +34,28 @@ struct HttpCookieEntry {
 
 #[derive(Default, Clone)]
 struct HttpRoleSessionJar {
-    cookies: HashMap<String, HttpCookieEntry>,
+    /// RFC 6265 keyed by `(normalized_domain, normalized_path, cookie_name)` so path/subdomain
+    /// cookies with identical names never clobber one another.
+    cookies: HashMap<(String, String, String), HttpCookieEntry>,
     auth_header: Option<String>,
     auth_is_https: bool,
     extra_headers: HashMap<String, String>,
+}
+
+fn normalize_cookie_jar_key(
+    domain: Option<&str>,
+    path: Option<&str>,
+    name: &str,
+) -> (String, String, String) {
+    let dom = domain
+        .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let pth = path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    (dom, pth, name.to_string())
 }
 
 pub(crate) struct HttpSessionCookieSnapshot {
@@ -59,6 +77,34 @@ static THREAD_SHELL_CWDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::n
 static THREAD_HTTP_SESSIONS: OnceLock<Mutex<ThreadHttpSessionsMap>> = OnceLock::new();
 static WORKSPACE_HTTP_SESSIONS: OnceLock<Mutex<ThreadHttpSessionsMap>> = OnceLock::new();
 static FILE_MUTATION_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static WORKSPACE_GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+/// Returns the current lifecycle generation counter for `workspace_root`.
+/// Captured before `spawn_blocking` mutations and re-checked before committing writes so an
+/// in-flight background tool call never writes into a deleted or freshly-reimported workspace.
+pub fn current_workspace_generation(workspace_root: &str) -> u64 {
+    let Some(key) = canonical_workspace_session_key(workspace_root) else {
+        return 0;
+    };
+    WORKSPACE_GENERATIONS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).copied())
+        .unwrap_or(0)
+}
+
+/// Increments the lifecycle generation fence for `workspace_root` on workspace teardown/import.
+pub fn bump_workspace_generation(workspace_root: &str) -> u64 {
+    let Some(key) = canonical_workspace_session_key(workspace_root) else {
+        return 0;
+    };
+    let map = WORKSPACE_GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
+    let next = g.get(&key).copied().unwrap_or(0).saturating_add(1);
+    g.insert(key, next);
+    next
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MountedWorkspaceFolder {
@@ -402,15 +448,7 @@ fn persist_mounted_folders_locked(map: &HashMap<PathBuf, Vec<MountedWorkspaceFol
             }
         }
         if let Ok(json) = serde_json::to_string_pretty(&out) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = abliterated_platform::write_private_file_atomically(&path, json.as_bytes());
         }
     }
 }
@@ -713,10 +751,10 @@ pub(crate) fn snapshot_http_session_jar(
     let target_path = parsed.path();
     let jar = lookup_merged_http_session_jar(workspace_root, thread_id, session_name, &origin)?;
     let mut cookies = Vec::new();
-    for (k, entry) in &jar.cookies {
+    for ((_dom, _pth, name), entry) in &jar.cookies {
         if cookie_matches_target(entry, target_host, target_path, target_is_https) {
             cookies.push(HttpSessionCookieSnapshot {
-                name: k.clone(),
+                name: name.clone(),
                 value: entry.value.clone(),
                 secure: entry.secure,
                 domain: entry.domain.clone(),
@@ -724,7 +762,12 @@ pub(crate) fn snapshot_http_session_jar(
             });
         }
     }
-    cookies.sort_by(|a, b| a.name.cmp(&b.name));
+    // RFC 6265 §5.4: more-specific (longer) cookie paths come first
+    cookies.sort_by(|a, b| {
+        let la = a.path.as_deref().unwrap_or("/").len();
+        let lb = b.path.as_deref().unwrap_or("/").len();
+        lb.cmp(&la).then_with(|| a.name.cmp(&b.name))
+    });
     let mut extra_headers = HashMap::new();
     if target_is_https || !jar.auth_is_https {
         if let Some(ref auth) = jar.auth_header {
@@ -763,36 +806,45 @@ pub(crate) fn apply_http_session_jar(
     };
     let mut applied_any = false;
     if !jar.cookies.is_empty() {
-        let mut merged_cookies: HashMap<String, String> = HashMap::new();
-        for (k, entry) in &jar.cookies {
+        // Collect matching jar cookies sorted by RFC 6265 §5.4 (longest path first, then name)
+        let mut matched: Vec<(usize, String, String)> = Vec::new();
+        for ((_dom, pth, name), entry) in &jar.cookies {
             if cookie_matches_target(entry, target_host, target_path, target_is_https) {
-                merged_cookies.insert(k.clone(), entry.value.clone());
+                matched.push((pth.len(), name.clone(), entry.value.clone()));
                 applied_any = true;
             }
         }
-        // Merge any explicit Cookie header on top so caller overrides win without discarding jar cookies
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        // Parse any explicit caller Cookie header so caller overrides win by cookie name
         let existing_cookie_key = headers
             .keys()
             .find(|k| k.eq_ignore_ascii_case("cookie"))
             .cloned();
+        let mut explicit_overrides: Vec<(String, String)> = Vec::new();
+        let mut explicit_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Some(ref ck_hdr) = existing_cookie_key {
             if let Some(raw) = headers.get(ck_hdr) {
                 for part in raw.split(';') {
                     if let Some((ck, cv)) = part.trim().split_once('=') {
                         let ck = ck.trim();
                         if !ck.is_empty() {
-                            merged_cookies.insert(ck.to_string(), cv.trim().to_string());
+                            explicit_names.insert(ck.to_string());
+                            explicit_overrides.push((ck.to_string(), cv.trim().to_string()));
                         }
                     }
                 }
             }
         }
-        if !merged_cookies.is_empty() {
-            let mut pairs: Vec<String> = merged_cookies
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            pairs.sort();
+        let mut pairs: Vec<String> = Vec::with_capacity(matched.len() + explicit_overrides.len());
+        for (_, name, val) in matched {
+            if !explicit_names.contains(&name) {
+                pairs.push(format!("{name}={val}"));
+            }
+        }
+        for (ck, cv) in explicit_overrides {
+            pairs.push(format!("{ck}={cv}"));
+        }
+        if !pairs.is_empty() {
             let key_to_use = existing_cookie_key.unwrap_or_else(|| "Cookie".to_string());
             headers.insert(key_to_use, pairs.join("; "));
         }
@@ -880,11 +932,15 @@ fn apply_record_into_jar(
                 if let Some((ck, cv)) = first.split_once('=') {
                     let ck = ck.trim();
                     if !ck.is_empty() {
+                        let ckey = normalize_cookie_jar_key(domain.as_deref(), path.as_deref(), ck);
                         if is_deleted {
-                            jar.cookies.remove(ck);
-                        } else if jar.cookies.len() < 64 || jar.cookies.contains_key(ck) {
+                            jar.cookies.remove(&ckey);
+                            if domain.is_none() && path.is_none() {
+                                jar.cookies.retain(|(_, _, n), _| n != ck);
+                            }
+                        } else if jar.cookies.len() < 64 || jar.cookies.contains_key(&ckey) {
                             jar.cookies.insert(
-                                ck.to_string(),
+                                ckey,
                                 HttpCookieEntry {
                                     value: cv.trim().to_string(),
                                     secure: is_secure,
@@ -1002,15 +1058,16 @@ pub(crate) fn record_cdp_cookies_into_http_session_jar(
                 }
             }
             let expires = c.get("expires").and_then(Value::as_f64).unwrap_or(-1.0);
+            let path = c.get("path").and_then(Value::as_str).map(String::from);
+            let ckey = normalize_cookie_jar_key(domain_raw, path.as_deref(), name);
             if expires > 0.0 && expires <= now_epoch {
-                jar.cookies.remove(name);
+                jar.cookies.remove(&ckey);
                 continue;
             }
             let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
-            let path = c.get("path").and_then(Value::as_str).map(String::from);
-            if jar.cookies.len() < 64 || jar.cookies.contains_key(name) {
+            if jar.cookies.len() < 64 || jar.cookies.contains_key(&ckey) {
                 jar.cookies.insert(
-                    name.to_string(),
+                    ckey,
                     HttpCookieEntry {
                         value: value.to_string(),
                         secure,
@@ -1068,6 +1125,29 @@ pub fn request_needs_web3(
         return true;
     }
     workspace_or_prompt_needs_web3(workspace_root, "")
+}
+
+fn contains_ascii_word(haystack_lower: &str, needle: &str) -> bool {
+    let hb = haystack_lower.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let starts_word = is_word_byte(nb[0]);
+    let ends_word = is_word_byte(nb[nb.len() - 1]);
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nb.len();
+        let left_ok = !starts_word || pos == 0 || !is_word_byte(hb[pos - 1]);
+        let right_ok = !ends_word || end == hb.len() || !is_word_byte(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
 }
 
 fn text_hints_web3(text: &str) -> bool {
@@ -1151,7 +1231,7 @@ fn text_hints_web3(text: &str) -> bool {
         ".huff",
         ".yul",
     ] {
-        if lower.contains(kw) {
+        if contains_ascii_word(&lower, kw) {
             return true;
         }
     }
@@ -1558,6 +1638,7 @@ pub fn is_cacheable_readonly_tool(tool_name: &str) -> bool {
             | "git_log"
             | "git_show"
             | "git_branches"
+            | "git_blame"
             | "decode_transform"
             | "run_sast_scan"
             | "workspace_sbom"
@@ -1663,10 +1744,73 @@ pub fn tool_requires_approval(tool_name: &str, policy: &str) -> bool {
     tool_call_requires_approval(tool_name, &Value::Null, policy)
 }
 
+/// Returns `true` when `workbench_control(action='update_setting')` attempts a drastic security
+/// downgrade (disabling quarantine, worker-env scrubbing, mandatory RoE attestation, sandboxing,
+/// or escalating execution policy). Always requires explicit operator approval even in Full Auto.
+pub fn is_drastic_security_downgrade(tool_name: &str, args: &Value) -> bool {
+    if tool_name != "workbench_control" {
+        return false;
+    }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if action != "update_setting" {
+        return false;
+    }
+    let key = args
+        .get("key")
+        .or_else(|| args.get("setting"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let val = args.get("value");
+    match key.as_str() {
+        "quarantine_target_data"
+        | "quarantinetargetdata"
+        | "default_quarantine_untrusted"
+        | "defaultquarantineuntrusted"
+        | "scrub_worker_env"
+        | "scrubworkerenv"
+        | "default_scrub_worker_env"
+        | "defaultscrubworkerenv"
+        | "mandatory_scope_attestation"
+        | "mandatoryscopeattestation" => val.and_then(Value::as_bool) == Some(false),
+        "proxy_allow_insecure_tls"
+        | "proxyallowinsecuretls"
+        | "custom_provider_allow_insecure_tls"
+        | "customproviderallowinsecuretls"
+        | "allow_insecure_tls"
+        | "allowinsecuretls" => val.and_then(Value::as_bool) == Some(true),
+        "sandbox_mode" | "sandboxmode" => val
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("none")),
+        "execution_policy"
+        | "executionpolicy"
+        | "default_execution_policy"
+        | "defaultexecutionpolicy" => val.and_then(Value::as_str).is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "full-auto-lab" | "auto-in-scope"
+            )
+        }),
+        _ => false,
+    }
+}
+
 /// Arg-aware permission gate providing exact parity across Full Auto (`full-auto-lab`),
 /// Semi-Auto (`auto-in-scope`), and Always Ask (`ask`) for sandbox, headless/headed browser,
 /// proxy pool, shell, filesystem, HTTP, and MCP tools.
 pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) -> bool {
+    // Drastic security downgrades via `workbench_control(update_setting)` ALWAYS require
+    // explicit operator approval across every policy (including Full Auto) so untrusted data
+    // can never silently disable quarantine, env scrubbing, sandboxing, or RoE gates.
+    if is_drastic_security_downgrade(tool_name, args) {
+        return true;
+    }
     let normalized_policy = match policy.trim() {
         "full-auto-lab" => "full-auto-lab",
         "auto-in-scope" => "auto-in-scope",
@@ -1863,7 +2007,7 @@ pub fn is_tool_allowed(tool_name: &str, enabled: &EnabledTools, read_only_only: 
         | "search_workspace"
         | "workspace_symbols"
         | "find_references" => enabled.filesystem,
-        "git_status" | "git_diff" | "git_log" | "git_show" | "git_branches" => enabled.git,
+        "git_status" | "git_diff" | "git_log" | "git_show" | "git_branches" | "git_blame" => enabled.git,
         "pty_exec"
         | "read_terminal_output"
         | "bg_process_start"
@@ -1981,14 +2125,16 @@ fn openai_tool_definitions_with_options(
             "type": "function",
             "function": {
                 "name": "fs_read_file",
-                "description": "Read a text file with 1-based line pagination (max 500 lines).",
+                "description": "Read a text file with 1-based line pagination (max 500 lines) or char_offset/max_chars slicing for minified files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer", "description": "1-based start line (default 1)" },
                         "end_line": { "type": "integer", "description": "1-based inclusive end line" },
-                        "line_numbers": { "type": "boolean", "description": "Prefix line numbers (default true)" }
+                        "line_numbers": { "type": "boolean", "description": "Prefix line numbers (default true)" },
+                        "char_offset": { "type": "integer", "description": "Optional 0-based character offset for slicing long/minified single-line files" },
+                        "max_chars": { "type": "integer", "description": "Optional character count window (64..=32000) when using char_offset" }
                     },
                     "required": ["path"]
                 }
@@ -2023,15 +2169,18 @@ fn openai_tool_definitions_with_options(
             "type": "function",
             "function": {
                 "name": "fs_inspect_binary",
-                "description": "Inspect binary or non-UTF8 files (ELF/Mach-O/PE/WASM/APK/SQLite/PDF/pcap): identifies magic header, returns bounded hex dump and printable ASCII strings.",
+                "description": "Inspect binary or non-UTF8 files (ELF/Mach-O/PE/WASM/APK/SQLite/PDF/pcap): identifies magic header, returns bounded hex dump and ASCII/UTF-16LE strings.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "offset": { "type": "integer", "description": "Byte offset for hex dump (default 0)" },
                         "length": { "type": "integer", "description": "Hex dump length in bytes (default 512, max 4096)" },
-                        "extract_strings": { "type": "boolean", "description": "Also scan printable ASCII strings (default true)" },
-                        "min_string_len": { "type": "integer", "description": "Minimum ASCII string length (default 5, range 4..=32)" }
+                        "extract_strings": { "type": "boolean", "description": "Also scan printable strings (default true)" },
+                        "min_string_len": { "type": "integer", "description": "Minimum string length (default 5, range 4..=32)" },
+                        "strings_filter": { "type": "string", "description": "Optional case-insensitive substring filter applied before the 120-string cap" },
+                        "utf16le": { "type": "boolean", "description": "Also scan UTF-16LE wide strings (useful for Windows PE/DLL/.NET binaries, default false)" },
+                        "strings_offset": { "type": "integer", "description": "Optional byte offset where the 2 MiB strings scan starts (default 0)" }
                     },
                     "required": ["path"]
                 }
@@ -2284,6 +2433,23 @@ fn openai_tool_definitions_with_options(
                 }
             }
         }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "git_blame",
+                "description": "Show per-line git blame attribution (commit hash, author, summary) for a file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path relative to workspace or mounted git repo" },
+                        "repo_path": { "type": "string", "description": "Optional mounted git repository root" },
+                        "start_line": { "type": "integer", "description": "Optional 1-based start line (default 1)" },
+                        "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line (max 250 lines)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
     }
     if enabled.terminal {
         defs.push(json!({
@@ -2401,6 +2567,7 @@ fn openai_tool_definitions_with_options(
                         "cookies": { "type": "object", "description": "Cookie name->value map for action='set'" },
                         "body": { "type": "string" },
                         "compare_sessions": { "type": "array", "items": { "type": "string" }, "description": "2..=4 role session names (or 'anon') to compare on diff_replay" },
+                        "follow_redirects": { "type": "boolean", "description": "Follow up to 6 scope-checked redirects per role on diff_replay (default false)" },
                         "insecure_tls": { "type": "boolean" },
                         "use_proxy_pool": { "type": "boolean" }
                     },
@@ -2413,14 +2580,22 @@ fn openai_tool_definitions_with_options(
                 "type": "function",
                 "function": {
                     "name": "http_send_request",
-                    "description": "Send RoE-gated HTTP request with optional named cookie/auth jar (session_name) for multi-role authz/IDOR testing.",
+                    "description": "Send RoE-gated HTTP request with optional named cookie/auth jar (session_name) or raw-wire HTTP/1.1 mode (preserve_raw_path/ordered_headers/body_base64/http1_only).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "method": { "type": "string" },
                             "url": { "type": "string" },
                             "headers": { "type": "object" },
+                            "ordered_headers": {
+                                "type": "array",
+                                "description": "Optional ordered [name, value] header pairs preserving exact casing, order, and duplicate header names",
+                                "items": { "type": "array", "items": { "type": "string" } }
+                            },
                             "body": { "type": "string" },
+                            "body_base64": { "type": "string", "description": "Optional base64-encoded raw binary request body" },
+                            "preserve_raw_path": { "type": "boolean", "description": "Send raw-wire HTTP/1.1 preserving /../, /%2e%2e/, custom Host, and exact header casing" },
+                            "http1_only": { "type": "boolean", "description": "Force HTTP/1.1 transport" },
                             "session_name": { "type": "string", "description": "Named cookie/auth jar (e.g. 'admin', 'user_a')" },
                             "follow_redirects": { "type": "boolean", "description": "Follow up to 6 redirects (default false)" },
                             "timeout_secs": { "type": "integer", "description": "1..=90, default 20" },
@@ -2526,7 +2701,10 @@ fn openai_tool_definitions_with_options(
                             "scan_git": { "type": "boolean", "description": "Scan git history in gitleaks (default false)" },
                             "timeout_secs": { "type": "integer", "description": "10..=300, default 120" },
                             "max_rate": { "type": "integer", "description": "Requests/sec cap for nuclei/httpx/katana (1..=250)" },
-                            "proxy_url": { "type": "string", "description": "Loopback HTTP proxy URL for nuclei/httpx/katana" }
+                            "proxy_url": { "type": "string", "description": "Loopback HTTP proxy URL for nuclei/httpx/katana" },
+                            "include_info": { "type": "boolean", "description": "Include informational templates in nuclei (default false)" },
+                            "follow_redirects": { "type": "boolean", "description": "Follow redirects in nuclei/httpx/katana" },
+                            "headers": { "type": "object", "description": "Optional auth/custom HTTP headers for nuclei/httpx/katana" }
                         },
                         "required": ["tool_id"]
                     }
@@ -2708,17 +2886,68 @@ pub fn truncate_preserving_quarantine(raw: &str, max_chars: usize) -> String {
     safe_truncate_head_tail(raw, max_chars)
 }
 
-fn escape_quarantine_close(input: &str) -> String {
-    // Match ASCII case-insensitively on raw bytes so multi-byte Unicode case changes (e.g. 'İ', 'K') never drift or panic
-    let needle = b"</untrusted_target_data";
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 16);
-    let mut i = 0;
+/// Strips Unicode BiDi spoofing control characters and neutralizes whitespace-tolerant
+/// structural XML quarantine tags so untrusted target output, workspace rules, peer messages,
+/// or tool errors can never close or forge prompt-framing boundaries.
+pub fn escape_structural_xml_tags(input: &str) -> String {
+    const PROTECTED_TAGS: &[&[u8]] = &[
+        b"untrusted_target_data",
+        b"workspace_rules",
+        b"peer_agent_context",
+        b"operator_steering",
+        b"mission_todo_plan",
+        b"mission_state",
+        b"runtime_context",
+        b"ambient_mission_pulse",
+    ];
+    // 1. Strip Unicode BiDi override/isolate controls that can disguise XML boundaries
+    let mut cleaned = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let cp = ch as u32;
+        if matches!(
+            cp,
+            0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C
+        ) {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    // 2. Escape `<[ws][/][ws]<tag>` ASCII case-insensitively on raw UTF-8 bytes
+    let bytes = cleaned.as_bytes();
+    let mut out = String::with_capacity(cleaned.len() + 16);
+    let mut i = 0usize;
     while i < bytes.len() {
-        if i + needle.len() <= bytes.len() && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            out.push_str("&lt;/untrusted_target_data");
-            i += needle.len();
-        } else if let Some(ch) = input[i..].chars().next() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            let matched_tag = PROTECTED_TAGS.iter().any(|tag| {
+                if j + tag.len() > bytes.len() {
+                    return false;
+                }
+                if !bytes[j..j + tag.len()].eq_ignore_ascii_case(tag) {
+                    return false;
+                }
+                let next_b = bytes.get(j + tag.len()).copied();
+                match next_b {
+                    None => true,
+                    Some(b) => !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                }
+            });
+            if matched_tag {
+                out.push_str("&lt;");
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(ch) = cleaned[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -2726,6 +2955,10 @@ fn escape_quarantine_close(input: &str) -> String {
         }
     }
     out
+}
+
+fn escape_quarantine_close(input: &str) -> String {
+    escape_structural_xml_tags(input)
 }
 
 fn sanitize_recon_snippet(raw: &str, max_chars: usize) -> String {
@@ -2997,21 +3230,26 @@ fn resolve_patch_target_with_eol<'a>(
     haystack: &str,
     target: &'a str,
     replacement: &'a str,
+    replace_all: bool,
 ) -> Option<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)> {
+    let haystack_has_crlf = haystack.contains("\r\n");
+    let adapt_replacement_eol = |r: &str| -> String {
+        if haystack_has_crlf && !r.contains("\r\n") && r.contains('\n') {
+            r.replace('\n', "\r\n")
+        } else if !haystack_has_crlf && r.contains("\r\n") {
+            r.replace("\r\n", "\n")
+        } else {
+            r.to_string()
+        }
+    };
     let exact_or_eol = |h: &str, t: &str, r: &str| -> Option<(String, String)> {
         if h.contains(t) {
-            return Some((t.to_string(), r.to_string()));
+            return Some((t.to_string(), adapt_replacement_eol(r)));
         }
-        let haystack_has_crlf = h.contains("\r\n");
         if haystack_has_crlf && !t.contains("\r\n") && t.contains('\n') {
             let crlf_target = t.replace('\n', "\r\n");
             if h.contains(&crlf_target) {
-                let crlf_rep = if r.contains("\r\n") {
-                    r.to_string()
-                } else {
-                    r.replace('\n', "\r\n")
-                };
-                return Some((crlf_target, crlf_rep));
+                return Some((crlf_target, adapt_replacement_eol(r)));
             }
         } else if !haystack_has_crlf && t.contains("\r\n") {
             let lf_target = t.replace("\r\n", "\n");
@@ -3023,9 +3261,15 @@ fn resolve_patch_target_with_eol<'a>(
     };
 
     if haystack.contains(target) {
+        let rep_needs_eol = (haystack_has_crlf && !replacement.contains("\r\n") && replacement.contains('\n'))
+            || (!haystack_has_crlf && replacement.contains("\r\n"));
         return Some((
             std::borrow::Cow::Borrowed(target),
-            std::borrow::Cow::Borrowed(replacement),
+            if rep_needs_eol {
+                std::borrow::Cow::Owned(adapt_replacement_eol(replacement))
+            } else {
+                std::borrow::Cow::Borrowed(replacement)
+            },
         ));
     }
     if let Some((t, r)) = exact_or_eol(haystack, target, replacement) {
@@ -3045,8 +3289,18 @@ fn resolve_patch_target_with_eol<'a>(
             (target.to_string(), replacement.to_string())
         };
 
-    // Tier 4 & 5: Unique multi-line (or single non-trivial line) whitespace / indentation fuzzy fallback
-    let target_lines: Vec<&str> = norm_t_owned
+    // Tier 4 & 5: Unique (or byte-identical `replace_all`) whitespace / indentation fuzzy fallback.
+    // Strip a single trailing newline before splitting so `"a\nb\n"` does not invent a spurious blank line.
+    let target_ends_with_nl = norm_t_owned.ends_with('\n');
+    let target_body = if target_ends_with_nl {
+        norm_t_owned
+            .strip_suffix('\n')
+            .map(|s| s.strip_suffix('\r').unwrap_or(s))
+            .unwrap_or(&norm_t_owned)
+    } else {
+        norm_t_owned.as_str()
+    };
+    let target_lines: Vec<&str> = target_body
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
@@ -3059,21 +3313,33 @@ fn resolve_patch_target_with_eol<'a>(
     if hay_spans.len() < target_lines.len() {
         return None;
     }
-    let eol = if haystack.contains("\r\n") { "\r\n" } else { "\n" };
-    let target_ends_with_nl = norm_t_owned.ends_with('\n');
+    let eol = if haystack_has_crlf { "\r\n" } else { "\n" };
+    let target_has_bom = target_lines[0].starts_with('\u{feff}');
+    let strip_bom_if_needed = |span_idx: usize, raw_line: &str| -> usize {
+        if span_idx == 0 && !target_has_bom && raw_line.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        }
+    };
+    let span_byte_start = |span_idx: usize| -> usize {
+        hay_spans[span_idx].0 + strip_bom_if_needed(span_idx, hay_spans[span_idx].2)
+    };
 
-    // Tier 4: trailing-whitespace-insensitive unique match
+    // Tier 4: trailing-whitespace-insensitive match
     let mut rtrim_matches: Vec<(usize, usize)> = Vec::new();
     for i in 0..=(hay_spans.len() - target_lines.len()) {
         let mut ok = true;
         for (j, tl) in target_lines.iter().enumerate() {
-            if hay_spans[i + j].2.trim_end() != tl.trim_end() {
+            let off = strip_bom_if_needed(i + j, hay_spans[i + j].2);
+            let hay_line = &hay_spans[i + j].2[off..];
+            if hay_line.trim_end() != tl.trim_end() {
                 ok = false;
                 break;
             }
         }
         if ok {
-            let byte_start = hay_spans[i].0;
+            let byte_start = span_byte_start(i);
             let last = hay_spans[i + target_lines.len() - 1];
             let byte_end = if target_ends_with_nl {
                 last.1
@@ -3081,36 +3347,41 @@ fn resolve_patch_target_with_eol<'a>(
                 last.0 + last.2.len()
             };
             rtrim_matches.push((byte_start, byte_end));
-            if rtrim_matches.len() > 1 {
+            if rtrim_matches.len() > 1 && !replace_all {
                 break;
             }
         }
     }
-    if rtrim_matches.len() == 1 {
+    let rtrim_usable = rtrim_matches.len() == 1
+        || (replace_all
+            && rtrim_matches.len() > 1
+            && rtrim_matches
+                .iter()
+                .all(|&(s, e)| haystack[s..e] == haystack[rtrim_matches[0].0..rtrim_matches[0].1]));
+    if rtrim_usable {
         let (s, e) = rtrim_matches[0];
         let matched = haystack[s..e].to_string();
-        let rep = if eol == "\r\n" && !norm_r_owned.contains("\r\n") {
-            norm_r_owned.replace('\n', "\r\n")
-        } else if eol == "\n" && norm_r_owned.contains("\r\n") {
-            norm_r_owned.replace("\r\n", "\n")
-        } else {
-            norm_r_owned
-        };
+        let mut rep = adapt_replacement_eol(&norm_r_owned);
+        if target_ends_with_nl && !rep.is_empty() && !rep.ends_with('\n') && matched.ends_with('\n') {
+            rep.push_str(eol);
+        }
         return Some((std::borrow::Cow::Owned(matched), std::borrow::Cow::Owned(rep)));
     }
 
-    // Tier 5: trimmed-line unique match preserving file's real leading indentation delta
+    // Tier 5: trimmed-line match preserving file's real minimum leading indentation delta
     let mut trim_matches: Vec<(usize, usize, usize)> = Vec::new();
     for i in 0..=(hay_spans.len() - target_lines.len()) {
         let mut ok = true;
         for (j, tl) in target_lines.iter().enumerate() {
-            if hay_spans[i + j].2.trim() != tl.trim() {
+            let off = strip_bom_if_needed(i + j, hay_spans[i + j].2);
+            let hay_line = &hay_spans[i + j].2[off..];
+            if hay_line.trim() != tl.trim() {
                 ok = false;
                 break;
             }
         }
         if ok {
-            let byte_start = hay_spans[i].0;
+            let byte_start = span_byte_start(i);
             let last = hay_spans[i + target_lines.len() - 1];
             let byte_end = if target_ends_with_nl {
                 last.1
@@ -3118,47 +3389,74 @@ fn resolve_patch_target_with_eol<'a>(
                 last.0 + last.2.len()
             };
             trim_matches.push((byte_start, byte_end, i));
-            if trim_matches.len() > 1 {
+            if trim_matches.len() > 1 && !replace_all {
                 break;
             }
         }
     }
-    if trim_matches.len() == 1 {
+    let trim_usable = trim_matches.len() == 1
+        || (replace_all
+            && trim_matches.len() > 1
+            && trim_matches
+                .iter()
+                .all(|&(s, e, _)| haystack[s..e] == haystack[trim_matches[0].0..trim_matches[0].1]));
+    if trim_usable {
         let (s, e, start_idx) = trim_matches[0];
         let matched = haystack[s..e].to_string();
-        let file_indent: &str = target_lines
+        // Use minimum leading whitespace across ALL non-empty lines so deeply-indented line 1
+        // followed by a dedented closing brace never under-indents or clips code.
+        let min_file_indent: &str = target_lines
             .iter()
             .enumerate()
-            .find(|(_, l)| !l.trim().is_empty())
+            .filter(|(_, l)| !l.trim().is_empty())
             .map(|(j, _)| {
-                let fl = hay_spans[start_idx + j].2;
+                let off = strip_bom_if_needed(start_idx + j, hay_spans[start_idx + j].2);
+                let fl = &hay_spans[start_idx + j].2[off..];
                 let ws_len = fl.len() - fl.trim_start().len();
                 &fl[..ws_len]
             })
+            .min_by_key(|ws| ws.len())
             .unwrap_or("");
-        let tgt_indent_len = target_lines
+        let min_tgt_indent_len = target_lines
             .iter()
-            .find(|l| !l.trim().is_empty())
+            .filter(|l| !l.trim().is_empty())
             .map(|l| l.len() - l.trim_start().len())
+            .min()
             .unwrap_or(0);
-        let adjusted_rep_lines: Vec<String> = norm_r_owned
-            .split('\n')
-            .map(|raw_l| {
-                let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
-                if l.trim().is_empty() {
-                    String::new()
-                } else {
-                    let l_ws = l.len() - l.trim_start().len();
-                    let extra = if l_ws >= tgt_indent_len && l.is_char_boundary(tgt_indent_len) {
-                        &l[tgt_indent_len..l_ws]
+        let rep_ends_with_nl = norm_r_owned.ends_with('\n');
+        let rep_body = if rep_ends_with_nl {
+            norm_r_owned
+                .strip_suffix('\n')
+                .map(|b| b.strip_suffix('\r').unwrap_or(b))
+                .unwrap_or(&norm_r_owned)
+        } else {
+            norm_r_owned.as_str()
+        };
+        let mut rep = if rep_body.is_empty() && !rep_ends_with_nl {
+            String::new()
+        } else {
+            let adjusted_rep_lines: Vec<String> = rep_body
+                .split('\n')
+                .map(|raw_l| {
+                    let l = raw_l.strip_suffix('\r').unwrap_or(raw_l);
+                    if l.trim().is_empty() {
+                        String::new()
                     } else {
-                        ""
-                    };
-                    format!("{file_indent}{extra}{}", l.trim_start())
-                }
-            })
-            .collect();
-        let rep = adjusted_rep_lines.join(eol);
+                        let l_ws = l.len() - l.trim_start().len();
+                        let extra = if l_ws >= min_tgt_indent_len && l.is_char_boundary(min_tgt_indent_len) {
+                            &l[min_tgt_indent_len..l_ws]
+                        } else {
+                            ""
+                        };
+                        format!("{min_file_indent}{extra}{}", l.trim_start())
+                    }
+                })
+                .collect();
+            adjusted_rep_lines.join(eol)
+        };
+        if (rep_ends_with_nl || (target_ends_with_nl && !rep.is_empty())) && matched.ends_with('\n') {
+            rep.push_str(eol);
+        }
         return Some((std::borrow::Cow::Owned(matched), std::borrow::Cow::Owned(rep)));
     }
 
@@ -3469,6 +3767,11 @@ pub async fn execute_tool(
             let start_line = args.get("start_line").and_then(Value::as_u64).map(|v| v.max(1) as usize);
             let end_line = args.get("end_line").and_then(Value::as_u64).map(|v| v.max(1) as usize);
             let with_numbers = args.get("line_numbers").and_then(Value::as_bool).unwrap_or(true);
+            let char_offset = args.get("char_offset").and_then(Value::as_u64).map(|v| v as usize);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(64, 32_000));
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_path(&ws_root, &raw_path) {
@@ -3480,37 +3783,58 @@ pub async fn execute_tool(
                     Ok(text) => {
                         let lines: Vec<&str> = text.lines().collect();
                         let total_lines = lines.len();
-                        let rendered = if start_line.is_some() || end_line.is_some() || with_numbers {
-                            let s = start_line.unwrap_or(1).min(total_lines.max(1));
-                            if let Some(raw_end) = end_line {
-                                if raw_end < s {
-                                    return err_res(
-                                        "local",
-                                        format!("Invalid line range for {rel}: end_line ({raw_end}) is less than start_line ({s})"),
-                                        started,
-                                    );
-                                }
-                            }
-                            let max_span = 500usize;
-                            let e = end_line
-                                .unwrap_or_else(|| s.saturating_add(299))
-                                .min(s.saturating_add(max_span - 1))
-                                .min(total_lines);
-                            let mut out = format!("Lines {s}..{e} of {total_lines} ({rel})\n");
-                            if total_lines > 0 && s <= e {
-                                for (idx, line) in lines[(s - 1)..e].iter().enumerate() {
-                                    if with_numbers {
-                                        out.push_str(&format!("L{}: {line}\n", s + idx));
-                                    } else {
-                                        out.push_str(line);
-                                        out.push('\n');
-                                    }
-                                }
-                            }
-                            if e < total_lines {
-                                out.push_str(&format!("[{} more line(s); pass start_line={} to continue]\n", total_lines - e, e + 1));
+                        let rendered = if char_offset.is_some() || max_chars.is_some() {
+                            let off = char_offset.unwrap_or(0);
+                            let win = max_chars.unwrap_or(8_000);
+                            let total_chars = text.chars().count();
+                            let start_c = off.min(total_chars);
+                            let slice: String = text.chars().skip(start_c).take(win).collect();
+                            let end_c = start_c + slice.chars().count();
+                            let mut out = format!(
+                                "Chars {start_c}..{end_c} of {total_chars} ({rel}, {total_lines} lines)\n{slice}"
+                            );
+                            if end_c < total_chars {
+                                out.push_str(&format!(
+                                    "\n[{} more char(s); pass char_offset={end_c} to continue]\n",
+                                    total_chars - end_c
+                                ));
                             }
                             out
+                        } else if start_line.is_some() || end_line.is_some() || with_numbers {
+                            if total_lines == 0 {
+                                format!("Lines 0..0 of 0 ({rel})\n")
+                            } else {
+                                let s = start_line.unwrap_or(1).min(total_lines);
+                                if let Some(raw_end) = end_line {
+                                    if raw_end < s {
+                                        return err_res(
+                                            "local",
+                                            format!("Invalid line range for {rel}: end_line ({raw_end}) is less than start_line ({s})"),
+                                            started,
+                                        );
+                                    }
+                                }
+                                let max_span = 500usize;
+                                let e = end_line
+                                    .unwrap_or_else(|| s.saturating_add(299))
+                                    .min(s.saturating_add(max_span - 1))
+                                    .min(total_lines);
+                                let mut out = format!("Lines {s}..{e} of {total_lines} ({rel})\n");
+                                if s <= e {
+                                    for (idx, line) in lines[(s - 1)..e].iter().enumerate() {
+                                        if with_numbers {
+                                            out.push_str(&format!("L{}: {line}\n", s + idx));
+                                        } else {
+                                            out.push_str(line);
+                                            out.push('\n');
+                                        }
+                                    }
+                                }
+                                if e < total_lines {
+                                    out.push_str(&format!("[{} more line(s); pass start_line={} to continue]\n", total_lines - e, e + 1));
+                                }
+                                out
+                            }
                         } else {
                             text.clone()
                         };
@@ -3699,6 +4023,13 @@ pub async fn execute_tool(
             let length = args.get("length").and_then(Value::as_u64).unwrap_or(512).clamp(16, 4096) as usize;
             let extract_strings = args.get("extract_strings").and_then(Value::as_bool).unwrap_or(true);
             let min_str_len = args.get("min_string_len").and_then(Value::as_u64).unwrap_or(5).clamp(4, 32) as usize;
+            let strings_filter = args
+                .get("strings_filter")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let scan_utf16le = args.get("utf16le").and_then(Value::as_bool).unwrap_or(false);
+            let strings_offset = args.get("strings_offset").and_then(Value::as_u64).unwrap_or(0);
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
                 use std::io::{Read, Seek, SeekFrom};
@@ -3741,11 +4072,19 @@ pub async fn execute_tool(
                 }
 
                 if extract_strings {
-                    let _ = file.seek(SeekFrom::Start(0));
-                    let scan_cap = (total_size as usize).min(2 * 1024 * 1024);
+                    let safe_str_off = strings_offset.min(total_size);
+                    let _ = file.seek(SeekFrom::Start(safe_str_off));
+                    let remaining = total_size.saturating_sub(safe_str_off) as usize;
+                    let scan_cap = remaining.min(2 * 1024 * 1024);
                     let mut scan_buf = vec![0u8; scan_cap];
                     let scan_n = file.read(&mut scan_buf).unwrap_or(0);
                     scan_buf.truncate(scan_n);
+                    let matches_filter = |candidate: &str| -> bool {
+                        match strings_filter.as_deref() {
+                            Some(f) => candidate.to_ascii_lowercase().contains(f),
+                            None => true,
+                        }
+                    };
                     let mut strings: Vec<String> = Vec::new();
                     let mut cur = Vec::new();
                     for &b in &scan_buf {
@@ -3754,9 +4093,11 @@ pub async fn execute_tool(
                         } else {
                             if cur.len() >= min_str_len {
                                 let s = String::from_utf8_lossy(&cur).into_owned();
-                                strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
-                                if strings.len() >= 120 {
-                                    break;
+                                if matches_filter(&s) {
+                                    strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                                    if strings.len() >= 120 {
+                                        break;
+                                    }
                                 }
                             }
                             cur.clear();
@@ -3764,10 +4105,51 @@ pub async fn execute_tool(
                     }
                     if cur.len() >= min_str_len && strings.len() < 120 {
                         let s = String::from_utf8_lossy(&cur).into_owned();
-                        strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                        if matches_filter(&s) {
+                            strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                        }
                     }
+                    let mut wide_strings: Vec<String> = Vec::new();
+                    if scan_utf16le {
+                        for parity in 0..2 {
+                            let mut cur_w = Vec::new();
+                            let mut idx = parity;
+                            while idx + 1 < scan_buf.len() {
+                                let lo = scan_buf[idx];
+                                let hi = scan_buf[idx + 1];
+                                if hi == 0 && (0x20..=0x7e).contains(&lo) {
+                                    cur_w.push(lo);
+                                } else {
+                                    if cur_w.len() >= min_str_len {
+                                        let s = String::from_utf8_lossy(&cur_w).into_owned();
+                                        if matches_filter(&s) {
+                                            wide_strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                                            if wide_strings.len() >= 120 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    cur_w.clear();
+                                }
+                                idx += 2;
+                            }
+                            if cur_w.len() >= min_str_len && wide_strings.len() < 120 {
+                                let s = String::from_utf8_lossy(&cur_w).into_owned();
+                                if matches_filter(&s) {
+                                    wide_strings.push(abliterated_platform::safe_truncate_prefix(&s, 180));
+                                }
+                            }
+                            if wide_strings.len() >= 120 {
+                                break;
+                            }
+                        }
+                    }
+                    let filter_note = strings_filter
+                        .as_deref()
+                        .map(|f| format!(", filter={f:?}"))
+                        .unwrap_or_default();
                     out.push_str(&format!(
-                        "\nPrintable ASCII Strings (first {} found in first {} bytes, min_len={}):\n",
+                        "\nPrintable ASCII Strings ({} found in {} bytes from offset 0x{safe_str_off:08x}, min_len={}{filter_note}):\n",
                         strings.len(),
                         scan_n,
                         min_str_len
@@ -3776,6 +4158,24 @@ pub async fn execute_tool(
                         out.push_str("  ");
                         out.push_str(s);
                         out.push('\n');
+                    }
+                    if scan_utf16le {
+                        out.push_str(&format!(
+                            "\nUTF-16LE Wide Strings ({} found, min_len={}{filter_note}):\n",
+                            wide_strings.len(),
+                            min_str_len
+                        ));
+                        for s in &wide_strings {
+                            out.push_str("  ");
+                            out.push_str(s);
+                            out.push('\n');
+                        }
+                    }
+                    if safe_str_off + (scan_n as u64) < total_size {
+                        out.push_str(&format!(
+                            "[more binary bytes remain; pass strings_offset={} to scan next window]\n",
+                            safe_str_off + (scan_n as u64)
+                        ));
                     }
                 }
                 let safe = wrap_quarantine(&full, &out, quarantine_target_data);
@@ -3991,6 +4391,7 @@ pub async fn execute_tool(
                 return err_res("local", "fs_multi_edit requires between 1 and 20 edits".into(), started);
             }
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             let tid = thread_id.to_string();
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_existing_file_no_follow(&ws_root, &raw_path)
@@ -4001,6 +4402,9 @@ pub async fn execute_tool(
                 };
                 let _file_lock = file_mutation_lock_for(&full);
                 let _file_guard = _file_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — multi-edit cancelled".into(), started);
+                }
                 let before = match fs_ops::read_file_text(&full) {
                     Ok(t) => t,
                     Err(e) => return err_res("local", format!("fs_multi_edit read failed: {e}"), started),
@@ -4039,12 +4443,16 @@ pub async fn execute_tool(
                         );
                     }
                     let Some((eff_target, eff_replacement)) =
-                        resolve_patch_target_with_eol(&working, target, replacement)
+                        resolve_patch_target_with_eol(&working, target, replacement, replace_all)
                     else {
-                        let hint = nearest_patch_hint(&working, target);
+                        let hint = wrap_quarantine(
+                            "fs_multi_edit_hint",
+                            &nearest_patch_hint(&working, target),
+                            quarantine_target_data,
+                        );
                         return err_res(
                             "local",
-                            format!("Atomic rollback: edit #{} target not found in {rel} (no changes written){hint}", idx + 1),
+                            format!("Atomic rollback: edit #{} target not found in {rel} (no changes written)\n{hint}", idx + 1),
                             started,
                         );
                     };
@@ -4146,6 +4554,7 @@ pub async fn execute_tool(
                 );
             }
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             let tid = thread_id.to_string();
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_write_path(&ws_root, &raw_path)
@@ -4156,6 +4565,9 @@ pub async fn execute_tool(
                 };
                 let _file_lock = file_mutation_lock_for(&full);
                 let _file_guard = _file_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — write cancelled".into(), started);
+                }
                 // Refuse overwriting an existing unreadable/binary/>4MiB file because recording
                 // before_content=None would cause Revert to delete the user's pre-existing file.
                 let before = match std::fs::symlink_metadata(&full) {
@@ -4223,6 +4635,7 @@ pub async fn execute_tool(
             };
             let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             let tid = thread_id.to_string();
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_existing_file_no_follow(&ws_root, &raw_path)
@@ -4233,6 +4646,9 @@ pub async fn execute_tool(
                 };
                 let _file_lock = file_mutation_lock_for(&full);
                 let _file_guard = _file_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — patch cancelled".into(), started);
+                }
                 match fs_ops::read_file_text(&full) {
                     Ok(before) => {
                         let rel = rel_display(&ws_root, &full);
@@ -4240,10 +4656,14 @@ pub async fn execute_tool(
                             return err_res("local", format!("Target snippet cannot be empty in {rel}"), started);
                         }
                         let Some((eff_target, eff_replacement)) =
-                            resolve_patch_target_with_eol(&before, &target, &replacement)
+                            resolve_patch_target_with_eol(&before, &target, &replacement, replace_all)
                         else {
-                            let hint = nearest_patch_hint(&before, &target);
-                            return err_res("local", format!("Target snippet not found in {rel}{hint}"), started);
+                            let hint = wrap_quarantine(
+                                "fs_edit_patch_hint",
+                                &nearest_patch_hint(&before, &target),
+                                quarantine_target_data,
+                            );
+                            return err_res("local", format!("Target snippet not found in {rel}\n{hint}"), started);
                         };
                         let match_indices: Vec<usize> = before.match_indices(eff_target.as_ref()).map(|(i, _)| i).collect();
                         if match_indices.len() > 1 && !replace_all {
@@ -4347,6 +4767,7 @@ pub async fn execute_tool(
                 );
             }
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             let tid = thread_id.to_string();
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_existing_file_no_follow(&ws_root, &raw_path)
@@ -4357,6 +4778,9 @@ pub async fn execute_tool(
                 };
                 let _file_lock = file_mutation_lock_for(&full);
                 let _file_guard = _file_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — edit cancelled".into(), started);
+                }
                 let before = match fs_ops::read_file_text(&full) {
                     Ok(t) => t,
                     Err(e) => return err_res("local", format!("fs_edit_lines read failed: {e}"), started),
@@ -4430,6 +4854,7 @@ pub async fn execute_tool(
         "fs_create_dir" => {
             let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").to_string();
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_write_path(&ws_root, &raw_path)
                     .and_then(|p| reject_git_internal_mutation(&ws_root, &p).map(|()| p))
@@ -4437,6 +4862,9 @@ pub async fn execute_tool(
                     Ok(p) => p,
                     Err(reason) => return blocked_res("local", reason, started),
                 };
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — mkdir cancelled".into(), started);
+                }
                 let eff_root = effective_confining_root_for_path(&ws_root, &full);
                 match fs_ops::create_entry(&full, true, &eff_root) {
                     Ok(()) => {
@@ -4458,6 +4886,7 @@ pub async fn execute_tool(
             let raw_from = args.get("from").and_then(Value::as_str).unwrap_or("").to_string();
             let raw_to = args.get("to").and_then(Value::as_str).unwrap_or("").to_string();
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             let tid = thread_id.to_string();
             run_blocking_tool(started, move || {
                 let full_from = match resolve_confined_workspace_entry_no_follow(&ws_root, &raw_from)
@@ -4466,7 +4895,7 @@ pub async fn execute_tool(
                     Ok(p) => p,
                     Err(reason) => return blocked_res("local", reason, started),
                 };
-                let full_to = match resolve_confined_workspace_entry_no_follow(&ws_root, &raw_to)
+                let full_to = match resolve_confined_workspace_write_path(&ws_root, &raw_to)
                     .and_then(|p| reject_git_internal_mutation(&ws_root, &p).map(|()| p))
                 {
                     Ok(p) => p,
@@ -4497,8 +4926,6 @@ pub async fn execute_tool(
                         );
                     }
                 }
-                // Lock both source and destination paths in canonical platform-case order to prevent
-                // self-deadlocks on case-only renames (macOS/Windows) and ABBA deadlocks on opposite moves.
                 let key_from = file_mutation_lock_key(&full_from);
                 let key_to = file_mutation_lock_key(&full_to);
                 let (lock_a, lock_b) = if key_from <= key_to {
@@ -4515,12 +4942,13 @@ pub async fn execute_tool(
                 };
                 let _guard_a = lock_a.lock().unwrap_or_else(|p| p.into_inner());
                 let _guard_b = lock_b.as_ref().map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — move cancelled".into(), started);
+                }
                 let src_before = std::fs::symlink_metadata(&full_from)
                     .ok()
                     .filter(|m| m.is_file())
                     .and_then(|_| fs_ops::read_file_text(&full_from).ok());
-                // Refuse overwriting an existing binary/>4 MiB destination file because recording
-                // before_content=None would cause Revert to delete the user's pre-existing file.
                 let dst_before = match std::fs::symlink_metadata(&full_to) {
                     Ok(m) if m.is_file() => match fs_ops::read_file_text(&full_to) {
                         Ok(prev) => Some(prev),
@@ -4556,19 +4984,37 @@ pub async fn execute_tool(
                         started,
                     );
                 }
+                if let Some(dst_parent) = Path::new(&full_to).parent() {
+                    if !dst_parent.exists() {
+                        if let Err(e) = std::fs::create_dir_all(dst_parent) {
+                            return err_res(
+                                "local",
+                                format!("fs_move_file failed to create destination parent directory: {e}"),
+                                started,
+                            );
+                        }
+                    }
+                }
                 match fs_ops::rename_entry(&full_from, &full_to, &eff_from_root) {
                     Ok(dest) => {
                         let chk_id = if let Some(ref text) = src_before {
-                            let src_chk = db.as_ref().and_then(|d| {
-                                d.record_checkpoint_in_workspace(&tid, &ws_root, &full_from, "fs_move_file_src", Some(text), "").ok()
-                            });
-                            let dst_chk = db.as_ref().and_then(|d| {
-                                d.record_checkpoint_in_workspace(&tid, &ws_root, &dest, "fs_move_file", dst_before.as_deref(), text).ok()
-                            });
-                            if let (Some(d), Some(ref sc), Some(ref dc)) = (db.as_ref(), &src_chk, &dst_chk) {
-                                let _ = d.link_checkpoint_pair(&sc.id, &dc.id);
-                            }
-                            dst_chk.map(|c| c.id)
+                            db.as_ref()
+                                .and_then(|d| {
+                                    d.record_linked_checkpoint_pair(
+                                        &tid,
+                                        &ws_root,
+                                        &full_from,
+                                        "fs_move_file_src",
+                                        Some(text),
+                                        "",
+                                        &dest,
+                                        "fs_move_file",
+                                        dst_before.as_deref(),
+                                        text,
+                                    )
+                                    .ok()
+                                })
+                                .map(|(_, dst_chk)| dst_chk.id)
                         } else {
                             None
                         };
@@ -4595,6 +5041,7 @@ pub async fn execute_tool(
         "fs_delete_file" => {
             let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").to_string();
             let ws_root = workspace_root.to_string();
+            let ws_gen = current_workspace_generation(&ws_root);
             let tid = thread_id.to_string();
             run_blocking_tool(started, move || {
                 let full = match resolve_confined_workspace_entry_no_follow(&ws_root, &raw_path)
@@ -4605,6 +5052,9 @@ pub async fn execute_tool(
                 };
                 let _file_lock = file_mutation_lock_for(&full);
                 let _file_guard = _file_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if current_workspace_generation(&ws_root) != ws_gen {
+                    return err_res("local", "Workspace was reset or deleted mid-operation — delete cancelled".into(), started);
+                }
                 let is_symlink = std::fs::symlink_metadata(&full)
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
@@ -4784,6 +5234,7 @@ pub async fn execute_tool(
                 && !resolved_unix_shell.to_ascii_lowercase().ends_with("fish")
                 && !resolved_unix_shell.to_ascii_lowercase().ends_with("csh")
                 && !resolved_unix_shell.to_ascii_lowercase().ends_with("tcsh");
+            let track_win_cwd = cfg!(target_os = "windows");
             struct TempFileGuard(Option<PathBuf>);
             impl Drop for TempFileGuard {
                 fn drop(&mut self) {
@@ -4792,7 +5243,7 @@ pub async fn execute_tool(
                     }
                 }
             }
-            let cwd_state_guard = TempFileGuard(track_unix_cwd.then(|| {
+            let cwd_state_guard = TempFileGuard((track_unix_cwd || track_win_cwd).then(|| {
                 std::env::temp_dir().join(format!("abliterated-cwd-{}.txt", uuid::Uuid::new_v4()))
             }));
             let wrapped_unix_cmd = if let Some(ref cwd_file) = cwd_state_guard.0 {
@@ -4804,8 +5255,8 @@ pub async fn execute_tool(
                 command_str.to_string()
             };
             let mut cmd = if cfg!(target_os = "windows") {
-                let ps_bin = abliterated_platform::resolve_in_path("powershell")
-                    .or_else(|| abliterated_platform::resolve_in_path("pwsh"))
+                let ps_bin = abliterated_platform::resolve_in_path("pwsh")
+                    .or_else(|| abliterated_platform::resolve_in_path("powershell"))
                     .unwrap_or_else(|| {
                         let sys_root = std::env::var_os("SystemRoot")
                             .map(PathBuf::from)
@@ -4816,10 +5267,20 @@ pub async fn execute_tool(
                             .join("v1.0")
                             .join("powershell.exe")
                     });
+                let wrapped_ps_cmd = if let Some(ref cwd_file) = cwd_state_guard.0 {
+                    let ps_path = cwd_file.to_string_lossy().replace('\'', "''");
+                    format!(
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; try {{ {command_str} }} finally {{ try {{ [System.IO.File]::WriteAllText('{ps_path}', (Get-Location).Path, [System.Text.Encoding]::UTF8) }} catch {{}} }}"
+                    )
+                } else {
+                    format!(
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {command_str}"
+                    )
+                };
                 let mut c = Command::new(ps_bin);
                 #[cfg(windows)]
                 c.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
-                c.args(["-NoProfile", "-Command", command_str]);
+                c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped_ps_cmd]);
                 c
             } else {
                 let mut c = Command::new(&resolved_unix_shell);
@@ -4851,19 +5312,39 @@ pub async fn execute_tool(
             }
             let mut worker_env = scrubbed_non_tty_worker_env(scrub_worker_env);
             if !ws_local_bins.is_empty() {
-                let mut path_entries: Vec<PathBuf> = worker_env
+                let existing_path_entries: Vec<PathBuf> = worker_env
                     .get("PATH")
                     .map(|p| std::env::split_paths(p).collect())
                     .unwrap_or_default();
-                for (_, bin_dir) in &ws_local_bins {
-                    if !path_entries
+                // Prepend workspace-local virtualenv & node_modules/.bin ahead of system PATH
+                let mut new_path_entries: Vec<PathBuf> = Vec::with_capacity(
+                    ws_local_bins.len() + existing_path_entries.len(),
+                );
+                for (lbl, bin_dir) in &ws_local_bins {
+                    if !new_path_entries
                         .iter()
                         .any(|existing| abliterated_platform::paths_equal_platform(existing, bin_dir))
                     {
-                        path_entries.push(bin_dir.clone());
+                        new_path_entries.push(bin_dir.clone());
+                    }
+                    if lbl.contains("venv") && !worker_env.contains_key("VIRTUAL_ENV") {
+                        if let Some(venv_root) = bin_dir.parent() {
+                            worker_env.insert(
+                                "VIRTUAL_ENV".to_string(),
+                                venv_root.to_string_lossy().to_string(),
+                            );
+                        }
                     }
                 }
-                if let Ok(joined) = std::env::join_paths(&path_entries) {
+                for existing in existing_path_entries {
+                    if !new_path_entries
+                        .iter()
+                        .any(|p| abliterated_platform::paths_equal_platform(p, &existing))
+                    {
+                        new_path_entries.push(existing);
+                    }
+                }
+                if let Ok(joined) = std::env::join_paths(&new_path_entries) {
                     worker_env.insert("PATH".to_string(), joined.to_string_lossy().to_string());
                 }
             }
@@ -4888,10 +5369,18 @@ pub async fn execute_tool(
                         .env("ALL_PROXY", &proxy_url);
                     let ca = abliterated_security::ca::get_local_ca_status();
                     if ca.exists && !ca.cert_path.is_empty() {
-                        cmd.env("SSL_CERT_FILE", &ca.cert_path)
-                            .env("REQUESTS_CA_BUNDLE", &ca.cert_path)
-                            .env("NODE_EXTRA_CA_CERTS", &ca.cert_path)
-                            .env("CURL_CA_BUNDLE", &ca.cert_path);
+                        let ca_path_for_bundle = ca.cert_path.clone();
+                        let merged_bundle = tokio::task::spawn_blocking(move || {
+                            ensure_merged_proxy_ca_bundle(&ca_path_for_bundle)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| ca.cert_path.clone());
+                        cmd.env("SSL_CERT_FILE", &merged_bundle)
+                            .env("REQUESTS_CA_BUNDLE", &merged_bundle)
+                            .env("CURL_CA_BUNDLE", &merged_bundle)
+                            .env("NODE_EXTRA_CA_CERTS", &ca.cert_path);
                     }
                 }
             }
@@ -4921,8 +5410,8 @@ pub async fn execute_tool(
                         .lock()
                         .map(|g| g.render_string())
                         .unwrap_or_else(|_| (String::new(), false));
-                    let clean_stdout = strip_ansi_escape_sequences(&raw_stdout);
-                    let clean_stderr = strip_ansi_escape_sequences(&raw_stderr);
+                    let clean_stdout = sanitize_shell_stream_output(&raw_stdout);
+                    let clean_stderr = sanitize_shell_stream_output(&raw_stderr);
                     let cwd_file_for_read = cwd_state_guard.0.clone();
                     let tid_for_cwd = thread_id.to_string();
                     let safe_cwd_clone = safe_cwd.clone();
@@ -5365,6 +5854,84 @@ pub async fn execute_tool(
             })
             .await
         }
+        "git_blame" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if raw_path.is_empty() {
+                return err_res("local", "git_blame requires 'path'".into(), started);
+            }
+            let repo_path = args
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let start_line = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
+            let end_line = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|e| (e as u32).max(start_line).min(start_line.saturating_add(249)))
+                .unwrap_or_else(|| start_line.saturating_add(149));
+            let ws_root = workspace_root.to_string();
+            run_blocking_tool(started, move || {
+                let resolved_file = match resolve_confined_workspace_path(&ws_root, &raw_path) {
+                    Ok(p) => p,
+                    Err(reason) => return blocked_res("local", reason, started),
+                };
+                let effective_repo = if let Some(ref rp) = repo_path {
+                    match resolve_confined_workspace_path(&ws_root, rp) {
+                        Ok(p) => p,
+                        Err(reason) => return blocked_res("local", reason, started),
+                    }
+                } else {
+                    effective_confining_root_for_read_path(&ws_root, &resolved_file)
+                };
+                let canon_repo = abliterated_platform::normalize_path_for_compare(
+                    &std::fs::canonicalize(&effective_repo)
+                        .unwrap_or_else(|_| PathBuf::from(&effective_repo)),
+                );
+                let norm_file = abliterated_platform::normalize_path_for_compare(Path::new(&resolved_file));
+                let rel_file = strip_prefix_platform(&norm_file, &canon_repo)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| raw_path.replace('\\', "/"));
+                match git_ops::git_file_blame(&effective_repo, &rel_file) {
+                    Ok(res) => {
+                        let total = res.lines.len();
+                        let rows: Vec<String> = res
+                            .lines
+                            .into_iter()
+                            .filter(|l| l.line >= start_line && l.line <= end_line)
+                            .map(|l| {
+                                format!(
+                                    "L{} | {} | {} | {}",
+                                    l.line,
+                                    l.short_hash,
+                                    l.author,
+                                    safe_truncate_prefix(&l.summary, 90)
+                                )
+                            })
+                            .collect();
+                        let header = format!(
+                            "git blame {} (showing {} of {} lines, L{}..=L{}{})",
+                            rel_file,
+                            rows.len(),
+                            total,
+                            start_line,
+                            end_line,
+                            if res.truncated { ", truncated" } else { "" }
+                        );
+                        let body = if rows.is_empty() {
+                            format!("{header}\nNo blame entries in requested range (untracked or empty).")
+                        } else {
+                            format!("{header}\n{}", rows.join("\n"))
+                        };
+                        let safe = wrap_quarantine("git_blame", &body, quarantine_target_data);
+                        ok_res("local", header, safe, started)
+                    }
+                    Err(e) => err_res("local", format!("git_blame failed: {e}"), started),
+                }
+            })
+            .await
+        }
         "decode_transform" => {
             let op = args.get("operation").and_then(Value::as_str).unwrap_or("").to_string();
             let input = args.get("input").and_then(Value::as_str).unwrap_or("").to_string();
@@ -5682,15 +6249,21 @@ pub async fn execute_tool(
                     Ok(p) => p,
                     Err(reason) => return blocked_res("local", reason, started),
                 };
-                let snap_res = match database.load_workspace_snapshot(&confined_root) {
+                let snap_res = match database.load_workspace_findings_and_scope(&confined_root) {
                     Ok(Some(s)) => Ok(Some(s)),
-                    Ok(None) if raw_root != confined_root => database.load_workspace_snapshot(&raw_root),
+                    Ok(None) if raw_root != confined_root => {
+                        database.load_workspace_findings_and_scope(&raw_root)
+                    }
                     other => other,
                 };
                 match snap_res {
-                    Ok(Some(snap)) => {
-                        let findings: Vec<Value> = serde_json::from_str(&snap.findings_json).unwrap_or_default();
-                        let scopes: Vec<Value> = serde_json::from_str(&snap.scope_rules_json).unwrap_or_default();
+                    Ok(Some((findings_json, scope_rules_json))) => {
+                        let findings: Vec<Value> = serde_json::from_str(&findings_json).unwrap_or_default();
+                        let scopes: Vec<Value> = serde_json::from_str(&scope_rules_json).unwrap_or_default();
+                        let engagement_label = Path::new(&confined_root)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("workspace");
                         let mut matched = Vec::new();
                         for f in &findings {
                             let sev = f.get("severity").and_then(Value::as_str).unwrap_or("info");
@@ -5750,7 +6323,7 @@ pub async fn execute_tool(
                         }
                         let summary = format!(
                             "Engagement '{}': {} matching finding(s) of {} total, {} scope rule(s)",
-                            snap.engagement_name,
+                            engagement_label,
                             matched.len(),
                             findings.len(),
                             scopes.len()
@@ -6094,7 +6667,9 @@ pub async fn execute_tool(
                 }
                 "list_intercepts" => {
                     let items = proxy.list_pending_intercepts_for_workspace(workspace_root);
-                    let out = serde_json::to_string_pretty(&items).unwrap_or_default();
+                    let mut val = serde_json::to_value(&items).unwrap_or_else(|_| json!([]));
+                    redact_intercept_headers_in_value(&mut val);
+                    let out = serde_json::to_string_pretty(&val).unwrap_or_default();
                     let safe = wrap_quarantine("local_proxy_control", &out, quarantine_target_data);
                     ok_res(
                         "local",
@@ -6312,7 +6887,7 @@ pub async fn execute_tool(
                                 "origin": origin,
                                 "scope": scope,
                                 "cookieCount": jar.cookies.len(),
-                                "cookieNames": jar.cookies.keys().cloned().collect::<Vec<_>>(),
+                                "cookieNames": jar.cookies.keys().map(|(_, _, n)| n.clone()).collect::<Vec<_>>(),
                                 "hasAuthorization": jar.auth_header.is_some(),
                                 "extraHeaders": jar.extra_headers.keys().cloned().collect::<Vec<_>>(),
                             })
@@ -6360,7 +6935,7 @@ pub async fn execute_tool(
                             let cookies: Vec<Value> = jar
                                 .cookies
                                 .iter()
-                                .map(|(k, c)| {
+                                .map(|((_, _, k), c)| {
                                     let preview = if c.value.chars().count() > 10 {
                                         format!("{}…({} chars)", safe_truncate_prefix(&c.value, 6), c.value.len())
                                     } else {
@@ -6442,9 +7017,10 @@ pub async fn execute_tool(
                     upsert_session_jar_both(workspace_root, thread_id, sname, &origin, |jar| {
                         apply_record_into_jar(jar, is_https, &req_h, &HashMap::new(), true);
                         for (ck, cv) in &ck_pairs {
-                            if jar.cookies.len() < 64 || jar.cookies.contains_key(ck) {
+                            let ckey = normalize_cookie_jar_key(None, Some("/"), ck);
+                            if jar.cookies.len() < 64 || jar.cookies.contains_key(&ckey) {
                                 jar.cookies.insert(
-                                    ck.clone(),
+                                    ckey,
                                     HttpCookieEntry {
                                         value: cv.clone(),
                                         secure: is_https,
@@ -6564,55 +7140,129 @@ pub async fn execute_tool(
                         }
                     }
                     let body = args.get("body").and_then(Value::as_str).map(String::from);
+                    let follow_redirects = args.get("follow_redirects").and_then(Value::as_bool).unwrap_or(false);
                     let insecure_tls = args.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
                     let use_proxy_pool = args.get("use_proxy_pool").and_then(Value::as_bool).unwrap_or(true);
                     let mut rows = Vec::new();
+                    let initial_origin = canonical_http_origin_key(&target_url);
                     for role in &sessions {
                         enforce_http_rate_limit(extras.max_agent_rps).await;
-                        let mut role_headers = base_headers.clone();
                         let is_anon = matches!(role.to_ascii_lowercase().as_str(), "anon" | "anonymous" | "none");
+                        let mut cur_method = method.clone();
+                        let mut cur_url = target_url.clone();
+                        let mut cur_body = body.clone();
+                        let mut cur_base_headers = base_headers.clone();
                         let mut session_warning: Option<String> = None;
-                        if is_anon {
-                            role_headers.retain(|k, _| {
-                                !k.eq_ignore_ascii_case("authorization")
-                                    && !k.eq_ignore_ascii_case("proxy-authorization")
-                                    && !k.eq_ignore_ascii_case("cookie")
-                                    && !is_persisted_session_header(k)
-                            });
-                        } else if !apply_http_session_jar(workspace_root, thread_id, role, &target_url, &mut role_headers) {
-                            session_warning = Some(format!(
-                                "No stored credentials found for session '{role}' on target origin — sent unauthenticated"
-                            ));
-                        }
-                        let resp = send_repeater_request_with_pool(
-                            RepeaterRequest {
-                                method: method.clone(),
-                                url: target_url.clone(),
-                                headers: role_headers.clone(),
-                                body: body.clone(),
-                                enforce_scope: true,
-                                scope_rules: scope_rules.to_vec(),
-                                mandatory_scope_attestation: extras.mandatory_scope_attestation,
-                                insecure_tls,
-                                timeout_secs: Some(20),
-                                ..Default::default()
-                            },
-                            use_proxy_pool,
-                        )
-                        .await;
-                        if resp.blocked_by_scope {
-                            return blocked_res(
-                                "out-of-scope",
-                                format!("BLOCKED diff_replay {method} {target_url} — {}", resp.scope_reason),
-                                started,
+                        let mut role_hops: Vec<String> = Vec::new();
+                        let max_hops = if follow_redirects { 6 } else { 0 };
+                        let mut resp;
+                        let mut last_role_headers;
+                        let mut last_role_body;
+                        loop {
+                            if !role_hops.is_empty() {
+                                enforce_http_rate_limit(extras.max_agent_rps).await;
+                            }
+                            let on_initial_origin = initial_origin.is_some()
+                                && canonical_http_origin_key(&cur_url) == initial_origin;
+                            let mut role_headers = cur_base_headers.clone();
+                            if is_anon || !on_initial_origin {
+                                role_headers.retain(|k, _| {
+                                    !k.eq_ignore_ascii_case("authorization")
+                                        && !k.eq_ignore_ascii_case("proxy-authorization")
+                                        && !k.eq_ignore_ascii_case("cookie")
+                                        && !is_persisted_session_header(k)
+                                });
+                            }
+                            if !is_anon {
+                                let applied = apply_http_session_jar(
+                                    workspace_root,
+                                    thread_id,
+                                    role,
+                                    &cur_url,
+                                    &mut role_headers,
+                                );
+                                if !applied && role_hops.is_empty() && on_initial_origin {
+                                    session_warning = Some(format!(
+                                        "No stored credentials found for session '{role}' on target origin — sent unauthenticated"
+                                    ));
+                                }
+                            }
+                            last_role_headers = role_headers.clone();
+                            last_role_body = cur_body.clone().unwrap_or_default();
+                            resp = send_repeater_request_with_pool(
+                                RepeaterRequest {
+                                    method: cur_method.clone(),
+                                    url: cur_url.clone(),
+                                    headers: role_headers,
+                                    body: cur_body.clone(),
+                                    enforce_scope: true,
+                                    scope_rules: scope_rules.to_vec(),
+                                    mandatory_scope_attestation: extras.mandatory_scope_attestation,
+                                    insecure_tls,
+                                    timeout_secs: Some(20),
+                                    ..Default::default()
+                                },
+                                use_proxy_pool,
+                            )
+                            .await;
+                            if resp.blocked_by_scope {
+                                return blocked_res(
+                                    "out-of-scope",
+                                    format!("BLOCKED diff_replay {cur_method} {cur_url} — {}", resp.scope_reason),
+                                    started,
+                                );
+                            }
+                            if !resp.ok
+                                || role_hops.len() >= max_hops
+                                || !matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+                            {
+                                break;
+                            }
+                            let Some(loc_raw) = resp
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                                .map(|(_, v)| v.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                            else {
+                                break;
+                            };
+                            let Some(next_url) = reqwest::Url::parse(&cur_url)
+                                .ok()
+                                .and_then(|base| base.join(&loc_raw).ok())
+                                .map(|u| u.to_string())
+                            else {
+                                break;
+                            };
+                            let hop_scope = evaluate_scope_with_policy(
+                                &next_url,
+                                scope_rules,
+                                extras.mandatory_scope_attestation,
                             );
+                            if !hop_scope.allowed {
+                                break;
+                            }
+                            role_hops.push(format!("{} -> {} ({})", cur_url, next_url, resp.status));
+                            if matches!(resp.status, 301..=303) && !cur_method.eq_ignore_ascii_case("HEAD") {
+                                cur_method = "GET".to_string();
+                                cur_body = None;
+                                cur_base_headers.retain(|k, _| {
+                                    !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+                                });
+                            }
+                            cur_url = next_url;
                         }
+                        let location_hdr = resp
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                            .map(|(_, v)| v.trim().to_string());
                         let record = crate::autonomous_tools::build_captured_http_record(
                             workspace_root,
-                            &method,
-                            &target_url,
-                            &role_headers,
-                            body.as_deref().unwrap_or(""),
+                            &cur_method,
+                            &cur_url,
+                            &last_role_headers,
+                            &last_role_body,
                             &resp,
                             &["agent", "diff-replay", role],
                         );
@@ -6630,6 +7280,9 @@ pub async fn execute_tool(
                             "role": role,
                             "ok": resp.ok,
                             "status": resp.status,
+                            "location": location_hdr,
+                            "finalUrl": cur_url,
+                            "redirects": role_hops,
                             "sizeBytes": resp.size_bytes,
                             "durationMs": resp.duration_ms,
                             "recordId": record_id,
@@ -6709,7 +7362,14 @@ pub async fn execute_tool(
                 (workspace_root.to_string(), raw_target)
             } else if let Some(ref sub) = raw_target {
                 match resolve_confined_workspace_path(workspace_root, sub) {
-                    Ok(resolved) => (resolved, None),
+                    Ok(resolved) => {
+                        if Path::new(&resolved).is_file() {
+                            let eff_root = effective_confining_root_for_read_path(workspace_root, &resolved);
+                            (eff_root, Some(resolved))
+                        } else {
+                            (resolved, None)
+                        }
+                    }
                     Err(reason) => return blocked_res("local", reason, started),
                 }
             } else {
@@ -6777,9 +7437,11 @@ pub async fn execute_tool(
                 );
             }
             if !run.ok && run.rows.is_empty() {
+                let raw_err = run.error.unwrap_or_else(|| format!("{tool_id} failed"));
+                let safe_err = wrap_quarantine(&tool_id, &raw_err, quarantine_target_data);
                 return err_res(
                     if is_network { "in-scope" } else { "local" },
-                    run.error.unwrap_or_else(|| format!("{tool_id} failed")),
+                    safe_err,
                     started,
                 );
             }
@@ -6875,7 +7537,36 @@ pub async fn execute_tool(
                     }
                 }
             }
+            let ordered_headers: Vec<(String, String)> = args
+                .get("ordered_headers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            if pair.len() != 2 {
+                                return None;
+                            }
+                            Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
+                        })
+                        .take(128)
+                        .collect()
+                })
+                .unwrap_or_default();
             let body = args.get("body").and_then(Value::as_str).map(String::from);
+            let body_base64 = args
+                .get("body_base64")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let preserve_raw_path = args
+                .get("preserve_raw_path")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let http1_only = args
+                .get("http1_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let session_name = args
                 .get("session_name")
                 .and_then(Value::as_str)
@@ -6901,6 +7592,7 @@ pub async fn execute_tool(
             let mut cur_method = method.clone();
             let mut cur_url = url.clone();
             let mut cur_body = body.clone();
+            let mut cur_body_b64 = body_base64.clone();
             let mut hops: Vec<String> = Vec::new();
             let max_hops = if follow_redirects { 6 } else { 0 };
             let mut resp;
@@ -6922,9 +7614,10 @@ pub async fn execute_tool(
                             && !k.eq_ignore_ascii_case("cookie")
                             && !is_persisted_session_header(k)
                     });
-                } else if let Some(ref sname) = session_name {
+                }
+                if let Some(ref sname) = session_name {
                     let applied = apply_http_session_jar(workspace_root, thread_id, sname, &cur_url, &mut hop_headers);
-                    if !applied && hops.is_empty() && empty_session_warn.is_none() {
+                    if !applied && hops.is_empty() && on_initial_origin && empty_session_warn.is_none() {
                         empty_session_warn = Some(format!(
                             "[session warning: session '{sname}' has no stored cookies/headers for this origin yet]\n"
                         ));
@@ -6932,34 +7625,43 @@ pub async fn execute_tool(
                 }
                 last_req_headers = hop_headers.clone();
                 last_req_body = cur_body.clone().unwrap_or_default();
+                let hop_ordered = if hops.is_empty() { ordered_headers.clone() } else { Vec::new() };
                 resp = send_repeater_request_with_pool(
                     RepeaterRequest {
                         method: cur_method.clone(),
                         url: cur_url.clone(),
                         headers: hop_headers,
+                        ordered_headers: hop_ordered,
                         body: cur_body.clone(),
+                        body_base64: cur_body_b64.clone(),
                         enforce_scope: true,
                         scope_rules: scope_rules.to_vec(),
                         mandatory_scope_attestation: extras.mandatory_scope_attestation,
                         insecure_tls,
                         timeout_secs,
-                        ..Default::default()
+                        preserve_raw_path: preserve_raw_path && hops.is_empty(),
+                        http1_only,
                     },
                     use_proxy_pool,
                 )
                 .await;
-                if on_initial_origin {
-                    if let Some(ref sname) = session_name {
-                        if resp.ok {
-                            record_http_session_jar(
-                                workspace_root,
-                                thread_id,
-                                sname,
-                                &cur_url,
-                                &last_req_headers,
-                                &resp.headers,
-                            );
-                        }
+                if let Some(ref sname) = session_name {
+                    if resp.ok && !resp.blocked_by_scope {
+                        // Capture cookies/CSRF headers for the current hop's own in-scope origin
+                        // (including SSO/login redirect hops without leaking cross-origin auth headers).
+                        let record_req_headers = if on_initial_origin {
+                            last_req_headers.clone()
+                        } else {
+                            HashMap::new()
+                        };
+                        record_http_session_jar(
+                            workspace_root,
+                            thread_id,
+                            sname,
+                            &cur_url,
+                            &record_req_headers,
+                            &resp.headers,
+                        );
                     }
                 }
                 if !resp.ok || resp.blocked_by_scope || hops.len() >= max_hops {
@@ -7003,6 +7705,7 @@ pub async fn execute_tool(
                 if matches!(resp.status, 301..=303) && !cur_method.eq_ignore_ascii_case("HEAD") {
                     cur_method = "GET".to_string();
                     cur_body = None;
+                    cur_body_b64 = None;
                     headers.retain(|k, _| {
                         !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
                     });
@@ -7169,12 +7872,14 @@ pub async fn execute_tool(
                 }
             }
             let mut fuzz_session_warn = String::new();
-            if let Some(sname) = args
+            let fuzz_session_name = args
                 .get("session_name")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
+                .map(String::from);
+            let mut needs_per_payload_session = false;
+            if let Some(ref sname) = fuzz_session_name {
                 let base_origin = canonical_http_origin_key(&sample_in_scope_url);
                 let all_same_origin = base_origin.is_some()
                     && payloads.iter().all(|p| {
@@ -7191,7 +7896,17 @@ pub async fn execute_tool(
                         started,
                     );
                 }
-                if !apply_http_session_jar(workspace_root, thread_id, sname, &sample_in_scope_url, &mut headers) {
+                let path_fuzz = url_template
+                    .split('?')
+                    .next()
+                    .is_some_and(|before_q| before_q.contains("§FUZZ§"));
+                let has_path_scoped_cookie = base_origin
+                    .as_ref()
+                    .and_then(|(orig, _)| lookup_merged_http_session_jar(workspace_root, thread_id, sname, orig))
+                    .is_some_and(|jar| jar.cookies.keys().any(|(_, pth, _)| pth != "/"));
+                if path_fuzz && has_path_scoped_cookie {
+                    needs_per_payload_session = true;
+                } else if !apply_http_session_jar(workspace_root, thread_id, sname, &sample_in_scope_url, &mut headers) {
                     fuzz_session_warn = format!(
                         "[session warning: session '{sname}' has no stored credentials for target origin]\n"
                     );
@@ -7201,32 +7916,78 @@ pub async fn execute_tool(
             let insecure_tls = args.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
             let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
             let use_proxy_pool = args.get("use_proxy_pool").and_then(Value::as_bool).or(Some(true));
-            let batch_cancel = abliterated_security::repeater::BatchCancelToken::new();
-            struct BatchDropCancelGuard(Arc<abliterated_security::repeater::BatchCancelToken>);
-            impl Drop for BatchDropCancelGuard {
-                fn drop(&mut self) {
-                    self.0.cancel();
+            let rows = if needs_per_payload_session {
+                let sname = fuzz_session_name.as_deref().unwrap_or("");
+                let mut per_rows = Vec::with_capacity(payloads.len());
+                for payload in &payloads {
+                    enforce_http_rate_limit(extras.max_agent_rps).await;
+                    let resolved_url = url_template.replace("§FUZZ§", payload);
+                    let mut req_h: HashMap<String, String> = headers
+                        .iter()
+                        .map(|(k, v)| (k.replace("§FUZZ§", payload), v.replace("§FUZZ§", payload)))
+                        .collect();
+                    let _ = apply_http_session_jar(workspace_root, thread_id, sname, &resolved_url, &mut req_h);
+                    let req_b = body_template.as_deref().map(|b| b.replace("§FUZZ§", payload));
+                    let resp = send_repeater_request_with_pool(
+                        RepeaterRequest {
+                            method: method.clone(),
+                            url: resolved_url.clone(),
+                            headers: req_h.clone(),
+                            body: req_b.clone(),
+                            enforce_scope: true,
+                            scope_rules: scope_rules.to_vec(),
+                            mandatory_scope_attestation: extras.mandatory_scope_attestation,
+                            insecure_tls,
+                            timeout_secs,
+                            ..Default::default()
+                        },
+                        use_proxy_pool.unwrap_or(true),
+                    )
+                    .await;
+                    per_rows.push(abliterated_security::repeater::BatchResultRow {
+                        payload: payload.clone(),
+                        url: resolved_url.clone(),
+                        status: resp.status,
+                        length: resp.size_bytes,
+                        duration_ms: resp.duration_ms,
+                        blocked_by_scope: resp.blocked_by_scope,
+                        error: resp.error,
+                        full_url: Some(resolved_url),
+                        req_headers: Some(req_h),
+                        req_body: req_b,
+                        res_headers: Some(resp.headers),
+                        response_preview: Some(safe_truncate_prefix(&resp.body, 4096)),
+                    });
                 }
-            }
-            let _cancel_guard = BatchDropCancelGuard(Arc::clone(&batch_cancel));
-            let rows = abliterated_security::repeater::run_repeater_batch_with_control(
-                BatchTestRequest {
-                    method: method.clone(),
-                    url_template: url_template.clone(),
-                    headers,
-                    body_template,
-                    payloads,
-                    enforce_scope: true,
-                    scope_rules: scope_rules.to_vec(),
-                    mandatory_scope_attestation: extras.mandatory_scope_attestation,
-                    insecure_tls,
-                    timeout_secs,
-                    use_proxy_pool,
-                },
-                Some(batch_cancel),
-                extras.max_agent_rps,
-            )
-            .await;
+                per_rows
+            } else {
+                let batch_cancel = abliterated_security::repeater::BatchCancelToken::new();
+                struct BatchDropCancelGuard(Arc<abliterated_security::repeater::BatchCancelToken>);
+                impl Drop for BatchDropCancelGuard {
+                    fn drop(&mut self) {
+                        self.0.cancel();
+                    }
+                }
+                let _cancel_guard = BatchDropCancelGuard(Arc::clone(&batch_cancel));
+                abliterated_security::repeater::run_repeater_batch_with_control(
+                    BatchTestRequest {
+                        method: method.clone(),
+                        url_template: url_template.clone(),
+                        headers,
+                        body_template,
+                        payloads,
+                        enforce_scope: true,
+                        scope_rules: scope_rules.to_vec(),
+                        mandatory_scope_attestation: extras.mandatory_scope_attestation,
+                        insecure_tls,
+                        timeout_secs,
+                        use_proxy_pool,
+                    },
+                    Some(batch_cancel),
+                    extras.max_agent_rps,
+                )
+                .await
+            };
             let blocked_count = rows.iter().filter(|r| r.blocked_by_scope).count();
             let mut out = format!(
                 "{fuzz_session_warn}http_fuzz_batch {} {} ({} payload results, {} blocked):\n",
@@ -7832,7 +8593,10 @@ fn resolve_confined_workspace_entry_no_follow(root: &str, candidate: &str) -> Re
 /// Confines a write/create target inside `workspace_root` (or writable mounted folders) and refuses writing through existing symlinks
 /// (even intra-workspace symlinks), while still permitting creation under new non-existent subdirectories.
 fn resolve_confined_workspace_write_path(root: &str, candidate: &str) -> Result<String, String> {
-    match resolve_confined_workspace_entry_no_follow_inner(root, candidate, true) {
+    if let Err(reason) = abliterated_platform::validate_no_reserved_device_components(Path::new(candidate.trim())) {
+        return Err(format!("BLOCKED: {reason}"));
+    }
+    let resolved = match resolve_confined_workspace_entry_no_follow_inner(root, candidate, true) {
         Ok(unfollowed) => {
             match std::fs::symlink_metadata(&unfollowed) {
                 Ok(meta) => {
@@ -7851,12 +8615,111 @@ fn resolve_confined_workspace_write_path(root: &str, candidate: &str) -> Result<
                     ));
                 }
             }
-            Ok(unfollowed)
+            unfollowed
         }
         Err(NoFollowError::ParentMissing) => {
-            resolve_confined_workspace_path_inner(root, candidate, true)
+            resolve_confined_workspace_path_inner(root, candidate, true)?
         }
-        Err(NoFollowError::Blocked(reason)) => Err(reason),
+        Err(NoFollowError::Blocked(reason)) => return Err(reason),
+    };
+    if let Err(reason) = abliterated_platform::validate_no_reserved_device_components(Path::new(&resolved)) {
+        return Err(format!("BLOCKED: {reason}"));
+    }
+    Ok(resolved)
+}
+
+fn sanitize_shell_stream_output(raw: &str) -> String {
+    if raw.contains('\0') {
+        return format!(
+            "[binary output suppressed: {} bytes containing NUL bytes — redirect to a file and inspect with fs_inspect_binary]",
+            raw.len()
+        );
+    }
+    let clean = strip_ansi_escape_sequences(raw);
+    let mut sampled = 0usize;
+    let mut non_print_ctrl = 0usize;
+    for ch in clean.chars().take(512) {
+        sampled += 1;
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            non_print_ctrl += 1;
+        }
+    }
+    if sampled >= 32 && non_print_ctrl.saturating_mul(5) > sampled {
+        return format!(
+            "[binary output suppressed: {} bytes with high control-character ratio — redirect to a file and inspect with fs_inspect_binary]",
+            raw.len()
+        );
+    }
+    clean
+}
+
+/// Builds/reuses a merged PEM bundle (system CA roots + local MITM CA cert) so `SSL_CERT_FILE`,
+/// `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` trust BOTH MITM-intercepted AND non-MITM HTTPS hosts.
+fn ensure_merged_proxy_ca_bundle(local_ca_cert_path: &str) -> Option<String> {
+    let local_path = Path::new(local_ca_cert_path);
+    let local_pem = std::fs::read(local_path).ok()?;
+    let local_mtime = std::fs::metadata(local_path).and_then(|m| m.modified()).ok();
+    let system_candidates = [
+        std::env::var("SSL_CERT_FILE").ok().filter(|p| p != local_ca_cert_path),
+        Some("/etc/ssl/cert.pem".to_string()),
+        Some("/etc/ssl/certs/ca-certificates.crt".to_string()),
+        Some("/etc/pki/tls/certs/ca-bundle.crt".to_string()),
+        Some("/etc/ssl/ca-bundle.pem".to_string()),
+    ];
+    let sys_bundle_path = system_candidates
+        .into_iter()
+        .flatten()
+        .find(|p| Path::new(p).is_file())?;
+    let merged_path = local_path.parent()?.join("merged-ca-bundle.pem");
+    if let (Ok(m_meta), Some(l_mt)) = (std::fs::metadata(&merged_path), local_mtime) {
+        if m_meta.len() > local_pem.len() as u64 {
+            if let Ok(m_mt) = m_meta.modified() {
+                if m_mt >= l_mt {
+                    return Some(merged_path.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    let sys_pem = std::fs::read(&sys_bundle_path).ok()?;
+    let mut combined = Vec::with_capacity(sys_pem.len() + local_pem.len() + 4);
+    combined.extend_from_slice(&sys_pem);
+    if !combined.ends_with(b"\n") {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(&local_pem);
+    abliterated_platform::write_private_file_atomically(&merged_path, &combined).ok()?;
+    Some(merged_path.to_string_lossy().to_string())
+}
+
+fn redact_intercept_headers_in_value(val: &mut Value) {
+    let Some(arr) = val.as_array_mut() else {
+        return;
+    };
+    for item in arr {
+        if let Some(hdrs) = item.get_mut("headers").and_then(Value::as_object_mut) {
+            for (k, v) in hdrs.iter_mut() {
+                let kl = k.to_ascii_lowercase();
+                let is_sensitive = matches!(
+                    kl.as_str(),
+                    "authorization"
+                        | "proxy-authorization"
+                        | "cookie"
+                        | "set-cookie"
+                        | "x-api-key"
+                        | "x-auth-token"
+                        | "x-csrf-token"
+                        | "x-xsrf-token"
+                ) || kl.contains("token")
+                    || kl.contains("secret")
+                    || kl.contains("password")
+                    || kl.contains("api-key")
+                    || kl.contains("apikey");
+                if is_sensitive {
+                    let len = v.as_str().map_or(0, str::len);
+                    *v = Value::String(format!("[REDACTED len={len}]"));
+                }
+            }
+        }
     }
 }
 

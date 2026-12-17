@@ -341,6 +341,7 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                             "proxy_mode": { "type": "string", "enum": ["auto", "direct", "local-mitm", "proxy-pool"] },
                             "use_local_proxy": { "type": "boolean" },
                             "proxy_port": { "type": "integer" },
+                            "insecure_tls": { "type": "boolean", "description": "Ignore invalid self-signed TLS certs on lab targets (default false)" },
                             "wait_ms": { "type": "integer", "description": "0..=10000, default 600" },
                             "screenshot_name": { "type": "string" },
                             "timeout_secs": { "type": "integer", "description": "5..=120, default 45" },
@@ -772,6 +773,12 @@ fn build_macos_seatbelt_profile(
             ".codex",
             ".config/lyber",
             ".config/abliterated-release",
+            ".config/gh",
+            ".config/gcloud",
+            ".azure",
+            ".zsh_history",
+            ".bash_history",
+            ".python_history",
             "Library/Keychains",
             // Developer token & keystore files (must remain unreadable even when CARGO_HOME/FOUNDRY_DIR are readable)
             ".cargo/credentials",
@@ -812,10 +819,24 @@ fn build_macos_seatbelt_profile(
     sb.push_str(&format!(
         "(allow file-write* (subpath \"{canonical_tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\"))\n"
     ));
+    let escape_sbpl_regex = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len() + 16);
+        for c in s.chars() {
+            if matches!(c, '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '"') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
     if !read_only_workspace {
         sb.push_str(&format!("(allow file-write* (subpath \"{canonical_ws}\"))\n"));
-        // Prevent sandboxed writes from poisoning .git/hooks or .git/config (SBX-H3)
+        // Prevent sandboxed writes from poisoning .git/hooks or .git/config even on case-insensitive APFS (SBX-H3)
         sb.push_str(&format!("(deny file-write* (subpath \"{canonical_ws}/.git\"))\n"));
+        sb.push_str(&format!(
+            "(deny file-write* (regex #\"^{}/\\.[gG][iI][tT](/|$)\"))\n",
+            escape_sbpl_regex(&canonical_ws)
+        ));
         for m in mounted_folders {
             if !m.writable {
                 continue;
@@ -826,11 +847,24 @@ fn build_macos_seatbelt_profile(
             if is_safe_sbpl_path(&canon_m) {
                 sb.push_str(&format!("(allow file-write* (subpath \"{canon_m}\"))\n"));
                 sb.push_str(&format!("(deny file-write* (subpath \"{canon_m}/.git\"))\n"));
+                sb.push_str(&format!(
+                    "(deny file-write* (regex #\"^{}/\\.[gG][iI][tT](/|$)\"))\n",
+                    escape_sbpl_regex(&canon_m)
+                ));
             }
         }
     } else {
         sb.push_str(&format!("(deny file-write* (subpath \"{canonical_ws}\"))\n"));
     }
+    sb.push_str(
+        ";; Deny high-risk macOS IPC services (Keychain SecurityServer, Pasteboard, LaunchServices)\n\
+         (deny mach-lookup\n\
+           (global-name \"com.apple.SecurityServer\")\n\
+           (global-name \"com.apple.securityd.xpc\")\n\
+           (global-name \"com.apple.pasteboard.1\")\n\
+           (global-name \"com.apple.pboard\")\n\
+           (global-name \"com.apple.coreservices.launchservicesd\"))\n",
+    );
     sb.push_str(";; Final override: strictly deny BOTH read and write to all credential stores\n");
     for p in &deny_dirs {
         sb.push_str(&format!("(deny file-read* (subpath \"{p}\"))\n"));
@@ -1170,9 +1204,16 @@ async fn exec_sandbox_tool(
                     started,
                 );
             }
+            let strip_win_verbatim = |raw: &str| -> String {
+                raw.strip_prefix(r"\\?\UNC\")
+                    .map(|r| format!(r"\\{r}"))
+                    .or_else(|| raw.strip_prefix(r"\\?\").map(String::from))
+                    .unwrap_or_else(|| raw.to_string())
+            };
+            let host_ws_mount = strip_win_verbatim(&confined_ws);
             let cname = format!("ablit-sbx-{}", &Uuid::new_v4().to_string()[..12]);
             let mount_spec = format!(
-                "{confined_ws}:/workspace:{}",
+                "{host_ws_mount}:/workspace:{}",
                 if read_only_ws { "ro" } else { "rw" }
             );
             let net_mode = if allow_network { "bridge" } else { "none" };
@@ -1199,6 +1240,18 @@ async fn exec_sandbox_tool(
                 mem_arg,
                 "--network".into(),
                 net_mode.into(),
+                "-e".into(),
+                "CI=1".into(),
+                "-e".into(),
+                "DEBIAN_FRONTEND=noninteractive".into(),
+                "-e".into(),
+                "PIP_NO_INPUT=1".into(),
+                "-e".into(),
+                "NPM_CONFIG_YES=true".into(),
+                "-e".into(),
+                "TERM=dumb".into(),
+                "-e".into(),
+                "NO_COLOR=1".into(),
                 "-v".into(),
                 mount_spec,
             ];
@@ -1217,13 +1270,18 @@ async fn exec_sandbox_tool(
                     }
                     Ok(_) => {
                         docker_args.push("-v".into());
-                        docker_args.push(format!("{}:/workspace/.git:ro", git_dir.to_string_lossy()));
+                        let host_git = strip_win_verbatim(&git_dir.to_string_lossy());
+                        docker_args.push(format!("{host_git}:/workspace/.git:ro"));
                     }
                     Err(_) => {}
                 }
             }
-            // Also bind-mount any operator/agent-mounted external workspace folders (honoring ro/rw + .git protection)
-            for m in crate::tools::list_mounted_workspace_folders(workspace_root) {
+            // Also bind-mount any operator/agent-mounted external workspace folders to deterministic POSIX
+            // `/mnt/abliterated-mount-{idx}` paths (honoring ro/rw + fail-closed .git symlink protection)
+            for (idx, m) in crate::tools::list_mounted_workspace_folders(workspace_root)
+                .into_iter()
+                .enumerate()
+            {
                 let Ok(canon_m) = std::fs::canonicalize(&m.path) else {
                     continue;
                 };
@@ -1232,29 +1290,42 @@ async fn exec_sandbox_tool(
                 {
                     continue;
                 }
-                let host_m = canon_m.to_string_lossy().to_string();
+                let host_m = strip_win_verbatim(&canon_m.to_string_lossy());
                 #[cfg(unix)]
                 if host_m.contains(':') {
                     continue;
                 }
                 let m_ro = read_only_ws || !m.writable;
-                let container_m = host_m.replace('\\', "/");
+                let container_m = format!("/mnt/abliterated-mount-{idx}");
                 docker_args.push("-v".into());
                 docker_args.push(format!("{host_m}:{container_m}:{}", if m_ro { "ro" } else { "rw" }));
                 if !m_ro {
                     let m_git = canon_m.join(".git");
-                    if let Ok(meta) = std::fs::symlink_metadata(&m_git) {
-                        if !meta.file_type().is_symlink() {
-                            docker_args.push("-v".into());
-                            docker_args.push(format!("{}:{container_m}/.git:ro", m_git.to_string_lossy()));
+                    match std::fs::symlink_metadata(&m_git) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return err_res(
+                                format!(
+                                    "BLOCKED sandbox_exec: refusing container mount because mounted folder '{}' has symlinked .git",
+                                    canon_m.display()
+                                ),
+                                true,
+                                "blocked",
+                                started,
+                            );
                         }
+                        Ok(_) => {
+                            let host_m_git = strip_win_verbatim(&m_git.to_string_lossy());
+                            docker_args.push("-v".into());
+                            docker_args.push(format!("{host_m_git}:{container_m}/.git:ro"));
+                        }
+                        Err(_) => {}
                     }
                 }
             }
             docker_args.extend([
                 "-w".into(),
                 container_workdir.clone(),
-                "--".into(),
+                "--entrypoint=".into(),
                 image.to_string(),
                 "sh".into(),
                 "-c".into(),
@@ -1888,13 +1959,14 @@ struct CdpSession {
     next_id: u64,
     scope_rules: Vec<ScopeRule>,
     mandatory_scope_attestation: bool,
-    uses_local_proxy: bool,
+    skip_host_dns: bool,
     main_frame_id: Option<String>,
     dns_cache: HashMap<(String, u16), bool>,
     origin_scoped_headers: Option<(String, Vec<(String, String)>)>,
     network_log: Vec<Value>,
     blocked_requests: Vec<String>,
     console_errors: Vec<String>,
+    dialogs: Vec<Value>,
     last_doc_status: Option<u16>,
     last_doc_headers: HashMap<String, String>,
 }
@@ -1904,7 +1976,7 @@ impl CdpSession {
         ws_url: &str,
         scope_rules: Vec<ScopeRule>,
         mandatory_scope_attestation: bool,
-        uses_local_proxy: bool,
+        skip_host_dns: bool,
     ) -> Result<Self, String> {
         let parsed = Url::parse(ws_url).map_err(|e| format!("Invalid CDP WS URL: {e}"))?;
         let host = parsed.host_str().unwrap_or("127.0.0.1");
@@ -1965,13 +2037,14 @@ impl CdpSession {
             next_id: 1,
             scope_rules,
             mandatory_scope_attestation,
-            uses_local_proxy,
+            skip_host_dns,
             main_frame_id: None,
             dns_cache: HashMap::new(),
             origin_scoped_headers: None,
             network_log: Vec::new(),
             blocked_requests: Vec::new(),
             console_errors: Vec::new(),
+            dialogs: Vec::new(),
             last_doc_status: None,
             last_doc_headers: HashMap::new(),
         })
@@ -2117,10 +2190,18 @@ impl CdpSession {
         }
     }
 
-    async fn send_fire_and_forget(&mut self, method: &str, params: Value) {
+    async fn send_fire_and_forget_session(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) {
         let id = self.next_id;
         self.next_id += 1;
-        let req = json!({ "id": id, "method": method, "params": params });
+        let mut req = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = session_id {
+            req["sessionId"] = Value::String(sid.to_string());
+        }
         let _ = self.send_frame(0x1, req.to_string().as_bytes()).await;
     }
 
@@ -2128,8 +2209,57 @@ impl CdpSession {
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             return;
         };
+        let session_id = msg
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(String::from);
         let params = msg.get("params").unwrap_or(&Value::Null);
         match method {
+            // Auto-arm Fetch & Page dialog interception on attached OOPIFs / popups / workers
+            "Target.attachedToTarget" => {
+                if let Some(child_sid) = params.get("sessionId").and_then(Value::as_str) {
+                    self.send_fire_and_forget_session(
+                        Some(child_sid),
+                        "Fetch.enable",
+                        json!({ "patterns": [{ "urlPattern": "*" }] }),
+                    )
+                    .await;
+                    self.send_fire_and_forget_session(
+                        Some(child_sid),
+                        "Page.enable",
+                        json!({}),
+                    )
+                    .await;
+                    self.send_fire_and_forget_session(
+                        Some(child_sid),
+                        "Runtime.runIfWaitingForDebugger",
+                        json!({}),
+                    )
+                    .await;
+                }
+            }
+            // Capture and auto-dismiss alert/confirm/prompt/beforeunload dialogs so XSS payloads
+            // never deadlock CDP calls AND produce structured XSS verification evidence!
+            "Page.javascriptDialogOpening" => {
+                let dtype = params.get("type").and_then(Value::as_str).unwrap_or("alert");
+                let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+                let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                let default_prompt = params.get("defaultPrompt").and_then(Value::as_str).unwrap_or("");
+                if self.dialogs.len() < 20 {
+                    self.dialogs.push(json!({
+                        "type": dtype,
+                        "message": safe_truncate_prefix(message, 500),
+                        "url": safe_truncate_prefix(url, 240),
+                        "defaultPrompt": safe_truncate_prefix(default_prompt, 120),
+                    }));
+                }
+                self.send_fire_and_forget_session(
+                    session_id.as_deref(),
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": false }),
+                )
+                .await;
+            }
             // SBX-H1: Intercept EVERY browser network request (redirects, links, XHR, fetch, subresources)
             // and enforce RoE Scope Broker BEFORE Chromium touches the wire!
             "Fetch.requestPaused" => {
@@ -2145,27 +2275,41 @@ impl CdpSession {
                 let mut allowed = allow_non_network
                     || validate_browser_url(url, &self.scope_rules, self.mandatory_scope_attestation)
                         .is_ok();
-                if allowed && !allow_non_network && !self.uses_local_proxy {
+                if allowed && !allow_non_network {
                     if let Ok(parsed) = Url::parse(url) {
                         if let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default()) {
-                            let cache_key = (h.to_ascii_lowercase(), p);
-                            let dns_ok = if let Some(&cached) = self.dns_cache.get(&cache_key) {
-                                cached
-                            } else {
-                                let ok = abliterated_security::scope::enforce_dns_deny_scope(
-                                    h,
-                                    p,
+                            let clean_h = h.trim_start_matches('[').trim_end_matches(']');
+                            if let Ok(ip) = clean_h.parse::<std::net::IpAddr>() {
+                                // Always enforce literal IP / IMDS / DENY CIDR checks even under proxy-pool
+                                if abliterated_security::scope::validate_resolved_ips_against_scope(
+                                    &[ip],
+                                    Some(p),
                                     &self.scope_rules,
                                 )
-                                .await
-                                .is_ok();
-                                if self.dns_cache.len() < 128 {
-                                    self.dns_cache.insert(cache_key, ok);
+                                .is_err()
+                                {
+                                    allowed = false;
                                 }
-                                ok
-                            };
-                            if !dns_ok {
-                                allowed = false;
+                            } else if !self.skip_host_dns {
+                                let cache_key = (clean_h.to_ascii_lowercase(), p);
+                                let dns_ok = if let Some(&cached) = self.dns_cache.get(&cache_key) {
+                                    cached
+                                } else {
+                                    let ok = abliterated_security::scope::enforce_dns_deny_scope(
+                                        clean_h,
+                                        p,
+                                        &self.scope_rules,
+                                    )
+                                    .await
+                                    .is_ok();
+                                    if self.dns_cache.len() < 128 {
+                                        self.dns_cache.insert(cache_key, ok);
+                                    }
+                                    ok
+                                };
+                                if !dns_ok {
+                                    allowed = false;
+                                }
                             }
                         } else {
                             allowed = false;
@@ -2206,13 +2350,18 @@ impl CdpSession {
                             continue_params["headers"] = Value::Array(merged);
                         }
                     }
-                    self.send_fire_and_forget("Fetch.continueRequest", continue_params)
-                        .await;
+                    self.send_fire_and_forget_session(
+                        session_id.as_deref(),
+                        "Fetch.continueRequest",
+                        continue_params,
+                    )
+                    .await;
                 } else {
                     if self.blocked_requests.len() < 30 {
                         self.blocked_requests.push(safe_truncate_prefix(url, 220));
                     }
-                    self.send_fire_and_forget(
+                    self.send_fire_and_forget_session(
+                        session_id.as_deref(),
                         "Fetch.failRequest",
                         json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
                     )
@@ -2514,6 +2663,36 @@ fn save_browser_screenshot(
     if !path_starts_with_platform(&canon_shots, &canon_ws) || is_protected_credential_path(&canon_shots) {
         return Err("Refusing screenshot write outside confined workspace".into());
     }
+    // Keep `.abliterated/.gitignore` in place so automated screenshots never dirty git status
+    let dot_gitignore = dot_dir.join(".gitignore");
+    if fs::symlink_metadata(&dot_gitignore).is_err() {
+        let _ = fs::write(&dot_gitignore, "browser-shots/\n");
+    }
+    // Cap retained screenshots per workspace to 60 (FIFO by mtime)
+    if let Ok(entries) = fs::read_dir(&canon_shots) {
+        let mut pngs: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("png") {
+                    let mt = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((mt, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if pngs.len() >= 60 {
+            pngs.sort_by_key(|(t, _)| *t);
+            let remove_n = pngs.len().saturating_sub(59);
+            for (_, old_p) in pngs.into_iter().take(remove_n) {
+                let _ = fs::remove_file(old_p);
+            }
+        }
+    }
     let safe_stem = sanitize_shot_stem(stem);
     let fname = format!("{safe_stem}-{}.png", &Uuid::new_v4().to_string()[..8]);
     let target = canon_shots.join(&fname);
@@ -2563,11 +2742,14 @@ fn format_chromium_proxy_arg(raw_url: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{host_disp}:{port}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_chromium_cdp(
     bin: &Path,
     headless: bool,
     proxy_url: Option<&str>,
-    ignore_cert_errors: bool,
+    uses_local_mitm: bool,
+    explicit_insecure_tls: bool,
+    skip_host_dns: bool,
     scope_rules: Vec<ScopeRule>,
     mandatory_scope_attestation: bool,
 ) -> Result<(CdpSession, PgKillGuard), String> {
@@ -2614,14 +2796,24 @@ async fn spawn_chromium_cdp(
     ]);
     if let Some(px) = proxy_url {
         cmd.arg(format!("--proxy-server={px}"));
+        cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
         // Ensure Chromium routes loopback targets through the local MITM/RoE proxy too
-        if ignore_cert_errors || abliterated_security::proxy_pool::is_loopback_url(px) {
+        if uses_local_mitm || abliterated_security::proxy_pool::is_loopback_url(px) {
             cmd.arg("--proxy-bypass-list=<-loopback>");
         }
-        // SBX-R1: Only ignore TLS cert errors for the operator's local MITM CA proxy, NEVER for remote proxy-pool servers!
-        if ignore_cert_errors {
+        // Prefer pinning ONLY the local abliterated.tools MITM CA SPKI rather than disabling TLS globally,
+        // unless caller explicitly opted into `insecure_tls=true` for a self-signed lab target.
+        if explicit_insecure_tls {
             cmd.arg("--ignore-certificate-errors");
+        } else if uses_local_mitm {
+            if let Some(spki_pin) = abliterated_security::ca::local_ca_spki_sha256_pin() {
+                cmd.arg(format!("--ignore-certificate-errors-spki-list={spki_pin}"));
+            } else {
+                cmd.arg("--ignore-certificate-errors");
+            }
         }
+    } else if explicit_insecure_tls {
+        cmd.arg("--ignore-certificate-errors");
     }
     cmd.arg("about:blank")
         .stdout(Stdio::null())
@@ -2723,13 +2915,11 @@ async fn spawn_chromium_cdp(
         .map(str::to_string)
         .ok_or("No CDP page target found")?;
 
-    // Only skip CDP-side DNS deny checks when traffic is routed through our own RoE-enforcing Local MITM Proxy
-    // (`ignore_cert_errors == true`), NOT when using arbitrary remote upstream proxy-pool relays.
     let mut session = CdpSession::connect(
         &page_ws,
         scope_rules,
         mandatory_scope_attestation,
-        ignore_cert_errors,
+        skip_host_dns,
     )
     .await?;
     let _ = session.call("Page.enable", json!({})).await;
@@ -2741,6 +2931,12 @@ async fn spawn_chromium_cdp(
     let _ = session.call("Runtime.enable", json!({})).await;
     let _ = session.call("Log.enable", json!({})).await;
     let _ = session.call("Network.enable", json!({})).await;
+    let _ = session
+        .call(
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+        )
+        .await;
     // SBX-H1 & SBX-R2: Fail closed if per-request CDP Fetch interception cannot be armed!
     session
         .call("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] }))
@@ -2904,7 +3100,11 @@ async fn exec_headless_browser_tool(
         Some(p) => p.running_bind_addr_for_workspace(workspace_root),
         None => extras.active_proxy_addr.map(String::from),
     };
-    let (proxy_url, proxy_label, ignore_cert_errors, selected_pool_id): (
+    let explicit_insecure_tls = args
+        .get("insecure_tls")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (proxy_url, proxy_label, uses_local_mitm, selected_pool_id): (
         Option<String>,
         Option<String>,
         bool,
@@ -2915,6 +3115,23 @@ async fn exec_headless_browser_tool(
             if let Some(p) = args.get("proxy_port").and_then(Value::as_u64) {
                 if p == 0 || p > 65535 {
                     return err_res("proxy_port must be 1..=65535".into(), false, "local", started);
+                }
+                let expected_port = live_proxy_addr_owned
+                    .as_deref()
+                    .and_then(|a| a.parse::<SocketAddr>().ok().map(|s| s.port()))
+                    .or_else(abliterated_security::proxy::active_local_proxy_port);
+                if expected_port != Some(p as u16) {
+                    return err_res(
+                        format!(
+                            "BLOCKED proxy_port={p}: must match the active local MITM proxy port ({})",
+                            expected_port
+                                .map(|ep| ep.to_string())
+                                .unwrap_or_else(|| "not running".into())
+                        ),
+                        true,
+                        "local",
+                        started,
+                    );
                 }
                 let u = format!("http://127.0.0.1:{p}");
                 (Some(u.clone()), Some(u), true, None)
@@ -2967,6 +3184,7 @@ async fn exec_headless_browser_tool(
             }
         }
     };
+    let skip_host_dns = uses_local_mitm || selected_pool_id.is_some();
 
     // Validate initial URL if supplied
     let initial_url = match args
@@ -3016,7 +3234,9 @@ async fn exec_headless_browser_tool(
             &bin,
             headless,
             proxy_url.as_deref(),
-            ignore_cert_errors,
+            uses_local_mitm,
+            explicit_insecure_tls,
+            skip_host_dns,
             scope_rules.to_vec(),
             extras.mandatory_scope_attestation,
         )
@@ -3025,9 +3245,8 @@ async fn exec_headless_browser_tool(
         let mut saved_shots: Vec<String> = Vec::new();
         let mut step_results: Vec<Value> = Vec::new();
 
-        // Inject authenticated role-session jar (origin-scoped via Fetch.continueRequest!)
-        // + explicit caller headers/cookies BEFORE navigation
-        let mut extra_headers_map: serde_json::Map<String, Value> = serde_json::Map::new();
+        // Inject authenticated role-session jar AND explicit caller headers strictly scoped to the
+        // target origin via Fetch.continueRequest (never leaking Authorization/Cookie to 3rd-party CDNs!)
         let mut session_scoped_headers: Vec<(String, String)> = Vec::new();
         let mut cdp_cookies: Vec<Value> = Vec::new();
         let seed_url_for_auth = initial_url
@@ -3066,6 +3285,16 @@ async fn exec_headless_browser_tool(
                 }
             }
         }
+        if let Some(hdr_obj) = args.get("headers").and_then(Value::as_object) {
+            for (hk, hv) in hdr_obj {
+                if let Some(s) = hv.as_str() {
+                    if !hk.trim().is_empty() && !hk.chars().any(char::is_control) && !s.chars().any(char::is_control) {
+                        session_scoped_headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(hk));
+                        session_scoped_headers.push((hk.clone(), s.to_string()));
+                    }
+                }
+            }
+        }
         if !session_scoped_headers.is_empty() {
             if let Ok(u) = Url::parse(seed_url_for_auth) {
                 if let (Some(h), Some(p)) = (u.host_str(), u.port_or_known_default()) {
@@ -3076,15 +3305,6 @@ async fn exec_headless_browser_tool(
                         p
                     );
                     cdp.origin_scoped_headers = Some((origin_key, session_scoped_headers));
-                }
-            }
-        }
-        if let Some(hdr_obj) = args.get("headers").and_then(Value::as_object) {
-            for (hk, hv) in hdr_obj {
-                if let Some(s) = hv.as_str() {
-                    if !hk.trim().is_empty() && !hk.chars().any(char::is_control) && !s.chars().any(char::is_control) {
-                        extra_headers_map.insert(hk.clone(), Value::String(s.to_string()));
-                    }
                 }
             }
         }
@@ -3123,11 +3343,6 @@ async fn exec_headless_browser_tool(
                 cdp_cookies.push(cobj);
             }
         }
-        if !extra_headers_map.is_empty() {
-            let _ = cdp
-                .call("Network.setExtraHTTPHeaders", json!({ "headers": Value::Object(extra_headers_map) }))
-                .await;
-        }
         if !cdp_cookies.is_empty() {
             let _ = cdp
                 .call("Network.setCookies", json!({ "cookies": cdp_cookies }))
@@ -3135,7 +3350,7 @@ async fn exec_headless_browser_tool(
         }
 
         if let Some(ref url) = initial_url {
-            if proxy_url.is_none() {
+            if !skip_host_dns {
                 if let Ok(parsed_u) = url::Url::parse(url) {
                     if let Some(h) = parsed_u.host_str() {
                         let p = parsed_u.port_or_known_default().unwrap_or(80);
@@ -3158,7 +3373,7 @@ async fn exec_headless_browser_tool(
             cdp.wait_for_load_or_drain(Duration::from_millis(wait_ms.max(400) + 1500))
                 .await;
             if wait_ms > 0 {
-                cdp.wait_for_load_or_drain(Duration::from_millis(wait_ms.min(2000)))
+                cdp.wait_for_load_or_drain(Duration::from_millis(wait_ms))
                     .await;
             }
         }
@@ -3244,7 +3459,7 @@ async fn exec_headless_browser_tool(
                             .clamp(200, 15_000);
                         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
                         let js = format!(
-                            "new Promise((resolve, reject) => {{ const end = Date.now() + {ms}; const check = () => {{ if (document.querySelector({sel_json})) return resolve(true); if (Date.now() > end) return reject('Selector timeout: ' + {sel_json}); setTimeout(check, 100); }}; check(); }})"
+                            "new Promise((resolve, reject) => {{ const q = (s, r = document) => {{ const d = r.querySelector(s); if (d) return d; for (const el of r.querySelectorAll('*')) {{ if (el.shadowRoot) {{ const f = q(s, el.shadowRoot); if (f) return f; }} }} return null; }}; const end = Date.now() + {ms}; const check = () => {{ if (q({sel_json})) return resolve(true); if (Date.now() > end) return reject('Selector timeout: ' + {sel_json}); setTimeout(check, 100); }}; check(); }})"
                         );
                         cdp.eval_json(&js).await.map_err(map_transport)?;
                         step_results.push(json!({ "step": idx, "op": "wait_selector", "selector": sel, "ok": true }));
@@ -3253,7 +3468,7 @@ async fn exec_headless_browser_tool(
                         let sel = step.get("selector").and_then(Value::as_str).unwrap_or("");
                         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
                         let js = format!(
-                            "(() => {{ const el = document.querySelector({sel_json}); if (!el) throw new Error('Element not found: ' + {sel_json}); el.click(); return true; }})()"
+                            "(() => {{ const q = (s, r = document) => {{ const d = r.querySelector(s); if (d) return d; for (const el of r.querySelectorAll('*')) {{ if (el.shadowRoot) {{ const f = q(s, el.shadowRoot); if (f) return f; }} }} return null; }}; const el = q({sel_json}); if (!el) throw new Error('Element not found: ' + {sel_json}); el.click(); return true; }})()"
                         );
                         cdp.eval_json(&js).await.map_err(map_transport)?;
                         cdp.wait_for_load_or_drain(Duration::from_millis(250)).await;
@@ -3270,7 +3485,7 @@ async fn exec_headless_browser_tool(
                         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
                         let val_json = serde_json::to_string(val).unwrap_or_else(|_| "\"\"".into());
                         let js = format!(
-                            "(() => {{ const el = document.querySelector({sel_json}); if (!el) throw new Error('Input not found: ' + {sel_json}); el.focus(); const targetProto = el instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : el instanceof window.HTMLSelectElement ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(targetProto, 'value'); if (desc && desc.set) desc.set.call(el, {val_json}); else if ('value' in el) el.value = {val_json}; else if (el.isContentEditable) el.textContent = {val_json}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
+                            "(() => {{ const q = (s, r = document) => {{ const d = r.querySelector(s); if (d) return d; for (const el of r.querySelectorAll('*')) {{ if (el.shadowRoot) {{ const f = q(s, el.shadowRoot); if (f) return f; }} }} return null; }}; const el = q({sel_json}); if (!el) throw new Error('Input not found: ' + {sel_json}); el.focus(); const targetProto = el instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : el instanceof window.HTMLSelectElement ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(targetProto, 'value'); if (desc && desc.set) desc.set.call(el, {val_json}); else if ('value' in el) el.value = {val_json}; else if (el.isContentEditable) el.textContent = {val_json}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
                         );
                         cdp.eval_json(&js).await.map_err(map_transport)?;
                         step_results.push(json!({ "step": idx, "op": "fill", "selector": sel, "ok": true }));
@@ -3351,7 +3566,7 @@ async fn exec_headless_browser_tool(
                         let sel = step.get("selector").and_then(Value::as_str).unwrap_or("body");
                         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"body\"".into());
                         let js = format!(
-                            "(() => {{ const el = document.querySelector({sel_json}); return el ? {{ text: (el.innerText || '').slice(0, 6000), html: (el.outerHTML || '').slice(0, 6000) }} : null; }})()"
+                            "(() => {{ const q = (s, r = document) => {{ const d = r.querySelector(s); if (d) return d; for (const el of r.querySelectorAll('*')) {{ if (el.shadowRoot) {{ const f = q(s, el.shadowRoot); if (f) return f; }} }} return null; }}; const el = q({sel_json}); return el ? {{ text: (el.innerText || '').slice(0, 6000), html: (el.outerHTML || '').slice(0, 6000) }} : null; }})()"
                         );
                         let val = cdp.eval_json(&js).await.map_err(map_transport)?;
                         step_results.push(json!({ "step": idx, "op": "extract_dom", "selector": sel, "result": val }));
@@ -3521,6 +3736,7 @@ async fn exec_headless_browser_tool(
             "screenshots": safe_shots,
             "networkLog": cdp.network_log,
             "consoleErrors": cdp.console_errors,
+            "dialogs": cdp.dialogs,
             "blockedOutOfScopeRequests": cdp.blocked_requests,
             "dom": safe_dom,
             "cookies": capped_cookies,
@@ -3718,7 +3934,8 @@ mod tests {
         .await;
         assert!(imp.ok);
         assert!(!imp.output.contains("topsecret"));
-        assert!(imp.output.contains("alice:••••@127.0.0.1:9999"));
+        assert!(!imp.output.contains("alice"));
+        assert!(imp.output.contains("••••:••••@127.0.0.1:9999"));
         let _ = exec_proxy_pool_tool(&json!({ "action": "clear" }), "t-test", false, Instant::now()).await;
 
         // 3. Sandbox status works in read-only mode, run is blocked in read-only mode

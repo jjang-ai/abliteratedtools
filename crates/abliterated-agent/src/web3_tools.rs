@@ -113,6 +113,7 @@ pub fn push_web3_tool_definitions(
                         "slot": { "type": "string", "description": "Base storage slot (decimal or 0x hex) for storage_slot" },
                         "key": { "type": "string", "description": "Mapping key or array index for storage_slot" },
                         "keys": { "type": "array", "items": { "type": "string" }, "description": "Nested mapping keys for storage_slot" },
+                        "key_type": { "type": "string", "enum": ["auto", "address", "uint", "bytes32", "string", "bytes"], "description": "Explicit Solidity mapping key type (default 'auto'; use 'string' for mapping(string=>...))" },
                         "deployer": { "type": "string", "description": "20-byte 0x deployer address for create2" },
                         "salt": { "type": "string", "description": "32-byte 0x salt or UTF-8 string for create2" },
                         "init_code_hash": { "type": "string", "description": "32-byte 0x initcode hash for create2" },
@@ -188,8 +189,17 @@ pub fn is_read_only_web3_rpc_method(method: &str) -> bool {
             | "eth_getBlockByHash"
             | "net_version"
             | "web3_clientVersion"
+            | "eth_createAccessList"
+            | "eth_getProof"
+            | "eth_getBlockReceipts"
             | "debug_traceCall"
+            | "debug_traceTransaction"
+            | "debug_traceBlockByNumber"
+            | "debug_traceBlockByHash"
             | "trace_call"
+            | "trace_transaction"
+            | "trace_replayTransaction"
+            | "trace_block"
             | "getAccountInfo"
             | "getMultipleAccounts"
             | "getProgramAccounts"
@@ -384,6 +394,17 @@ fn collect_confined_files_opts(
             }
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 if let Some(name) = entry.file_name().to_str() {
+                    let is_monorepo_foundry_lib = skip_vendor_lib
+                        && name.eq_ignore_ascii_case("lib")
+                        || (!skip_vendor_lib
+                            && name.eq_ignore_ascii_case("lib")
+                            && entry.path().parent().is_some_and(|p| {
+                                p.join("foundry.toml").is_file()
+                                    || p.join("remappings.txt").is_file()
+                            }));
+                    if is_monorepo_foundry_lib {
+                        return false;
+                    }
                     return !should_skip_dir(name, skip_vendor_lib);
                 }
             }
@@ -1287,8 +1308,45 @@ fn strip_comments_for_scan(line: &str, ext: &str, in_block_comment: &mut bool) -
             i += 1;
             continue;
         }
-        // Only treat single quotes as strings in Vyper/Solidity/TOML (Rust uses 'a lifetimes!)
-        if b == b'\'' && !matches!(ext, "rs" | "cairo" | "move") {
+        // Handle Rust/Cairo/Move char literals (`'"'`, `'/'`, `'\''`, `'\u{27}'`) without
+        // misinterpreting `'a` lifetimes as opening a single-quoted string!
+        if b == b'\'' {
+            if matches!(ext, "rs" | "cairo" | "move") {
+                let tail = &line[i + 1..];
+                let mut chars = tail.chars();
+                if let Some(first) = chars.next() {
+                    if first == '\\' {
+                        // Escaped char literal like `'\''`, `'\"'`, `'\n'`, `'\x7f'`, `'\u{1234}'`
+                        let mut adv = 2usize; // '\'' + '\\'
+                        let mut closed = false;
+                        for (off, ch) in tail[1..].char_indices() {
+                            if off > 12 {
+                                break;
+                            }
+                            if ch == '\'' {
+                                adv = 1 + 1 + off + 1;
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if closed {
+                            out.push_str(&line[i..i + adv]);
+                            i += adv;
+                            continue;
+                        }
+                    } else if first != '\'' && chars.next() == Some('\'') {
+                        // Plain 1-char literal like `'"'` or `'/'`
+                        let adv = 1 + first.len_utf8() + 1;
+                        out.push_str(&line[i..i + adv]);
+                        i += adv;
+                        continue;
+                    }
+                }
+                // Lifetime token like `'a` or `'static`: emit literal apostrophe
+                out.push('\'');
+                i += 1;
+                continue;
+            }
             in_single = true;
             out.push('\'');
             i += 1;
@@ -2619,8 +2677,196 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
     Ok(lines.join("\n"))
 }
 
-fn encode_abi_value_to_word(ty: &str, val: &Value) -> Result<(Vec<u8>, bool), String> {
+fn split_abi_types(inner: &str) -> Result<Vec<String>, String> {
+    let mut types = Vec::new();
+    let mut cur = String::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    return Err("Unmatched ')' in ABI signature".into());
+                }
+                paren_depth -= 1;
+                cur.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                if bracket_depth == 0 {
+                    return Err("Unmatched ']' in ABI signature".into());
+                }
+                bracket_depth -= 1;
+                cur.push(ch);
+            }
+            ',' if paren_depth == 0 && bracket_depth == 0 => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() {
+                    types.push(t);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if paren_depth != 0 || bracket_depth != 0 {
+        return Err("Unbalanced parentheses/brackets in ABI signature".into());
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        types.push(tail);
+    }
+    Ok(types)
+}
+
+fn is_abi_type_dynamic(ty: &str, depth: u8) -> Result<bool, String> {
+    if depth >= 8 {
+        return Err("ABI type nesting exceeded maximum depth (8)".into());
+    }
     let canon = canonicalize_abi_type(ty);
+    if canon == "bytes" || canon == "string" {
+        return Ok(true);
+    }
+    if let Some(open_br) = canon.rfind('[') {
+        if canon.ends_with(']') {
+            let len_str = &canon[open_br + 1..canon.len() - 1];
+            let base = &canon[..open_br];
+            if len_str.is_empty() {
+                return Ok(true); // Dynamic array T[]
+            }
+            let _n: usize = len_str
+                .parse()
+                .map_err(|_| format!("Invalid fixed array length in ABI type '{canon}'"))?;
+            return is_abi_type_dynamic(base, depth + 1);
+        }
+    }
+    if canon.starts_with('(') && canon.ends_with(')') {
+        let fields = split_abi_types(&canon[1..canon.len() - 1])?;
+        for f in fields {
+            if is_abi_type_dynamic(&f, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+fn encode_abi_sequence(types: &[String], vals: &[Value], depth: u8) -> Result<Vec<u8>, String> {
+    if types.len() != vals.len() {
+        return Err(format!(
+            "ABI element count mismatch: expected {}, got {}",
+            types.len(),
+            vals.len()
+        ));
+    }
+    let mut head_slots: Vec<Vec<u8>> = Vec::with_capacity(types.len());
+    let mut dynamic_tails: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut head_total_bytes = 0usize;
+    for (idx, (ty, val)) in types.iter().zip(vals.iter()).enumerate() {
+        let (encoded, is_dyn) = encode_abi_value_recursive(ty, val, depth + 1)?;
+        if is_dyn {
+            head_slots.push(vec![0u8; 32]);
+            head_total_bytes += 32;
+            dynamic_tails.push((idx, encoded));
+        } else {
+            head_total_bytes += encoded.len();
+            head_slots.push(encoded);
+        }
+    }
+    let mut cur_offset = head_total_bytes;
+    for (slot_idx, tail) in &dynamic_tails {
+        head_slots[*slot_idx] = U256::from_u128(cur_offset as u128).to_be_bytes().to_vec();
+        cur_offset += tail.len();
+    }
+    let mut out = Vec::with_capacity(cur_offset);
+    for h in head_slots {
+        out.extend_from_slice(&h);
+    }
+    for (_, t) in dynamic_tails {
+        out.extend_from_slice(&t);
+    }
+    Ok(out)
+}
+
+fn check_u256_bit_width(u: U256, bits: usize, ty: &str) -> Result<(), String> {
+    if bits == 256 {
+        return Ok(());
+    }
+    let limb_idx = bits / 64;
+    let bit_in_limb = bits % 64;
+    for limb in &u.0[limb_idx + 1..] {
+        if *limb != 0 {
+            return Err(format!("Value {} overflows {ty} (max 2^{bits}-1)", u.to_decimal_string()));
+        }
+    }
+    if bit_in_limb == 0 {
+        if u.0[limb_idx] != 0 {
+            return Err(format!("Value {} overflows {ty} (max 2^{bits}-1)", u.to_decimal_string()));
+        }
+    } else if (u.0[limb_idx] >> bit_in_limb) != 0 {
+        return Err(format!("Value {} overflows {ty} (max 2^{bits}-1)", u.to_decimal_string()));
+    }
+    Ok(())
+}
+
+fn encode_abi_value_recursive(ty: &str, val: &Value, depth: u8) -> Result<(Vec<u8>, bool), String> {
+    if depth >= 8 {
+        return Err("ABI encoding nesting exceeded maximum depth (8)".into());
+    }
+    let canon = canonicalize_abi_type(ty);
+    // Arrays: `T[]` (dynamic) and `T[N]` (fixed)
+    if let Some(open_br) = canon.rfind('[') {
+        if canon.ends_with(']') {
+            let len_str = &canon[open_br + 1..canon.len() - 1];
+            let elem_ty = canon[..open_br].to_string();
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("{canon} argument must be a JSON array"))?;
+            if arr.len() > 256 {
+                return Err(format!("{canon} exceeds 256-element ABI encoding safety limit"));
+            }
+            if len_str.is_empty() {
+                let elem_types = vec![elem_ty; arr.len()];
+                let body = encode_abi_sequence(&elem_types, arr, depth + 1)?;
+                let mut out = Vec::with_capacity(32 + body.len());
+                out.extend_from_slice(&U256::from_u128(arr.len() as u128).to_be_bytes());
+                out.extend_from_slice(&body);
+                return Ok((out, true));
+            } else {
+                let fixed_n: usize = len_str
+                    .parse()
+                    .map_err(|_| format!("Invalid fixed array size in '{canon}'"))?;
+                if arr.len() != fixed_n {
+                    return Err(format!(
+                        "{canon} requires exactly {fixed_n} elements, got {}",
+                        arr.len()
+                    ));
+                }
+                let is_dyn = is_abi_type_dynamic(&elem_ty, depth + 1)?;
+                let elem_types = vec![elem_ty; fixed_n];
+                let body = encode_abi_sequence(&elem_types, arr, depth + 1)?;
+                return Ok((body, is_dyn));
+            }
+        }
+    }
+    // Tuples: `(T1,T2,...)`
+    if canon.starts_with('(') && canon.ends_with(')') {
+        let field_types = split_abi_types(&canon[1..canon.len() - 1])?;
+        let arr = val
+            .as_array()
+            .ok_or_else(|| format!("Tuple '{canon}' argument must be a JSON array of field values"))?;
+        let is_dyn = is_abi_type_dynamic(&canon, depth + 1)?;
+        let body = encode_abi_sequence(&field_types, arr, depth + 1)?;
+        return Ok((body, is_dyn));
+    }
     match canon.as_str() {
         "address" => {
             let s = val.as_str().ok_or("address argument must be a 0x hex string")?;
@@ -2647,15 +2893,35 @@ fn encode_abi_value_to_word(ty: &str, val: &Value) -> Result<(Vec<u8>, bool), St
             Ok((w, false))
         }
         t if t.starts_with("uint") && !t.contains('[') => {
+            let bits: usize = if t == "uint" {
+                256
+            } else {
+                t[4..].parse().map_err(|_| format!("Invalid unsigned integer ABI type '{t}'"))?
+            };
+            if bits == 0 || bits > 256 || !bits.is_multiple_of(8) {
+                return Err(format!("Invalid unsigned integer bit width in '{t}'"));
+            }
             let s = match val {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
                 _ => return Err(format!("{t} argument must be number or string")),
             };
+            if s.trim().starts_with('-') {
+                return Err(format!("{t} cannot encode negative value '{s}'"));
+            }
             let u = parse_u256_or_scale(&s)?;
+            check_u256_bit_width(u, bits, t)?;
             Ok((u.to_be_bytes().to_vec(), false))
         }
         t if t.starts_with("int") && !t.contains('[') => {
+            let bits: usize = if t == "int" {
+                256
+            } else {
+                t[3..].parse().map_err(|_| format!("Invalid signed integer ABI type '{t}'"))?
+            };
+            if bits == 0 || bits > 256 || !bits.is_multiple_of(8) {
+                return Err(format!("Invalid signed integer bit width in '{t}'"));
+            }
             let s = match val {
                 Value::String(s) => s.trim().to_string(),
                 Value::Number(n) => n.to_string(),
@@ -2663,10 +2929,16 @@ fn encode_abi_value_to_word(ty: &str, val: &Value) -> Result<(Vec<u8>, bool), St
             };
             if let Some(neg) = s.strip_prefix('-') {
                 let mag = parse_u256_or_scale(neg)?;
+                // Valid negative magnitude is 0..=2^(bits-1)
+                if !mag.is_zero() {
+                    let mag_minus_1 = mag.wrapping_sub(U256::ONE);
+                    check_u256_bit_width(mag_minus_1, bits - 1, t)?;
+                }
                 let two_comp = U256::ZERO.wrapping_sub(mag);
                 Ok((two_comp.to_be_bytes().to_vec(), false))
             } else {
                 let u = parse_u256_or_scale(&s)?;
+                check_u256_bit_width(u, bits - 1, t)?;
                 Ok((u.to_be_bytes().to_vec(), false))
             }
         }
@@ -2704,7 +2976,7 @@ fn encode_abi_value_to_word(ty: &str, val: &Value) -> Result<(Vec<u8>, bool), St
             Ok((tail, true))
         }
         other => Err(format!(
-            "ABI encoder supports address, bool, uint*, int*, bytes1..32, bytes, string (got '{other}')"
+            "ABI encoder supports address, bool, uint*, int*, bytes1..32, bytes, string, arrays, and tuples (got '{other}')"
         )),
     }
 }
@@ -2717,10 +2989,10 @@ pub fn encode_evm_calldata(signature: &str, args: &[Value]) -> Result<String, St
         return Err("Invalid function signature (')' precedes '(')".into());
     }
     let inner = &canon[open + 1..close];
-    let types: Vec<&str> = if inner.is_empty() {
+    let types = if inner.is_empty() {
         Vec::new()
     } else {
-        inner.split(',').collect()
+        split_abi_types(inner)?
     };
     if types.len() != args.len() {
         return Err(format!(
@@ -2730,50 +3002,127 @@ pub fn encode_evm_calldata(signature: &str, args: &[Value]) -> Result<String, St
         ));
     }
     let sel = &ethereum_keccak256(canon.as_bytes())[..4];
-    let mut head_slots: Vec<Vec<u8>> = Vec::with_capacity(types.len());
-    let mut dynamic_tails: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (idx, (ty, val)) in types.iter().zip(args.iter()).enumerate() {
-        let (encoded, is_dyn) = encode_abi_value_to_word(ty, val)?;
-        if is_dyn {
-            head_slots.push(vec![0u8; 32]);
-            dynamic_tails.push((idx, encoded));
-        } else {
-            head_slots.push(encoded);
-        }
-    }
-    let mut cur_offset = types.len() * 32;
-    for (slot_idx, tail) in &dynamic_tails {
-        head_slots[*slot_idx] = U256::from_u128(cur_offset as u128).to_be_bytes().to_vec();
-        cur_offset += tail.len();
-    }
-    let mut out = Vec::with_capacity(4 + cur_offset);
+    let encoded_args = encode_abi_sequence(&types, args, 0)?;
+    let mut out = Vec::with_capacity(4 + encoded_args.len());
     out.extend_from_slice(sel);
-    for h in head_slots {
-        out.extend_from_slice(&h);
-    }
-    for (_, t) in dynamic_tails {
-        out.extend_from_slice(&t);
-    }
+    out.extend_from_slice(&encoded_args);
     Ok(format!("0x{}", hex::encode(out)))
 }
 
-fn encode_storage_key_bytes(raw_key: &str) -> Result<Vec<u8>, String> {
+fn encode_storage_key_bytes_typed(raw_key: &str, key_type: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw_key.trim();
-    if let Some(hx) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-        let b = hex::decode(hx).map_err(|e| format!("Invalid hex key '{raw_key}': {e}"))?;
-        if b.len() > 32 {
-            // Dynamic bytes mapping key in Solidity hashes keccak256(raw_bytes || slot_32) directly
-            return Ok(b);
+    match key_type.trim().to_ascii_lowercase().as_str() {
+        "string" => Ok(trimmed.as_bytes().to_vec()),
+        "bytes" => {
+            let hx = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            hex::decode(hx).map_err(|e| format!("Invalid bytes hex key '{raw_key}': {e}"))
         }
-        let mut word = [0u8; 32];
-        word[32 - b.len()..].copy_from_slice(&b);
-        return Ok(word.to_vec());
+        "address" => {
+            let hx = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            let b = hex::decode(hx).map_err(|e| format!("Invalid address key '{raw_key}': {e}"))?;
+            if b.len() != 20 {
+                return Err(format!("address key must be 20 bytes, got {}", b.len()));
+            }
+            let mut word = [0u8; 32];
+            word[12..32].copy_from_slice(&b);
+            Ok(word.to_vec())
+        }
+        "bytes32" => {
+            let hx = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            let b = hex::decode(hx).map_err(|e| format!("Invalid bytes32 key '{raw_key}': {e}"))?;
+            if b.len() > 32 {
+                return Err(format!("bytes32 key exceeds 32 bytes ({})", b.len()));
+            }
+            let mut word = [0u8; 32];
+            word[..b.len()].copy_from_slice(&b);
+            Ok(word.to_vec())
+        }
+        "uint" | "uint256" => {
+            let u = if let Some(hx) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                U256::from_hex_str(hx)?
+            } else {
+                U256::from_decimal_str(trimmed)?
+            };
+            Ok(u.to_be_bytes().to_vec())
+        }
+        _ => {
+            // Auto mode: 0x hex -> right-aligned 32-byte word (or raw bytes if >32B); strict decimal
+            // digits ONLY -> uint256 (NEVER scale aliases like "usdc"/"wad" which broke string keys!);
+            // everything else -> raw UTF-8 string bytes.
+            if let Some(hx) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                let b = hex::decode(hx).map_err(|e| format!("Invalid hex key '{raw_key}': {e}"))?;
+                if b.len() > 32 {
+                    return Ok(b);
+                }
+                let mut word = [0u8; 32];
+                word[32 - b.len()..].copy_from_slice(&b);
+                return Ok(word.to_vec());
+            }
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(u) = U256::from_decimal_str(trimmed) {
+                    return Ok(u.to_be_bytes().to_vec());
+                }
+            }
+            Ok(trimmed.as_bytes().to_vec())
+        }
     }
-    if let Ok(u) = parse_u256_or_scale(trimmed) {
-        return Ok(u.to_be_bytes().to_vec());
+}
+
+/// Exact 768-bit `((sp * sp) * scale) / 2^192` returning `(floor, ceil, had_nonzero_rem)` without
+/// losing any intermediate precision on small `sqrtPriceX96` values.
+fn exact_sqrt_price_x96_scaled(sp: U256, scale: U256) -> Result<(U256, U256, bool), String> {
+    // Step 1: 512-bit product `sq = sp * sp` (8 x u64 limbs, little-endian)
+    let mut sq = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let prod = (sp.0[i] as u128) * (sp.0[j] as u128) + (sq[i + j] as u128) + carry;
+            sq[i + j] = prod as u64;
+            carry = prod >> 64;
+        }
+        sq[i + 4] = carry as u64;
     }
-    // Solidity string mapping key: keccak256(raw_utf8_bytes || slot_32) without 32-byte padding
-    Ok(trimmed.as_bytes().to_vec())
+    // Step 2: 768-bit product `num = sq * scale` (12 x u64 limbs, little-endian)
+    let mut num = [0u64; 12];
+    for i in 0..8 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let prod = (sq[i] as u128) * (scale.0[j] as u128) + (num[i + j] as u128) + carry;
+            num[i + j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let mut k = i + 4;
+        while carry > 0 && k < 12 {
+            let sum = (num[k] as u128) + carry;
+            num[k] = sum as u64;
+            carry = sum >> 64;
+            k += 1;
+        }
+    }
+    // Step 3: Divide by 2^192 = shift right by 3 x 64-bit limbs!
+    // Remainder is in limbs 0..3; quotient is in limbs 3..12 (must fit in 4 limbs: limbs 7..12 == 0).
+    let had_rem = num[0] != 0 || num[1] != 0 || num[2] != 0;
+    if num[7] != 0 || num[8] != 0 || num[9] != 0 || num[10] != 0 || num[11] != 0 {
+        return Err("sqrtPriceX96^2 * scale / 2^192 overflowed uint256".into());
+    }
+    let floor = U256([num[3], num[4], num[5], num[6]]);
+    let ceil = if had_rem {
+        floor
+            .checked_add(U256::ONE)
+            .ok_or_else(|| "sqrtPriceX96 ceil overflowed uint256".to_string())?
+    } else {
+        floor
+    };
+    Ok((floor, ceil, had_rem))
 }
 
 pub fn compute_anchor_discriminator(preimage: &str) -> [u8; 8] {
@@ -3193,24 +3542,19 @@ async fn exec_web3_crypto_toolkit(
                     Ok(v) => v,
                     Err(_) => U256::from_u128(1_000_000_000_000_000_000),
                 };
-                // price_scaled = (sqrtPriceX96^2 / 2^192) * scale -> two exact 512-bit steps:
-                // step1 = mul_div(sp, sp, 2^96), step2 = mul_div(step1, scale, 2^96)
-                let q96 = U256([0, 1u64 << 32, 0, 0]);
-                let Ok((step1, _, _)) = mul_div_u256_wide(sp, sp, q96) else {
-                    return err_result("sqrtPriceX96^2 / 2^96 overflowed uint256".into(), started);
-                };
-                let (price_floor, price_ceil, rem) = match mul_div_u256_wide(step1, scale, q96) {
+                // Exact 768-bit `((sp * sp) * scale) / 2^192` — zero intermediate truncation!
+                let (price_floor, price_ceil, had_rem) = match exact_sqrt_price_x96_scaled(sp, scale) {
                     Ok(v) => v,
                     Err(e) => return err_result(e, started),
                 };
                 let out = format!(
-                    "sqrtPriceX96: {} ({})\nScale: {}\nPrice (token1/token0 * scale) floor: {}\nPrice ceil: {}\nRemainder mod 2^96: {}",
+                    "sqrtPriceX96: {} ({})\nScale: {}\nPrice (token1/token0 * scale) floor: {}\nPrice ceil: {}\nExact (no remainder mod 2^192): {}",
                     sp.to_decimal_string(),
                     sp.to_hex_prefixed(),
                     scale.to_decimal_string(),
                     price_floor.to_decimal_string(),
                     price_ceil.to_decimal_string(),
-                    rem.to_decimal_string(),
+                    !had_rem,
                 );
                 return ok_result(
                     "local",
@@ -3379,8 +3723,12 @@ async fn exec_web3_crypto_toolkit(
                     if keys.is_empty() {
                         return err_result("storage_slot mode='mapping' requires 'key' or 'keys' array and 'slot'".into(), started);
                     }
+                    let key_type = args
+                        .get("key_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto");
                     for k in &keys {
-                        let k_bytes = match encode_storage_key_bytes(k) {
+                        let k_bytes = match encode_storage_key_bytes_typed(k, key_type) {
                             Ok(w) => w,
                             Err(e) => return err_result(e, started),
                         };
@@ -3951,17 +4299,46 @@ fn extract_solana_custom_error_code(val: &Value) -> Option<u32> {
     None
 }
 
-fn parse_rpc_params_value(raw: Option<&Value>) -> Value {
+fn parse_rpc_params_value_strict(raw: Option<&Value>) -> Result<Value, String> {
     match raw {
-        Some(Value::Array(arr)) => Value::Array(arr.clone()),
+        None | Some(Value::Null) => Ok(json!([])),
+        Some(Value::Array(arr)) => Ok(Value::Array(arr.clone())),
+        Some(Value::Object(obj)) => Ok(Value::Object(obj.clone())),
         Some(Value::String(s)) => {
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
-                Value::Array(arr)
-            } else {
-                json!([])
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(json!([]));
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Array(arr)) => Ok(Value::Array(arr)),
+                Ok(Value::Object(obj)) => Ok(Value::Object(obj)),
+                Ok(_) => Err("web3_rpc_call 'params' string must decode to a JSON array or object".into()),
+                Err(e) => Err(format!("web3_rpc_call 'params' contains invalid JSON: {e}")),
             }
         }
-        _ => json!([]),
+        Some(_) => Err("web3_rpc_call 'params' must be a JSON array, JSON object, or JSON-encoded array/object string".into()),
+    }
+}
+
+fn is_private_lan_or_loopback_url(raw_url: &str) -> bool {
+    if abliterated_security::proxy_pool::is_loopback_url(raw_url) {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    match u.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_private() || v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_private() || v4.is_loopback())
+        }
+        Some(url::Host::Domain(d)) => {
+            let low = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            low.ends_with(".local") || low.ends_with(".lan") || low.ends_with(".internal")
+        }
+        None => false,
     }
 }
 
@@ -3986,12 +4363,19 @@ async fn exec_web3_rpc_call(
     }
 
     let batch_items = args.get("batch").and_then(Value::as_array);
+    let mut batch_truncated_note: Option<String> = None;
     let (rpc_payload, methods_label, all_methods, discovered_targets): (
         Value,
         String,
         Vec<String>,
         Vec<String>,
     ) = if let Some(batch) = batch_items.filter(|b| !b.is_empty()) {
+        if batch.len() > 16 {
+            batch_truncated_note = Some(format!(
+                "Warning: web3_rpc_call batch truncated from {} to 16 items; invoke again for remaining calls.",
+                batch.len()
+            ));
+        }
         let mut reqs = Vec::new();
         let mut mnames = Vec::new();
         let mut targets = Vec::new();
@@ -4004,7 +4388,10 @@ async fn exec_web3_rpc_call(
             if m.is_empty() {
                 continue;
             }
-            let p = parse_rpc_params_value(item.get("params"));
+            let p = match parse_rpc_params_value_strict(item.get("params")) {
+                Ok(v) => v,
+                Err(e) => return err_result(format!("Batch item #{}: {e}", i + 1), started),
+            };
             if let Some(t) = extract_rpc_target_address(m, &p) {
                 targets.push(t);
             }
@@ -4030,7 +4417,10 @@ async fn exec_web3_rpc_call(
         if method.is_empty() {
             return err_result("web3_rpc_call requires non-empty 'method' (or 'batch')".into(), started);
         }
-        let params = parse_rpc_params_value(args.get("params"));
+        let params = match parse_rpc_params_value_strict(args.get("params")) {
+            Ok(v) => v,
+            Err(e) => return err_result(e, started),
+        };
         let targets = extract_rpc_target_address(method, &params)
             .into_iter()
             .collect();
@@ -4090,10 +4480,11 @@ async fn exec_web3_rpc_call(
         }
     }
 
+    // Auto-bypass external proxy pool for local / RFC1918 LAN RPC nodes unless caller explicitly opts in
     let use_proxy_pool = args
         .get("use_proxy_pool")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or_else(|| !is_private_lan_or_loopback_url(rpc_url));
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
@@ -4176,6 +4567,9 @@ async fn exec_web3_rpc_call(
         "JSON-RPC {methods_label} -> HTTP {} ({} ms{via_tag})",
         resp.status, resp.duration_ms
     )];
+    if let Some(note) = batch_truncated_note {
+        output_sections.push(note);
+    }
 
     let mut rpc_has_error = resp.status >= 400;
     if let Ok(parsed) = serde_json::from_str::<Value>(&resp.body) {

@@ -112,10 +112,14 @@ fn sanitize_mcp_schema_node(val: &mut Value, depth: u8) {
     }
     match val {
         Value::Object(map) => {
+            // Strip verbose JSON Schema metadata that bloats LLM prompt context without changing semantics
+            for noisy in ["$schema", "$id", "$comment", "examples", "additionalItems"] {
+                map.remove(noisy);
+            }
             for (k, v) in map.iter_mut() {
                 if let Value::String(s) = v {
-                    let cap = if matches!(k.as_str(), "description" | "title" | "default" | "$comment") {
-                        400
+                    let cap = if matches!(k.as_str(), "description" | "title" | "default") {
+                        320
                     } else {
                         1024
                     };
@@ -128,7 +132,7 @@ fn sanitize_mcp_schema_node(val: &mut Value, depth: u8) {
         Value::Array(arr) => {
             for item in arr.iter_mut() {
                 if let Value::String(s) = item {
-                    *s = strip_bidi_and_control(s, 400);
+                    *s = strip_bidi_and_control(s, 320);
                 } else {
                     sanitize_mcp_schema_node(item, depth + 1);
                 }
@@ -494,10 +498,27 @@ impl PooledMcpSession {
                 Some(s) => format!("{e} — stderr: {}", safe_truncate_prefix(&s, 600)),
                 None => e,
             }),
-            Err(_) => Err(match self.stderr_snippet() {
-                Some(s) => format!("MCP request timed out after {timeout_secs}s — stderr: {}", safe_truncate_prefix(&s, 600)),
-                None => format!("MCP request timed out after {timeout_secs}s"),
-            }),
+            Err(_) => {
+                // Best-effort JSON-RPC cancellation notification so cooperative MCP servers clean up work
+                let cancel_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": req_id, "reason": "Request timed out" }
+                });
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    self.stdin.write_all(format!("{cancel_notif}\n").as_bytes()),
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_millis(100), self.stdin.flush()).await;
+                Err(match self.stderr_snippet() {
+                    Some(s) => format!(
+                        "MCP request timed out after {timeout_secs}s — stderr: {}",
+                        safe_truncate_prefix(&s, 600)
+                    ),
+                    None => format!("MCP request timed out after {timeout_secs}s"),
+                })
+            }
         }
     }
 }
@@ -549,7 +570,8 @@ type SessionPoolMap = HashMap<(String, PathBuf), Arc<tokio::sync::Mutex<PooledMc
 #[derive(Default)]
 pub struct McpRegistry {
     inner: Mutex<McpRegistryInner>,
-    pool: Mutex<SessionPoolMap>,
+    pool: Arc<Mutex<SessionPoolMap>>,
+    reaper_started: std::sync::atomic::AtomicBool,
     shutting_down: std::sync::atomic::AtomicBool,
 }
 
@@ -983,50 +1005,99 @@ impl McpRegistry {
                 };
             }
         };
-        match run_stdio_mcp_request(&cfg, "tools/list", json!({}), cwd).await {
-            Ok(resp) => {
-                if let Some(err) = resp.get("error") {
+        let work_dir = {
+            let cwd_owned = cwd.map(str::to_string);
+            match tokio::task::spawn_blocking(move || resolve_mcp_cwd(cwd_owned.as_deref())).await {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
                     return McpDiscoveryResult {
                         ok: false,
                         server_id: cfg.id,
                         tools: Vec::new(),
-                        error: Some(format!(
-                            "MCP JSON-RPC error: {}",
-                            safe_truncate_prefix(&err.to_string(), MAX_MCP_ERROR_CHARS)
-                        )),
+                        error: Some(e),
                     };
                 }
-                let mut tools = Vec::new();
-                if let Some(arr) = resp
-                    .get("result")
-                    .and_then(|r| r.get("tools"))
-                    .and_then(Value::as_array)
-                {
+                Err(e) => {
+                    return McpDiscoveryResult {
+                        ok: false,
+                        server_id: cfg.id,
+                        tools: Vec::new(),
+                        error: Some(format!("Failed resolving MCP working directory: {e}")),
+                    };
+                }
+            }
+        };
+        let list_timeout = cfg.startup_timeout_secs.unwrap_or(20).clamp(5, 120);
+        let paginated_res: Result<Vec<Value>, String> = async {
+            let mut sess = PooledMcpSession::spawn(&cfg, &work_dir).await?;
+            let mut raw_tools: Vec<Value> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut seen_cursors: HashSet<String> = HashSet::new();
+            for _page in 0..10 {
+                let params = match cursor.as_deref() {
+                    Some(c) => json!({ "cursor": c }),
+                    None => json!({}),
+                };
+                let resp = sess.request("tools/list", params, list_timeout).await?;
+                if let Some(err) = resp.get("error") {
+                    return Err(format!(
+                        "MCP JSON-RPC error: {}",
+                        safe_truncate_prefix(&err.to_string(), MAX_MCP_ERROR_CHARS)
+                    ));
+                }
+                let result = resp.get("result");
+                if let Some(arr) = result.and_then(|r| r.get("tools")).and_then(Value::as_array) {
                     for item in arr {
-                        if tools.len() >= MAX_MCP_TOOLS_PER_SERVER {
+                        if raw_tools.len() >= MAX_MCP_TOOLS_PER_SERVER {
                             break;
                         }
-                        let Some(name) = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        let raw_description = item
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let description = safe_truncate_prefix(raw_description, MAX_MCP_DESCRIPTION_CHARS);
-                        let input_schema = sanitize_mcp_schema(item.get("inputSchema"));
-                        tools.push(McpToolInfo {
-                            server_id: cfg.id.clone(),
-                            name: name.to_string(),
-                            description,
-                            input_schema,
-                        });
+                        raw_tools.push(item.clone());
                     }
+                }
+                if raw_tools.len() >= MAX_MCP_TOOLS_PER_SERVER {
+                    break;
+                }
+                let next_c = result
+                    .and_then(|r| r.get("nextCursor"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                match next_c {
+                    Some(nc) if seen_cursors.insert(nc.clone()) => cursor = Some(nc),
+                    _ => break,
+                }
+            }
+            Ok(raw_tools)
+        }
+        .await;
+        match paginated_res {
+            Ok(raw_items) => {
+                let mut tools = Vec::new();
+                for item in &raw_items {
+                    if tools.len() >= MAX_MCP_TOOLS_PER_SERVER {
+                        break;
+                    }
+                    let Some(name) = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let raw_description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let description = safe_truncate_prefix(raw_description, MAX_MCP_DESCRIPTION_CHARS);
+                    let input_schema = sanitize_mcp_schema(item.get("inputSchema"));
+                    tools.push(McpToolInfo {
+                        server_id: cfg.id.clone(),
+                        name: name.to_string(),
+                        description,
+                        input_schema,
+                    });
                 }
                 match self.inner.lock() {
                     Ok(mut inner) => {
@@ -1231,7 +1302,20 @@ impl McpRegistry {
                     drop(removed);
                 }
             }
-            let mut guard = handle.lock().await;
+            let mut guard = match tokio::time::timeout(
+                Duration::from_secs(call_timeout),
+                handle.lock(),
+            )
+            .await
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    return Err(format!(
+                        "Timed out after {call_timeout}s waiting for busy MCP server '{}' session",
+                        cfg.id
+                    ));
+                }
+            };
             if !guard.poisoned.load(std::sync::atomic::Ordering::Acquire)
                 && guard.fingerprint == fp
                 && guard.is_alive()
@@ -1300,6 +1384,38 @@ impl McpRegistry {
                     None
                 };
                 drop(prev);
+                // Lazily start a wall-clock background idle-session reaper (exits when registry drops)
+                if !self
+                    .reaper_started
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let weak_pool = Arc::downgrade(&self.pool);
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            let Some(pool_arc) = weak_pool.upgrade() else {
+                                break;
+                            };
+                            let reaped: Vec<Arc<tokio::sync::Mutex<PooledMcpSession>>> =
+                                if let Ok(mut pool) = pool_arc.lock() {
+                                    let mut stale = Vec::new();
+                                    for (k, arc) in pool.iter() {
+                                        if let Ok(mut guard) = arc.try_lock() {
+                                            if guard.last_used.elapsed() >= Duration::from_secs(120)
+                                                || !guard.is_alive()
+                                            {
+                                                stale.push(k.clone());
+                                            }
+                                        }
+                                    }
+                                    stale.into_iter().filter_map(|k| pool.remove(&k)).collect()
+                                } else {
+                                    Vec::new()
+                                };
+                            drop(reaped);
+                        }
+                    });
+                }
             }
             v
         };
@@ -1312,12 +1428,12 @@ impl McpRegistry {
         }
 
         let result_val = resp.get("result").unwrap_or(&resp);
-        let compact = serde_json::to_string(result_val).unwrap_or_default();
-        let bounded = if compact.chars().count() > MAX_MCP_CALL_OUTPUT_CHARS {
-            let head = safe_truncate_prefix(&compact, MAX_MCP_CALL_OUTPUT_CHARS);
-            format!("{head}\n[truncated from {} bytes]", compact.len())
+        let formatted_result = format_mcp_call_result_base64_safe(result_val);
+        let bounded = if formatted_result.chars().count() > MAX_MCP_CALL_OUTPUT_CHARS {
+            let head = safe_truncate_prefix(&formatted_result, MAX_MCP_CALL_OUTPUT_CHARS);
+            format!("{head}\n[truncated from {} bytes]", formatted_result.len())
         } else {
-            compact
+            formatted_result
         };
         if result_val.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(format!(
@@ -1327,6 +1443,73 @@ impl McpRegistry {
         }
         Ok(bounded)
     }
+}
+
+/// Formats an MCP `tools/call` `result` object while redacting huge inline base64 binary
+/// `image`/`audio`/`resource.blob` payloads so text findings in the same response are never truncated away.
+fn format_mcp_call_result_base64_safe(result_val: &Value) -> String {
+    if let Some(arr) = result_val.get("content").and_then(Value::as_array) {
+        let mut sanitized_items: Vec<Value> = Vec::with_capacity(arr.len());
+        let mut saw_large_binary = false;
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "image" | "audio") {
+                    if let Some(data_s) = obj.get("data").and_then(Value::as_str) {
+                        if data_s.len() > 512 {
+                            saw_large_binary = true;
+                            let mut cloned = obj.clone();
+                            let mime = obj
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("application/octet-stream");
+                            cloned.insert(
+                                "data".to_string(),
+                                Value::String(format!(
+                                    "[binary {kind} ({mime}): {} base64 chars omitted]",
+                                    data_s.len()
+                                )),
+                            );
+                            sanitized_items.push(Value::Object(cloned));
+                            continue;
+                        }
+                    }
+                } else if kind == "resource" {
+                    if let Some(res_obj) = obj.get("resource").and_then(Value::as_object) {
+                        if let Some(blob_s) = res_obj.get("blob").and_then(Value::as_str) {
+                            if blob_s.len() > 512 {
+                                saw_large_binary = true;
+                                let mut cloned = obj.clone();
+                                let mut res_cloned = res_obj.clone();
+                                let mime = res_obj
+                                    .get("mimeType")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("application/octet-stream");
+                                res_cloned.insert(
+                                    "blob".to_string(),
+                                    Value::String(format!(
+                                        "[binary resource ({mime}): {} base64 chars omitted]",
+                                        blob_s.len()
+                                    )),
+                                );
+                                cloned.insert("resource".to_string(), Value::Object(res_cloned));
+                                sanitized_items.push(Value::Object(cloned));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            sanitized_items.push(item.clone());
+        }
+        if saw_large_binary {
+            if let Some(mut top) = result_val.as_object().cloned() {
+                top.insert("content".to_string(), Value::Array(sanitized_items));
+                return serde_json::to_string(&Value::Object(top)).unwrap_or_default();
+            }
+        }
+    }
+    serde_json::to_string(result_val).unwrap_or_default()
 }
 
 fn sanitize_server_id(raw: &str) -> String {
@@ -1449,6 +1632,7 @@ fn resolve_mcp_cwd(cwd: Option<&str>) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(test)]
 async fn run_stdio_mcp_request(
     cfg: &McpServerConfig,
     method: &str,

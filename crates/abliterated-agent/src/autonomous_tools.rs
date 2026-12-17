@@ -141,16 +141,47 @@ pub struct PeerDeliveryOutcome {
 }
 
 #[derive(Default)]
+struct BoundedIdRing {
+    order: std::collections::VecDeque<String>,
+    set: std::collections::HashSet<String>,
+}
+
+impl BoundedIdRing {
+    const CAP: usize = 512;
+
+    fn insert(&mut self, id: String) {
+        if self.set.contains(&id) {
+            return;
+        }
+        while self.order.len() >= Self::CAP {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(id.clone());
+        self.order.push_back(id);
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+}
+
+#[derive(Default)]
 struct PeerStreamBusState {
     streams: HashMap<String, PeerStreamDescriptor>,
     running_threads: HashMap<String, String>,
     deleted_thread_ids: std::collections::HashSet<String>,
     inboxes: HashMap<String, Vec<PeerMessageEnvelope>>,
+    dropped_inbox_counts: HashMap<String, usize>,
     received_hop_depth: HashMap<String, u8>,
     direct_send_counts: HashMap<(String, String), usize>,
     broadcast_counts: HashMap<String, usize>,
-    consumed_blackboard_ids: HashMap<String, std::collections::HashSet<String>>,
+    consumed_blackboard_ids: HashMap<String, BoundedIdRing>,
     sync_seq_by_workspace: HashMap<String, u64>,
+    dag_sync_seq_by_workspace: HashMap<String, u64>,
 }
 
 pub(crate) fn is_bidi_override_char(c: char) -> bool {
@@ -516,14 +547,11 @@ pub fn mark_blackboard_entry_consumed(thread_id: &str, entry_id: &str) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let set = bus
+    let ring = bus
         .consumed_blackboard_ids
         .entry(tid.to_string())
         .or_default();
-    if set.len() > 512 {
-        set.clear();
-    }
-    set.insert(eid.to_string());
+    ring.insert(eid.to_string());
 }
 
 pub fn commit_consumed_blackboard_entries(
@@ -540,16 +568,13 @@ pub fn commit_consumed_blackboard_entries(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let set = bus
+        let ring = bus
             .consumed_blackboard_ids
             .entry(tid.to_string())
             .or_default();
-        if set.len() > 512 {
-            set.clear();
-        }
         for id in entry_ids {
             if !id.trim().is_empty() {
-                set.insert(id.clone());
+                ring.insert(id.clone());
             }
         }
     }
@@ -609,6 +634,7 @@ pub fn mark_peer_stream_idle(thread_id: &str) {
     };
     bus.running_threads.remove(tid);
     bus.inboxes.remove(tid);
+    bus.dropped_inbox_counts.remove(tid);
     bus.received_hop_depth.remove(tid);
     bus.direct_send_counts.retain(|(from, _), _| from != tid);
     bus.broadcast_counts.remove(tid);
@@ -636,6 +662,7 @@ pub fn unregister_peer_streams(thread_ids: &[String]) {
             continue;
         }
         bus.inboxes.remove(tid);
+        bus.dropped_inbox_counts.remove(tid);
         bus.received_hop_depth.remove(tid);
         bus.direct_send_counts.retain(|(from, to), _| from != tid && to != tid);
         bus.broadcast_counts.remove(tid);
@@ -685,6 +712,7 @@ pub fn clear_all_peer_inboxes() {
     };
     bus.running_threads.clear();
     bus.inboxes.clear();
+    bus.dropped_inbox_counts.clear();
     bus.received_hop_depth.clear();
     bus.direct_send_counts.clear();
     bus.broadcast_counts.clear();
@@ -954,15 +982,21 @@ pub fn deliver_peer_message(
     };
 
     let mut actually_delivered_live: Vec<String> = Vec::new();
+    let mut transitioned_to_idle: Vec<String> = Vec::new();
     if !live_targets.is_empty() {
         let mut bus = match peer_stream_bus().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         for tgt_tid in &live_targets {
-            if bus.deleted_thread_ids.contains(tgt_tid)
-                || bus.running_threads.get(tgt_tid).is_none_or(|w| w != &ws_key)
-            {
+            if bus.deleted_thread_ids.contains(tgt_tid) {
+                continue;
+            }
+            if bus.running_threads.get(tgt_tid).is_none_or(|w| w != &ws_key) {
+                // Target finished between snapshot and push: fall back to durable targeted blackboard entry!
+                if is_broadcast && scoped_allowlist.is_some() {
+                    transitioned_to_idle.push(tgt_tid.clone());
+                }
                 continue;
             }
             let tgt_name = bus
@@ -983,13 +1017,33 @@ pub fn deliver_peer_message(
                 timestamp: entry.timestamp.clone(),
                 hop_depth,
             };
-            let q = bus.inboxes.entry(tgt_tid.clone()).or_default();
-            if q.len() >= MAX_INBOX_ENVELOPES {
-                q.remove(0);
+            let mut dropped_one = false;
+            {
+                let q = bus.inboxes.entry(tgt_tid.clone()).or_default();
+                if q.len() >= MAX_INBOX_ENVELOPES {
+                    q.remove(0);
+                    dropped_one = true;
+                }
+                q.push(env);
             }
-            q.push(env);
+            if dropped_one {
+                *bus.dropped_inbox_counts.entry(tgt_tid.clone()).or_insert(0) += 1;
+            }
             actually_delivered_live.push(tgt_tid.clone());
         }
+    }
+    for idle_tid in transitioned_to_idle {
+        let _ = post_workspace_blackboard(
+            workspace_root,
+            sender_tid,
+            &resolved_from_label,
+            topic,
+            title,
+            content,
+            Some(idle_tid.as_str()),
+            entry.file_refs.clone(),
+            severity,
+        );
     }
 
     Ok(PeerDeliveryOutcome {
@@ -1016,41 +1070,87 @@ pub fn drain_peer_inbox(thread_id: &str) -> Vec<PeerMessageEnvelope> {
     drain_peer_inbox_with_workspace("", thread_id)
 }
 
-pub fn drain_peer_inbox_with_workspace(
-    workspace_root: &str,
+/// Two-phase mid-turn peer inbox drain: removes queued envelopes (plus any overflow drop count)
+/// WITHOUT permanently committing `consumed_by_target` on disk until `commit_peer_inbox_drained`
+/// is called after the LLM round succeeds; if the round fails, call `requeue_peer_inbox_envelopes`
+/// so messages are never silently lost on transient provider errors.
+pub fn drain_peer_inbox_deferred(
     thread_id: &str,
-) -> Vec<PeerMessageEnvelope> {
+) -> (Vec<PeerMessageEnvelope>, usize) {
     let tid = thread_id.trim();
     if tid.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let envelopes = {
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let envelopes = bus.inboxes.remove(tid).unwrap_or_default();
+    let dropped = bus.dropped_inbox_counts.remove(tid).unwrap_or(0);
+    if let Some(max_hop) = envelopes.iter().map(|e| e.hop_depth).max() {
+        let cur = bus.received_hop_depth.entry(tid.to_string()).or_insert(0);
+        *cur = (*cur).max(max_hop);
+    }
+    (envelopes, dropped)
+}
+
+pub fn requeue_peer_inbox_envelopes(
+    thread_id: &str,
+    mut envelopes: Vec<PeerMessageEnvelope>,
+    dropped: usize,
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() || (envelopes.is_empty() && dropped == 0) {
+        return;
+    }
+    let mut bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if !bus.running_threads.contains_key(tid) {
+        return;
+    }
+    if dropped > 0 {
+        *bus.dropped_inbox_counts.entry(tid.to_string()).or_insert(0) += dropped;
+    }
+    let mut overflow = 0usize;
+    {
+        let q = bus.inboxes.entry(tid.to_string()).or_default();
+        envelopes.append(q);
+        if envelopes.len() > 16 {
+            overflow = envelopes.len() - 16;
+            envelopes.drain(..overflow);
+        }
+        *q = envelopes;
+    }
+    if overflow > 0 {
+        *bus.dropped_inbox_counts.entry(tid.to_string()).or_insert(0) += overflow;
+    }
+}
+
+pub fn commit_peer_inbox_drained(
+    workspace_root: &str,
+    thread_id: &str,
+    envelopes: &[PeerMessageEnvelope],
+) {
+    let tid = thread_id.trim();
+    if tid.is_empty() || envelopes.is_empty() {
+        return;
+    }
+    {
         let mut bus = match peer_stream_bus().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let envelopes = bus.inboxes.remove(tid).unwrap_or_default();
-        if let Some(max_hop) = envelopes.iter().map(|e| e.hop_depth).max() {
-            let cur = bus.received_hop_depth.entry(tid.to_string()).or_insert(0);
-            *cur = (*cur).max(max_hop);
+        let seen = bus
+            .consumed_blackboard_ids
+            .entry(tid.to_string())
+            .or_default();
+        for env in envelopes {
+            seen.insert(env.id.clone());
         }
-        if !envelopes.is_empty() {
-            let seen = bus
-                .consumed_blackboard_ids
-                .entry(tid.to_string())
-                .or_default();
-            for env in &envelopes {
-                if seen.len() >= 256 {
-                    seen.clear();
-                }
-                seen.insert(env.id.clone());
-            }
-        }
-        envelopes
-    };
-    // Persist `consumed_by_target = true` on disk for live-drained direct messages so an app
-    // restart or `clear_all_peer_inboxes` never re-injects them on a later turn (Fixes Comms C4).
-    if !envelopes.is_empty() && !workspace_root.trim().is_empty() {
+    }
+    if !workspace_root.trim().is_empty() {
         let direct_ids: Vec<String> = envelopes
             .iter()
             .filter(|e| e.to_thread_id.as_deref() == Some(tid))
@@ -1060,6 +1160,32 @@ pub fn drain_peer_inbox_with_workspace(
             mark_blackboard_entries_consumed_on_disk(workspace_root, &direct_ids);
         }
     }
+}
+
+pub fn drain_peer_inbox_with_workspace(
+    workspace_root: &str,
+    thread_id: &str,
+) -> Vec<PeerMessageEnvelope> {
+    let (mut envelopes, dropped) = drain_peer_inbox_deferred(thread_id);
+    if dropped > 0 {
+        envelopes.insert(
+            0,
+            PeerMessageEnvelope {
+                id: format!("overflow-{}", Uuid::new_v4().simple()),
+                from_thread_id: "system".to_string(),
+                from_label: "PeerBus".to_string(),
+                to_thread_id: Some(thread_id.to_string()),
+                to_label: thread_id.to_string(),
+                topic: "notice".to_string(),
+                title: format!("{dropped} older peer message(s) dropped due to inbox cap (16)"),
+                content: "Check `agent_blackboard(action='list')` if you need earlier sibling updates.".to_string(),
+                file_refs: Vec::new(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                hop_depth: 0,
+            },
+        );
+    }
+    commit_peer_inbox_drained(workspace_root, thread_id, &envelopes);
     envelopes
 }
 
@@ -2143,6 +2269,7 @@ pub fn cleanup_workspace_disk_artifacts(workspace_root: &str) {
     if trimmed.is_empty() {
         return;
     }
+    crate::tools::bump_workspace_generation(trimmed);
     let mut path_variants: Vec<PathBuf> = vec![normalize_path_for_compare(Path::new(trimmed))];
     if let Ok(canon) = fs::canonicalize(trimmed) {
         let norm_canon = normalize_path_for_compare(&canon);
@@ -2255,34 +2382,85 @@ pub fn export_workspace_memories_json(workspace_root: &str) -> Option<String> {
     serde_json::to_string(&items).ok()
 }
 
-/// Imports validated blackboard entries from a `WorkspaceBundle` into `workspace_root`.
+/// Imports validated blackboard entries from a `WorkspaceBundle` into `workspace_root` in 1 atomic write.
 pub fn import_workspace_blackboard_json(workspace_root: &str, raw_json: &str) {
-    let Ok(entries) = serde_json::from_str::<Vec<BlackboardEntry>>(raw_json) else {
+    let Ok(raw_vals) = serde_json::from_str::<Vec<Value>>(raw_json) else {
         return;
     };
-    for e in entries.into_iter().take(MAX_BLACKBOARD_ENTRIES) {
-        let _ = post_workspace_blackboard(
-            workspace_root,
-            &e.author_thread_id,
-            &e.author_label,
-            &e.topic,
-            &e.title,
-            &e.content,
-            e.target_thread_id.as_deref(),
-            e.file_refs,
-            e.severity.as_deref(),
-        );
+    let incoming: Vec<BlackboardEntry> = raw_vals
+        .into_iter()
+        .take(MAX_BLACKBOARD_ENTRIES)
+        .filter_map(|v| serde_json::from_value::<BlackboardEntry>(v).ok())
+        .filter(|e| !e.title.trim().is_empty() && !e.content.trim().is_empty())
+        .collect();
+    if incoming.is_empty() {
+        return;
     }
+    let Ok(path) = workspace_blackboard_file_path(workspace_root) else {
+        return;
+    };
+    let Ok(_guard) = workspace_blackboard_lock().lock() else {
+        return;
+    };
+    let mut existing = load_blackboard_unlocked(&path).unwrap_or_default();
+    let mut seen_ids: std::collections::HashSet<String> =
+        existing.iter().map(|e| e.id.clone()).collect();
+    for mut e in incoming {
+        if e.id.trim().is_empty() || !seen_ids.insert(e.id.clone()) {
+            e.id = format!("bb-{}", Uuid::new_v4());
+        }
+        e.title = safe_truncate_prefix(e.title.trim(), 160);
+        e.content = safe_truncate_prefix(e.content.trim(), 4_000);
+        existing.push(e);
+    }
+    if existing.len() > MAX_BLACKBOARD_ENTRIES {
+        let excess = existing.len() - MAX_BLACKBOARD_ENTRIES;
+        existing.drain(..excess);
+    }
+    let _ = save_blackboard_unlocked(&path, &existing);
 }
 
-/// Imports validated agent memories from a `WorkspaceBundle` into `workspace_root`.
+/// Imports validated agent memories from a `WorkspaceBundle` into `workspace_root` in 1 atomic write.
 pub fn import_workspace_memories_json(workspace_root: &str, raw_json: &str) {
-    let Ok(items) = serde_json::from_str::<Vec<WorkspaceMemoryEntry>>(raw_json) else {
+    let Ok(raw_vals) = serde_json::from_str::<Vec<Value>>(raw_json) else {
         return;
     };
-    for m in items.into_iter().take(64) {
-        let _ = upsert_workspace_memory(workspace_root, &m.key, &m.content);
+    let incoming: Vec<WorkspaceMemoryEntry> = raw_vals
+        .into_iter()
+        .take(64)
+        .filter_map(|v| serde_json::from_value::<WorkspaceMemoryEntry>(v).ok())
+        .filter(|m| !m.key.trim().is_empty() && !m.content.trim().is_empty())
+        .collect();
+    if incoming.is_empty() {
+        return;
     }
+    let Ok(path) = workspace_memory_file_path(workspace_root) else {
+        return;
+    };
+    let Ok(_guard) = workspace_memory_lock().lock() else {
+        return;
+    };
+    let mut existing = load_workspace_memories_unlocked(&path).unwrap_or_default();
+    let now = chrono::Utc::now().to_rfc3339();
+    for m in incoming {
+        let key = safe_truncate_prefix(m.key.trim(), 120);
+        let content = safe_truncate_prefix(m.content.trim(), 4_000);
+        if let Some(slot) = existing.iter_mut().find(|e| e.key == key) {
+            slot.content = content;
+            slot.updated_at = if m.updated_at.trim().is_empty() { now.clone() } else { m.updated_at };
+        } else {
+            existing.push(WorkspaceMemoryEntry {
+                key,
+                content,
+                updated_at: if m.updated_at.trim().is_empty() { now.clone() } else { m.updated_at },
+            });
+        }
+    }
+    if existing.len() > 64 {
+        let excess = existing.len() - 64;
+        existing.drain(..excess);
+    }
+    let _ = save_workspace_memories_unlocked(&path, &existing);
 }
 
 fn workspace_memory_file_path(workspace_root: &str) -> Result<PathBuf, String> {
@@ -2342,7 +2520,13 @@ fn load_workspace_memories_unlocked(path: &Path) -> Result<Vec<WorkspaceMemoryEn
         return Err("Workspace memory file exceeds 512 KiB safety bound".into());
     }
     let raw = String::from_utf8_lossy(&buf);
-    let parsed: Vec<WorkspaceMemoryEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    let parsed: Vec<WorkspaceMemoryEntry> = serde_json::from_str::<Vec<Value>>(&raw)
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| serde_json::from_value::<WorkspaceMemoryEntry>(v).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(parsed)
 }
 
@@ -2601,7 +2785,13 @@ fn load_blackboard_unlocked(path: &Path) -> Result<Vec<BlackboardEntry>, String>
         return Err("Workspace blackboard file exceeds 512 KiB safety bound".into());
     }
     let raw = String::from_utf8_lossy(&buf);
-    let parsed: Vec<BlackboardEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    let parsed: Vec<BlackboardEntry> = serde_json::from_str::<Vec<Value>>(&raw)
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| serde_json::from_value::<BlackboardEntry>(v).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(parsed)
 }
 
@@ -3883,8 +4073,13 @@ fn load_dag_nodes_unlocked(path: &Path) -> Result<Vec<PersistedDagNode>, String>
     if buf.len() > MAX_DAG_FILE_BYTES {
         return Err("Workspace DAG file exceeds 512 KiB safety bound".into());
     }
-    serde_json::from_slice::<Vec<PersistedDagNode>>(&buf)
-        .map_err(|e| format!("Corrupt workspace DAG JSON: {e}"))
+    match serde_json::from_slice::<Vec<Value>>(&buf) {
+        Ok(arr) => Ok(arr
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<PersistedDagNode>(v).ok())
+            .collect()),
+        Err(e) => Err(format!("Corrupt workspace DAG JSON: {e}")),
+    }
 }
 
 fn save_dag_nodes_unlocked(path: &Path, nodes: &[PersistedDagNode]) -> Result<(), String> {
@@ -4154,8 +4349,28 @@ pub fn load_workspace_dag_nodes(workspace_root: &str) -> Result<Vec<Value>, Stri
 /// UI edits, node deletions, clears, and workspace bundle imports stay strictly consistent with
 /// `format_dual_graph_summary` and `intent_dag_query` (eliminating Dual-Graph split-brain).
 pub fn sync_workspace_dag_nodes(workspace_root: &str, nodes_json: &str) -> Result<usize, String> {
+    sync_workspace_dag_nodes_with_seq(workspace_root, nodes_json, 0)
+}
+
+pub fn sync_workspace_dag_nodes_with_seq(
+    workspace_root: &str,
+    nodes_json: &str,
+    sync_seq: u64,
+) -> Result<usize, String> {
     if workspace_root.trim().is_empty() {
         return Ok(0);
+    }
+    if sync_seq > 0 {
+        let ws_key = canonical_ws_key(workspace_root);
+        let mut bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let last = bus.dag_sync_seq_by_workspace.get(&ws_key).copied().unwrap_or(0);
+        if sync_seq < last {
+            return Ok(0);
+        }
+        bus.dag_sync_seq_by_workspace.insert(ws_key, sync_seq);
     }
     let parsed: Vec<Value> = serde_json::from_str(nodes_json)
         .map_err(|e| format!("Invalid intent nodes JSON: {e}"))?;
@@ -4198,8 +4413,16 @@ pub fn sync_workspace_dag_nodes(workspace_root: &str, nodes_json: &str) -> Resul
             .and_then(Value::as_str)
             .map(|s| safe_truncate_prefix(s.trim(), 320))
             .unwrap_or_default();
-        let x = obj.get("x").and_then(Value::as_i64).unwrap_or(120).clamp(-4000, 8000) as i32;
-        let y = obj.get("y").and_then(Value::as_i64).unwrap_or(120).clamp(-4000, 8000) as i32;
+        let x = obj
+            .get("x")
+            .and_then(|v| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+            .unwrap_or(120)
+            .clamp(-4000, 8000) as i32;
+        let y = obj
+            .get("y")
+            .and_then(|v| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+            .unwrap_or(120)
+            .clamp(-4000, 8000) as i32;
         let parent_id = obj
             .get("parentId")
             .or_else(|| obj.get("parent_id"))
@@ -4311,45 +4534,80 @@ pub(crate) fn format_dual_graph_summary(
         return None;
     }
     let assets: Vec<&PersistedDagNode> = nodes.iter().filter(|n| n.role == "asset").collect();
-    let exploration: Vec<&PersistedDagNode> = nodes.iter().filter(|n| n.role != "asset").collect();
+    let confirmed_findings: Vec<&PersistedDagNode> = nodes
+        .iter()
+        .filter(|n| n.role == "finding" && n.status != "refuted")
+        .collect();
+    let refuted_nodes: Vec<&PersistedDagNode> = nodes
+        .iter()
+        .filter(|n| n.role != "asset" && n.status == "refuted")
+        .collect();
+    let active_exploration: Vec<&PersistedDagNode> = nodes
+        .iter()
+        .filter(|n| n.role != "asset" && n.role != "finding" && n.status != "refuted")
+        .collect();
+
+    let format_exp_line = |e: &PersistedDagNode| -> String {
+        let obs = e
+            .observation
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|o| format!(" | obs: {}", safe_truncate_prefix(o, 70)))
+            .unwrap_or_default();
+        format!(
+            "- [{}] {} ({}/{}){obs}",
+            e.id,
+            safe_truncate_prefix(&e.label, 58),
+            e.role,
+            e.status
+        )
+    };
+
+    // Dedicated per-section budgets prioritizing confirmed findings & refuted dead-ends so
+    // large recon asset maps can never crowd out verified vulnerabilities or disproved paths.
     let mut sections: Vec<String> = Vec::new();
+    if !confirmed_findings.is_empty() {
+        let lines: Vec<String> = confirmed_findings.iter().rev().take(8).map(|e| format_exp_line(e)).collect();
+        let sec = format!(
+            "Confirmed Findings ({} total):\n{}",
+            confirmed_findings.len(),
+            lines.join("\n")
+        );
+        sections.push(safe_truncate_prefix(&sec, 700));
+    }
+    if !refuted_nodes.is_empty() {
+        let lines: Vec<String> = refuted_nodes.iter().rev().take(6).map(|e| format_exp_line(e)).collect();
+        let sec = format!(
+            "Refuted Dead-Ends — DO NOT RETRY ({} total):\n{}",
+            refuted_nodes.len(),
+            lines.join("\n")
+        );
+        sections.push(safe_truncate_prefix(&sec, 550));
+    }
+    if !active_exploration.is_empty() {
+        let lines: Vec<String> = active_exploration.iter().rev().take(6).map(|e| format_exp_line(e)).collect();
+        let sec = format!(
+            "Active Exploration Intents ({} total):\n{}",
+            active_exploration.len(),
+            lines.join("\n")
+        );
+        sections.push(safe_truncate_prefix(&sec, 480));
+    }
     if !assets.is_empty() {
         let mut lines = Vec::new();
-        for a in assets.iter().rev().take(10) {
+        for a in assets.iter().rev().take(8) {
             let kind = a.asset_kind.as_deref().unwrap_or("asset");
             let det = if a.detail.is_empty() {
                 String::new()
             } else {
-                format!(" — {}", safe_truncate_prefix(&a.detail, 70))
+                format!(" — {}", safe_truncate_prefix(&a.detail, 64))
             };
-            lines.push(format!("- [{kind}] {}{det}", safe_truncate_prefix(&a.label, 64)));
+            lines.push(format!("- [{kind}] {}{det}", safe_truncate_prefix(&a.label, 58)));
         }
-        sections.push(format!("Assets Map ({} total):\n{}", assets.len(), lines.join("\n")));
+        let sec = format!("Assets Map ({} total):\n{}", assets.len(), lines.join("\n"));
+        sections.push(safe_truncate_prefix(&sec, 650));
     }
-    if !exploration.is_empty() {
-        let mut lines = Vec::new();
-        for e in exploration.iter().rev().take(10) {
-            let obs = e
-                .observation
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|o| format!(" | obs: {}", safe_truncate_prefix(o, 70)))
-                .unwrap_or_default();
-            lines.push(format!(
-                "- [{}] {} ({}/{}){obs}",
-                e.id,
-                safe_truncate_prefix(&e.label, 58),
-                e.role,
-                e.status
-            ));
-        }
-        sections.push(format!(
-            "Exploration & Findings ({} total):\n{}",
-            exploration.len(),
-            lines.join("\n")
-        ));
-    }
-    let joined = safe_truncate_prefix(&sections.join("\n"), 1_200);
+    let joined = sections.join("\n\n");
     Some(wrap_quarantine("workspace_dual_graph", &joined, quarantine_target_data))
 }
 
@@ -4910,17 +5168,10 @@ async fn exec_http_security_audit(
     if let Some(ref sname) = session_name {
         let _ = crate::tools::apply_http_session_jar(workspace_root, thread_id, sname, &url, &mut headers);
     }
-    let probed_origin = if check_cors {
-        if let Some((_, existing_origin)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin")) {
-            Some(existing_origin.trim().to_string())
-        } else {
-            let default_origin = "https://cors-audit.invalid".to_string();
-            headers.insert("Origin".into(), default_origin.clone());
-            Some(default_origin)
-        }
-    } else {
-        None
-    };
+    let caller_origin = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.trim().to_string());
 
     let use_proxy_pool = args
         .get("use_proxy_pool")
@@ -4931,6 +5182,8 @@ async fn exec_http_security_audit(
         .get("insecure_tls")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Keep the baseline request clean (without injecting a synthetic Origin) so servers that
+    // reject unknown Origin with 403 do not distort HSTS/CSP/cookie/cache baseline findings.
     let resp = send_repeater_request_with_pool(
         RepeaterRequest {
             method: method.clone(),
@@ -5113,7 +5366,7 @@ async fn exec_http_security_audit(
         let acac = get_hdr("access-control-allow-credentials")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let trimmed_acao = acao.trim();
-        if let Some(ref origin) = probed_origin {
+        if let Some(ref origin) = caller_origin {
             if trimmed_acao.eq_ignore_ascii_case(origin) && acac {
                 risks.push(format!(
                     "[CRITICAL] Arbitrary CORS Origin '{origin}' reflected with Access-Control-Allow-Credentials: true"
@@ -5129,33 +5382,44 @@ async fn exec_http_security_audit(
         }
     }
     if check_cors {
-        // Probe `Origin: null` AND target suffix/subdomain bypass patterns (`https://<host>.evil.invalid`,
-        // `https://evil.<host>`) using safe GET/HEAD/OPTIONS (+ Access-Control-Request-Method on OPTIONS).
+        // Run separate CORS probes (arbitrary Origin, null, suffix/subdomain bypass) PLUS an
+        // explicit OPTIONS preflight probe without polluting the baseline HSTS/CSP/cookie request!
         let cors_probe_method = if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
             method.clone()
         } else {
             "OPTIONS".to_string()
         };
-        let mut cors_probes: Vec<(&str, String)> = vec![("null", "null".to_string())];
+        let mut cors_probes: Vec<(&str, String, &str)> = vec![
+            ("arbitrary-origin", "https://cors-audit.invalid".to_string(), cors_probe_method.as_str()),
+            ("null", "null".to_string(), cors_probe_method.as_str()),
+            ("options-preflight", "https://cors-audit.invalid".to_string(), "OPTIONS"),
+        ];
         if let Ok(parsed_u) = url::Url::parse(&url) {
             if let Some(host) = parsed_u.host_str() {
                 if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
-                    cors_probes.push(("prefix-suffix", format!("https://{host}.evil.invalid")));
-                    cors_probes.push(("subdomain", format!("https://evil.{host}")));
+                    cors_probes.push(("prefix-suffix", format!("https://{host}.evil.invalid"), cors_probe_method.as_str()));
+                    cors_probes.push(("subdomain", format!("https://evil.{host}"), cors_probe_method.as_str()));
                 }
             }
         }
-        for (probe_label, probe_origin) in cors_probes {
+        for (probe_label, probe_origin, probe_method) in cors_probes {
             enforce_http_rate_limit(extras.max_agent_rps).await;
             let mut probe_headers = audit_req_headers.clone();
             probe_headers.retain(|k, _| !k.eq_ignore_ascii_case("origin"));
             probe_headers.insert("Origin".into(), probe_origin.clone());
-            if cors_probe_method == "OPTIONS" {
-                probe_headers.insert("Access-Control-Request-Method".into(), method.clone());
+            if probe_method == "OPTIONS" {
+                probe_headers.insert(
+                    "Access-Control-Request-Method".into(),
+                    if method == "OPTIONS" { "POST".into() } else { method.clone() },
+                );
+                probe_headers.insert(
+                    "Access-Control-Request-Headers".into(),
+                    "authorization, content-type".into(),
+                );
             }
             let probe_resp = send_repeater_request_with_pool(
                 RepeaterRequest {
-                    method: cors_probe_method.clone(),
+                    method: probe_method.to_string(),
                     url: url.clone(),
                     headers: probe_headers,
                     body: None,
@@ -5183,11 +5447,11 @@ async fn exec_http_security_audit(
                 if p_acao.is_some_and(|a| a.eq_ignore_ascii_case(&probe_origin)) {
                     if p_acac {
                         risks.push(format!(
-                            "[CRITICAL] CORS reflects Origin '{probe_origin}' ({probe_label} bypass) with Access-Control-Allow-Credentials: true"
+                            "[CRITICAL] CORS ({probe_method}) reflects Origin '{probe_origin}' ({probe_label}) with Access-Control-Allow-Credentials: true"
                         ));
                     } else {
                         risks.push(format!(
-                            "[HIGH] CORS reflects Origin '{probe_origin}' ({probe_label} bypass) in Access-Control-Allow-Origin"
+                            "[HIGH] CORS ({probe_method}) reflects Origin '{probe_origin}' ({probe_label}) in Access-Control-Allow-Origin"
                         ));
                     }
                 }
