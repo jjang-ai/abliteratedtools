@@ -437,6 +437,16 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
         },
       },
       { id: "div-1", divider: true },
+      ...(!ws.existsOnDisk
+        ? [
+            {
+              id: "locate-moved",
+              label: "Locate Moved Folder…",
+              icon: <FolderOpen size={12} />,
+              onSelect: () => void relocateSavedWorkspace(ws.root),
+            },
+          ]
+        : []),
       {
         id: "add-folders",
         label: "Add Workspace Folder(s)…",
@@ -1622,32 +1632,11 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                         {ws.name}
                       </span>
                       {!ws.existsOnDisk ? (
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                          <span
-                            className="mono"
-                            style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)" }}
-                          >
-                            missing
-                          </span>
-                          <span
-                            role="button"
-                            tabIndex={0}
-                            className="code-action-btn"
-                            title="Locate moved folder on disk to preserve all saved threads, findings & scope rules"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void relocateSavedWorkspace(ws.root);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void relocateSavedWorkspace(ws.root);
-                              }
-                            }}
-                          >
-                            Locate…
-                          </span>
+                        <span
+                          className="mono"
+                          style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)", flexShrink: 0 }}
+                        >
+                          missing
                         </span>
                       ) : totalChildCount > 0 ? (
                         <span
@@ -1658,6 +1647,21 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                         </span>
                       ) : null}
                     </button>
+
+                    {!ws.existsOnDisk && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        style={{ flexShrink: 0 }}
+                        title="Locate moved folder on disk to preserve all saved threads, findings & scope rules"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void relocateSavedWorkspace(ws.root);
+                        }}
+                      >
+                        Locate…
+                      </button>
+                    )}
 
                     <span className="ws-tree-row-actions">
                       <button

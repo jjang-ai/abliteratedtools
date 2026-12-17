@@ -359,7 +359,7 @@ function compactChipsForUiMemory(
     if (!Array.isArray(list) || list.length === 0) continue;
     const compactList: ContextChip[] = [];
     for (const c of list.slice(0, 12)) {
-      if (c.kind === "image") continue; // never store base64 image data URLs in localStorage
+      if (c.kind === "image" || c.id.startsWith("paste:")) continue; // never store base64 images or ephemeral large pastes in localStorage
       const nextChip: ContextChip = {
         id: c.id,
         kind: c.kind,
@@ -881,10 +881,50 @@ const recentlyStoppedRuns = new Map<string, number>();
 const STOPPED_RUN_GRACE_MS = 5_000;
 let proxyInsecureTlsSeq = 0;
 const editorDraftSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let lyberSignInSeq = 0;
+
+function clearAllEditorDraftTimers(): void {
+  for (const timer of editorDraftSaveTimers.values()) {
+    clearTimeout(timer);
+  }
+  editorDraftSaveTimers.clear();
+}
+
+function clearEditorDraftTimerAndRow(workspaceRoot: string | null, filePath: string | undefined): void {
+  if (!workspaceRoot || !filePath) return;
+  const key = `${workspaceRoot}::${filePath}`;
+  const existingTimer = editorDraftSaveTimers.get(key);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    editorDraftSaveTimers.delete(key);
+  }
+  if (isTauriRuntime()) {
+    void ipc.deleteEditorDraft(workspaceRoot, filePath).catch(() => {});
+  }
+}
 
 export interface QueuedPromptItem {
   id: string;
   text: string;
+}
+
+function clearThreadPromptQueue(
+  queuedPromptsByThread: Record<string, string>,
+  queuedPromptItemsByThread: Record<string, QueuedPromptItem[]>,
+  threadId: string
+): {
+  rescued: string | null;
+  queuedPromptsByThread: Record<string, string>;
+  queuedPromptItemsByThread: Record<string, QueuedPromptItem[]>;
+} {
+  const nextQueued = { ...queuedPromptsByThread };
+  const nextItems = { ...queuedPromptItemsByThread };
+  const items = nextItems[threadId];
+  const rescued =
+    (items && items.length > 0 ? items.map((it) => it.text).join("\n\n") : nextQueued[threadId]) ?? null;
+  delete nextQueued[threadId];
+  delete nextItems[threadId];
+  return { rescued, queuedPromptsByThread: nextQueued, queuedPromptItemsByThread: nextItems };
 }
 
 function notifyDesktopIfUnfocused(enabled: boolean | undefined, title: string, body: string): void {
@@ -892,18 +932,9 @@ function notifyDesktopIfUnfocused(enabled: boolean | undefined, title: string, b
   if (!document.hidden && document.hasFocus()) return;
   if (typeof Notification === "undefined") return;
   try {
+    // Only dispatch if permission was already granted via an explicit user gesture in Settings.
     if (Notification.permission === "granted") {
       new Notification(title, { body: body.slice(0, 180) });
-    } else if (Notification.permission === "default") {
-      void Notification.requestPermission().then((perm) => {
-        if (perm === "granted") {
-          try {
-            new Notification(title, { body: body.slice(0, 180) });
-          } catch {
-            // ignore
-          }
-        }
-      });
     }
   } catch {
     // ignore unsupported webview notification APIs
@@ -1592,6 +1623,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   customThemeOverrides: null,
   keybindingOverrides: {},
   customPromptSnippets: [],
+  desktopNotificationsEnabled: true,
+  defaultModelByProvider: {},
 };
 
 const UPDATE_LAST_CHECK_KEY = "abliterated.update.lastCheckAt";
@@ -1638,6 +1671,7 @@ export function createDefaultAgentConfig(
     | "defaultPreserveReasoningInHistory"
     | "defaultIncludeStreamUsage"
     | "defaultSendStoreFalse"
+    | "defaultModelByProvider"
   >
 ): AgentConfig {
   const thresholdRaw = defaults?.defaultAutoCompactThresholdPct;
@@ -1650,7 +1684,7 @@ export function createDefaultAgentConfig(
     engine: "native-api",
     provider: "lyber",
     wireFormat: "openai-chat",
-    modelId: "",
+    modelId: defaults?.defaultModelByProvider?.lyber?.trim() || "",
     customModelOverride: "",
     reasoningEffort: "default",
     thinkingTokenBudget: null,
@@ -2188,7 +2222,7 @@ export interface WorkbenchState {
   stopAllRuns: () => void;
   steerActiveAgentRun: (note: string, threadId?: string) => Promise<boolean>;
   setQueuedPrompt: (threadId: string, prompt: string) => void;
-  enqueueThreadPrompt: (threadId: string, prompt: string) => void;
+  enqueueThreadPrompt: (threadId: string, prompt: string) => boolean;
   removeQueuedThreadPrompt: (threadId: string, itemId: string) => void;
   clearQueuedPrompt: (threadId: string) => void;
   launchAgentSwarm: (opts: {
@@ -2492,6 +2526,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
   mountExternalFolder: async (folderPath, writable = false) => {
     const root = get().workspaceRoot;
+    const startEpoch = workspaceLifecycleSeq;
     if (!root) {
       get().pushToast("warning", "Open a workspace folder before mounting external directories.");
       return false;
@@ -2504,7 +2539,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         target = picked.trim();
       }
       if (!target) return false;
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) {
+        return false;
+      }
       const mounted = await ipc.mountWorkspaceFolderUi(root, target, writable);
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) {
+        return false;
+      }
       workspaceFileIndexCache = null;
       await get().refreshMountedFolders();
       get().pushToast(
@@ -2526,9 +2567,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         get().pushToast("info", "Workspace path unchanged.");
         return false;
       }
-      set((s) => ({
-        registeredWorkspaces: s.registeredWorkspaces.map((p) => (p === oldRoot ? picked : p)),
-      }));
+      let nextRegistered: string[] = [];
+      set((s) => {
+        const mapped = s.registeredWorkspaces.map((p) =>
+          pathsEqualCrossPlatform(p, oldRoot) ? picked : p
+        );
+        const deduped: string[] = [];
+        for (const p of mapped) {
+          if (!deduped.some((existing) => pathsEqualCrossPlatform(existing, p))) {
+            deduped.push(p);
+          }
+        }
+        if (!deduped.some((existing) => pathsEqualCrossPlatform(existing, picked))) {
+          deduped.unshift(picked);
+        }
+        nextRegistered = deduped;
+        return { registeredWorkspaces: deduped };
+      });
+      saveRegisteredWorkspaces(nextRegistered);
       await get().refreshWorkspaceCatalog();
       await get().openWorkspace(picked);
       get().pushToast("success", `Relocated engagement history to "${pathBasename(picked) || picked}"`);
@@ -2558,20 +2614,44 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
   restoreEditorDrafts: async () => {
     const root = get().workspaceRoot;
+    const startEpoch = workspaceLifecycleSeq;
     const drafts = get().pendingEditorDrafts;
     if (!root || drafts.length === 0) return 0;
     let restored = 0;
+    let skippedDirty = 0;
     for (const d of drafts) {
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) {
+        return restored;
+      }
       try {
+        const existingOpen = get().openTabs.find(
+          (t) => t.kind === "editor" && t.filePath && pathsEqualCrossPlatform(t.filePath, d.filePath)
+        );
+        if (existingOpen?.dirty) {
+          skippedDirty += 1;
+          continue;
+        }
         const opened = await get().openWorkspaceFileRef(d.filePath);
+        if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) {
+          return restored;
+        }
         if (!opened) continue;
         const tab = get().openTabs.find(
-          (t) => t.kind === "editor" && t.filePath && t.filePath === d.filePath
+          (t) => t.kind === "editor" && t.filePath && pathsEqualCrossPlatform(t.filePath, d.filePath)
         );
         if (tab) {
+          if (tab.dirty) {
+            skippedDirty += 1;
+            continue;
+          }
+          const isDifferentFromDisk = d.content !== tab.savedContent;
+          if (!isDifferentFromDisk) {
+            clearEditorDraftTimerAndRow(root, d.filePath);
+            continue;
+          }
           set((s) => ({
             openTabs: s.openTabs.map((t) =>
-              t.id === tab.id ? { ...t, content: d.content, dirty: d.content !== t.savedContent } : t
+              t.id === tab.id ? { ...t, content: d.content, dirty: true } : t
             ),
           }));
           restored += 1;
@@ -2580,9 +2660,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         // file may no longer exist on disk; skip gracefully
       }
     }
+    if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== root) {
+      return restored;
+    }
     set({ pendingEditorDrafts: [] });
     if (restored > 0) {
-      get().pushToast("success", `Restored ${restored} unsaved editor draft${restored === 1 ? "" : "s"}`);
+      const extra = skippedDirty > 0 ? ` (${skippedDirty} already-modified tab${skippedDirty === 1 ? "" : "s"} preserved)` : "";
+      get().pushToast("success", `Restored ${restored} unsaved editor draft${restored === 1 ? "" : "s"}${extra}`);
+    } else if (skippedDirty > 0) {
+      get().pushToast("info", `Skipped ${skippedDirty} draft${skippedDirty === 1 ? "" : "s"} because open tabs already have unsaved edits.`);
+    } else {
+      get().pushToast("warning", "No draft files could be restored (files may have been moved or already match disk).");
     }
     return restored;
   },
@@ -3334,6 +3422,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         activeSynthesisRunIdBySwarm.clear();
         deferredAutoSynthSwarms.clear();
         reloadSeqByTab.clear();
+        clearAllEditorDraftTimers();
         persistPending = false;
         const defaultCfg = createDefaultAgentConfig(get().settings);
         const liveReady = (get().remoteModelsByProvider[defaultCfg.provider] ?? []).filter((m) => m.ready);
@@ -3433,7 +3522,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           activeRunIdsByThread: {},
           runStartedAtByThread: {},
           queuedPromptsByThread: {},
-  queuedPromptItemsByThread: {},
+          queuedPromptItemsByThread: {},
+          pendingEditorDrafts: [],
           compactingThreadId: null,
           compactingThreads: {},
           recentFilesVersion: s.recentFilesVersion + 1,
@@ -3550,6 +3640,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     unhideWorkspacePath(root);
     saveLastActiveWorkspace(root);
+    clearAllEditorDraftTimers();
     const nextReg = mergeWorkspacePaths(get().registeredWorkspaces, [root]);
     if (nextReg.length !== get().registeredWorkspaces.length) {
       saveRegisteredWorkspaces(nextReg);
@@ -3649,7 +3740,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         activeRunIdsByThread: {},
         runStartedAtByThread: {},
         queuedPromptsByThread: {},
-  queuedPromptItemsByThread: {},
+        queuedPromptItemsByThread: {},
+        pendingEditorDrafts: [],
         compactingThreadId: null,
         compactingThreads: {},
         revertingCheckpoints: false,
@@ -3762,7 +3854,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         pendingProblemsQuery: null,
         revertingCheckpoints: false,
         queuedPromptsByThread: {},
-  queuedPromptItemsByThread: {},
+        queuedPromptItemsByThread: {},
+        pendingEditorDrafts: [],
         workspaceMemories: [],
         blackboardEntries: [],
         sqliteCorruptColumns: [],
@@ -5845,6 +5938,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   closeTab: (id) => {
     reloadSeqByTab.delete(id);
+    const closingBefore = get().openTabs.find((t) => t.id === id);
+    if (closingBefore?.kind === "editor" && closingBefore.dirty && closingBefore.filePath) {
+      clearEditorDraftTimerAndRow(get().workspaceRoot, closingBefore.filePath);
+    }
     set((s) => {
       const idx = s.openTabs.findIndex((t) => t.id === id);
       const closing = idx >= 0 ? s.openTabs[idx] : undefined;
@@ -7372,12 +7469,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const latestThreadForDef = get().threads.find((t) => t.id === threadId);
         if (latestThreadForDef) {
           const prov = latestThreadForDef.config.provider;
-          const prevMap = get().settings.defaultModelByProvider ?? {};
-          if (prevMap[prov] !== patch.modelId.trim()) {
-            defaultsPatch.defaultModelByProvider = {
-              ...prevMap,
-              [prov]: patch.modelId.trim(),
-            };
+          const candidateId = patch.modelId.trim();
+          const meta = (get().remoteModelsByProvider[prov] ?? []).find((m) => m.id === candidateId);
+          // Never persist a paused/unavailable model as the provider default
+          if (!meta || meta.ready) {
+            const prevMap = get().settings.defaultModelByProvider ?? {};
+            if (prevMap[prov] !== candidateId) {
+              defaultsPatch.defaultModelByProvider = {
+                ...prevMap,
+                [prov]: candidateId,
+              };
+            }
           }
         }
       }
@@ -7508,7 +7610,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     // Auto-hydrate missing payload on @file chips so every attach entry point carries real content
     let hydratedChip = chip;
     let needsAsyncRead = false;
-    if (chip.kind === "file" && !chip.payload && chip.detail) {
+    if (chip.kind === "file" && !chip.id.startsWith("paste:") && !chip.payload && chip.detail) {
       const openTab = findOpenEditorTab(get().openTabs, chip.detail);
       if (openTab && typeof openTab.content === "string") {
         const rel = startRoot ? relativeToRoot(startRoot, chip.detail) : chip.detail;
@@ -7682,7 +7784,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     set((s) => {
       const liveReady = models.filter((m) => m.ready);
       const selectableReady = liveReady.filter((m) => !m.selectionAlias);
-      const preferred = selectableReady[0] ?? liveReady[0];
+      const rememberedDefaultId = s.settings.defaultModelByProvider?.[providerId as ProviderId]?.trim();
+      const rememberedReady = rememberedDefaultId
+        ? liveReady.find((m) => m.id === rememberedDefaultId)
+        : undefined;
+      const preferred = rememberedReady ?? selectableReady[0] ?? liveReady[0];
       const threads = s.threads.map((t) => {
         if (t.config.provider !== providerId) return t;
         if (!preferred) {
@@ -7967,7 +8073,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   enqueueThreadPrompt: (threadId, prompt) => {
     const clean = prompt.trim();
-    if (!clean) return;
+    if (!clean) return false;
+    let enqueued = false;
     set((s) => {
       const existing = s.queuedPromptItemsByThread[threadId] ?? (
         s.queuedPromptsByThread[threadId]
@@ -7975,12 +8082,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           : []
       );
       if (existing.length >= 12) return s;
+      enqueued = true;
       const updated = [...existing, { id: generateClientId("qp"), text: clean }];
       return {
         queuedPromptItemsByThread: { ...s.queuedPromptItemsByThread, [threadId]: updated },
         queuedPromptsByThread: { ...s.queuedPromptsByThread, [threadId]: updated[0].text },
       };
     });
+    return enqueued;
   },
 
   removeQueuedThreadPrompt: (threadId, itemId) =>
@@ -9660,12 +9769,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (prevThreadIds.length > 0) {
         ipc.cleanupThreadRuntimeState(prevThreadIds).catch(() => {});
       }
+      clearAllEditorDraftTimers();
       set({
         activeRunId: null,
         activeRunIdsByThread: {},
         runStartedAtByThread: {},
         queuedPromptsByThread: {},
-  queuedPromptItemsByThread: {},
+        queuedPromptItemsByThread: {},
+        pendingEditorDrafts: [],
         compactingThreadId: null,
         compactingThreads: {},
         revertingCheckpoints: false,
@@ -9778,8 +9889,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (flag && nextThreadIds.has(tid)) nextCompacting[tid] = true;
         }
         const nextQueued: Record<string, string> = {};
+        const nextQueuedItems: Record<string, QueuedPromptItem[]> = {};
         for (const [tid, q] of Object.entries(s.queuedPromptsByThread)) {
           if (nextThreadIds.has(tid)) nextQueued[tid] = q;
+        }
+        for (const [tid, items] of Object.entries(s.queuedPromptItemsByThread)) {
+          if (nextThreadIds.has(tid) && items.length > 0) {
+            nextQueuedItems[tid] = items;
+            nextQueued[tid] = items[0].text;
+          }
         }
         return {
           // Pause autosave when SQLite columns are corrupt so malformed DB state is never silently overwritten
@@ -9794,6 +9912,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           compactingThreads: nextCompacting,
           compactingThreadId: nextCompacting[nextActiveThreadId] ? nextActiveThreadId : null,
           queuedPromptsByThread: nextQueued,
+          queuedPromptItemsByThread: nextQueuedItems,
           httpRecords: sanitized.httpRecords ?? s.httpRecords,
           intentNodes: sanitized.intentNodes ?? s.intentNodes,
           swarmSessions: nextSwarms,
@@ -11553,10 +11672,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               ? { ...n, status: "blocked" as const, detail: `Context limit: ${ev.message.slice(0, 220)}` }
               : n
           );
-          const nextQueued = { ...s.queuedPromptsByThread };
-          if (ev.threadId in nextQueued) {
-            rescuedOverflowPrompt = nextQueued[ev.threadId];
-            delete nextQueued[ev.threadId];
+          const qCleared = clearThreadPromptQueue(
+            s.queuedPromptsByThread,
+            s.queuedPromptItemsByThread,
+            ev.threadId
+          );
+          if (qCleared.rescued) {
+            rescuedOverflowPrompt = qCleared.rescued;
           }
           const nowOverflowMs = Date.now();
           const remainingRuns = clearRun
@@ -11573,7 +11695,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 );
           return {
             ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
-            queuedPromptsByThread: nextQueued,
+            queuedPromptsByThread: qCleared.queuedPromptsByThread,
+            queuedPromptItemsByThread: qCleared.queuedPromptItemsByThread,
             swarmSessions: nextSessions,
             intentNodes: nextNodes,
             agentActivity: {
@@ -11781,10 +11904,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             ? { ...n, status: "blocked" as const, detail: ev.message.slice(0, 260) }
             : n
         );
-        const nextQueued = { ...s.queuedPromptsByThread };
-        if (ev.threadId in nextQueued) {
-          rescuedErrPrompt = nextQueued[ev.threadId];
-          delete nextQueued[ev.threadId];
+        const qCleared = clearThreadPromptQueue(
+          s.queuedPromptsByThread,
+          s.queuedPromptItemsByThread,
+          ev.threadId
+        );
+        if (qCleared.rescued) {
+          rescuedErrPrompt = qCleared.rescued;
         }
         const nowErrMs = Date.now();
         const remainingRuns = clearRun
@@ -11810,7 +11936,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         return {
           ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
-          queuedPromptsByThread: nextQueued,
+          queuedPromptsByThread: qCleared.queuedPromptsByThread,
+          queuedPromptItemsByThread: qCleared.queuedPromptItemsByThread,
           swarmSessions: nextSessions,
           intentNodes: nextNodes,
           agentActivity: errActivity,
@@ -12276,13 +12403,6 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           doneActivity = withThreadUnseen({ ...s, agentActivity: doneActivity }, ev.threadId, "ok");
           doneActivity = withRailUnseen({ ...s, agentActivity: doneActivity }, "workspaces", "ok");
         }
-        if (!ev.cancelled) {
-          notifyDesktopIfUnfocused(
-            s.settings.desktopNotificationsEnabled,
-            `Agent Completed · ${completedThread?.title || "Session"}`,
-            excerpt || "Turn finished cleanly."
-          );
-        }
         return {
           ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
           turnCheckpointsByThread: nextTurnChks,
@@ -12326,6 +12446,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           void latestNow.refreshLyberAccountStatus();
         }
         const doneMsg = doneThread?.messages.find((m) => m.id === ev.messageId);
+        const notifyExcerpt = (doneMsg?.content ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
+        notifyDesktopIfUnfocused(
+          latestNow.settings.desktopNotificationsEnabled,
+          `Agent Completed · ${doneThread?.title || "Session"}`,
+          notifyExcerpt || "Turn finished cleanly."
+        );
         if (doneThread?.swarmLaneId && doneThread.swarmId && doneMsg?.content?.trim() && latestNow.workspaceRoot) {
           const parentSwarm = latestNow.swarmSessions.find((sw) => sw.id === doneThread.swarmId);
           const runningSiblingIds = (parentSwarm?.lanes ?? [])
@@ -13010,16 +13136,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 ? { ...n, status: "blocked" as const, detail: errStr.slice(0, 260) }
                 : n
             );
-            const nextQueued = { ...s.queuedPromptsByThread };
-            if (resolvedThread.id in nextQueued) {
-              rescuedCatchPrompt = nextQueued[resolvedThread.id];
-              delete nextQueued[resolvedThread.id];
+            const qCleared = clearThreadPromptQueue(
+              s.queuedPromptsByThread,
+              s.queuedPromptItemsByThread,
+              resolvedThread.id
+            );
+            if (qCleared.rescued) {
+              rescuedCatchPrompt = qCleared.rescued;
             }
             return {
               ...(s.activeRunIdsByThread[resolvedThread.id] === clientRunId
                 ? withThreadRun(s, resolvedThread.id, null)
                 : {}),
-              queuedPromptsByThread: nextQueued,
+              queuedPromptsByThread: qCleared.queuedPromptsByThread,
+              queuedPromptItemsByThread: qCleared.queuedPromptItemsByThread,
               swarmSessions: nextSessions,
               intentNodes: nextNodes,
               threads: s.threads.map((t) =>
@@ -15669,14 +15799,27 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (isRunning) {
             if (!deliveredLiveIds.has(lane.threadId)) {
               set((s) => {
-                const prevQueued = s.queuedPromptsByThread[lane.threadId]?.trim();
-                const nextQueued = prevQueued
-                  ? `${prevQueued}\n\n[Peer Broadcast] ${clean}`
-                  : `[Peer Broadcast] ${clean}`;
+                const msgText = `[Peer Broadcast] ${clean}`;
+                const existingItems = s.queuedPromptItemsByThread[lane.threadId] ?? (
+                  s.queuedPromptsByThread[lane.threadId]
+                    ? [{ id: generateClientId("qp"), text: s.queuedPromptsByThread[lane.threadId] }]
+                    : []
+                );
+                const updatedItems =
+                  existingItems.length > 0
+                    ? [
+                        { ...existingItems[0], text: `${existingItems[0].text}\n\n${msgText}` },
+                        ...existingItems.slice(1),
+                      ]
+                    : [{ id: generateClientId("qp"), text: msgText }];
                 return {
+                  queuedPromptItemsByThread: {
+                    ...s.queuedPromptItemsByThread,
+                    [lane.threadId]: updatedItems,
+                  },
                   queuedPromptsByThread: {
                     ...s.queuedPromptsByThread,
-                    [lane.threadId]: nextQueued,
+                    [lane.threadId]: updatedItems[0].text,
                   },
                 };
               });
@@ -16006,6 +16149,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   signInWithLyberAccount: async () => {
     if (get().signingInLyber) return false;
+    const seq = ++lyberSignInSeq;
     set({ signingInLyber: true });
     try {
       const baseUrl = get().providerBaseUrls.lyber;
@@ -16045,11 +16189,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().announce("Lyber.ai sign-in failed");
       return false;
     } finally {
-      set({ signingInLyber: false });
+      if (lyberSignInSeq === seq) {
+        set({ signingInLyber: false });
+      }
     }
   },
 
   cancelLyberSignInAccount: async () => {
+    lyberSignInSeq += 1;
     try {
       await ipc.cancelLyberSignIn();
     } catch {

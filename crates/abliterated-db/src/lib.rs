@@ -1934,6 +1934,10 @@ impl Database {
                     params![k],
                 );
                 let _ = conn.execute(
+                    "DELETE FROM editor_drafts WHERE workspace_root = ?1",
+                    params![k],
+                );
+                let _ = conn.execute(
                     "DELETE FROM abliterated_fts WHERE workspace_root = ?1",
                     params![k],
                 );
@@ -3378,6 +3382,19 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_turn_checkpoint(
+        &self,
+        workspace_root: &str,
+        thread_id: &str,
+    ) -> Result<Option<TurnCheckpointRecord>, String> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let all = self.list_turn_checkpoints_for_workspace(workspace_root)?;
+        Ok(all.into_iter().find(|rec| rec.thread_id == tid))
+    }
+
     pub fn list_turn_checkpoints_for_workspace(
         &self,
         workspace_root: &str,
@@ -3566,24 +3583,40 @@ impl Database {
         file_path: &str,
         content: &str,
     ) -> Result<(), String> {
-        let ws = workspace_root.trim();
+        let ws_raw = workspace_root.trim();
         let fp = file_path.trim();
-        if ws.is_empty() || fp.is_empty() {
+        if ws_raw.is_empty() || fp.is_empty() {
             return Err("workspace_root and file_path are required".into());
         }
         const MAX_DRAFT_BYTES: usize = 4 * 1024 * 1024;
         if content.len() > MAX_DRAFT_BYTES {
             return Err("Editor draft exceeds 4 MiB safety limit".into());
         }
+        let canon_ws = fs::canonicalize(ws_raw)
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
+            .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(Path::new(ws_raw)))
+            .to_string_lossy()
+            .to_string();
+        let variants = workspace_root_variants(ws_raw);
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        // Remove any stale alias rows for the same file under non-canonical path variants so
+        // older alias copies never shadow newer saves or bypass the 50-draft per-workspace cap.
+        for v in &variants {
+            if v != &canon_ws {
+                let _ = conn.execute(
+                    "DELETE FROM editor_drafts WHERE workspace_root = ?1 AND file_path = ?2",
+                    params![v, fp],
+                );
+            }
+        }
         conn.execute(
             "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(workspace_root, file_path) DO UPDATE SET
                content = excluded.content,
                saved_at = excluded.saved_at",
-            params![ws, fp, content, now],
+            params![&canon_ws, fp, content, now],
         )
         .map_err(|e| format!("Failed saving editor draft: {e}"))?;
         // Keep at most 50 newest drafts per workspace
@@ -3596,7 +3629,7 @@ impl Database {
                  ORDER BY saved_at DESC
                  LIMIT 50
                )",
-            params![ws],
+            params![&canon_ws],
         );
         Ok(())
     }
@@ -3607,8 +3640,7 @@ impl Database {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut all_rows: Vec<EditorDraftRecord> = Vec::new();
         for v in &variants {
             let mut stmt = conn
                 .prepare(
@@ -3630,9 +3662,19 @@ impl Database {
                 })
                 .map_err(|e| format!("Failed querying editor drafts: {e}"))?;
             for row in rows {
-                let rec = row.map_err(|e| format!("Failed decoding editor draft: {e}"))?;
-                if seen.insert(rec.file_path.clone()) {
-                    out.push(rec);
+                all_rows.push(row.map_err(|e| format!("Failed decoding editor draft: {e}"))?);
+            }
+        }
+        // Sort globally newest-first across all path variants before deduplicating so an older
+        // alias row can never shadow a newer draft saved under another alias.
+        all_rows.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for rec in all_rows {
+            if seen.insert(rec.file_path.clone()) {
+                out.push(rec);
+                if out.len() >= 50 {
+                    break;
                 }
             }
         }
@@ -3679,7 +3721,8 @@ impl Database {
             return Err(format!("Target folder does not exist on disk: {new_trimmed}"));
         }
         let canon_new = fs::canonicalize(new_path)
-            .unwrap_or_else(|_| new_path.to_path_buf())
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
+            .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(new_path))
             .to_string_lossy()
             .to_string();
         let old_variants = workspace_root_variants(old_trimmed);
@@ -3688,17 +3731,44 @@ impl Database {
             return Ok(false);
         }
 
+        let rewrite_path_prefix = |fp: &str| -> Option<String> {
+            let trimmed_fp = fp.trim();
+            for ov in &old_variants {
+                let base = ov.trim_end_matches(['/', '\\']);
+                if base.is_empty() {
+                    continue;
+                }
+                if trimmed_fp == base {
+                    return Some(canon_new.clone());
+                }
+                #[cfg(windows)]
+                let matches_prefix = trimmed_fp.len() > base.len()
+                    && trimmed_fp[..base.len()].eq_ignore_ascii_case(base)
+                    && matches!(trimmed_fp.as_bytes()[base.len()], b'/' | b'\\');
+                #[cfg(not(windows))]
+                let matches_prefix = trimmed_fp.len() > base.len()
+                    && trimmed_fp.starts_with(base)
+                    && matches!(trimmed_fp.as_bytes()[base.len()], b'/' | b'\\');
+                if matches_prefix {
+                    let rest = &trimmed_fp[base.len()..];
+                    let clean_new = canon_new.trim_end_matches(['/', '\\']);
+                    return Some(format!("{clean_new}{rest}"));
+                }
+            }
+            None
+        };
+
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        // Ensure destination doesn't already hold a distinct workspace snapshot
+        // Ensure destination doesn't already hold a distinct workspace snapshot, checkpoint, or draft
         for nv in &new_variants {
-            let exists: i64 = conn
+            let ws_exists: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM workspace_state WHERE workspace_root = ?1",
                     params![nv],
                     |r| r.get(0),
                 )
-                .unwrap_or(0);
-            if exists > 0 {
+                .map_err(|e| format!("Failed checking destination workspace_state: {e}"))?;
+            if ws_exists > 0 {
                 return Err(format!(
                     "A saved engagement already exists for target folder {canon_new}."
                 ));
@@ -3708,6 +3778,21 @@ impl Database {
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting workspace relocation tx: {e}"))?;
         let tx_res: Result<usize, String> = (|| {
+            // Clear any orphaned destination rows in secondary tables before moving to prevent
+            // UNIQUE(workspace_root, thread_id/file_path) collisions when no workspace_state exists there.
+            for nv in &new_variants {
+                conn.execute(
+                    "DELETE FROM turn_checkpoints WHERE workspace_root = ?1",
+                    params![nv],
+                )
+                .map_err(|e| format!("Failed clearing orphaned destination turn_checkpoints: {e}"))?;
+                conn.execute(
+                    "DELETE FROM editor_drafts WHERE workspace_root = ?1",
+                    params![nv],
+                )
+                .map_err(|e| format!("Failed clearing orphaned destination editor_drafts: {e}"))?;
+            }
+
             let mut moved_ws = 0usize;
             for ov in &old_variants {
                 moved_ws += conn
@@ -3716,22 +3801,84 @@ impl Database {
                         params![&canon_new, Utc::now().to_rfc3339(), ov],
                     )
                     .map_err(|e| format!("Failed updating workspace_state: {e}"))?;
-                let _ = conn.execute(
-                    "UPDATE checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
+
+                // Rewrite `checkpoints` workspace_root AND file_path prefix
+                let chk_rows: Vec<(String, String)> = {
+                    let mut stmt = conn
+                        .prepare("SELECT id, file_path FROM checkpoints WHERE workspace_root = ?1")
+                        .map_err(|e| format!("Failed querying checkpoints for relocation: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![ov], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| format!("Failed reading checkpoints for relocation: {e}"))?;
+                    let mut v = Vec::new();
+                    for r in mapped {
+                        v.push(r.map_err(|e| format!("Failed decoding checkpoint row: {e}"))?);
+                    }
+                    v
+                };
+                for (chk_id, old_fp) in chk_rows {
+                    let next_fp = rewrite_path_prefix(&old_fp).unwrap_or(old_fp);
+                    conn.execute(
+                        "UPDATE checkpoints SET workspace_root = ?1, file_path = ?2 WHERE id = ?3",
+                        params![&canon_new, &next_fp, &chk_id],
+                    )
+                    .map_err(|e| format!("Failed updating checkpoints: {e}"))?;
+                }
+
+                // Rewrite `turn_checkpoints` using OR REPLACE in case multiple old aliases had rows
+                conn.execute(
+                    "UPDATE OR REPLACE turn_checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
                     params![&canon_new, ov],
-                );
-                let _ = conn.execute(
-                    "UPDATE turn_checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
-                    params![&canon_new, ov],
-                );
-                let _ = conn.execute(
-                    "UPDATE editor_drafts SET workspace_root = ?1 WHERE workspace_root = ?2",
-                    params![&canon_new, ov],
-                );
-                let _ = conn.execute(
+                )
+                .map_err(|e| format!("Failed updating turn_checkpoints: {e}"))?;
+
+                // Rewrite `editor_drafts` workspace_root AND file_path prefix
+                let draft_rows: Vec<(String, String, String)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT file_path, content, saved_at FROM editor_drafts WHERE workspace_root = ?1",
+                        )
+                        .map_err(|e| format!("Failed querying editor_drafts for relocation: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![ov], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })
+                        .map_err(|e| format!("Failed reading editor_drafts for relocation: {e}"))?;
+                    let mut v = Vec::new();
+                    for r in mapped {
+                        v.push(r.map_err(|e| format!("Failed decoding editor_draft row: {e}"))?);
+                    }
+                    v
+                };
+                if !draft_rows.is_empty() {
+                    conn.execute(
+                        "DELETE FROM editor_drafts WHERE workspace_root = ?1",
+                        params![ov],
+                    )
+                    .map_err(|e| format!("Failed migrating editor_drafts: {e}"))?;
+                    for (old_fp, content, saved_at) in draft_rows {
+                        let next_fp = rewrite_path_prefix(&old_fp).unwrap_or(old_fp);
+                        conn.execute(
+                            "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(workspace_root, file_path) DO UPDATE SET
+                               content = CASE WHEN excluded.saved_at >= editor_drafts.saved_at THEN excluded.content ELSE editor_drafts.content END,
+                               saved_at = CASE WHEN excluded.saved_at >= editor_drafts.saved_at THEN excluded.saved_at ELSE editor_drafts.saved_at END",
+                            params![&canon_new, &next_fp, &content, &saved_at],
+                        )
+                        .map_err(|e| format!("Failed inserting relocated editor_draft: {e}"))?;
+                    }
+                }
+
+                conn.execute(
                     "UPDATE abliterated_fts SET workspace_root = ?1 WHERE workspace_root = ?2",
                     params![&canon_new, ov],
-                );
+                )
+                .map_err(|e| format!("Failed updating abliterated_fts: {e}"))?;
             }
             Ok(moved_ws)
         })();
@@ -3750,46 +3897,179 @@ impl Database {
     }
 
     /// Creates a hot, WAL-consistent SQLite snapshot backup at `dest_path` using `VACUUM INTO`.
+    /// Stages into a private 0700 directory first so any previous backup at `dest_path` is never
+    /// destroyed if `VACUUM INTO` fails and backup data is never transiently world-readable.
     pub fn backup_database_to(&self, dest_path: &Path) -> Result<u64, String> {
         if abliterated_platform::is_protected_credential_path(dest_path) {
             return Err("Refusing to write database backup into a protected credential directory.".into());
+        }
+        let norm_live = fs::canonicalize(&self.db_path)
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
+            .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(&self.db_path));
+        let norm_dest = fs::canonicalize(dest_path)
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
+            .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(dest_path));
+        if norm_dest == norm_live {
+            return Err("Backup destination cannot be the active live database file.".into());
         }
         if let Ok(meta) = fs::symlink_metadata(dest_path) {
             if meta.file_type().is_symlink() {
                 return Err("Refusing symlink target for database backup.".into());
             }
-            if meta.is_file() {
-                fs::remove_file(dest_path)
-                    .map_err(|e| format!("Failed replacing existing backup file: {e}"))?;
-            } else {
+            if !meta.is_file() {
                 return Err("Backup destination path is not a file.".into());
             }
         }
-        if let Some(parent) = dest_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed creating backup directory: {e}"))?;
+        let dest_parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "Backup destination has no parent directory.".to_string())?;
+        if let Ok(pmeta) = fs::symlink_metadata(dest_parent) {
+            if pmeta.file_type().is_symlink() {
+                return Err("Refusing symlink parent directory for database backup.".into());
             }
         }
-        let dest_str = dest_path.to_string_lossy().to_string();
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        conn.execute("VACUUM INTO ?1", params![dest_str])
-            .map_err(|e| format!("SQLite VACUUM INTO backup failed: {e}"))?;
+        fs::create_dir_all(dest_parent)
+            .map_err(|e| format!("Failed creating backup directory: {e}"))?;
+
+        let staging_parent = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(dest_parent)
+            .join(".backup-staging");
+        abliterated_platform::ensure_private_dir(&staging_parent, "SQLite backup staging directory")?;
+        let staged_file = staging_parent.join(format!("backup-{}.db", Uuid::new_v4().simple()));
+        let staged_str = staged_file.to_string_lossy().to_string();
+
+        {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            if let Err(e) = conn.execute("VACUUM INTO ?1", params![staged_str]) {
+                let _ = fs::remove_file(&staged_file);
+                return Err(format!("SQLite VACUUM INTO backup failed: {e}"));
+            }
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(0o600));
+            if let Err(e) = fs::set_permissions(&staged_file, fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(&staged_file);
+                return Err(format!("Failed securing backup file permissions (0600): {e}"));
+            }
         }
+
+        // Re-verify destination isn't a symlink right before swap
+        if let Ok(meta) = fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                let _ = fs::remove_file(&staged_file);
+                return Err("Refusing invalid or symlink backup target.".into());
+            }
+        }
+
+        // Attempt atomic rename first; if cross-filesystem (EXDEV), copy into a 0600 sibling temp
+        // next to `dest_path` and rename atomically so any prior backup remains intact on failure.
+        if fs::rename(&staged_file, dest_path).is_err() {
+            let sibling_tmp = dest_parent.join(format!(
+                ".abliterated-backup-{}.tmp",
+                Uuid::new_v4().simple()
+            ));
+            let copy_res: Result<(), String> = (|| {
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut dst = opts
+                    .open(&sibling_tmp)
+                    .map_err(|e| format!("Failed creating temporary backup target: {e}"))?;
+                let mut src = fs::File::open(&staged_file)
+                    .map_err(|e| format!("Failed opening staged backup: {e}"))?;
+                std::io::copy(&mut src, &mut dst)
+                    .map_err(|e| format!("Failed copying staged backup to destination: {e}"))?;
+                dst.sync_all()
+                    .map_err(|e| format!("Failed syncing backup file to disk: {e}"))?;
+                drop(dst);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&sibling_tmp, fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("Failed setting 0600 permissions on backup: {e}"))?;
+                }
+                fs::rename(&sibling_tmp, dest_path)
+                    .map_err(|e| format!("Failed finalizing backup at destination: {e}"))?;
+                Ok(())
+            })();
+            let _ = fs::remove_file(&staged_file);
+            if let Err(e) = copy_res {
+                let _ = fs::remove_file(&sibling_tmp);
+                return Err(e);
+            }
+        }
+
         let bytes = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
         Ok(bytes)
     }
 
-    /// Quarantines a corrupted SQLite DB (renaming `.db`/`.db-wal`/`.db-shm` to `.corrupt-<ts>`)
-    /// and re-initializes a fresh clean database in place on the SAME `Database` instance without
-    /// requiring an application restart.
-    pub fn quarantine_and_reinit(&self) -> Result<String, String> {
+    fn quarantine_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn move_db_files_to_quarantine(db_path: &Path) -> Result<(PathBuf, Vec<(PathBuf, PathBuf)>), String> {
         let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-        let quarantine_path = self.db_path.with_extension(format!("db.corrupt-{ts}"));
+        let uniq = &Uuid::new_v4().simple().to_string()[..8];
+        let quarantine_path = db_path.with_extension(format!("db.corrupt-{ts}-{uniq}"));
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        let move_one = |src: &Path, dst: &Path, moved: &mut Vec<(PathBuf, PathBuf)>| -> Result<(), String> {
+            match fs::symlink_metadata(src) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to quarantine symlink database file: {}",
+                            src.display()
+                        ));
+                    }
+                    fs::rename(src, dst).map_err(|e| {
+                        format!(
+                            "Failed moving {} to quarantine {}: {e}",
+                            src.display(),
+                            dst.display()
+                        )
+                    })?;
+                    moved.push((src.to_path_buf(), dst.to_path_buf()));
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("Failed inspecting {}: {e}", src.display())),
+            }
+        };
+
+        move_one(db_path, &quarantine_path, &mut moved)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            let q_sidecar = PathBuf::from(format!("{}{suffix}", quarantine_path.display()));
+            if let Err(e) = move_one(&sidecar, &q_sidecar, &mut moved) {
+                // Roll back already-moved files so we never leave a split DB + stale WAL on disk!
+                for (orig, q) in moved.iter().rev() {
+                    let _ = fs::rename(q, orig);
+                }
+                return Err(e);
+            }
+        }
+        Ok((quarantine_path, moved))
+    }
+
+    /// Quarantines a corrupted SQLite DB (renaming `.db`/`.db-wal`/`.db-shm`/`.db-journal` to
+    /// `.corrupt-<ts>-<id>`) and re-initializes a fresh clean database in place on the SAME
+    /// `Database` instance without requiring an application restart.
+    pub fn quarantine_and_reinit(&self) -> Result<String, String> {
+        let _q_guard = Self::quarantine_lock()
+            .lock()
+            .map_err(|_| "Quarantine lock poisoned".to_string())?;
         let mut conn_guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
 
         // Temporarily swap to an in-memory connection so OS file handles on the corrupt DB are closed
@@ -3799,19 +4079,34 @@ impl Database {
         let old_conn = std::mem::replace(&mut *conn_guard, mem_conn);
         drop(old_conn);
 
-        if self.db_path.exists() {
-            fs::rename(&self.db_path, &quarantine_path)
-                .map_err(|e| format!("Failed quarantining corrupt database: {e}"))?;
-        }
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", self.db_path.display()));
-            if sidecar.exists() {
-                let q_sidecar = PathBuf::from(format!("{}{suffix}", quarantine_path.display()));
-                let _ = fs::rename(&sidecar, &q_sidecar);
+        let (quarantine_path, moved) = match Self::move_db_files_to_quarantine(&self.db_path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Best-effort reopen previous DB handle so caller doesn't observe a schema-less handle
+                if let Ok(restored) = Self::open_at(self.db_path.clone()) {
+                    if let Ok(c) = restored.conn.into_inner() {
+                        *conn_guard = c;
+                    }
+                }
+                return Err(err);
             }
-        }
+        };
 
-        let reopened = Self::open_at(self.db_path.clone())?;
+        let reopened = match Self::open_at(self.db_path.clone()) {
+            Ok(db) => db,
+            Err(err) => {
+                // Roll back moved files and try to restore prior DB handle before returning Err
+                for (orig, q) in moved.iter().rev() {
+                    let _ = fs::rename(q, orig);
+                }
+                if let Ok(restored) = Self::open_at(self.db_path.clone()) {
+                    if let Ok(c) = restored.conn.into_inner() {
+                        *conn_guard = c;
+                    }
+                }
+                return Err(err);
+            }
+        };
         let fresh_conn = reopened
             .conn
             .into_inner()
@@ -3826,24 +4121,23 @@ impl Database {
     /// Quarantines a corrupt default database on disk when initial boot `Database::open_default()`
     /// failed (so no live `Database` handle exists yet) and opens a clean fresh database.
     pub fn quarantine_default_db_and_open() -> Result<(Self, String), String> {
+        let _q_guard = Self::quarantine_lock()
+            .lock()
+            .map_err(|_| "Quarantine lock poisoned".to_string())?;
         let info = platform_info();
         let dir = PathBuf::from(&info.app_data_dir);
         abliterated_platform::ensure_private_dir(&dir, "SQLite app data directory")?;
         let db_path = dir.join("abliterated.db");
-        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-        let quarantine_path = db_path.with_extension(format!("db.corrupt-{ts}"));
-        if db_path.exists() {
-            fs::rename(&db_path, &quarantine_path)
-                .map_err(|e| format!("Failed quarantining corrupt database: {e}"))?;
-        }
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
-            if sidecar.exists() {
-                let q_sidecar = PathBuf::from(format!("{}{suffix}", quarantine_path.display()));
-                let _ = fs::rename(&sidecar, &q_sidecar);
+        let (quarantine_path, moved) = Self::move_db_files_to_quarantine(&db_path)?;
+        let db = match Self::open_at(db_path) {
+            Ok(db) => db,
+            Err(err) => {
+                for (orig, q) in moved.iter().rev() {
+                    let _ = fs::rename(q, orig);
+                }
+                return Err(err);
             }
-        }
-        let db = Self::open_at(db_path)?;
+        };
         Ok((db, quarantine_path.to_string_lossy().to_string()))
     }
 
@@ -4720,6 +5014,8 @@ mod tests {
         let backup_file = std::env::temp_dir().join(format!("abliterated-m9-bak-{}.db", Uuid::new_v4()));
         let bak_bytes = db.backup_database_to(&backup_file).expect("backup db");
         assert!(bak_bytes > 0 && backup_file.is_file());
+        // Reject live DB self-overwrite (A1-M1)
+        assert!(db.backup_database_to(&tmp).is_err());
         let _ = fs::remove_file(&backup_file);
 
         let moved_dir = std::env::temp_dir().join(format!("abliterated-m9-moved-{}", Uuid::new_v4()));
@@ -4728,8 +5024,17 @@ mod tests {
         assert!(db.relocate_workspace(ws, &moved_str).expect("relocate"));
         let moved_canon = fs::canonicalize(&moved_dir).unwrap().to_string_lossy().to_string();
         assert!(db.load_workspace_snapshot(&moved_canon).unwrap().is_some());
-        assert_eq!(db.list_editor_drafts(&moved_canon).unwrap().len(), 1);
-        assert!(db.delete_editor_draft(&moved_canon, None).unwrap() >= 1);
+        let relocated_drafts = db.list_editor_drafts(&moved_canon).unwrap();
+        assert_eq!(relocated_drafts.len(), 1);
+        // Verify file_path prefix was rewritten to moved_canon (A1-M2)
+        assert!(
+            relocated_drafts[0].file_path.starts_with(&moved_canon),
+            "expected rewritten file_path, got {}",
+            relocated_drafts[0].file_path
+        );
+        // Verify delete_workspace_snapshot cascades editor_drafts (A2-H3 DB)
+        assert!(db.delete_workspace_snapshot(&moved_canon).unwrap());
+        assert!(db.list_editor_drafts(&moved_canon).unwrap().is_empty());
         let _ = fs::remove_dir_all(&moved_dir);
 
         let q_path = db.quarantine_and_reinit().expect("quarantine and reinit");

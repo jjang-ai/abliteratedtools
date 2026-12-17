@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronDown, Eye, Search, Star, X } from "lucide-react";
 import type { RemoteModelDescriptor } from "@abliterated/contracts";
 
@@ -34,6 +35,19 @@ function formatPricePerM(microUsdc?: number | null): string | null {
   return usd >= 1 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(3)}`;
 }
 
+function isImeComposingEvent(e: React.KeyboardEvent): boolean {
+  const native = e.nativeEvent as KeyboardEvent & { isComposing?: boolean; keyCode?: number };
+  return Boolean(native.isComposing || native.keyCode === 229 || e.key === "Process");
+}
+
+interface PopoverPos {
+  top?: number;
+  bottom?: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+}
+
 export interface ModelPickerPopoverProps {
   providerId: string;
   models: RemoteModelDescriptor[];
@@ -59,9 +73,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const [pinnedKeys, setPinnedKeys] = useState<string[]>(() => loadPinnedModels());
+  const [menuPos, setMenuPos] = useState<PopoverPos | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   const pinKey = (id: string) => `${providerId}::${id}`;
   const pinnedSet = useMemo(() => new Set(pinnedKeys), [pinnedKeys]);
@@ -105,9 +122,66 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     });
   }, [models, query, pinnedSet, providerId]);
 
+  const safeActiveIdx = filteredModels.length === 0 ? -1 : Math.min(Math.max(0, activeIdx), filteredModels.length - 1);
+
+  const computeMenuPosition = useCallback(() => {
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 8;
+    const desiredWidth = Math.min(360, Math.max(rect.width, 260), Math.max(180, vw - pad * 2));
+    const left = Math.max(pad, Math.min(rect.left, vw - desiredWidth - pad));
+    const spaceBelow = vh - rect.bottom - pad - 4;
+    const spaceAbove = rect.top - pad - 4;
+    const openDown = spaceBelow >= 220 || spaceBelow >= spaceAbove;
+    if (openDown) {
+      setMenuPos({
+        top: Math.round(rect.bottom + 4),
+        left: Math.round(left),
+        width: Math.round(desiredWidth),
+        maxHeight: Math.max(140, Math.min(340, Math.floor(spaceBelow))),
+      });
+    } else {
+      setMenuPos({
+        bottom: Math.round(vh - rect.top + 4),
+        left: Math.round(left),
+        width: Math.round(desiredWidth),
+        maxHeight: Math.max(140, Math.min(340, Math.floor(spaceAbove))),
+      });
+    }
+  }, []);
+
   useEffect(() => {
     setActiveIdx(0);
   }, [query, open, providerId]);
+
+  useEffect(() => {
+    if (activeIdx >= filteredModels.length && filteredModels.length > 0) {
+      setActiveIdx(filteredModels.length - 1);
+    }
+  }, [filteredModels.length, activeIdx]);
+
+  useEffect(() => {
+    if (!open || safeActiveIdx < 0) return;
+    const el = optionRefs.current[safeActiveIdx];
+    el?.scrollIntoView({ block: "nearest" });
+  }, [open, safeActiveIdx]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuPos(null);
+      return;
+    }
+    computeMenuPosition();
+    const onViewportChange = () => computeMenuPosition();
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("scroll", onViewportChange, true);
+    return () => {
+      window.removeEventListener("resize", onViewportChange);
+      window.removeEventListener("scroll", onViewportChange, true);
+    };
+  }, [open, computeMenuPosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -115,31 +189,37 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       searchInputRef.current?.focus();
     });
     const onDocPointer = (e: MouseEvent) => {
-      if (!containerRef.current?.contains(e.target as Node)) {
-        setOpen(false);
+      const target = e.target as Node;
+      if (containerRef.current?.contains(target) || menuRef.current?.contains(target)) {
+        return;
       }
+      setOpen(false);
     };
-    const onDocKey = (e: KeyboardEvent) => {
+    // Capture-phase Escape prevents parent popovers (e.g., #agent-config-panel) from closing too!
+    const onWinKeyCapture = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
     };
     document.addEventListener("mousedown", onDocPointer);
-    document.addEventListener("keydown", onDocKey);
+    window.addEventListener("keydown", onWinKeyCapture, true);
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener("mousedown", onDocPointer);
-      document.removeEventListener("keydown", onDocKey);
+      window.removeEventListener("keydown", onWinKeyCapture, true);
     };
   }, [open]);
 
   const currentModel = models.find((m) => m.id === value);
   const triggerLabel = currentModel ? currentModel.label || currentModel.id : value || placeholder;
 
-  const commitSelection = (modelId: string) => {
-    onChange(modelId);
+  const commitSelection = (model: RemoteModelDescriptor) => {
+    if (!model.ready) return;
+    onChange(model.id);
     setOpen(false);
     setQuery("");
     triggerRef.current?.focus();
@@ -151,7 +231,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         ref={triggerRef}
         type="button"
         disabled={disabled}
-        className={`custom-select-trigger${compact ? " compact" : ""}`}
+        className={`ui-dropdown-trigger${compact ? " compact" : ""}`}
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -159,203 +239,237 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         onClick={() => setOpen((v) => !v)}
         style={{ width: "100%", maxWidth: compact ? 230 : undefined }}
       >
-        <span
-          style={{
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            minWidth: 0,
-            flex: "1 1 auto",
-            textAlign: "left",
-          }}
-        >
+        <span className="ui-dropdown-label" title={triggerLabel}>
           {triggerLabel}
         </span>
-        <ChevronDown size={11} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.7 }} />
+        <ChevronDown
+          size={compact ? 11 : 12}
+          aria-hidden="true"
+          style={{
+            flexShrink: 0,
+            color: "var(--ink-muted)",
+            transform: open ? "rotate(180deg)" : "none",
+            transition: "transform 0.12s ease",
+          }}
+        />
       </button>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label="Filter and select model"
-          style={{
-            position: "absolute",
-            bottom: "calc(100% + 4px)",
-            left: 0,
-            zIndex: 1200,
-            width: "min(360px, 86vw)",
-            maxHeight: 340,
-            display: "flex",
-            flexDirection: "column",
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-strong)",
-            borderRadius: 8,
-            boxShadow: "0 12px 32px rgba(0, 0, 0, 0.45)",
-            overflow: "hidden",
-          }}
-        >
+      {open &&
+        !disabled &&
+        menuPos &&
+        typeof document !== "undefined" &&
+        createPortal(
           <div
+            ref={menuRef}
+            data-dropdown-portal="true"
+            role="dialog"
+            aria-label="Filter and select model"
+            className="floating-popover"
             style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "6px 8px",
-              borderBottom: "1px solid var(--border-subtle)",
-              background: "var(--bg-surface)",
-            }}
-          >
-            <Search size={12} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-            <input
-              ref={searchInputRef}
-              type="text"
-              className="field-input"
-              style={{
-                flex: "1 1 auto",
-                border: "none",
-                background: "transparent",
-                padding: "2px 0",
-                fontSize: "var(--fs-xs)",
-                outline: "none",
-              }}
-              placeholder={`Search ${models.length} models (id, vision, wire)…`}
-              aria-label="Filter models"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setActiveIdx((i) => Math.min(Math.max(filteredModels.length - 1, 0), i + 1));
-                } else if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setActiveIdx((i) => Math.max(0, i - 1));
-                } else if (e.key === "Enter") {
-                  e.preventDefault();
-                  const chosen = filteredModels[activeIdx];
-                  if (chosen) commitSelection(chosen.id);
-                }
-              }}
-            />
-            {query && (
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Clear model search"
-                onClick={() => setQuery("")}
-              >
-                <X size={11} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-
-          <div
-            role="listbox"
-            aria-label={ariaLabel}
-            style={{
-              overflowY: "auto",
-              padding: 4,
+              position: "fixed",
+              top: menuPos.top,
+              bottom: menuPos.bottom,
+              left: menuPos.left,
+              width: menuPos.width,
+              maxHeight: menuPos.maxHeight,
+              zIndex: 1450,
               display: "flex",
               flexDirection: "column",
-              gap: 2,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-strong)",
+              borderRadius: 8,
+              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.45)",
+              overflow: "hidden",
             }}
           >
-            {filteredModels.length === 0 ? (
-              <div style={{ padding: "12px 10px", color: "var(--ink-muted)", fontSize: "var(--fs-xs)", textAlign: "center" }}>
-                No models match &ldquo;{query}&rdquo;
-              </div>
-            ) : (
-              filteredModels.map((m, idx) => {
-                const isSelected = m.id === value;
-                const isActive = idx === activeIdx;
-                const isPinned = pinnedSet.has(pinKey(m.id));
-                const inPrice = formatPricePerM(m.inputMicroUsdcPerMillion);
-                const outPrice = formatPricePerM(m.outputMicroUsdcPerMillion);
-                const priceTag = inPrice && outPrice ? `${inPrice}/${outPrice}` : null;
-                return (
-                  <div
-                    key={m.id}
-                    role="option"
-                    aria-selected={isSelected}
-                    onMouseEnter={() => setActiveIdx(idx)}
-                    onClick={() => commitSelection(m.id)}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      padding: "6px 7px",
-                      borderRadius: 5,
-                      cursor: "pointer",
-                      background: isSelected
-                        ? "color-mix(in srgb, var(--accent) 16%, transparent)"
-                        : isActive
-                          ? "var(--bg-hover)"
-                          : "transparent",
-                      opacity: m.ready ? 1 : 0.62,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={isPinned ? `Unpin ${m.label || m.id}` : `Pin ${m.label || m.id}`}
-                      title={isPinned ? "Unpin favorite" : "Pin to top"}
-                      onClick={(e) => togglePin(m.id, e)}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "6px 8px",
+                borderBottom: "1px solid var(--border-hairline)",
+                background: "var(--bg-surface)",
+                flexShrink: 0,
+              }}
+            >
+              <Search size={12} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="field-input"
+                style={{
+                  flex: "1 1 auto",
+                  border: "none",
+                  background: "transparent",
+                  padding: "2px 0",
+                  fontSize: "var(--fs-xs)",
+                  outline: "none",
+                }}
+                placeholder={`Search ${models.length} models (id, vision, wire)…`}
+                aria-label="Filter models"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setActiveIdx((i) => Math.min(Math.max(filteredModels.length - 1, 0), i + 1));
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setActiveIdx((i) => Math.max(0, i - 1));
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const chosen = safeActiveIdx >= 0 ? filteredModels[safeActiveIdx] : undefined;
+                    if (chosen && chosen.ready) commitSelection(chosen);
+                  }
+                }}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Clear model search"
+                  onClick={() => {
+                    setQuery("");
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div
+              role="listbox"
+              aria-label={ariaLabel}
+              style={{
+                overflowY: "auto",
+                padding: 4,
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {filteredModels.length === 0 ? (
+                <div style={{ padding: "12px 10px", color: "var(--ink-muted)", fontSize: "var(--fs-xs)", textAlign: "center" }}>
+                  {query.trim() ? `No models match “${query.trim()}”` : "No models available for this provider"}
+                </div>
+              ) : (
+                filteredModels.map((m, idx) => {
+                  const isSelected = m.id === value;
+                  const isActive = idx === safeActiveIdx;
+                  const isPinned = pinnedSet.has(pinKey(m.id));
+                  const inPrice = formatPricePerM(m.inputMicroUsdcPerMillion);
+                  const outPrice = formatPricePerM(m.outputMicroUsdcPerMillion);
+                  const priceTag = inPrice && outPrice ? `${inPrice}/${outPrice}` : null;
+                  return (
+                    <div
+                      key={m.id}
+                      ref={(el) => {
+                        optionRefs.current[idx] = el;
+                      }}
+                      onMouseEnter={() => setActiveIdx(idx)}
                       style={{
-                        color: isPinned ? "var(--accent)" : "var(--ink-muted)",
-                        opacity: isPinned ? 1 : 0.5,
-                        flexShrink: 0,
-                        padding: 2,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 4,
+                        padding: "4px 6px",
+                        borderRadius: 5,
+                        background: isSelected
+                          ? "var(--accent-gold-wash)"
+                          : isActive
+                            ? "var(--bg-hover)"
+                            : "transparent",
+                        opacity: m.ready ? 1 : 0.62,
                       }}
                     >
-                      <Star size={11} fill={isPinned ? "currentColor" : "none"} aria-hidden="true" />
-                    </button>
-                    <div style={{ minWidth: 0, flex: "1 1 auto", display: "flex", flexDirection: "column", gap: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                        <span
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={isPinned ? `Unpin ${m.label || m.id}` : `Pin ${m.label || m.id}`}
+                        title={isPinned ? "Unpin favorite" : "Pin to top"}
+                        onClick={(e) => togglePin(m.id, e)}
+                        style={{
+                          color: isPinned ? "var(--accent-gold)" : "var(--ink-muted)",
+                          opacity: isPinned ? 1 : 0.55,
+                          flexShrink: 0,
+                          padding: 2,
+                        }}
+                      >
+                        <Star size={11} fill={isPinned ? "currentColor" : "none"} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        aria-disabled={!m.ready}
+                        disabled={!m.ready}
+                        tabIndex={-1}
+                        onClick={() => commitSelection(m)}
+                        title={m.ready ? m.id : `${m.id} is currently paused / unavailable`}
+                        style={{
+                          minWidth: 0,
+                          flex: "1 1 auto",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 1,
+                          background: "transparent",
+                          border: "none",
+                          padding: "2px 2px",
+                          textAlign: "left",
+                          cursor: m.ready ? "pointer" : "not-allowed",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                          <span
+                            style={{
+                              fontSize: "var(--fs-xs)",
+                              fontWeight: isSelected ? 600 : 500,
+                              color: "var(--ink-primary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {m.label || m.id}
+                          </span>
+                          {m.imageInput && (
+                            <span title="Supports image / vision input" style={{ color: "var(--ink-muted)", display: "inline-flex" }}>
+                              <Eye size={10} aria-hidden="true" />
+                            </span>
+                          )}
+                          {!m.ready && (
+                            <span className="ui-mini-badge" style={{ fontSize: 9 }}>
+                              PAUSED
+                            </span>
+                          )}
+                        </div>
+                        <div
                           style={{
-                            fontSize: "var(--fs-xs)",
-                            fontWeight: isSelected ? 600 : 500,
-                            color: "var(--ink-primary)",
+                            fontSize: 10,
+                            color: "var(--ink-muted)",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {m.label || m.id}
-                        </span>
-                        {m.imageInput && (
-                          <span title="Supports image / vision input" style={{ color: "var(--ink-muted)", display: "inline-flex" }}>
-                            <Eye size={10} aria-hidden="true" />
-                          </span>
-                        )}
-                        {!m.ready && (
-                          <span className="tag-pill" style={{ fontSize: 9, padding: "0 4px" }}>
-                            PAUSED
-                          </span>
-                        )}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 10,
-                          color: "var(--ink-muted)",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        <span>{Math.round((m.contextLength || 0) / 1024)}k ctx</span>
-                        <span>· {m.recommendedWireFormat ?? "chat"}</span>
-                        {priceTag && <span>· {priceTag}/M</span>}
-                      </div>
+                          <span>{Math.round((m.contextLength || 0) / 1024)}k ctx</span>
+                          <span>· {m.recommendedWireFormat ?? "chat"}</span>
+                          {priceTag && <span>· {priceTag}/M</span>}
+                        </div>
+                      </button>
                     </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-      )}
+                  );
+                })
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

@@ -864,7 +864,9 @@ fn read_lyber_key_from_claude_settings_path(path: &Path) -> Result<String, Strin
     let base_is_lyber = env_obj
         .get("ANTHROPIC_BASE_URL")
         .and_then(|v| v.as_str())
-        .is_some_and(|u| u.to_ascii_lowercase().contains("lyber.ai"));
+        .and_then(|u| url::Url::parse(u.trim()).ok())
+        .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "lyber.ai" || host.ends_with(".lyber.ai"));
     let candidate = env_obj
         .get("LYBER_API_KEY")
         .or_else(|| env_obj.get("ANTHROPIC_AUTH_TOKEN"))

@@ -409,6 +409,46 @@ const SLASH_COMMANDS = [
     label: "Start Fresh Agent Thread",
     prompt: "__NEW_THREAD__",
   },
+  {
+    cmd: "/clear",
+    label: "Start Fresh Agent Session",
+    prompt: "__NEW_THREAD__",
+  },
+  {
+    cmd: "/model",
+    label: "Switch Active Model (/model <slug>)",
+    prompt: "__PARAM_MODEL__",
+  },
+  {
+    cmd: "/mode",
+    label: "Switch Orchestration Mode (/mode direct | planner-workers)",
+    prompt: "__PARAM_MODE__",
+  },
+  {
+    cmd: "/policy",
+    label: "Switch Execution Policy (/policy ask | auto-in-scope | full-auto-lab)",
+    prompt: "__PARAM_POLICY__",
+  },
+  {
+    cmd: "/diff",
+    label: "Open Latest Checkpoint or Git Diff",
+    prompt: "__OPEN_DIFF__",
+  },
+  {
+    cmd: "/undo",
+    label: "Revert Latest File Checkpoint",
+    prompt: "__UNDO_CHECKPOINT__",
+  },
+  {
+    cmd: "/stop",
+    label: "Stop Active Agent Run",
+    prompt: "__STOP_RUN__",
+  },
+  {
+    cmd: "/help",
+    label: "Show Available Slash Commands",
+    prompt: "__SHOW_HELP__",
+  },
 ];
 
 export const AgentDock: React.FC<{
@@ -888,6 +928,8 @@ export const AgentDock: React.FC<{
   useEffect(() => {
     setConfirmDeleteThread(false);
     setCompareThreadOpen(false);
+    setDenyFeedbackApprovalId(null);
+    setDenyFeedbackText("");
   }, [activeThread.id]);
   useEffect(() => {
     setMaxTokensDraft(cfg.maxTokens === null || cfg.maxTokens === undefined ? "" : String(cfg.maxTokens));
@@ -1437,12 +1479,6 @@ export const AgentDock: React.FC<{
     setThreadMatchIdx((cur) => (cur + delta + matchedMessageIds.length) % matchedMessageIds.length);
   };
 
-  const modelDropdownOptions = liveModels.map((m) => ({
-    value: m.id,
-    label: m.label || m.id,
-    sublabel: `${Math.round(m.contextLength / 1024)}k ctx · ${m.recommendedWireFormat ?? "chat"} · ${m.reasoningParser ?? "auto"}`,
-    badge: "LIVE",
-  }));
   const activeCoordSwarm = swarmSessions.find((sw) => sw.coordinatorThreadId === activeThread.id);
 
   // Model-aware reasoning options (dynamically preserves discovered efforts like "minimal" and active config)
@@ -1756,20 +1792,37 @@ export const AgentDock: React.FC<{
     return [...custom, ...builtin];
   }, [settings.customPromptSnippets]);
 
-  const slashMatches =
-    !slashDismissed &&
-    !contextMenuOpen &&
-    !ctxBreakdownOpen &&
-    !turnOutlineOpen &&
-    !configOpen &&
-    composerText.startsWith("/") &&
-    !composerText.includes(" ")
-      ? allSlashCommands.filter(
-          (c) =>
-            c.cmd.startsWith(composerText.toLowerCase()) ||
-            c.label.toLowerCase().includes(composerText.slice(1).toLowerCase())
-        )
-      : [];
+  const slashMatches = React.useMemo(() => {
+    if (
+      slashDismissed ||
+      contextMenuOpen ||
+      ctxBreakdownOpen ||
+      turnOutlineOpen ||
+      configOpen ||
+      !composerText.startsWith("/") ||
+      composerText.includes(" ")
+    ) {
+      return [];
+    }
+    const q = composerText.toLowerCase();
+    const qNoSlash = q.slice(1);
+    const matched = allSlashCommands.filter(
+      (c) =>
+        c.cmd.toLowerCase().startsWith(q) ||
+        (qNoSlash.length > 0 && c.label.toLowerCase().includes(qNoSlash))
+    );
+    // Strictly prioritize exact command match -> command prefix match -> label substring match
+    // so `/diff`, `/model`, `/mode` NEVER get hijacked by `/diff-scan` or `/compact`!
+    return [...matched].sort((a, b) => {
+      const rank = (c: (typeof allSlashCommands)[number]) => {
+        const lc = c.cmd.toLowerCase();
+        if (lc === q) return 0;
+        if (lc.startsWith(q)) return 1;
+        return 2;
+      };
+      return rank(a) - rank(b);
+    });
+  }, [slashDismissed, contextMenuOpen, ctxBreakdownOpen, turnOutlineOpen, configOpen, composerText, allSlashCommands]);
   const slashOpen = !harnessPeekOpen && slashMatches.length > 0;
   const safeSlashIdx = slashMatches.length > 0 ? Math.min(slashIdx, slashMatches.length - 1) : 0;
 
@@ -2104,6 +2157,78 @@ export const AgentDock: React.FC<{
     setComposerText("");
     setSlashIdx(0);
     if (composerRef.current) composerRef.current.style.height = "auto";
+    if (!item.isCustom && item.prompt === "__PARAM_MODEL__") {
+      if (composerText.trim().toLowerCase() === "/model") {
+        pushToast("info", `Active model: ${cfg.provider}/${cfg.customModelOverride.trim() || cfg.modelId || "auto"} — pass /model <slug> to switch`);
+      } else {
+        const seed = "/model ";
+        draftsByThreadRef.current[activeThread.id] = seed;
+        setComposerText(seed);
+        setComposerCursor(seed.length);
+        restoreFocusRaf(() => composerRef.current);
+      }
+      return;
+    }
+    if (!item.isCustom && item.prompt === "__PARAM_MODE__") {
+      if (composerText.trim().toLowerCase() === "/mode") {
+        pushToast("info", "Usage: /mode direct | planner-workers");
+      } else {
+        const seed = "/mode ";
+        draftsByThreadRef.current[activeThread.id] = seed;
+        setComposerText(seed);
+        setComposerCursor(seed.length);
+        restoreFocusRaf(() => composerRef.current);
+      }
+      return;
+    }
+    if (!item.isCustom && item.prompt === "__PARAM_POLICY__") {
+      if (composerText.trim().toLowerCase() === "/policy") {
+        pushToast("info", "Usage: /policy ask | auto-in-scope | full-auto-lab");
+      } else {
+        const seed = "/policy ";
+        draftsByThreadRef.current[activeThread.id] = seed;
+        setComposerText(seed);
+        setComposerCursor(seed.length);
+        restoreFocusRaf(() => composerRef.current);
+      }
+      return;
+    }
+    if (!item.isCustom && item.prompt === "__OPEN_DIFF__") {
+      const latestCp = checkpoints.find((cp) => cp.threadId === activeThread.id);
+      if (latestCp) {
+        openCheckpointDiff(latestCp.id);
+      } else if (shellMode === "harness") {
+        focusHarnessInspectorTab("changes");
+        pushToast("info", "Opened Changes inspector view");
+      } else {
+        useWorkbenchStore.getState().setLeftOpen(true);
+        setActiveView("git");
+        pushToast("info", "Opened Source Control diff view");
+      }
+      return;
+    }
+    if (!item.isCustom && item.prompt === "__UNDO_CHECKPOINT__") {
+      const latestRev = checkpoints.find((cp) => cp.threadId === activeThread.id && !cp.reverted);
+      if (latestRev) {
+        void revertCheckpointById(latestRev.id);
+      } else {
+        pushToast("info", "No active file checkpoints to revert in this session");
+      }
+      return;
+    }
+    if (!item.isCustom && item.prompt === "__STOP_RUN__") {
+      stopActiveRun();
+      pushToast("info", "Requested stop for active run");
+      return;
+    }
+    if (!item.isCustom && item.prompt === "__SHOW_HELP__") {
+      pushToast(
+        "info",
+        "Slash commands: /clear · /model <id> · /mode direct|plan|swarm · /policy ask|auto-in-scope|full-auto-lab · /swarm <objective> · /undo · /diff · /stop",
+        { durationMs: 9000 }
+      );
+      return;
+    }
     if (!item.isCustom && item.prompt === "__SWITCH_SWARM__") {
       updateActiveAgentConfig({ orchestrationMode: "planner-workers" });
       openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
@@ -2122,9 +2247,13 @@ export const AgentDock: React.FC<{
     } else if (compactingThreads[activeThread.id] || compactingThreadId) {
       pushToast("info", "Wait for thread compaction to finish before sending.");
     } else if (activeRunId) {
-      setQueuedPrompt(activeThread.id, item.prompt);
-      pushToast("info", `Queued ${item.cmd} — will send automatically when the current turn completes`);
-      announce(`Queued ${item.cmd} prompt for after current turn`);
+      const enqueued = enqueueThreadPrompt(activeThread.id, item.prompt);
+      if (enqueued) {
+        pushToast("info", `Queued ${item.cmd} — will send automatically when the current turn completes`);
+        announce(`Queued ${item.cmd} prompt for after current turn`);
+      } else {
+        pushToast("warning", "Follow-up queue is full (max 12 queued items)");
+      }
     } else {
       sendUserMessage(item.prompt);
     }
@@ -2423,12 +2552,14 @@ export const AgentDock: React.FC<{
           clearInput();
           return;
         }
-        const match = liveModels.find(
-          (m) =>
-            m.id.toLowerCase() === argStr.toLowerCase() ||
-            m.id.toLowerCase().includes(argStr.toLowerCase()) ||
-            (m.label || "").toLowerCase().includes(argStr.toLowerCase())
-        );
+        const lowerSlug = argStr.toLowerCase();
+        const match =
+          liveModels.find(
+            (m) => m.id.toLowerCase() === lowerSlug || (m.label || "").toLowerCase() === lowerSlug
+          ) ??
+          liveModels.find(
+            (m) => m.id.toLowerCase().includes(lowerSlug) || (m.label || "").toLowerCase().includes(lowerSlug)
+          );
         if (match) {
           updateActiveAgentConfig({ modelId: match.id, customModelOverride: "" });
           pushToast("success", `Switched model to ${match.label || match.id}`);
@@ -2494,7 +2625,11 @@ export const AgentDock: React.FC<{
         const latestCp = checkpoints.find((cp) => cp.threadId === activeThread.id);
         if (latestCp) {
           openCheckpointDiff(latestCp.id);
+        } else if (shellMode === "harness") {
+          focusHarnessInspectorTab("changes");
+          pushToast("info", "Opened Changes inspector view");
         } else {
+          useWorkbenchStore.getState().setLeftOpen(true);
           setActiveView("git");
           pushToast("info", "Opened Source Control diff view");
         }
@@ -2532,7 +2667,11 @@ export const AgentDock: React.FC<{
       return;
     }
     if (activeRunId) {
-      enqueueThreadPrompt(activeThread.id, trimmed);
+      const queued = enqueueThreadPrompt(activeThread.id, trimmed);
+      if (!queued) {
+        pushToast("warning", "Follow-up queue is full (max 12 queued items)");
+        return;
+      }
       draftsByThreadRef.current[activeThread.id] = "";
       setComposerText("");
       setComposerCursor(0);
@@ -2633,6 +2772,9 @@ export const AgentDock: React.FC<{
       const sym = chip.id.slice("refs:".length).trim();
       return Boolean(workspaceRoot && sym);
     }
+    if (chip.id.startsWith("paste:")) {
+      return false;
+    }
     if (chip.kind === "file") {
       return !isVirtualDiffPath(chip.detail);
     }
@@ -2732,6 +2874,9 @@ export const AgentDock: React.FC<{
       if (workspaceRoot && sym) {
         setCommandPaletteOpen(true, `#${sym}`);
       }
+      return;
+    }
+    if (chip.id.startsWith("paste:")) {
       return;
     }
     if (chip.kind === "file") {
@@ -3402,14 +3547,25 @@ export const AgentDock: React.FC<{
             </span>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
               {lyberAccountStatus.connected === false ? (
-                <button
-                  type="button"
-                  className="code-action-btn gold"
-                  disabled={signingInLyber}
-                  onClick={() => void signInWithLyberAccount()}
-                >
-                  {signingInLyber ? "Approve in browser…" : "Reconnect with Lyber.ai"}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="code-action-btn gold"
+                    disabled={signingInLyber}
+                    onClick={() => void signInWithLyberAccount()}
+                  >
+                    {signingInLyber ? "Approve in browser…" : "Reconnect with Lyber.ai"}
+                  </button>
+                  {signingInLyber && (
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() => void cancelLyberSignInAccount()}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </>
               ) : (
                 <button
                   type="button"
@@ -4281,7 +4437,7 @@ export const AgentDock: React.FC<{
                   Reset
                 </button>
               </div>
-            ) : liveModels.length > 0 ? (
+            ) : (remoteModelsByProvider[cfg.provider]?.length ?? 0) > 0 || liveModels.length > 0 ? (
               <ModelPickerPopover
                 providerId={cfg.provider}
                 models={remoteModelsByProvider[cfg.provider] ?? liveModels}
@@ -6043,6 +6199,8 @@ export const AgentDock: React.FC<{
                                 aria-label={`Approve ${tc.toolName} once`}
                                 onClick={() => {
                                   resolveToolApproval(tc.approvalId!, true);
+                                  setDenyFeedbackApprovalId(null);
+                                  setDenyFeedbackText("");
                                   restoreFocusRaf(() => composerRef.current);
                                 }}
                               >
@@ -6057,6 +6215,8 @@ export const AgentDock: React.FC<{
                                 title="Approve this tool AND switch this thread to Full Auto (Always Allow · Zero Permission Prompts)"
                                 onClick={() => {
                                   if (approvingFullAutoIdsRef.current.has(tc.approvalId!)) return;
+                                  setDenyFeedbackApprovalId(null);
+                                  setDenyFeedbackText("");
                                   void handleApproveAndFullAutoSafe(tc.approvalId!, activeThread.id).then(() => {
                                     if (mountedRef.current) {
                                       pushToast("success", "Approved & switched to Full Auto (Always Allow)");
@@ -6085,7 +6245,8 @@ export const AgentDock: React.FC<{
                               </button>
                               <button
                                 type="button"
-                                className={`pill-btn ${denyFeedbackApprovalId === tc.approvalId ? "active" : ""}`}
+                                className={`pill-btn ${denyFeedbackApprovalId === tc.approvalId ? "gold-outline" : ""}`}
+                                aria-expanded={denyFeedbackApprovalId === tc.approvalId}
                                 aria-label={`Deny ${tc.toolName} with steering feedback`}
                                 title="Reject this tool call and tell the agent how to adjust its approach"
                                 onClick={() => {
@@ -6120,8 +6281,11 @@ export const AgentDock: React.FC<{
                                       restoreFocusRaf(() => composerRef.current);
                                     } else if (e.key === "Escape") {
                                       e.preventDefault();
+                                      e.stopPropagation();
+                                      e.nativeEvent.stopPropagation();
                                       setDenyFeedbackApprovalId(null);
                                       setDenyFeedbackText("");
+                                      restoreFocusRaf(() => composerRef.current);
                                     }
                                   }}
                                 />
@@ -9179,7 +9343,7 @@ export const AgentDock: React.FC<{
                     : pastedText;
                 attachContextChip({
                   id: `paste:${Date.now()}-${uid}`,
-                  kind: "file",
+                  kind: "target",
                   label: `Pasted text (${linesCount}L · ${kb} KB)`,
                   detail: `${linesCount} lines`,
                   payload: `[Pasted text (${linesCount} lines, ${kb} KB)]\n\`\`\`\n${bounded}\n\`\`\``,
@@ -9243,7 +9407,25 @@ export const AgentDock: React.FC<{
               }
               if (e.key === "Enter" && !isImeComposing(e)) {
                 e.preventDefault();
-                runSlashCommand(slashMatches[safeSlashIdx] ?? slashMatches[0]);
+                const trimmedVal = composerText.trim().toLowerCase();
+                const picked = slashMatches[safeSlashIdx] ?? slashMatches[0];
+                const isInteractiveExact = [
+                  "/clear",
+                  "/new",
+                  "/model",
+                  "/mode",
+                  "/policy",
+                  "/stop",
+                  "/cancel",
+                  "/undo",
+                  "/diff",
+                  "/help",
+                ].includes(trimmedVal);
+                if (isInteractiveExact && picked && picked.cmd.toLowerCase() !== trimmedVal) {
+                  handleSend();
+                } else {
+                  runSlashCommand(picked);
+                }
                 return;
               }
               if (e.key === "Escape") {

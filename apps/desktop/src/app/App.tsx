@@ -48,6 +48,10 @@ export const App: React.FC = () => {
     dbHealth,
     sqliteCorruptColumns,
     acknowledgeCorruptColumnsAndResumeSave,
+    pendingEditorDrafts,
+    restoreEditorDrafts,
+    discardEditorDrafts,
+    openSettingsAtSection,
     activeThreadPolicy,
     settings,
     osLocale,
@@ -79,6 +83,10 @@ export const App: React.FC = () => {
       dbHealth: s.dbHealth,
       sqliteCorruptColumns: s.sqliteCorruptColumns,
       acknowledgeCorruptColumnsAndResumeSave: s.acknowledgeCorruptColumnsAndResumeSave,
+      pendingEditorDrafts: s.pendingEditorDrafts,
+      restoreEditorDrafts: s.restoreEditorDrafts,
+      discardEditorDrafts: s.discardEditorDrafts,
+      openSettingsAtSection: s.openSettingsAtSection,
       activeThreadPolicy:
         s.threads.find((t) => t.id === s.activeThreadId)?.config.policy ??
         s.settings.defaultExecutionPolicy ??
@@ -1547,6 +1555,16 @@ export const App: React.FC = () => {
               ? `SQLite database boot error — session changes are in-memory only: ${dbHealth.error ?? "unavailable"}`
               : `Autosave paused: malformed SQLite snapshot column${sqliteCorruptColumns.length === 1 ? "" : "s"} (${sqliteCorruptColumns.join(", ")}) detected to protect stored data.`}
           </span>
+          {!dbHealth.ok && (
+            <button
+              type="button"
+              className="pill-btn gold"
+              style={{ fontSize: "var(--fs-2xs)", padding: "2px 8px" }}
+              onClick={() => openSettingsAtSection("data")}
+            >
+              Open DB Recovery
+            </button>
+          )}
           {dbHealth.ok && sqliteCorruptColumns.length > 0 && (
             <button
               type="button"
@@ -1557,6 +1575,48 @@ export const App: React.FC = () => {
               Acknowledge & Resume Autosave
             </button>
           )}
+        </div>
+      )}
+
+      {shellMode === "harness" && pendingEditorDrafts.length > 0 && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "4px 12px",
+            background: "var(--accent-gold-wash)",
+            borderBottom: "1px solid var(--accent-gold-edge)",
+            fontSize: "var(--fs-2xs)",
+            color: "var(--ink-primary)",
+            flexShrink: 0,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>
+            Recovered <strong>{pendingEditorDrafts.length}</strong> unsaved editor draft
+            {pendingEditorDrafts.length === 1 ? "" : "s"} from a prior session.
+          </span>
+          <div style={{ display: "inline-flex", gap: 6 }}>
+            <button
+              type="button"
+              className="pill-btn gold-outline"
+              style={{ fontSize: "var(--fs-2xs)", padding: "2px 8px" }}
+              onClick={() => void restoreEditorDrafts()}
+            >
+              Restore Drafts
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ fontSize: "var(--fs-2xs)", padding: "2px 8px" }}
+              onClick={() => void discardEditorDrafts()}
+            >
+              Discard
+            </button>
+          </div>
         </div>
       )}
 

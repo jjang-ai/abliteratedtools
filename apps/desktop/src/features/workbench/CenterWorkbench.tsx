@@ -614,9 +614,6 @@ const RepeaterAndDecoderView: React.FC = () => {
 
   const [enforceScope, setEnforceScope] = useState(true);
   const [allowInsecureTls, setAllowInsecureTls] = useState(Boolean(settings.proxyAllowInsecureTls));
-  useEffect(() => {
-    setAllowInsecureTls(Boolean(settings.proxyAllowInsecureTls));
-  }, [settings.proxyAllowInsecureTls]);
   const [followRedirects, setFollowRedirects] = useState(false);
   const [preserveRawPath, setPreserveRawPath] = useState(false);
   const [http1Only, setHttp1Only] = useState(false);
@@ -648,10 +645,14 @@ const RepeaterAndDecoderView: React.FC = () => {
   };
 
   useEffect(() => {
+    refreshRoleSessions();
+  }, [workspaceRoot, activeThreadIdForRoles]);
+
+  useEffect(() => {
     if (roleSessionsOpen) {
       refreshRoleSessions();
     }
-  }, [roleSessionsOpen, workspaceRoot, activeThreadIdForRoles]);
+  }, [roleSessionsOpen]);
 
   const applyParsedRepeaterPaste = (raw: string): boolean => {
     const parsed = parseRepeaterPasteInput(raw);
@@ -1367,10 +1368,7 @@ const RepeaterAndDecoderView: React.FC = () => {
           type="button"
           className={`pill-btn ${roleSessionsOpen ? "gold-outline" : ""}`}
           aria-expanded={roleSessionsOpen}
-          onClick={() => {
-            setRoleSessionsOpen((v) => !v);
-            refreshRoleSessions();
-          }}
+          onClick={() => setRoleSessionsOpen((v) => !v)}
           title="Inspect & inject active agent http_role_session auth jars (cookies + Authorization headers)"
         >
           <span>Roles{roleSessions.length > 0 ? ` (${roleSessions.length})` : ""}</span>
@@ -1586,8 +1584,8 @@ const RepeaterAndDecoderView: React.FC = () => {
                   <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
                     <strong className="mono">{rs.roleName}</strong>
                     <span className="mono" style={{ color: "var(--ink-muted)" }}>{rs.origin}</span>
-                    <span className="tag-pill">{rs.cookieCount} cookie{rs.cookieCount === 1 ? "" : "s"}</span>
-                    {rs.authHeaderPreview && <span className="tag-pill">{rs.authHeaderPreview}</span>}
+                    <span className="ui-mini-badge">{rs.cookieCount} cookie{rs.cookieCount === 1 ? "" : "s"}</span>
+                    {rs.authHeaderPreview && <span className="ui-mini-badge">{rs.authHeaderPreview}</span>}
                   </div>
                   <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
                     <button
@@ -5269,11 +5267,6 @@ export const CenterWorkbench: React.FC = () => {
         }
         if (tab.id === splitTabId) {
           activeSplitPaths.add(tab.filePath);
-          try {
-            activeUris.add(monaco.Uri.parse(toMonacoFileUri(tab.filePath, true)).toString());
-          } catch {
-            // ignore malformed URI
-          }
         }
       }
     }
@@ -9047,6 +9040,44 @@ export const CenterWorkbench: React.FC = () => {
         );
       })()}
 
+      {pendingEditorDrafts.length > 0 && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "5px 10px",
+            background: "var(--accent-gold-wash)",
+            borderBottom: "1px solid var(--accent-gold-edge)",
+            fontSize: "var(--fs-xs)",
+            flexWrap: "wrap",
+            flexShrink: 0,
+          }}
+        >
+          <span>
+            Recovered <strong>{pendingEditorDrafts.length}</strong> unsaved editor draft{pendingEditorDrafts.length === 1 ? "" : "s"} from a prior session.
+          </span>
+          <div style={{ display: "inline-flex", gap: 6 }}>
+            <button
+              type="button"
+              className="pill-btn gold-outline"
+              onClick={() => void restoreEditorDrafts()}
+            >
+              Restore Drafts
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={() => void discardEditorDrafts()}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
       {!activeTab ? (
         <div
           style={{
@@ -11953,43 +11984,6 @@ export const CenterWorkbench: React.FC = () => {
             </div>
           )}
 
-          {pendingEditorDrafts.length > 0 && (
-            <div
-              role="status"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                padding: "5px 10px",
-                background: "var(--accent-gold-wash)",
-                borderBottom: "1px solid var(--accent-gold-edge)",
-                fontSize: "var(--fs-xs)",
-                flexWrap: "wrap",
-              }}
-            >
-              <span>
-                Recovered <strong>{pendingEditorDrafts.length}</strong> unsaved editor draft{pendingEditorDrafts.length === 1 ? "" : "s"} from a prior session.
-              </span>
-              <div style={{ display: "inline-flex", gap: 6 }}>
-                <button
-                  type="button"
-                  className="pill-btn gold-outline"
-                  onClick={() => void restoreEditorDrafts()}
-                >
-                  Restore Drafts
-                </button>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => void discardEditorDrafts()}
-                >
-                  Discard
-                </button>
-              </div>
-            </div>
-          )}
-
           <div
             ref={splitContainerRef}
             style={{
@@ -12009,6 +12003,7 @@ export const CenterWorkbench: React.FC = () => {
               <Editor
                 height="100%"
                 keepCurrentModel={true}
+                saveViewState={false}
                 path={activeTab.filePath ? toMonacoFileUri(activeTab.filePath, false) : undefined}
                 language={activeTab.language ?? "plaintext"}
                 value={activeTab.content ?? ""}
@@ -12019,12 +12014,17 @@ export const CenterWorkbench: React.FC = () => {
                   const mountedModel = editor.getModel();
                   const expectedContent = activeTab.content ?? "";
                   if (mountedModel && mountedModel.getValue() !== expectedContent) {
-                    // Use pushEditOperations so Cmd+Z undo history survives external reloads/syncs!
-                    mountedModel.pushEditOperations(
-                      [],
-                      [{ range: mountedModel.getFullModelRange(), text: expectedContent }],
-                      () => null
-                    );
+                    if (activeTab.dirty) {
+                      mountedModel.pushStackElement();
+                      mountedModel.pushEditOperations(
+                        [],
+                        [{ range: mountedModel.getFullModelRange(), text: expectedContent }],
+                        () => null
+                      );
+                      mountedModel.pushStackElement();
+                    } else {
+                      mountedModel.setValue(expectedContent);
+                    }
                   }
                   restoreMonacoViewState(activeTab.filePath ? `primary:${activeTab.filePath}` : undefined, editor);
                   setPrimaryCursorLine(editor.getPosition()?.lineNumber ?? 1);
@@ -12477,15 +12477,8 @@ export const CenterWorkbench: React.FC = () => {
                   <Editor
                     height="100%"
                     keepCurrentModel={true}
-                    path={
-                      splitTab.filePath
-                        ? toMonacoFileUri(
-                            splitTab.filePath,
-                            // Share the exact same Monaco ITextModel when both panes edit the same file!
-                            splitTab.filePath !== activeTab.filePath
-                          )
-                        : undefined
-                    }
+                    saveViewState={false}
+                    path={splitTab.filePath ? toMonacoFileUri(splitTab.filePath, false) : undefined}
                     language={splitTab.language ?? "plaintext"}
                     value={splitTab.content ?? ""}
                     theme={`abliterated-${resolvedThemeId}`}
@@ -12495,11 +12488,17 @@ export const CenterWorkbench: React.FC = () => {
                       const mountedSplitModel = editor.getModel();
                       const expectedSplitContent = splitTab.content ?? "";
                       if (mountedSplitModel && mountedSplitModel.getValue() !== expectedSplitContent) {
-                        mountedSplitModel.pushEditOperations(
-                          [],
-                          [{ range: mountedSplitModel.getFullModelRange(), text: expectedSplitContent }],
-                          () => null
-                        );
+                        if (splitTab.dirty) {
+                          mountedSplitModel.pushStackElement();
+                          mountedSplitModel.pushEditOperations(
+                            [],
+                            [{ range: mountedSplitModel.getFullModelRange(), text: expectedSplitContent }],
+                            () => null
+                          );
+                          mountedSplitModel.pushStackElement();
+                        } else {
+                          mountedSplitModel.setValue(expectedSplitContent);
+                        }
                       }
                       restoreMonacoViewState(splitTab.filePath ? `split:${splitTab.filePath}` : undefined, editor);
                       setSplitMountNonce((n) => n + 1);

@@ -260,68 +260,131 @@ pub struct LabBrowserSession {
     pub started_at: String,
 }
 
-static ACTIVE_LAB_BROWSERS: std::sync::OnceLock<std::sync::Mutex<Vec<LabBrowserSession>>> =
+struct TrackedLabBrowser {
+    meta: LabBrowserSession,
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+}
+
+static ACTIVE_LAB_BROWSERS: std::sync::OnceLock<std::sync::Mutex<Vec<TrackedLabBrowser>>> =
     std::sync::OnceLock::new();
 
-fn active_lab_browsers() -> &'static std::sync::Mutex<Vec<LabBrowserSession>> {
+fn active_lab_browsers() -> &'static std::sync::Mutex<Vec<TrackedLabBrowser>> {
     ACTIVE_LAB_BROWSERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn resolve_lab_browser_profile_dir(workspace_root: Option<&str>) -> PathBuf {
+    let base_profile_dir = resolve_private_lab_browser_dir();
+    if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let canonical = std::fs::canonicalize(ws)
+            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
+            .unwrap_or_else(|_| {
+                abliterated_platform::normalize_path_for_compare(std::path::Path::new(ws))
+            });
+        let mut h = Sha256::new();
+        h.update(canonical.to_string_lossy().as_bytes());
+        let tag = hex::encode(h.finalize());
+        base_profile_dir.join(format!("ws-{}", &tag[..12]))
+    } else {
+        // Dedicated default subdir so resetting with no open workspace NEVER wipes sibling `ws-*` profiles.
+        base_profile_dir.join("default")
+    }
+}
+
+fn terminate_and_reap_tracked_browser(entry: TrackedLabBrowser) {
+    let pid = entry.meta.pid;
+    let child_opt = entry
+        .child
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let Some(mut child) = child_opt else {
+        abliterated_platform::unregister_active_child_pgid(pid);
+        return;
+    };
+    // Because we still hold the unreaped `Child`, the OS cannot have recycled `pid` yet.
+    // If `try_wait` already reaped it, skip signaling completely.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        abliterated_platform::unregister_active_child_pgid(pid);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pgid = pid as libc::pid_t;
+        if pgid > 0 {
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGTERM);
+                let _ = libc::kill(pgid, libc::SIGTERM);
+            }
+        }
+        let mut exited = false;
+        for _ in 0..30 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !exited {
+            if pgid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                    let _ = libc::kill(pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    abliterated_platform::unregister_active_child_pgid(pid);
 }
 
 pub fn list_lab_browser_sessions() -> Vec<LabBrowserSession> {
     active_lab_browsers()
         .lock()
-        .map(|g| g.clone())
+        .map(|g| g.iter().map(|t| t.meta.clone()).collect())
         .unwrap_or_default()
 }
 
 pub fn kill_lab_browser_sessions(pid_filter: Option<u32>) -> usize {
-    let targets: Vec<u32> = if let Ok(mut g) = active_lab_browsers().lock() {
+    let targets: Vec<TrackedLabBrowser> = if let Ok(mut g) = active_lab_browsers().lock() {
         let mut matched = Vec::new();
-        g.retain(|s| {
-            let kill = pid_filter.is_none_or(|target| target == s.pid);
-            if kill {
-                matched.push(s.pid);
-                false
+        let mut i = 0;
+        while i < g.len() {
+            if pid_filter.is_none_or(|target| target == g[i].meta.pid) {
+                matched.push(g.remove(i));
             } else {
-                true
+                i += 1;
             }
-        });
+        }
         matched
     } else {
         Vec::new()
     };
-    for pid in &targets {
-        abliterated_platform::unregister_active_child_pgid(*pid);
-        #[cfg(unix)]
-        unsafe {
-            let pgid = *pid as libc::pid_t;
-            if pgid > 0 {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
-                let _ = libc::kill(pgid, libc::SIGTERM);
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .status();
-        }
+    let count = targets.len();
+    for entry in targets {
+        terminate_and_reap_tracked_browser(entry);
     }
-    targets.len()
+    count
 }
 
 pub fn reset_lab_browser_profile(workspace_root: Option<&str>) -> Result<String, String> {
     let base_profile_dir = resolve_private_lab_browser_dir();
-    let profile_dir = if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut h = Sha256::new();
-        h.update(ws.as_bytes());
-        let tag = hex::encode(h.finalize());
-        base_profile_dir.join(format!("ws-{}", &tag[..12]))
-    } else {
-        base_profile_dir
-    };
+    if let Ok(base_meta) = std::fs::symlink_metadata(&base_profile_dir) {
+        if base_meta.file_type().is_symlink() {
+            return Err("Refusing to reset browser profile under symlinked cache root.".into());
+        }
+    }
+    let profile_dir = resolve_lab_browser_profile_dir(workspace_root);
     let target_str = profile_dir.to_string_lossy().to_string();
-    // Kill any live Lab Browser sessions holding locks on this profile directory first.
+    // Synchronously terminate & reap any live Lab Browser sessions holding locks on this profile first.
     let pids_to_kill: Vec<u32> = list_lab_browser_sessions()
         .into_iter()
         .filter(|s| s.profile_dir == target_str)
@@ -335,8 +398,27 @@ pub fn reset_lab_browser_profile(workspace_root: Option<&str>) -> Result<String,
             return Err("Refusing to reset symlinked browser profile path.".into());
         }
         if meta.is_dir() {
-            std::fs::remove_dir_all(&profile_dir)
-                .map_err(|e| format!("Failed clearing browser profile {}: {e}", profile_dir.display()))?;
+            let mut last_err = None;
+            for attempt in 0..3 {
+                match std::fs::remove_dir_all(&profile_dir) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                    }
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(format!(
+                    "Failed clearing browser profile {}: {e}",
+                    profile_dir.display()
+                ));
+            }
         }
     }
     if let Some(parent) = profile_dir.parent() {
@@ -396,16 +478,8 @@ pub fn launch_lab_browser_for_workspace(
     };
 
     // Place untrusted browser profile inside a user-private cache directory (separate from credential app_data_dir),
-    // partitioned per workspace hash so cookies/sessions never bleed across client engagements.
-    let base_profile_dir = resolve_private_lab_browser_dir();
-    let profile_dir = if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut h = Sha256::new();
-        h.update(ws.as_bytes());
-        let tag = hex::encode(h.finalize());
-        base_profile_dir.join(format!("ws-{}", &tag[..12]))
-    } else {
-        base_profile_dir
-    };
+    // partitioned per canonical workspace hash (or `default/` when no workspace is open) so cookies/sessions never bleed.
+    let profile_dir = resolve_lab_browser_profile_dir(workspace_root);
     if let Some(parent) = profile_dir.parent() {
         let _ = abliterated_platform::ensure_private_dir(parent, "lab browser cache root");
     }
@@ -463,9 +537,10 @@ pub fn launch_lab_browser_for_workspace(
     }
 
     match cmd.spawn() {
-        Ok(mut child) => {
+        Ok(child) => {
             let pid = child.id();
             abliterated_platform::register_active_child_pgid(pid);
+            let child_arc = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
             let session_entry = LabBrowserSession {
                 pid,
                 browser_name: browser_name.to_string(),
@@ -475,18 +550,52 @@ pub fn launch_lab_browser_for_workspace(
                 started_at: chrono::Utc::now().to_rfc3339(),
             };
             if let Ok(mut g) = active_lab_browsers().lock() {
-                g.push(session_entry);
-            }
-            // Reap spawned browser process asynchronously so exited children never accumulate as zombies
-            let _ = std::thread::Builder::new()
-                .name("lab-browser-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                    abliterated_platform::unregister_active_child_pgid(pid);
-                    if let Ok(mut g) = active_lab_browsers().lock() {
-                        g.retain(|s| s.pid != pid);
-                    }
+                g.push(TrackedLabBrowser {
+                    meta: session_entry.clone(),
+                    child: std::sync::Arc::clone(&child_arc),
                 });
+            }
+            // Reap spawned browser process safely without ever releasing the PID before removing
+            // it from ACTIVE_LAB_BROWSERS (eliminating PID-reuse kill hazards).
+            let reaper_child = std::sync::Arc::clone(&child_arc);
+            let spawn_res = std::thread::Builder::new()
+                .name("lab-browser-reaper".into())
+                .spawn(move || loop {
+                    let done = match reaper_child.lock() {
+                        Ok(mut g) => match g.as_mut() {
+                            Some(c) => match c.try_wait() {
+                                Ok(Some(_)) | Err(_) => {
+                                    // Remove from tracking BEFORE dropping `Child` handle
+                                    if let Ok(mut list) = active_lab_browsers().lock() {
+                                        list.retain(|s| s.meta.pid != pid);
+                                    }
+                                    abliterated_platform::unregister_active_child_pgid(pid);
+                                    *g = None;
+                                    true
+                                }
+                                Ok(None) => false,
+                            },
+                            None => true,
+                        },
+                        Err(_) => true,
+                    };
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                });
+            if let Err(err) = spawn_res {
+                // If the OS cannot spawn the reaper thread, terminate & reap immediately rather than leaking the PID.
+                let _ = kill_lab_browser_sessions(Some(pid));
+                return LabBrowserLaunchResult {
+                    ok: false,
+                    browser_name: browser_name.to_string(),
+                    binary_path: bin.to_string_lossy().to_string(),
+                    proxy_url,
+                    profile_dir: profile_dir.to_string_lossy().to_string(),
+                    error: Some(format!("Failed spawning Lab Browser monitor thread: {err}")),
+                };
+            }
             LabBrowserLaunchResult {
                 ok: true,
                 browser_name: browser_name.to_string(),
@@ -520,5 +629,16 @@ mod tests {
         let bad_port = launch_lab_browser("127.0.0.1", 0, None);
         assert!(!bad_port.ok);
         assert!(bad_port.error.unwrap_or_default().contains("1 and 65535"));
+    }
+
+    #[test]
+    fn default_browser_profile_is_isolated_from_workspace_profiles() {
+        let base = resolve_private_lab_browser_dir();
+        let def = resolve_lab_browser_profile_dir(None);
+        let ws = resolve_lab_browser_profile_dir(Some("/tmp/sample-engagement"));
+        assert_eq!(def, base.join("default"));
+        assert_ne!(def, base);
+        assert_ne!(def, ws);
+        assert!(ws.file_name().unwrap().to_string_lossy().starts_with("ws-"));
     }
 }

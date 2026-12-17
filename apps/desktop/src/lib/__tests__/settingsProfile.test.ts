@@ -83,6 +83,36 @@ test("sanitizeAppSettings validates sticky scroll, render whitespace, and bracke
   assert.equal(fallback.editorBracketPairGuides, true);
 });
 
+test("sanitizeAppSettings preserves desktopNotificationsEnabled and sanitizes defaultModelByProvider", () => {
+  const updated = sanitizeAppSettings(
+    {
+      desktopNotificationsEnabled: false,
+      defaultModelByProvider: {
+        lyber: "cyberseek-1214",
+        openai: "  gpt-5  ",
+        // invalid provider key and empty/control-char model IDs must be rejected
+        ["evil-provider" as never]: "bad-model",
+        anthropic: "",
+        gemini: "bad\nmodel",
+      },
+    },
+    BASE_SETTINGS
+  );
+  assert.equal(updated.desktopNotificationsEnabled, false);
+  assert.deepEqual(updated.defaultModelByProvider, {
+    lyber: "cyberseek-1214",
+    openai: "gpt-5",
+  });
+
+  // Subsequent unrelated patch must preserve false notification preference and provider defaults
+  const patched = sanitizeAppSettings({ uiZoom: 105 }, updated);
+  assert.equal(patched.desktopNotificationsEnabled, false);
+  assert.deepEqual(patched.defaultModelByProvider, {
+    lyber: "cyberseek-1214",
+    openai: "gpt-5",
+  });
+});
+
 test("portable settings profile exports, imports, and rejects invalid whitespace values", () => {
   const custom: AppSettings = {
     ...BASE_SETTINGS,

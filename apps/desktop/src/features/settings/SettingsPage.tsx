@@ -423,6 +423,7 @@ export const SettingsPage: React.FC = () => {
   const [savingHeadersProvider, setSavingHeadersProvider] = useState<string | null>(null);
   const [labBrowserSessions, setLabBrowserSessions] = useState<Array<{ pid: number; browserName: string; proxyUrl: string }>>([]);
   const [confirmQuarantineDb, setConfirmQuarantineDb] = useState(false);
+  const [confirmClearHeadersProvider, setConfirmClearHeadersProvider] = useState<string | null>(null);
 
   const refreshLabBrowserSessions = () => {
     void ipc
@@ -435,7 +436,18 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     refreshLabBrowserSessions();
+    const onFocus = () => refreshLabBrowserSessions();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
+
+  useEffect(() => {
+    if (section === "proxy") {
+      refreshLabBrowserSessions();
+    }
+  }, [section]);
 
   useEffect(() => {
     let active = true;
@@ -450,25 +462,31 @@ export const SettingsPage: React.FC = () => {
     };
   }, []);
 
-  const handleSaveCustomHeaders = async (providerId: string, providerName: string) => {
+  const handleSaveCustomHeaders = async (providerId: string, providerName: string, clearAll = false) => {
     if (savingHeadersProvider === providerId) return;
-    const raw = headerDraftsByProvider[providerId] ?? "";
+    const raw = clearAll ? "" : (headerDraftsByProvider[providerId] ?? "");
     const parsed: Array<{ name: string; value: string }> = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const idx = trimmed.indexOf(":");
-      if (idx <= 0) {
-        pushToast("error", `Invalid header line (expected "Header-Name: value"): ${trimmed.slice(0, 60)}`);
+    if (!clearAll) {
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const idx = trimmed.indexOf(":");
+        if (idx <= 0) {
+          pushToast("error", `Invalid header line (expected "Header-Name: value"): ${trimmed.slice(0, 60)}`);
+          return;
+        }
+        const k = trimmed.slice(0, idx).trim();
+        const v = trimmed.slice(idx + 1).trim();
+        if (!k || !v) {
+          pushToast("error", `Header name and value must both be non-empty on: ${trimmed.slice(0, 60)}`);
+          return;
+        }
+        parsed.push({ name: k, value: v });
+      }
+      if (parsed.length === 0) {
+        pushToast("warning", "Enter at least one Header-Name: value line, or click Clear All Headers.");
         return;
       }
-      const k = trimmed.slice(0, idx).trim();
-      const v = trimmed.slice(idx + 1).trim();
-      if (!k || !v) {
-        pushToast("error", `Header name and value must both be non-empty on: ${trimmed.slice(0, 60)}`);
-        return;
-      }
-      parsed.push({ name: k, value: v });
     }
     setSavingHeadersProvider(providerId);
     try {
@@ -480,12 +498,13 @@ export const SettingsPage: React.FC = () => {
         delete copy[providerId];
         return copy;
       });
+      setConfirmClearHeadersProvider(null);
       setOpenHeaderEditorProvider(null);
       pushToast(
         "success",
         updated.length > 0
           ? `Saved ${updated.length} custom header${updated.length === 1 ? "" : "s"} for ${providerName}`
-          : `Cleared custom headers for ${providerName}`
+          : `Cleared all custom headers for ${providerName}`
       );
       announce(`Updated custom HTTP headers for ${providerName}`);
     } catch (err) {
@@ -4055,12 +4074,13 @@ export const SettingsPage: React.FC = () => {
                       )}
                         <button
                           type="button"
-                          className={`pill-btn ${openHeaderEditorProvider === p.id ? "active" : ""}`}
+                          className={`pill-btn ${openHeaderEditorProvider === p.id ? "gold-outline" : ""}`}
                           aria-expanded={openHeaderEditorProvider === p.id}
                           title={`Configure extra HTTP headers sent to ${p.name} (e.g. api-key, HTTP-Referer, X-Title, gateway auth)`}
-                          onClick={() =>
-                            setOpenHeaderEditorProvider((cur) => (cur === p.id ? null : p.id))
-                          }
+                          onClick={() => {
+                            setConfirmClearHeadersProvider(null);
+                            setOpenHeaderEditorProvider((cur) => (cur === p.id ? null : p.id));
+                          }}
                         >
                           <span>
                             Headers
@@ -4115,7 +4135,7 @@ export const SettingsPage: React.FC = () => {
                         padding: "8px 10px",
                         borderRadius: 5,
                         background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-subtle)",
+                        border: "1px solid var(--border-hairline)",
                         display: "flex",
                         flexDirection: "column",
                         gap: 6,
@@ -4131,7 +4151,7 @@ export const SettingsPage: React.FC = () => {
                       {(customHeaderSummaries[p.id]?.length ?? 0) > 0 && (
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                           {customHeaderSummaries[p.id].map((h) => (
-                            <span key={h.name} className="tag-pill" title={`${h.name}: ${h.maskedHint}`}>
+                            <span key={h.name} className="ui-mini-badge" title={`${h.name}: ${h.maskedHint}`}>
                               {h.name}: {h.maskedHint}
                             </span>
                           ))}
@@ -4150,21 +4170,56 @@ export const SettingsPage: React.FC = () => {
                       />
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span style={{ color: "var(--ink-muted)" }}>
-                          Leave empty and click Save to clear all saved headers for {p.name}.
+                          Replaces all saved headers for {p.name} — include every header you want to keep.
                         </span>
-                        <div style={{ display: "inline-flex", gap: 6 }}>
+                        <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+                          {(customHeaderSummaries[p.id]?.length ?? 0) > 0 &&
+                            (confirmClearHeadersProvider === p.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  onClick={() => setConfirmClearHeadersProvider(null)}
+                                >
+                                  Keep
+                                </button>
+                                <button
+                                  type="button"
+                                  className="pill-btn danger"
+                                  disabled={savingHeadersProvider === p.id}
+                                  onClick={() => void handleSaveCustomHeaders(p.id, p.name, true)}
+                                >
+                                  Confirm Clear All
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="pill-btn danger"
+                                disabled={savingHeadersProvider === p.id}
+                                onClick={() => setConfirmClearHeadersProvider(p.id)}
+                              >
+                                Clear All Headers
+                              </button>
+                            ))}
                           <button
                             type="button"
                             className="pill-btn"
-                            onClick={() => setOpenHeaderEditorProvider(null)}
+                            onClick={() => {
+                              setConfirmClearHeadersProvider(null);
+                              setOpenHeaderEditorProvider(null);
+                            }}
                           >
                             Cancel
                           </button>
                           <button
                             type="button"
                             className="pill-btn gold-outline"
-                            disabled={savingHeadersProvider === p.id}
-                            onClick={() => void handleSaveCustomHeaders(p.id, p.name)}
+                            disabled={
+                              savingHeadersProvider === p.id ||
+                              !(headerDraftsByProvider[p.id] ?? "").trim()
+                            }
+                            onClick={() => void handleSaveCustomHeaders(p.id, p.name, false)}
                           >
                             {savingHeadersProvider === p.id ? "Saving…" : "Save Headers"}
                           </button>
@@ -5723,7 +5778,7 @@ export const SettingsPage: React.FC = () => {
                 <div style={{ minWidth: 0 }}>
                   <div className="eyebrow">Mounted External Folders ({mountedFolders.length})</div>
                   <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
-                    External directories granted to this workspace via agent <code className="inline-code">workbench_control(mount_folder)</code>.
+                    External directories attached to this workspace via <strong>+ Mount Folder…</strong> or agent <code className="inline-code">workbench_control(mount_folder)</code>.
                   </div>
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -6056,12 +6111,21 @@ export const SettingsPage: React.FC = () => {
                   <button
                     type="button"
                     className="pill-btn"
-                    title="Close any active Lab Browser for this workspace and wipe its isolated cookies/storage profile"
+                    title={
+                      workspaceRoot
+                        ? "Close any active Lab Browser for this workspace and wipe its isolated cookies/storage profile"
+                        : "Close any active default Lab Browser and wipe its isolated default profile"
+                    }
                     onClick={async () => {
                       try {
                         await ipc.resetLabBrowserProfile(workspaceRoot || null);
                         refreshLabBrowserSessions();
-                        pushToast("success", "Reset isolated Lab Browser profile for active workspace");
+                        pushToast(
+                          "success",
+                          workspaceRoot
+                            ? "Reset isolated Lab Browser profile for active workspace"
+                            : "Reset isolated default Lab Browser profile"
+                        );
                       } catch (err) {
                         pushToast("error", `Failed resetting browser profile: ${String(err)}`);
                       }
@@ -6406,7 +6470,7 @@ export const SettingsPage: React.FC = () => {
                       title="Copy curl --cacert & --proxy invocation for CLI testing through local MITM proxy"
                       onClick={() => {
                         const url = formatProxyUrlForShell(settings.proxyHost, settings.proxyPort);
-                        const cmd = `curl --proxy '${url}' --cacert "${caStatus.certPath}" https://example.com`;
+                        const cmd = `curl --proxy "${url}" --cacert "${caStatus.certPath}" https://example.com`;
                         void copyTextToClipboard(cmd).then((ok) => {
                           if (mountedRef.current) {
                             pushToast(ok ? "success" : "error", ok ? "Copied curl --cacert command" : "Copy failed");
@@ -7656,6 +7720,8 @@ export const SettingsPage: React.FC = () => {
                   disabled={storageBusy || !storageStats}
                   title="Write a hot, WAL-consistent SQLite backup snapshot (.db) via VACUUM INTO"
                   onClick={async () => {
+                    if (storageBusy) return;
+                    setStorageBusy(true);
                     try {
                       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
                       const dest = await ipc.pickSaveReportPath(
@@ -7664,9 +7730,15 @@ export const SettingsPage: React.FC = () => {
                       );
                       if (!dest) return;
                       const bytes = await ipc.backupDatabase(dest);
-                      pushToast("success", `Saved SQLite backup (${formatBytes(bytes)})`);
+                      if (mountedRef.current) {
+                        pushToast("success", `Saved SQLite backup (${formatBytes(bytes)})`);
+                      }
                     } catch (err) {
-                      pushToast("error", `SQLite backup failed: ${String(err)}`);
+                      if (mountedRef.current) {
+                        pushToast("error", `SQLite backup failed: ${String(err)}`);
+                      }
+                    } finally {
+                      if (mountedRef.current) setStorageBusy(false);
                     }
                   }}
                 >
@@ -7678,6 +7750,7 @@ export const SettingsPage: React.FC = () => {
                     <button
                       type="button"
                       className="pill-btn"
+                      disabled={storageBusy}
                       onClick={() => setConfirmQuarantineDb(false)}
                     >
                       Cancel
@@ -7685,14 +7758,27 @@ export const SettingsPage: React.FC = () => {
                     <button
                       type="button"
                       className="pill-btn danger"
+                      disabled={storageBusy}
                       onClick={async () => {
+                        if (storageBusy) return;
                         setConfirmQuarantineDb(false);
+                        setStorageBusy(true);
                         try {
                           const qPath = await ipc.quarantineAndReinitDatabase();
+                          const st = useWorkbenchStore.getState();
+                          useWorkbenchStore.setState({ sqliteCorruptColumns: [] });
+                          await st.refreshDbHealth();
+                          await st.refreshWorkspaceCatalog();
                           await loadStorageStats(undefined, { manual: true });
-                          pushToast("success", `Quarantined DB to ${qPath.split(/[\\/]/).pop()} and initialized fresh SQLite cleanly`);
+                          if (mountedRef.current) {
+                            pushToast("success", `Quarantined DB to ${qPath.split(/[\\/]/).pop()} and initialized fresh SQLite cleanly`);
+                          }
                         } catch (err) {
-                          pushToast("error", `DB quarantine failed: ${String(err)}`);
+                          if (mountedRef.current) {
+                            pushToast("error", `DB quarantine failed: ${String(err)}`);
+                          }
+                        } finally {
+                          if (mountedRef.current) setStorageBusy(false);
                         }
                       }}
                     >
@@ -7703,6 +7789,7 @@ export const SettingsPage: React.FC = () => {
                   <button
                     type="button"
                     className="pill-btn"
+                    disabled={storageBusy}
                     title="Emergency recovery: quarantine corrupt SQLite DB to .corrupt-<timestamp> and reinitialize fresh DB live"
                     onClick={() => setConfirmQuarantineDb(true)}
                   >
@@ -8982,6 +9069,13 @@ export const SettingsPage: React.FC = () => {
                   checked={settings.desktopNotificationsEnabled !== false}
                   onChange={(next) => {
                     updateSettings({ desktopNotificationsEnabled: next });
+                    if (
+                      next &&
+                      typeof Notification !== "undefined" &&
+                      Notification.permission === "default"
+                    ) {
+                      void Notification.requestPermission().catch(() => {});
+                    }
                     announce(next ? "Unfocused desktop notifications enabled" : "Desktop notifications muted", "essential");
                   }}
                   label="Desktop notifications when window is unfocused"

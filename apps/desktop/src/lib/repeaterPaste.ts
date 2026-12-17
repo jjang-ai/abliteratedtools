@@ -213,10 +213,22 @@ function parseCurlCommand(raw: string): ParsedRepeaterRequest | null {
       tok === "-x" ||
       tok === "--proxy" ||
       tok === "--resolve" ||
+      tok === "--connect-to" ||
       tok === "--connect-timeout" ||
       tok === "-m" ||
       tok === "--max-time" ||
-      tok === "--cacert"
+      tok === "--cacert" ||
+      tok === "--capath" ||
+      tok === "-c" ||
+      tok === "--cookie-jar" ||
+      tok === "--cert" ||
+      tok === "--key" ||
+      tok === "--max-redirs" ||
+      tok === "--retry" ||
+      tok === "-F" ||
+      tok === "--form" ||
+      tok === "--interface" ||
+      tok === "--ciphers"
     ) {
       // Skip known flags that take a single argument
       i += 1;
@@ -231,8 +243,15 @@ function parseCurlCommand(raw: string): ParsedRepeaterRequest | null {
   if (!/^https?:\/\//i.test(url)) {
     url = `https://${url}`;
   }
-  if (cookies.length > 0 && !headers.some((h) => /^cookie\s*:/i.test(h))) {
-    headers.push(`Cookie: ${cookies.join("; ")}`);
+  if (cookies.length > 0) {
+    const existingCookieIdx = headers.findIndex((h) => /^cookie\s*:/i.test(h));
+    if (existingCookieIdx >= 0) {
+      const existingVal = headers[existingCookieIdx].replace(/^cookie\s*:\s*/i, "").trim();
+      const merged = [existingVal, ...cookies].filter(Boolean).join("; ");
+      headers[existingCookieIdx] = `Cookie: ${merged}`;
+    } else {
+      headers.push(`Cookie: ${cookies.join("; ")}`);
+    }
   }
 
   let body = dataParts.join("&");
@@ -263,10 +282,19 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
   if (lines.length === 0) return null;
 
   const first = lines[0].trim();
-  const reqLineMatch = /^([A-Z]{3,12})\s+(\S+)(?:\s+HTTP\/[0-9.]+)?$/i.exec(first);
+  const hasHeadersOrBody = lines.length > 1 || body.length > 0;
+  // For a standalone single line without headers/body, require either an explicit UPPERCASE
+  // HTTP method (`GET https://...`) OR an explicit `HTTP/x.y` suffix so plain prose like
+  // `"Copy https://example.com/doc"` or `"Get https://example.com"` never triggers a false positive.
+  const reqLineMatch = /^([A-Za-z]{3,12})\s+(\S+)(\s+HTTP\/[0-9.]+)?$/i.exec(first);
   if (!reqLineMatch) return null;
 
-  const method = reqLineMatch[1].toUpperCase();
+  const rawMethodToken = reqLineMatch[1];
+  const hasHttpVersion = Boolean(reqLineMatch[3]);
+  if (!hasHeadersOrBody && !hasHttpVersion && rawMethodToken !== rawMethodToken.toUpperCase()) {
+    return null;
+  }
+  const method = rawMethodToken.toUpperCase();
   if (!HTTP_METHODS.has(method)) return null;
   const rawTarget = reqLineMatch[2].trim();
 
@@ -329,7 +357,8 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
 export function parseRepeaterPasteInput(raw: string): ParsedRepeaterRequest | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (/^(?:\/usr\/bin\/)?curl(?:\.exe)?\s+/i.test(trimmed)) {
+  // Match bare `curl`, `curl.exe`, or any Unix/Windows path ending in `/curl` or `\curl.exe`
+  if (/^(?:(?:["']?[^\s"']*[/\\])?curl(?:\.exe)?["']?)\s+/i.test(trimmed)) {
     return parseCurlCommand(trimmed);
   }
   return parseRawHttpRequest(raw);

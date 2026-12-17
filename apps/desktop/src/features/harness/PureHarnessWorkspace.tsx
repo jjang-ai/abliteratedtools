@@ -274,6 +274,12 @@ export const PureHarnessWorkspace: React.FC = () => {
   const [confirmDeleteScopeRuleId, setConfirmDeleteScopeRuleId] = useState<string | null>(null);
   const [approvingFullAutoIds, setApprovingFullAutoIds] = useState<Record<string, boolean>>({});
   const approvingFullAutoRef = useRef<Set<string>>(new Set());
+  const [denyFeedbackApprovalId, setDenyFeedbackApprovalId] = useState<string | null>(null);
+  const [denyFeedbackText, setDenyFeedbackText] = useState("");
+  useEffect(() => {
+    setDenyFeedbackApprovalId(null);
+    setDenyFeedbackText("");
+  }, [activeThreadId]);
   const [showAllSast, setShowAllSast] = useState(false);
   const [showAllSwarms, setShowAllSwarms] = useState(false);
   const [showAllBlackboard, setShowAllBlackboard] = useState(false);
@@ -1618,6 +1624,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       className="pill-btn gold"
                                       onClick={() => {
                                         resolveToolApproval(tc.approvalId!, true);
+                                        setDenyFeedbackApprovalId(null);
+                                        setDenyFeedbackText("");
                                         restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
                                       }}
                                     >
@@ -1632,6 +1640,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       onClick={() => {
                                         const aid = tc.approvalId!;
                                         if (approvingFullAutoRef.current.has(aid)) return;
+                                        setDenyFeedbackApprovalId(null);
+                                        setDenyFeedbackText("");
                                         approvingFullAutoRef.current.add(aid);
                                         setApprovingFullAutoIds((prev) => ({ ...prev, [aid]: true }));
                                         void approveAndEnableFullAuto(aid, activeThread.id)
@@ -1661,13 +1671,76 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       className="pill-btn"
                                       onClick={() => {
                                         resolveToolApproval(tc.approvalId!, false);
+                                        setDenyFeedbackApprovalId(null);
+                                        setDenyFeedbackText("");
                                         restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
                                       }}
                                     >
                                       <X size={10} aria-hidden="true" />
                                       <span>Deny</span>
                                     </button>
+                                    <button
+                                      type="button"
+                                      className={`pill-btn ${denyFeedbackApprovalId === tc.approvalId ? "gold-outline" : ""}`}
+                                      aria-expanded={denyFeedbackApprovalId === tc.approvalId}
+                                      aria-label={`Deny ${tc.toolName} with steering feedback`}
+                                      title="Reject this tool call and tell the agent how to adjust"
+                                      onClick={() => {
+                                        setDenyFeedbackApprovalId((cur) =>
+                                          cur === tc.approvalId ? null : tc.approvalId!
+                                        );
+                                        setDenyFeedbackText("");
+                                      }}
+                                    >
+                                      <span>Deny &amp; Steer…</span>
+                                    </button>
                                   </div>
+                                  {denyFeedbackApprovalId === tc.approvalId && (
+                                    <div style={{ display: "flex", gap: 5, marginTop: 6, alignItems: "center" }}>
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        className="field-input"
+                                        style={{ flex: 1, minWidth: 0, fontSize: "var(--fs-xs)" }}
+                                        placeholder="Explain why or what to do instead (Enter to send)…"
+                                        aria-label="Denial steering feedback"
+                                        value={denyFeedbackText}
+                                        onChange={(e) => setDenyFeedbackText(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter" && !(e.nativeEvent as KeyboardEvent).isComposing) {
+                                            e.preventDefault();
+                                            resolveToolApproval(tc.approvalId!, false, {
+                                              feedback: denyFeedbackText.trim() || undefined,
+                                            });
+                                            setDenyFeedbackApprovalId(null);
+                                            setDenyFeedbackText("");
+                                            restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
+                                          } else if (e.key === "Escape") {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            e.nativeEvent.stopPropagation();
+                                            setDenyFeedbackApprovalId(null);
+                                            setDenyFeedbackText("");
+                                            restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
+                                          }
+                                        }}
+                                      />
+                                      <button
+                                        type="button"
+                                        className="pill-btn danger"
+                                        onClick={() => {
+                                          resolveToolApproval(tc.approvalId!, false, {
+                                            feedback: denyFeedbackText.trim() || undefined,
+                                          });
+                                          setDenyFeedbackApprovalId(null);
+                                          setDenyFeedbackText("");
+                                          restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
+                                        }}
+                                      >
+                                        Send
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
                               )}
                               {(() => {

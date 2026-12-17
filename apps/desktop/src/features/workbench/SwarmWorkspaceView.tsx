@@ -485,6 +485,13 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   const dagTabRef = useRef<HTMLButtonElement>(null);
   const prevCompareSessionIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const [denyFeedbackApprovalId, setDenyFeedbackApprovalId] = useState<string | null>(null);
+  const [denyFeedbackText, setDenyFeedbackText] = useState("");
+
+  useEffect(() => {
+    setDenyFeedbackApprovalId(null);
+    setDenyFeedbackText("");
+  }, [selectedThreadId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -4613,6 +4620,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                               aria-label={`Approve ${tc.toolName}`}
                                               onClick={() => {
                                                 resolveToolApproval(tc.approvalId!, true);
+                                                setDenyFeedbackApprovalId(null);
+                                                setDenyFeedbackText("");
                                                 restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
                                               }}
                                             >
@@ -4623,6 +4632,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                               className="pill-btn gold-outline"
                                               aria-label={`Approve ${tc.toolName} and switch lane to Full Auto`}
                                               onClick={() => {
+                                                setDenyFeedbackApprovalId(null);
+                                                setDenyFeedbackText("");
                                                 void approveAndEnableFullAuto(tc.approvalId!, inspectedThread.id);
                                                 pushToast("info", `${inspectedThread.title} switched to Full Auto (∞)`);
                                                 restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
@@ -4636,12 +4647,75 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                               aria-label={`Deny ${tc.toolName}`}
                                               onClick={() => {
                                                 resolveToolApproval(tc.approvalId!, false);
+                                                setDenyFeedbackApprovalId(null);
+                                                setDenyFeedbackText("");
                                                 restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
                                               }}
                                             >
                                               Deny
                                             </button>
+                                            <button
+                                              type="button"
+                                              className={`pill-btn ${denyFeedbackApprovalId === tc.approvalId ? "gold-outline" : ""}`}
+                                              aria-expanded={denyFeedbackApprovalId === tc.approvalId}
+                                              aria-label={`Deny ${tc.toolName} with steering feedback`}
+                                              title="Reject this tool call and tell the worker lane how to adjust"
+                                              onClick={() => {
+                                                setDenyFeedbackApprovalId((cur) =>
+                                                  cur === tc.approvalId ? null : tc.approvalId!
+                                                );
+                                                setDenyFeedbackText("");
+                                              }}
+                                            >
+                                              Deny &amp; Steer…
+                                            </button>
                                           </div>
+                                          {denyFeedbackApprovalId === tc.approvalId && (
+                                            <div style={{ display: "flex", gap: 5, marginTop: 6, alignItems: "center" }}>
+                                              <input
+                                                type="text"
+                                                autoFocus
+                                                className="field-input"
+                                                style={{ flex: 1, minWidth: 0, fontSize: "var(--fs-xs)" }}
+                                                placeholder="Explain why or what to do instead (Enter to send)…"
+                                                aria-label="Denial steering feedback"
+                                                value={denyFeedbackText}
+                                                onChange={(e) => setDenyFeedbackText(e.target.value)}
+                                                onKeyDown={(e) => {
+                                                  if (e.key === "Enter" && !(e.nativeEvent as KeyboardEvent).isComposing) {
+                                                    e.preventDefault();
+                                                    resolveToolApproval(tc.approvalId!, false, {
+                                                      feedback: denyFeedbackText.trim() || undefined,
+                                                    });
+                                                    setDenyFeedbackApprovalId(null);
+                                                    setDenyFeedbackText("");
+                                                    restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
+                                                  } else if (e.key === "Escape") {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    e.nativeEvent.stopPropagation();
+                                                    setDenyFeedbackApprovalId(null);
+                                                    setDenyFeedbackText("");
+                                                    restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
+                                                  }
+                                                }}
+                                              />
+                                              <button
+                                                type="button"
+                                                className="pill-btn danger"
+                                                onClick={() => {
+                                                  resolveToolApproval(tc.approvalId!, false, {
+                                                    feedback: denyFeedbackText.trim() || undefined,
+                                                  });
+                                                  setDenyFeedbackApprovalId(null);
+                                                  setDenyFeedbackText("");
+                                                  restoreFocusRaf(() => composerInputRef.current, () => lanesTabRef.current);
+                                                }}
+                                              >
+                                                Send
+                                              </button>
+                                            </div>
+                                          )}
                                         </div>
                                       )}
                                       {(() => {

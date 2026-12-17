@@ -1493,12 +1493,16 @@ pub(crate) fn strip_rejected_optional_params_zdr(
             match v {
                 "xhigh" | "max" => Some("high"),
                 "minimal" => Some("low"),
-                "none" => Some("low"),
                 _ => None,
             }
         };
         if let Some(cur) = payload.get("reasoning_effort").and_then(Value::as_str).map(String::from) {
-            if let Some(next) = downgrade_val(&cur) {
+            if cur == "none" {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("reasoning_effort");
+                }
+                stripped.push("reasoning_effort->omitted".to_string());
+            } else if let Some(next) = downgrade_val(&cur) {
                 payload["reasoning_effort"] = Value::String(next.to_string());
                 stripped.push(format!("reasoning_effort->{next}"));
             }
@@ -1509,7 +1513,21 @@ pub(crate) fn strip_rejected_optional_params_zdr(
             .and_then(Value::as_str)
             .map(String::from)
         {
-            if let Some(next) = downgrade_val(&cur) {
+            if cur == "none" {
+                if let Some(r_obj) = payload.get_mut("reasoning").and_then(Value::as_object_mut) {
+                    r_obj.remove("effort");
+                }
+                if payload
+                    .get("reasoning")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.is_empty())
+                {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("reasoning");
+                    }
+                }
+                stripped.push("reasoning.effort->omitted".to_string());
+            } else if let Some(next) = downgrade_val(&cur) {
                 if let Some(r_obj) = payload.get_mut("reasoning").and_then(Value::as_object_mut) {
                     r_obj.insert("effort".to_string(), Value::String(next.to_string()));
                     stripped.push(format!("reasoning.effort->{next}"));
@@ -1522,7 +1540,21 @@ pub(crate) fn strip_rejected_optional_params_zdr(
             .and_then(Value::as_str)
             .map(String::from)
         {
-            if let Some(next) = downgrade_val(&cur) {
+            if cur == "none" {
+                if let Some(oc_obj) = payload.get_mut("output_config").and_then(Value::as_object_mut) {
+                    oc_obj.remove("effort");
+                }
+                if payload
+                    .get("output_config")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.is_empty())
+                {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("output_config");
+                    }
+                }
+                stripped.push("output_config.effort->omitted".to_string());
+            } else if let Some(next) = downgrade_val(&cur) {
                 if let Some(oc_obj) = payload.get_mut("output_config").and_then(Value::as_object_mut) {
                     oc_obj.insert("effort".to_string(), Value::String(next.to_string()));
                     stripped.push(format!("output_config.effort->{next}"));
@@ -1579,10 +1611,16 @@ pub(crate) fn strip_rejected_optional_params_zdr(
     {
         for tok_key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
             if let Some(cur) = payload.get(tok_key).and_then(Value::as_u64) {
-                if cur > 4096 {
-                    let parsed_cap = extract_reported_max_token_cap(&lower)
-                        .filter(|&c| c >= 256 && c < cur)
-                        .unwrap_or(4096);
+                let explicit_cap = extract_reported_max_token_cap(&lower)
+                    .filter(|&c| c >= 256 && c < cur);
+                let next_cap = if let Some(c) = explicit_cap {
+                    Some(c)
+                } else if cur > 4096 {
+                    Some(4096)
+                } else {
+                    None
+                };
+                if let Some(parsed_cap) = next_cap {
                     payload[tok_key] = json!(parsed_cap);
                     stripped.push(format!("{tok_key}->{parsed_cap}"));
                     // Keep Anthropic invariant `max_tokens > thinking.budget_tokens` so we don't
@@ -1605,15 +1643,19 @@ pub(crate) fn strip_rejected_optional_params_zdr(
     }
 
     // Strip any optional key explicitly mentioned in the 400/422 error text (never silently strip ZDR guarantees).
-    // Skip stripping `reasoning`/`reasoning_effort`/`output_config` if we already adapted a sub-field cleanly above!
-    let adapted_reasoning = stripped
-        .iter()
-        .any(|s| s.starts_with("reasoning.") || s.starts_with("reasoning_effort->") || s.starts_with("output_config."));
+    // Skip stripping `reasoning`/`reasoning_effort`/`output_config`/`thinking` if we already adapted a sub-field cleanly above!
+    let adapted_reasoning = stripped.iter().any(|s| {
+        s.starts_with("reasoning.")
+            || s.starts_with("reasoning_effort->")
+            || s.starts_with("output_config.")
+            || s.starts_with("budget_tokens->")
+            || s.starts_with("thinking->")
+    });
     for &key in OPTIONAL_KEYS {
         if stripped.iter().any(|s| s == key) {
             continue;
         }
-        if adapted_reasoning && matches!(key, "reasoning" | "reasoning_effort" | "output_config") {
+        if adapted_reasoning && matches!(key, "reasoning" | "reasoning_effort" | "output_config" | "thinking") {
             continue;
         }
         if protect_zdr && (key == "provider" || key == "store") {
@@ -1688,7 +1730,13 @@ pub(crate) fn strip_rejected_optional_params_zdr(
 }
 
 fn extract_reported_max_token_cap(lower_err: &str) -> Option<u64> {
-    let re = regex::Regex::new(r"(?:at most|maximum(?: is| of)?|<=|less than or equal to|limit(?: is| of)?|>)\s*(\d{3,6})").ok()?;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?:at most|maximum(?: is| of)?|<=|less than or equal to|limit(?: is| of)?|>)\s*(\d{3,6})",
+        )
+        .expect("static max_token cap regex must compile")
+    });
     re.captures(lower_err)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u64>().ok())
@@ -1933,6 +1981,11 @@ pub(crate) fn is_retryable_status(status: u16) -> bool {
 /// so multi-hour unattended runs cleanly retry the interrupted round instead of aborting.
 pub(crate) fn is_retryable_mid_stream_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
+    if lower.contains("request_outcome_unknown") {
+        // Upstream gateway explicitly flagged unknown execution/settlement outcome (e.g. Lyber HTTP 502):
+        // never auto-retry to prevent duplicate billing or double execution.
+        return false;
+    }
     lower.contains("stream read error")
         || lower.contains("unexpected eof")
         || lower.contains("timed out waiting for next chunk")
@@ -3911,7 +3964,13 @@ impl AgentRunRegistry {
         };
         if let Some(tx) = tx_opt {
             let clean_fb = feedback
-                .map(|s| s.trim().chars().take(1200).collect::<String>())
+                .map(|s| {
+                    s.trim()
+                        .chars()
+                        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+                        .take(1200)
+                        .collect::<String>()
+                })
                 .filter(|s| !s.is_empty());
             let _ = tx.send(ApprovalDecision {
                 approved,
@@ -3931,6 +3990,9 @@ enum SseChunkPoll<T, E> {
 
 /// Polls an SSE byte stream with cancellation, idle timeout, and wall-clock sleep/wake jump detection
 /// so waking a laptop from sleep immediately reconnects stale half-open TCP sockets cleanly.
+/// Uses a 45s wall-vs-monotonic delta threshold to tolerate minor NTP adjustments while still
+/// detecting suspend/resume immediately on macOS/Linux (Windows S0ix Modern Standby relies on
+/// TCP keepalive + `idle_timeout`).
 async fn next_sse_chunk_with_sleep_watchdog<S, T, E>(
     stream: &mut S,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -3962,7 +4024,7 @@ where
                         let now_mono = Instant::now();
                         let mono_delta = now_mono.saturating_duration_since(last_mono);
                         if let Ok(wall_delta) = now_wall.duration_since(last_wall) {
-                            if wall_delta > mono_delta + Duration::from_secs(20) {
+                            if wall_delta > mono_delta + Duration::from_secs(45) {
                                 return SseChunkPoll::Timeout(format!(
                                     "{stream_label} interrupted by system sleep/wake jump ({}s wall vs {}s mono) — reconnecting",
                                     wall_delta.as_secs(),
@@ -3980,10 +4042,18 @@ where
 }
 
 /// Strips accidentally pasted endpoint suffixes (`/chat/completions`, `/responses`, `/messages`,
-/// `/models`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api`) so users can paste
-/// full docs URLs or bare origins and immediately succeed across all providers.
+/// `/models`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api`) while preserving
+/// query strings (e.g. Azure OpenAI `?api-version=...`) so users can paste full docs URLs or bare
+/// origins and immediately succeed across all providers.
 fn strip_pasted_endpoint_suffix(raw: &str) -> String {
-    let mut s = raw.trim().trim_end_matches('/').to_string();
+    let trimmed = raw.trim();
+    // Strip any URL fragment `#...` before separating `?query`
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let (base_part, query_opt) = match no_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (no_frag, None),
+    };
+    let mut s = base_part.trim_end_matches('/').to_string();
     const TERMINAL_SUFFIXES: &[&str] = &[
         "/chat/completions",
         "/responses",
@@ -4009,7 +4079,10 @@ fn strip_pasted_endpoint_suffix(raw: &str) -> String {
             break;
         }
     }
-    s
+    match query_opt {
+        Some(q) if !q.is_empty() => format!("{s}?{q}"),
+        _ => s,
+    }
 }
 
 pub fn normalize_openai_base_url(base_url: &str, wire_format: &str) -> String {
@@ -4028,20 +4101,20 @@ pub fn normalize_openai_base_url(base_url: &str, wire_format: &str) -> String {
     if host == "generativelanguage.googleapis.com" {
         if wire_format == "gemini" || wire_format == "openai-chat" {
             if path.is_empty() {
-                return format!("{cleaned}/v1beta/openai");
+                return join_endpoint_preserving_query(&cleaned, "/v1beta/openai");
             }
             if !path.ends_with("/openai") {
-                return format!("{cleaned}/openai");
+                return join_endpoint_preserving_query(&cleaned, "/openai");
             }
         }
         return cleaned;
     }
     if host == "openrouter.ai" || host == "www.openrouter.ai" {
         if path.is_empty() {
-            return format!("{cleaned}/api/v1");
+            return join_endpoint_preserving_query(&cleaned, "/api/v1");
         }
         if path.eq_ignore_ascii_case("/api") {
-            return format!("{cleaned}/v1");
+            return join_endpoint_preserving_query(&cleaned, "/v1");
         }
     }
     if matches!(
@@ -4049,7 +4122,7 @@ pub fn normalize_openai_base_url(base_url: &str, wire_format: &str) -> String {
         "api.openai.com" | "api.anthropic.com" | "api.lyber.ai"
     ) && path.is_empty()
     {
-        return format!("{cleaned}/v1");
+        return join_endpoint_preserving_query(&cleaned, "/v1");
     }
     cleaned
 }
@@ -4061,13 +4134,20 @@ pub fn normalize_provider_openai_base_url(
 ) -> String {
     let mut normalized = normalize_openai_base_url(base_url, wire_format);
     if provider_id == "ollama" {
-        if let Some(root) = normalized.strip_suffix("/api") {
-            normalized = root.to_string();
+        let (path_part, q_opt) = match normalized.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (normalized.as_str(), None),
+        };
+        if let Some(root) = path_part.strip_suffix("/api") {
+            normalized = match q_opt {
+                Some(q) if !q.is_empty() => format!("{root}?{q}"),
+                _ => root.to_string(),
+            };
         }
         if let Ok(parsed) = reqwest::Url::parse(&normalized) {
             let path = parsed.path().trim_end_matches('/');
             if path.is_empty() {
-                return format!("{normalized}/v1");
+                return join_endpoint_preserving_query(&normalized, "/v1");
             }
         }
     } else if provider_id == "custom" || provider_id == "lmstudio" {
@@ -4076,7 +4156,7 @@ pub fn normalize_provider_openai_base_url(
         if let Ok(parsed) = reqwest::Url::parse(&normalized) {
             let path = parsed.path().trim_end_matches('/');
             if path.is_empty() {
-                return format!("{normalized}/v1");
+                return join_endpoint_preserving_query(&normalized, "/v1");
             }
         }
     }
@@ -6533,7 +6613,7 @@ where
                         &registry,
                         db_fb,
                         mcp_fb,
-                        &emit,
+                        &tracked_emit,
                     )
                     .await
                 }
@@ -6549,15 +6629,7 @@ where
             && emitted_any_stream_content.load(std::sync::atomic::Ordering::Relaxed)
             && !*cancel_rx.borrow()
         {
-            persist_turn_round_checkpoint(
-                &db_for_chk,
-                &req,
-                0,
-                &format!("Turn interrupted by error: {}", safe_truncate_prefix(&err, 400)),
-                0,
-                "error",
-            )
-            .await;
+            persist_turn_error_checkpoint_preserving_progress(&db_for_chk, &req, &err).await;
         }
         emit(AgentStreamEvent::Error {
             run_id: run_id.clone(),
@@ -7293,7 +7365,7 @@ where
                             });
                             let retry_max_opt = resolve_effective_output_budget(
                                 req.max_tokens,
-                                req.default_output_tokens,
+                                effective_default_out,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est_tokens,
@@ -7789,7 +7861,7 @@ where
                             });
                             let retry_max_opt = resolve_effective_output_budget(
                                 req.max_tokens,
-                                req.default_output_tokens,
+                                effective_default_out,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
@@ -10174,6 +10246,63 @@ fn strip_reasoning_fields_from_payload_messages(payload: &mut Value) -> bool {
         }
     }
     removed_any
+}
+
+async fn persist_turn_error_checkpoint_preserving_progress(
+    db: &Option<Arc<Database>>,
+    req: &AgentRunRequest,
+    err: &str,
+) {
+    if req.subagent_depth > 0 || req.workspace_root.trim().is_empty() || req.thread_id.trim().is_empty() {
+        return;
+    }
+    let Some(d) = db.as_ref().map(Arc::clone) else {
+        return;
+    };
+    let ws = req.workspace_root.clone();
+    let tid = req.thread_id.clone();
+    let err_note = format!("Turn interrupted by error: {}", safe_truncate_prefix(err, 400));
+    let prompt_trunc = safe_truncate_prefix(&req.prompt, 1_500);
+    let model_id = req.model_id.clone();
+    let provider_id = req.provider_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        // Preserve any richer round >= 1 checkpoint (completedRounds & progressTail) instead of
+        // overwriting it with completedRounds=0 when a subsequent round fails with an error!
+        if let Ok(Some(existing)) = d.get_turn_checkpoint(&ws, &tid) {
+            if existing.round_idx >= 1 {
+                let mut val = serde_json::from_str::<Value>(&existing.payload_json)
+                    .unwrap_or_else(|_| json!({}));
+                let prev_tail = val
+                    .get("progressTail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let combined_tail = if prev_tail.is_empty() {
+                    err_note.clone()
+                } else {
+                    safe_truncate_head_tail(&format!("{prev_tail}\n\n[{err_note}]"), 1_600)
+                };
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("completedRounds".to_string(), json!(existing.round_idx));
+                    obj.insert("progressTail".to_string(), json!(combined_tail));
+                    obj.insert("error".to_string(), json!(err_note));
+                }
+                let _ = d.save_turn_checkpoint(&ws, &tid, existing.round_idx, "error", &val.to_string());
+                return;
+            }
+        }
+        let payload = json!({
+            "prompt": prompt_trunc,
+            "modelId": model_id,
+            "providerId": provider_id,
+            "completedRounds": 0,
+            "lastRoundTools": 0,
+            "progressTail": err_note,
+        })
+        .to_string();
+        let _ = d.save_turn_checkpoint(&ws, &tid, 0, "error", &payload);
+    })
+    .await;
 }
 
 /// Persists a lightweight round-level checkpoint into SQLite (`turn_checkpoints`) for top-level
@@ -13789,7 +13918,7 @@ where
                             });
                             let retry_max_opt = resolve_effective_output_budget(
                                 req.max_tokens,
-                                req.default_output_tokens,
+                                effective_default_out,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
@@ -14246,7 +14375,7 @@ where
                             });
                             let retry_max_opt = resolve_effective_output_budget(
                                 req.max_tokens,
-                                req.default_output_tokens,
+                                effective_default_out,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
@@ -15287,7 +15416,7 @@ where
                             });
                             let retry_safe = resolve_effective_output_budget(
                                 req.max_tokens.map(|v| v.max(1024)),
-                                req.default_output_tokens,
+                                effective_default_out_anth,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
@@ -15305,27 +15434,40 @@ where
                                 req.max_context_tokens,
                                 retry_est,
                             );
-                            let (retry_max, retry_thinking) = compute_anthropic_thinking_tokens(
-                                retry_safe,
-                                &req.reasoning_effort,
-                                req.thinking_token_budget,
-                                Some(retry_thinking_ceiling as u64),
-                            );
                             payload["messages"] = Value::Array(msgs.clone());
-                            payload["max_tokens"] = json!(retry_max);
-                            if let Some(budget) = retry_thinking {
-                                payload["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.remove("temperature");
-                                    obj.remove("top_p");
-                                    obj.remove("top_k");
-                                    if obj.contains_key("tool_choice") {
-                                        let tc = resolve_anthropic_tool_choice(req.tool_choice.as_deref(), true);
-                                        obj.insert("tool_choice".to_string(), tc);
-                                    }
-                                }
-                            } else if let Some(obj) = payload.as_object_mut() {
+                            if let Some(obj) = payload.as_object_mut() {
                                 obj.remove("thinking");
+                                obj.remove("output_config");
+                                obj.remove("temperature");
+                                obj.remove("top_p");
+                                obj.remove("top_k");
+                            }
+                            let (_retry_max, retry_thinking_active, retry_interleaved) =
+                                apply_anthropic_thinking_and_sampling(
+                                    &mut payload,
+                                    &req.provider_id,
+                                    &req.model_id,
+                                    retry_safe,
+                                    &req.reasoning_effort,
+                                    req.thinking_token_budget,
+                                    Some(retry_thinking_ceiling as u64),
+                                    req.temperature
+                                        .filter(|_| param_is_supported(&req.supported_parameters, "temperature"))
+                                        .map(|t| clamp_temperature_for_model(&req.model_id, t)),
+                                    req.top_p
+                                        .filter(|_| param_is_supported(&req.supported_parameters, "top_p")),
+                                    req.top_k
+                                        .filter(|_| param_is_supported(&req.supported_parameters, "top_k")),
+                                );
+                            needs_interleaved_beta = retry_interleaved;
+                            if let Some(obj) = payload.as_object_mut() {
+                                if obj.contains_key("tool_choice") {
+                                    let tc = resolve_anthropic_tool_choice(
+                                        req.tool_choice.as_deref(),
+                                        retry_thinking_active,
+                                    );
+                                    obj.insert("tool_choice".to_string(), tc);
+                                }
                             }
                             apply_cached_param_stripping_zdr(&mut payload, &cache_key, req.zdr_enabled);
                             continue;
@@ -15921,7 +16063,7 @@ where
                             });
                             let retry_safe = resolve_effective_output_budget(
                                 req.max_tokens.map(|v| v.max(1024)),
-                                req.default_output_tokens,
+                                effective_default_out_anth,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
@@ -15939,27 +16081,40 @@ where
                                 req.max_context_tokens,
                                 retry_est,
                             );
-                            let (retry_max, retry_thinking) = compute_anthropic_thinking_tokens(
-                                retry_safe,
-                                &req.reasoning_effort,
-                                req.thinking_token_budget,
-                                Some(retry_thinking_ceiling as u64),
-                            );
                             payload["messages"] = Value::Array(msgs.clone());
-                            payload["max_tokens"] = json!(retry_max);
-                            if let Some(budget) = retry_thinking {
-                                payload["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.remove("temperature");
-                                    obj.remove("top_p");
-                                    obj.remove("top_k");
-                                    if obj.contains_key("tool_choice") {
-                                        let tc = resolve_anthropic_tool_choice(req.tool_choice.as_deref(), true);
-                                        obj.insert("tool_choice".to_string(), tc);
-                                    }
-                                }
-                            } else if let Some(obj) = payload.as_object_mut() {
+                            if let Some(obj) = payload.as_object_mut() {
                                 obj.remove("thinking");
+                                obj.remove("output_config");
+                                obj.remove("temperature");
+                                obj.remove("top_p");
+                                obj.remove("top_k");
+                            }
+                            let (_retry_max, retry_thinking_active, retry_interleaved) =
+                                apply_anthropic_thinking_and_sampling(
+                                    &mut payload,
+                                    &req.provider_id,
+                                    &req.model_id,
+                                    retry_safe,
+                                    &req.reasoning_effort,
+                                    req.thinking_token_budget,
+                                    Some(retry_thinking_ceiling as u64),
+                                    req.temperature
+                                        .filter(|_| param_is_supported(&req.supported_parameters, "temperature"))
+                                        .map(|t| clamp_temperature_for_model(&req.model_id, t)),
+                                    req.top_p
+                                        .filter(|_| param_is_supported(&req.supported_parameters, "top_p")),
+                                    req.top_k
+                                        .filter(|_| param_is_supported(&req.supported_parameters, "top_k")),
+                                );
+                            needs_interleaved_beta = retry_interleaved;
+                            if let Some(obj) = payload.as_object_mut() {
+                                if obj.contains_key("tool_choice") {
+                                    let tc = resolve_anthropic_tool_choice(
+                                        req.tool_choice.as_deref(),
+                                        retry_thinking_active,
+                                    );
+                                    obj.insert("tool_choice".to_string(), tc);
+                                }
                             }
                             apply_cached_param_stripping_zdr(&mut payload, &cache_key, req.zdr_enabled);
                             continue;
@@ -17245,9 +17400,10 @@ pub async fn run_lyber_security_review(
         return Err("No Lyber.ai API key stored. Import or save your key in Settings → Providers.".into());
     };
     let client = streaming_http_client()?;
-    let validated_base = validate_provider_base_url(base_url)?;
-    let normalized_lyber = normalize_provider_openai_base_url("lyber", &validated_base, "openai-chat");
-    let endpoint = format!("{normalized_lyber}/workflows/security-review");
+    // Pin target strictly to official `https://api.lyber.ai` / `https://*.lyber.ai` so stored
+    // Lyber Keychain credentials can never be sent to an arbitrary caller-supplied host.
+    let safe_origin = crate::lyber_auth::resolve_safe_lyber_api_origin(Some(base_url));
+    let endpoint = format!("{safe_origin}/v1/workflows/security-review");
     let user_content = format!(
         "Security Review Focus: {}\n\nRepository / Diff Summary:\n{}",
         scope_focus.trim(),
@@ -18747,13 +18903,18 @@ pub async fn fetch_rich_provider_models(
         };
         let native_url = join_endpoint_preserving_query(&native_base, "/models?pageSize=200");
         if let Some(ref key) = api_key {
+            let mut native_req = client
+                .get(&native_url)
+                .header("Accept", "application/json")
+                .header("x-goog-api-key", key);
+            for (hk, hv) in &custom_headers {
+                if !hk.eq_ignore_ascii_case("x-goog-api-key") {
+                    native_req = native_req.header(hk.as_str(), hv.as_str());
+                }
+            }
             if let Ok(Ok(native_resp)) = tokio::time::timeout(
                 Duration::from_secs(15),
-                client
-                    .get(&native_url)
-                    .header("Accept", "application/json")
-                    .header("x-goog-api-key", key)
-                    .send(),
+                native_req.send(),
             )
             .await
             {
@@ -25800,5 +25961,69 @@ mod live_tests {
         let est = estimate_round_cost_micro_usdc("openai", "gpt-5", 100_000, 0, 10_000, None, None);
         assert!(est > 0);
         assert_eq!(estimate_round_cost_micro_usdc("ollama", "qwen3:32b", 100_000, 0, 10_000, None, None), 0);
+    }
+
+    #[test]
+    fn guard_48_azure_query_urls_budget_clamp_none_effort_and_midstream_502() {
+        // 1. Azure `?api-version=` query string survives suffix stripping & `/v1` normalization (A1-M4)
+        assert_eq!(
+            strip_pasted_endpoint_suffix(
+                "https://res.openai.azure.com/openai/deployments/gpt-5/chat/completions?api-version=2024-10-21#frag"
+            ),
+            "https://res.openai.azure.com/openai/deployments/gpt-5?api-version=2024-10-21"
+        );
+        assert_eq!(
+            normalize_provider_openai_base_url(
+                "custom",
+                "https://gw.example?api-version=2024-10-21",
+                "openai-chat"
+            ),
+            "https://gw.example/v1?api-version=2024-10-21"
+        );
+
+        // 2. Clamping `max_tokens` + `budget_tokens` must NOT strip & poison `thinking` (A1-M5)
+        let mut anth_p = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 16000,
+            "thinking": { "type": "enabled", "budget_tokens": 12000 }
+        });
+        let s1 = strip_rejected_optional_params_zdr(
+            &mut anth_p,
+            "max_tokens: 16000 exceeds maximum 8192 and must exceed budget_tokens",
+            "k-anth-clamp-g48",
+            false,
+        );
+        assert!(s1.iter().any(|x| x == "max_tokens->8192"), "s1={s1:?}");
+        assert!(s1.iter().any(|x| x.starts_with("budget_tokens->")), "s1={s1:?}");
+        assert!(anth_p.get("thinking").is_some(), "thinking must be preserved after clamping: {anth_p}");
+        assert_eq!(anth_p["thinking"]["budget_tokens"], 7168);
+
+        // 3. Explicit server cap below 4096 must still clamp `cur <= 4096` (A1-M5)
+        let mut low_cap = json!({ "model": "small", "max_tokens": 3000 });
+        let s2 = strip_rejected_optional_params_zdr(
+            &mut low_cap,
+            "max_tokens must be <= 2048",
+            "k-lowcap-g48",
+            false,
+        );
+        assert!(s2.contains(&"max_tokens->2048".to_string()), "s2={s2:?}");
+        assert_eq!(low_cap["max_tokens"], 2048);
+
+        // 4. Rejecting explicit `"none"` omits `reasoning_effort` rather than enabling `"low"` (A1-M5)
+        let mut none_p = json!({ "model": "o3", "reasoning_effort": "none" });
+        let s3 = strip_rejected_optional_params_zdr(
+            &mut none_p,
+            "Invalid value: 'none' is not one of supported values for reasoning_effort",
+            "k-none-g48",
+            false,
+        );
+        assert!(s3.contains(&"reasoning_effort->omitted".to_string()), "s3={s3:?}");
+        assert!(none_p.get("reasoning_effort").is_none());
+
+        // 5. Mid-stream HTTP 200/SSE `request_outcome_unknown` 502 must NOT auto-retry (A1-M6)
+        assert!(!is_retryable_mid_stream_error(
+            "Upstream SSE error [502] bad gateway: request_outcome_unknown"
+        ));
+        assert!(is_retryable_mid_stream_error("Upstream SSE error [502] bad gateway"));
     }
 }

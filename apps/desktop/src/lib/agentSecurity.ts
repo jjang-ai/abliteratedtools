@@ -70,9 +70,12 @@ export function buildQuarantinedContextSummary(
     const cleanLabel = c.label.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
     const cleanDetail = c.detail.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
     const rawPayload = typeof c.payload === "string" && c.payload.length > 0 ? c.payload : "";
+    // Collapsed large user pastes (`paste:*`) carry explicit user-pasted content up to 48KB;
+    // preserve their full bounded payload instead of truncating at the 6KB default chip budget.
+    const chipLimit = c.id.startsWith("paste:") ? Math.max(safeLimit, 48_000) : safeLimit;
     const clippedPayload =
-      rawPayload.length > safeLimit
-        ? `${safeSliceUtf16(rawPayload, safeLimit)}\n[truncated from ${rawPayload.length} chars]`
+      rawPayload.length > chipLimit
+        ? `${safeSliceUtf16(rawPayload, chipLimit)}\n[truncated from ${rawPayload.length} chars]`
         : rawPayload;
 
     const rawBody = clippedPayload

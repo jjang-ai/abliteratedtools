@@ -9,11 +9,11 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch, Semaphore};
 use uuid::Uuid;
 
 pub const LYBER_LOGIN_WEB_URL: &str = "https://www.lyber.ai/login/?next=/dashboard/";
@@ -129,8 +129,15 @@ pub fn build_lyber_browser_pairing_url(port: u16, nonce: &str, model: &str, expi
 /// Receives the provisioned API key exclusively via `window.postMessage` from `https://www.lyber.ai`
 /// (`window.opener`) and forwards it to `POST /<nonce>/complete` on the same loopback origin.
 pub fn build_lyber_pairing_callback_html(nonce: &str) -> String {
-    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let site_json = serde_json::to_string(LYBER_SITE_ORIGIN).unwrap_or_else(|_| "\"https://www.lyber.ai\"".to_string());
+    let escape_script_json = |s: &str| {
+        serde_json::to_string(s)
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    };
+    let nonce_json = escape_script_json(nonce);
+    let site_json = escape_script_json(LYBER_SITE_ORIGIN);
     format!(
         r#"<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Connect abliterated.tools · Lyber.ai</title><style>body{{background:#0d0e11;color:#f1f2f5;font:16px/1.5 system-ui,-apple-system,sans-serif;max-width:34rem;margin:14vh auto;padding:28px}}h1{{font-size:22px;margin:0 0 12px;color:#ffffff}}p{{color:#b4b8c2;margin:0}}code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#f1f2f5}}</style><h1>Connect abliterated.tools to Lyber.ai</h1><p id="status">Waiting for your approval on Lyber.ai…</p><script>
 const nonce={nonce_json},site={site_json},parentWin=window.opener,status=document.getElementById('status');
@@ -201,6 +208,253 @@ fn is_valid_lyber_router_url(raw: &str) -> bool {
     lower == "api.lyber.ai" || lower.ends_with(".lyber.ai")
 }
 
+#[derive(Clone)]
+struct PairingConnCtx {
+    nonce: String,
+    expires: u64,
+    expected_host: String,
+    expected_origin: String,
+    get_path: String,
+    post_path: String,
+    html_body: Arc<Vec<u8>>,
+}
+
+async fn handle_lyber_pairing_conn(
+    mut stream: TcpStream,
+    ctx: Arc<PairingConnCtx>,
+    mut cancel_rx: watch::Receiver<bool>,
+    token_tx: mpsc::Sender<(String, String)>,
+) {
+    const MAX_REQ_BYTES: usize = 8192;
+    const MAX_BODY_BYTES: usize = 4096;
+
+    // Read bounded HTTP/1.1 request (hard cap 8 KiB, 5s timeout, cancel-interruptible)
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+    let mut duplicate_or_invalid_header = false;
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    let read_ok = loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let remaining_cap = MAX_REQ_BYTES.saturating_sub(buf.len());
+        if remaining_cap == 0 {
+            break header_end.is_some_and(|hend| buf.len() >= hend.saturating_add(content_len));
+        }
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= read_deadline {
+            break false;
+        }
+        let to_read = remaining_cap.min(tmp.len());
+        let read_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return;
+            }
+            res = tokio::time::timeout(read_deadline - now_inst, stream.read(&mut tmp[..to_read])) => res,
+        };
+        let n = match read_res {
+            Ok(Ok(0)) => {
+                break header_end
+                    .is_some_and(|hend| !duplicate_or_invalid_header && buf.len() >= hend.saturating_add(content_len));
+            }
+            Ok(Ok(n)) => n,
+            _ => break false,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let Ok(hdr_text) = std::str::from_utf8(&buf[..pos]) else {
+                    break false;
+                };
+                let mut seen_content_length = false;
+                for line in hdr_text.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim();
+                        if kl.eq_ignore_ascii_case("transfer-encoding") {
+                            duplicate_or_invalid_header = true;
+                            break;
+                        }
+                        if kl.eq_ignore_ascii_case("content-length") {
+                            if seen_content_length {
+                                duplicate_or_invalid_header = true;
+                                break;
+                            }
+                            seen_content_length = true;
+                            match v.trim().parse::<usize>() {
+                                Ok(parsed) if parsed <= MAX_BODY_BYTES => {
+                                    content_len = parsed;
+                                }
+                                _ => {
+                                    duplicate_or_invalid_header = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if duplicate_or_invalid_header
+                    || (pos + 4).saturating_add(content_len) > MAX_REQ_BYTES
+                {
+                    break false;
+                }
+            }
+        }
+        if let Some(hend) = header_end {
+            if buf.len() >= hend.saturating_add(content_len) {
+                break true;
+            }
+        }
+    };
+
+    if !read_ok || duplicate_or_invalid_header {
+        write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+        return;
+    }
+    let Some(hend) = header_end else {
+        write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+        return;
+    };
+    if buf.len() < hend.saturating_add(content_len) {
+        write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+        return;
+    }
+    let Ok(hdr_text) = std::str::from_utf8(&buf[..hend - 4]) else {
+        write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+        return;
+    };
+    let mut lines = hdr_text.lines();
+    let Some(req_line) = lines.next() else {
+        write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let req_path = parts.next().unwrap_or("");
+
+    let mut host_hdr: Option<&str> = None;
+    let mut origin_hdr: Option<&str> = None;
+    let mut pair_hdr: Option<&str> = None;
+    let mut content_type_hdr: Option<&str> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim();
+            let vt = v.trim();
+            if kl.eq_ignore_ascii_case("host") {
+                if host_hdr.is_some() {
+                    write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+                    return;
+                }
+                host_hdr = Some(vt);
+            } else if kl.eq_ignore_ascii_case("origin") {
+                if origin_hdr.is_some() {
+                    write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+                    return;
+                }
+                origin_hdr = Some(vt);
+            } else if kl.eq_ignore_ascii_case("x-lyber-pair") {
+                if pair_hdr.is_some() {
+                    write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+                    return;
+                }
+                pair_hdr = Some(vt);
+            } else if kl.eq_ignore_ascii_case("content-type") {
+                if content_type_hdr.is_some() {
+                    write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
+                    return;
+                }
+                content_type_hdr = Some(vt);
+            }
+        }
+    }
+
+    let now_check = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if host_hdr != Some(ctx.expected_host.as_str()) || now_check >= ctx.expires {
+        write_loopback_response(&mut stream, "403 Forbidden", "application/json", b"{}").await;
+        return;
+    }
+
+    if method == "GET" && req_path == ctx.get_path {
+        write_loopback_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            &ctx.html_body,
+        )
+        .await;
+        return;
+    }
+
+    if method == "POST" && req_path == ctx.post_path {
+        let ct_is_json = content_type_hdr
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/json"));
+        if origin_hdr != Some(ctx.expected_origin.as_str())
+            || !constant_time_eq(pair_hdr.unwrap_or("").as_bytes(), ctx.nonce.as_bytes())
+            || !ct_is_json
+            || content_len == 0
+            || content_len > MAX_BODY_BYTES
+        {
+            write_loopback_response(&mut stream, "403 Forbidden", "application/json", b"{}").await;
+            return;
+        }
+        let body_slice = &buf[hend..hend + content_len];
+        let parsed: Result<Value, _> = serde_json::from_slice(body_slice);
+        let Ok(data) = parsed else {
+            write_loopback_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"invalid_json"}"#,
+            )
+            .await;
+            return;
+        };
+        let msg_type = data.get("type").and_then(Value::as_str).unwrap_or("");
+        let msg_nonce = data.get("nonce").and_then(Value::as_str).unwrap_or("");
+        let key = data.get("key").and_then(Value::as_str).unwrap_or("");
+        let model = data.get("model").and_then(Value::as_str).unwrap_or("");
+        let router = data.get("router").and_then(Value::as_str).unwrap_or("");
+
+        if msg_type != "lyber-hermes-key"
+            || !constant_time_eq(msg_nonce.as_bytes(), ctx.nonce.as_bytes())
+            || !is_valid_lyber_prepaid_key(key)
+            || !is_valid_lyber_model_slug(model)
+            || !is_valid_lyber_router_url(router)
+        {
+            write_loopback_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"connection_failed"}"#,
+            )
+            .await;
+            return;
+        }
+
+        write_loopback_response(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            br#"{"connected":true}"#,
+        )
+        .await;
+        let _ = token_tx.send((key.to_string(), model.to_string())).await;
+        return;
+    }
+
+    write_loopback_response(&mut stream, "404 Not Found", "application/json", b"{}").await;
+}
+
 /// Runs the ephemeral single-use localhost HTTP/1.1 pairing server until it receives a valid
 /// Lyber key POST, is cancelled via `cancel_rx`, or expires.
 pub(crate) async fn serve_lyber_pairing_once(
@@ -214,10 +468,17 @@ pub(crate) async fn serve_lyber_pairing_once(
         .map_err(|e| format!("Failed reading loopback address: {e}"))?
         .port();
     let expected_host = format!("127.0.0.1:{local_port}");
-    let expected_origin = format!("http://{expected_host}");
-    let get_path = format!("/{nonce}/");
-    let post_path = format!("/{nonce}/complete");
-    let html_body = build_lyber_pairing_callback_html(&nonce).into_bytes();
+    let ctx = Arc::new(PairingConnCtx {
+        expected_origin: format!("http://{expected_host}"),
+        expected_host,
+        get_path: format!("/{nonce}/"),
+        post_path: format!("/{nonce}/complete"),
+        html_body: Arc::new(build_lyber_pairing_callback_html(&nonce).into_bytes()),
+        nonce,
+        expires,
+    });
+    let conn_sem = Arc::new(Semaphore::new(8));
+    let (token_tx, mut token_rx) = mpsc::channel::<(String, String)>(1);
 
     loop {
         if *cancel_rx.borrow() {
@@ -235,12 +496,16 @@ pub(crate) async fn serve_lyber_pairing_once(
         }
         let remaining = Duration::from_secs(expires.saturating_sub(now).max(1));
 
-        let accept_res = tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+        tokio::select! {
+            res = cancel_rx.changed() => {
+                if res.is_err() || *cancel_rx.borrow() {
                     return Ok(None);
                 }
-                continue;
+            }
+            paired = token_rx.recv() => {
+                if let Some(pair) = paired {
+                    return Ok(Some(pair));
+                }
             }
             _ = tokio::time::sleep(remaining) => {
                 return Err(
@@ -248,183 +513,34 @@ pub(crate) async fn serve_lyber_pairing_once(
                         .to_string(),
                 );
             }
-            res = listener.accept() => res,
-        };
-
-        let (mut stream, peer) = match accept_res {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-        if !peer.ip().is_loopback() {
-            let _ = stream.shutdown().await;
-            continue;
-        }
-
-        // Read bounded HTTP/1.1 request (max 8 KiB, 5s timeout)
-        let mut buf = Vec::with_capacity(2048);
-        let mut tmp = [0u8; 2048];
-        let mut header_end: Option<usize> = None;
-        let mut content_len: usize = 0;
-        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let read_ok = loop {
-            if buf.len() >= 8192 {
-                break false;
-            }
-            let now_inst = tokio::time::Instant::now();
-            if now_inst >= read_deadline {
-                break false;
-            }
-            let n = match tokio::time::timeout(read_deadline - now_inst, stream.read(&mut tmp)).await {
-                Ok(Ok(0)) => break header_end.is_some(),
-                Ok(Ok(n)) => n,
-                _ => break false,
-            };
-            buf.extend_from_slice(&tmp[..n]);
-            if header_end.is_none() {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                    if let Ok(hdr_text) = std::str::from_utf8(&buf[..pos]) {
-                        for line in hdr_text.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                    if content_len > 4096 {
-                        break false;
-                    }
+            res = listener.accept() => {
+                let (mut stream, peer) = match res {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                if !peer.ip().is_loopback() {
+                    let _ = stream.shutdown().await;
+                    continue;
                 }
-            }
-            if let Some(hend) = header_end {
-                if buf.len() >= hend.saturating_add(content_len) {
-                    break true;
-                }
-            }
-        };
-
-        if !read_ok {
-            write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
-            continue;
-        }
-        let Some(hend) = header_end else {
-            write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
-            continue;
-        };
-        let Ok(hdr_text) = std::str::from_utf8(&buf[..hend - 4]) else {
-            write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
-            continue;
-        };
-        let mut lines = hdr_text.lines();
-        let Some(req_line) = lines.next() else {
-            write_loopback_response(&mut stream, "400 Bad Request", "application/json", b"{}").await;
-            continue;
-        };
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let req_path = parts.next().unwrap_or("");
-
-        let mut host_hdr = "";
-        let mut origin_hdr = "";
-        let mut pair_hdr = "";
-        let mut content_type_hdr = "";
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let kl = k.trim();
-                let vt = v.trim();
-                if kl.eq_ignore_ascii_case("host") {
-                    host_hdr = vt;
-                } else if kl.eq_ignore_ascii_case("origin") {
-                    origin_hdr = vt;
-                } else if kl.eq_ignore_ascii_case("x-lyber-pair") {
-                    pair_hdr = vt;
-                } else if kl.eq_ignore_ascii_case("content-type") {
-                    content_type_hdr = vt;
-                }
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    write_loopback_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        b"{}",
+                    )
+                    .await;
+                    continue;
+                };
+                let ctx_clone = ctx.clone();
+                let cancel_clone = cancel_rx.clone();
+                let token_tx_clone = token_tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_lyber_pairing_conn(stream, ctx_clone, cancel_clone, token_tx_clone).await;
+                });
             }
         }
-
-        let now_check = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if host_hdr != expected_host || now_check >= expires {
-            write_loopback_response(&mut stream, "403 Forbidden", "application/json", b"{}").await;
-            continue;
-        }
-
-        if method == "GET" && req_path == get_path {
-            write_loopback_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                &html_body,
-            )
-            .await;
-            continue;
-        }
-
-        if method == "POST" && req_path == post_path {
-            let ct_is_json = content_type_hdr
-                .split(';')
-                .next()
-                .map(str::trim)
-                .is_some_and(|m| m.eq_ignore_ascii_case("application/json"));
-            if origin_hdr != expected_origin
-                || !constant_time_eq(pair_hdr.as_bytes(), nonce.as_bytes())
-                || !ct_is_json
-                || content_len == 0
-                || content_len > 4096
-            {
-                write_loopback_response(&mut stream, "403 Forbidden", "application/json", b"{}").await;
-                continue;
-            }
-            let body_slice = &buf[hend..hend.saturating_add(content_len).min(buf.len())];
-            let parsed: Result<Value, _> = serde_json::from_slice(body_slice);
-            let Ok(data) = parsed else {
-                write_loopback_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json",
-                    br#"{"error":"invalid_json"}"#,
-                )
-                .await;
-                continue;
-            };
-            let msg_type = data.get("type").and_then(Value::as_str).unwrap_or("");
-            let msg_nonce = data.get("nonce").and_then(Value::as_str).unwrap_or("");
-            let key = data.get("key").and_then(Value::as_str).unwrap_or("");
-            let model = data.get("model").and_then(Value::as_str).unwrap_or("");
-            let router = data.get("router").and_then(Value::as_str).unwrap_or("");
-
-            if msg_type != "lyber-hermes-key"
-                || !constant_time_eq(msg_nonce.as_bytes(), nonce.as_bytes())
-                || !is_valid_lyber_prepaid_key(key)
-                || !is_valid_lyber_model_slug(model)
-                || !is_valid_lyber_router_url(router)
-            {
-                write_loopback_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json",
-                    br#"{"error":"connection_failed"}"#,
-                )
-                .await;
-                continue;
-            }
-
-            write_loopback_response(
-                &mut stream,
-                "200 OK",
-                "application/json",
-                br#"{"connected":true}"#,
-            )
-            .await;
-            return Ok(Some((key.to_string(), model.to_string())));
-        }
-
-        write_loopback_response(&mut stream, "404 Not Found", "application/json", b"{}").await;
     }
 }
 
@@ -478,7 +594,7 @@ pub async fn run_lyber_browser_pairing<F>(
     base_url_override: Option<&str>,
 ) -> Result<LyberSignInOutcome, String>
 where
-    F: FnOnce(String) -> Result<(), String>,
+    F: FnOnce(String) -> Result<(), String> + Send + 'static,
 {
     let nonce = generate_lyber_pairing_nonce_b64url()?;
     let now = SystemTime::now()
@@ -497,7 +613,9 @@ where
 
     let preferred_model = pick_ready_lyber_catalog_model().await;
     let pairing_url = build_lyber_browser_pairing_url(port, &nonce, &preferred_model, expires);
-    open_browser(pairing_url)?;
+    tokio::task::spawn_blocking(move || open_browser(pairing_url))
+        .await
+        .map_err(|e| format!("Browser launch task failed: {e}"))??;
 
     let Some((api_key, _paired_model)) =
         serve_lyber_pairing_once(listener, nonce, expires, cancel_rx).await?
@@ -512,12 +630,7 @@ where
         });
     };
 
-    let key_to_save = api_key.clone();
-    tokio::task::spawn_blocking(move || set_provider_key("lyber", &key_to_save))
-        .await
-        .map_err(|e| format!("Keychain save task failed: {e}"))??;
-
-    // Verify live `/v1/models` access before reporting connected
+    // Verify live `/v1/models` access BEFORE overwriting any previously saved key in Keychain/vault
     let origin = resolve_safe_lyber_api_origin(base_url_override);
     let client = build_lyber_http_client(12)?;
     let models_probe = client
@@ -526,7 +639,7 @@ where
         .bearer_auth(&api_key)
         .send()
         .await
-        .map_err(|e| format!("Saved Lyber key could not reach {origin}/v1/models: {e}"))?;
+        .map_err(|e| format!("Paired Lyber key could not reach {origin}/v1/models: {e}"))?;
     if !models_probe.status().is_success() {
         let code = models_probe.status().as_u16();
         let body = models_probe.text().await.unwrap_or_default();
@@ -535,6 +648,11 @@ where
             body.chars().take(200).collect::<String>()
         ));
     }
+
+    let key_to_save = api_key.clone();
+    tokio::task::spawn_blocking(move || set_provider_key("lyber", &key_to_save))
+        .await
+        .map_err(|e| format!("Keychain save task failed: {e}"))??;
 
     let latest_hint = tokio::task::spawn_blocking(|| list_key_statuses(&["lyber"]))
         .await
@@ -1154,10 +1272,34 @@ pub async fn provision_lyber_from_supabase_token(
                 row.get("revoked_at").is_none_or(Value::is_null)
                     && row.get("hint").and_then(|v| v.as_str()) == Some(tail4)
             }) {
-                let mut bind_ok = true;
-                if is_valid_lyber_prepaid_key(existing_secret) {
+                // Probe `/v1/credits` ownership BEFORE invoking `lyber_bind_access_key` so a 4-char
+                // hint collision across accounts never binds another account's key.
+                let mut credits_owner_ok = false;
+                let mut needs_bind = false;
+                match client
+                    .get(format!("{LYBER_API_ORIGIN}/v1/credits"))
+                    .bearer_auth(existing_secret)
+                    .send()
+                    .await
+                {
+                    Ok(probe) if probe.status().is_success() => {
+                        let body = probe.json::<Value>().await.unwrap_or(Value::Null);
+                        credits_owner_ok = match body.get("account_id").and_then(Value::as_str) {
+                            Some(returned_acct) => returned_acct == account_id,
+                            None => true,
+                        };
+                    }
+                    Ok(probe)
+                        if probe.status().as_u16() == 401 || probe.status().as_u16() == 403 =>
+                    {
+                        needs_bind = true;
+                    }
+                    _ => {}
+                }
+
+                if needs_bind && is_valid_lyber_prepaid_key(existing_secret) {
                     let digest = sha256_lowercase_hex(existing_secret);
-                    if let Err(e) = call_supabase_lyber_rpc(
+                    match call_supabase_lyber_rpc(
                         &client,
                         &access_token,
                         "lyber_bind_access_key",
@@ -1165,42 +1307,43 @@ pub async fn provision_lyber_from_supabase_token(
                     )
                     .await
                     {
-                        bind_ok = false;
-                        last_provision_error = Some(e);
+                        Ok(_) => {
+                            if let Ok(probe) = client
+                                .get(format!("{LYBER_API_ORIGIN}/v1/credits"))
+                                .bearer_auth(existing_secret)
+                                .send()
+                                .await
+                            {
+                                if probe.status().is_success() {
+                                    let body = probe.json::<Value>().await.unwrap_or(Value::Null);
+                                    credits_owner_ok =
+                                        match body.get("account_id").and_then(Value::as_str) {
+                                            Some(returned_acct) => returned_acct == account_id,
+                                            None => true,
+                                        };
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_provision_error = Some(e);
+                        }
                     }
                 }
-                if bind_ok {
-                    let credits_ok = match client
-                        .get(format!("{LYBER_API_ORIGIN}/v1/credits"))
+
+                let models_ok = credits_owner_ok
+                    && client
+                        .get(format!("{LYBER_API_ORIGIN}/v1/models"))
+                        .header("Accept", "application/json")
                         .bearer_auth(existing_secret)
                         .send()
                         .await
-                    {
-                        Ok(probe) if probe.status().is_success() => {
-                            let body = probe.json::<Value>().await.unwrap_or(Value::Null);
-                            // Prevent 4-char hint collision across switched Lyber accounts
-                            match body.get("account_id").and_then(Value::as_str) {
-                                Some(returned_acct) => returned_acct == account_id,
-                                None => true,
-                            }
-                        }
-                        _ => false,
-                    };
-                    let models_ok = credits_ok
-                        && client
-                            .get(format!("{LYBER_API_ORIGIN}/v1/models"))
-                            .header("Accept", "application/json")
-                            .bearer_auth(existing_secret)
-                            .send()
-                            .await
-                            .is_ok_and(|mr| mr.status().is_success());
-                    if models_ok {
-                        key_ready = true;
-                        provisioned_key_name = matched_row
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                    }
+                        .is_ok_and(|mr| mr.status().is_success());
+                if models_ok {
+                    key_ready = true;
+                    provisioned_key_name = matched_row
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                 }
             }
         }
@@ -1218,33 +1361,49 @@ pub async fn provision_lyber_from_supabase_token(
             .await
         {
             Ok(web_resp) if web_resp.status().is_success() => {
-                if let Ok(web_json) = web_resp.json::<Value>().await {
-                    if let Some(web_key) = web_json.get("api_key").and_then(|v| v.as_str()) {
-                        if is_valid_lyber_prepaid_key(web_key) {
-                            let digest = sha256_lowercase_hex(web_key);
-                            match call_supabase_lyber_rpc(
-                                &client,
-                                &access_token,
-                                "lyber_bind_access_key",
-                                &json!({ "p_key_sha256": digest }),
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    let key_owned = web_key.to_string();
-                                    tokio::task::spawn_blocking(move || {
-                                        set_provider_key("lyber", &key_owned)
-                                    })
-                                    .await
-                                    .map_err(|e| format!("Keychain save task failed: {e}"))??;
-                                    key_ready = true;
-                                    provisioned_key_name = Some("Lyber web app".to_string());
+                match web_resp.json::<Value>().await {
+                    Ok(web_json) => {
+                        if let Some(web_key) = web_json.get("api_key").and_then(|v| v.as_str()) {
+                            if is_valid_lyber_prepaid_key(web_key) {
+                                let digest = sha256_lowercase_hex(web_key);
+                                match call_supabase_lyber_rpc(
+                                    &client,
+                                    &access_token,
+                                    "lyber_bind_access_key",
+                                    &json!({ "p_key_sha256": digest }),
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        let key_owned = web_key.to_string();
+                                        tokio::task::spawn_blocking(move || {
+                                            set_provider_key("lyber", &key_owned)
+                                        })
+                                        .await
+                                        .map_err(|e| format!("Keychain save task failed: {e}"))??;
+                                        key_ready = true;
+                                        provisioned_key_name = Some("Lyber web app".to_string());
+                                    }
+                                    Err(e) => {
+                                        last_provision_error = Some(e);
+                                    }
                                 }
-                                Err(e) => {
-                                    last_provision_error = Some(e);
-                                }
+                            } else {
+                                last_provision_error = Some(
+                                    "Lyber web-access returned an invalid API key format."
+                                        .to_string(),
+                                );
                             }
+                        } else {
+                            last_provision_error = Some(
+                                "Lyber web-access response was missing `api_key`.".to_string(),
+                            );
                         }
+                    }
+                    Err(e) => {
+                        last_provision_error = Some(format!(
+                            "Lyber web-access returned malformed JSON payload: {e}"
+                        ));
                     }
                 }
             }
@@ -1670,5 +1829,87 @@ mod tests {
         let _ = cancel_tx.send(true);
         let result = srv.await.unwrap().unwrap();
         assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn guard_48_pairing_dropped_sender_preconnect_truncation_and_xss_escape() {
+        // 1. HTML script escaping neutralizes `</script>` breakouts (A1-L2)
+        let html = build_lyber_pairing_callback_html("</script><img src=x>");
+        assert!(!html.contains("</script><img"), "raw </script> must be escaped: {html}");
+        assert!(html.contains("\\u003c/script\\u003e"));
+
+        // 2. Dropping cancel_tx returns Ok(None) immediately (no busy-spin! A1-B1)
+        let nonce = generate_lyber_pairing_nonce_b64url().unwrap();
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            serve_lyber_pairing_once(listener, nonce, expires, cancel_rx).await
+        });
+        drop(cancel_tx);
+        let res = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("must exit immediately when sender drops")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, None);
+
+        // 3. Idle preconnect socket does NOT block valid GET / POST or truncated EOF rejection (A1-M3)
+        let nonce2 = generate_lyber_pairing_nonce_b64url().unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let (tx2, rx2) = watch::channel(false);
+        let n2_clone = nonce2.clone();
+        let srv2 = tokio::spawn(async move {
+            serve_lyber_pairing_once(listener2, n2_clone, expires, rx2).await
+        });
+
+        // Open idle preconnect TCP socket and hold it open without writing anything
+        let _idle_preconnect = TcpStream::connect(("127.0.0.1", port2)).await.unwrap();
+
+        // Send truncated POST (Content-Length: 500, EOF after 4 bytes) -> must return 400
+        {
+            let mut trunc = TcpStream::connect(("127.0.0.1", port2)).await.unwrap();
+            let raw = format!(
+                "POST /{nonce2}/complete HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nOrigin: http://127.0.0.1:{port2}\r\nX-Lyber-Pair: {nonce2}\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{{\"a\""
+            );
+            trunc.write_all(raw.as_bytes()).await.unwrap();
+            trunc.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), trunc.read_to_end(&mut resp)).await;
+            let resp_s = String::from_utf8_lossy(&resp);
+            assert!(resp_s.contains("400 Bad Request"), "truncated EOF must return 400: {resp_s}");
+        }
+
+        // Valid request succeeds immediately despite the held idle preconnect socket!
+        let (valid_key, _, _) = generate_lyber_prepaid_key().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = format!("http://127.0.0.1:{port2}");
+        let ok_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            client
+                .post(format!("{origin}/{nonce2}/complete"))
+                .header("Origin", &origin)
+                .header("X-Lyber-Pair", &nonce2)
+                .json(&json!({
+                    "type": "lyber-hermes-key",
+                    "nonce": nonce2,
+                    "key": valid_key,
+                    "model": "cyberseek-1214",
+                    "router": "https://api.lyber.ai/v1"
+                }))
+                .send(),
+        )
+        .await
+        .expect("preconnect socket must not block valid request")
+        .unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        let paired = srv2.await.unwrap().unwrap();
+        assert_eq!(paired, Some((valid_key, "cyberseek-1214".to_string())));
+        drop(tx2);
     }
 }

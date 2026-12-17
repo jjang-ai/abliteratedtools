@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { parseRepeaterPasteInput } from "../repeaterPaste";
 
 test("parseRepeaterPasteInput parses DevTools cURL commands with headers, cookies, auth, and multiline JSON", () => {
-  const curl = `curl -X PATCH 'https://api.example.test/v1/users/42?role=admin' \\
+  const curl = `curl -X PATCH 'https://api.example.test/v1/accounts/42?role=admin' \\
     -H 'Authorization: Bearer tok_123' \\
     -H "X-Custom: val" \\
     -b 'session=abc; csrf=xyz' \\
@@ -15,7 +15,7 @@ test("parseRepeaterPasteInput parses DevTools cURL commands with headers, cookie
   assert.ok(parsed);
   assert.equal(parsed.source, "curl");
   assert.equal(parsed.method, "PATCH");
-  assert.equal(parsed.url, "https://api.example.test/v1/users/42?role=admin");
+  assert.equal(parsed.url, "https://api.example.test/v1/accounts/42?role=admin");
   assert.match(parsed.headersText, /Authorization: Bearer tok_123/);
   assert.match(parsed.headersText, /X-Custom: val/);
   assert.match(parsed.headersText, /Cookie: session=abc; csrf=xyz/);
@@ -68,5 +68,16 @@ test("parseRepeaterPasteInput parses raw HTTP/1.1 requests with Host header and 
 test("parseRepeaterPasteInput returns null for plain URLs or unrelated text", () => {
   assert.equal(parseRepeaterPasteInput("https://example.com/api"), null);
   assert.equal(parseRepeaterPasteInput("hello world"), null);
+  assert.equal(parseRepeaterPasteInput("Copy https://example.com/doc"), null);
+  assert.equal(parseRepeaterPasteInput("Get https://example.com"), null);
   assert.equal(parseRepeaterPasteInput(""), null);
+});
+
+test("parseRepeaterPasteInput handles homebrew/Windows curl paths, merged -b + -H Cookie, and extra flags", () => {
+  const brewCurl = `/opt/homebrew/bin/curl -c cookies.txt --retry 2 -H 'Cookie: a=1' -b 'b=2' https://api.example.test/v1`;
+  const parsed = parseRepeaterPasteInput(brewCurl);
+  assert.ok(parsed);
+  assert.equal(parsed.source, "curl");
+  assert.equal(parsed.url, "https://api.example.test/v1");
+  assert.match(parsed.headersText, /Cookie: a=1; b=2/);
 });

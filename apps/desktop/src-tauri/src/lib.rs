@@ -139,11 +139,13 @@ pub struct AppState {
     pub agent_runs: Arc<AgentRunRegistry>,
     pub db: std::sync::RwLock<Option<Arc<Database>>>,
     pub db_boot_error: Mutex<Option<String>>,
+    pub db_recovery_lock: tokio::sync::Mutex<()>,
     pub proxy: Arc<ProxyManager>,
     pub mcp: Arc<McpRegistry>,
     pub watcher: Arc<WorkspaceWatcher>,
     pub native_menu_checks: Mutex<NativeMenuCheckMap>,
-    pub lyber_signin_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub lyber_signin_cancel: Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+    pub lyber_signin_seq: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -755,11 +757,16 @@ async fn reveal_in_file_manager(target_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn search_workspace(query: SearchQuery) -> Result<Vec<SearchMatch>, String> {
+async fn search_workspace(mut query: SearchQuery) -> Result<Vec<SearchMatch>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&query.root_path)?;
-        let max_res = query.max_results.unwrap_or(150);
+        let max_res = query.max_results.unwrap_or(150).clamp(1, 1000);
+        query.max_results = Some(max_res);
         let mut matches = search::search_workspace(&query)?;
+        let mut seen: std::collections::HashSet<(String, usize, usize)> = matches
+            .iter()
+            .map(|m| (m.file_path.clone(), m.line_number, m.column))
+            .collect();
         let mounts = abliterated_agent::tools::list_mounted_workspace_folders(&query.root_path);
         if !mounts.is_empty() && matches.len() < max_res {
             for m in mounts {
@@ -771,7 +778,14 @@ async fn search_workspace(query: SearchQuery) -> Result<Vec<SearchMatch>, String
                 mq.root_path = m.path.to_string_lossy().to_string();
                 mq.max_results = Some(rem);
                 if let Ok(extra) = search::search_workspace(&mq) {
-                    matches.extend(extra);
+                    for hit in extra {
+                        if seen.insert((hit.file_path.clone(), hit.line_number, hit.column)) {
+                            matches.push(hit);
+                            if matches.len() >= max_res {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -787,10 +801,14 @@ async fn search_workspace_symbols(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<WorkspaceSymbol>, String> {
-    let lim = limit.unwrap_or(60);
+    let lim = limit.unwrap_or(60).clamp(1, 200);
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&root_path)?;
         let mut syms = symbols::search_workspace_symbols(&root_path, &query, lim)?;
+        let mut seen: std::collections::HashSet<(String, String, usize)> = syms
+            .iter()
+            .map(|s| (s.file_path.clone(), s.name.clone(), s.line_number))
+            .collect();
         let mounts = abliterated_agent::tools::list_mounted_workspace_folders(&root_path);
         if !mounts.is_empty() && syms.len() < lim {
             for m in mounts {
@@ -800,7 +818,14 @@ async fn search_workspace_symbols(
                 }
                 let m_str = m.path.to_string_lossy().to_string();
                 if let Ok(extra) = symbols::search_workspace_symbols(&m_str, &query, rem) {
-                    syms.extend(extra);
+                    for sym in extra {
+                        if seen.insert((sym.file_path.clone(), sym.name.clone(), sym.line_number)) {
+                            syms.push(sym);
+                            if syms.len() >= lim {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2246,13 +2271,27 @@ async fn list_provider_custom_headers(
     .map_err(|e| format!("List custom headers task failed: {e}"))
 }
 
+struct LyberSignInSlotGuard<'a> {
+    slot: &'a Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+    seq: u64,
+}
+
+impl Drop for LyberSignInSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_some_and(|(id, _)| *id == self.seq) {
+            *guard = None;
+        }
+    }
+}
+
 #[tauri::command]
 async fn cancel_lyber_sign_in(state: State<'_, AppState>) -> Result<bool, String> {
     let mut guard = state
         .lyber_signin_cancel
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(tx) = guard.take() {
+    if let Some((_id, tx)) = guard.take() {
         let _ = tx.send(true);
         Ok(true)
     } else {
@@ -2265,34 +2304,30 @@ async fn sign_in_with_lyber(
     state: State<'_, AppState>,
     base_url: Option<String>,
 ) -> Result<LyberSignInOutcome, String> {
-    // Cancel any stale prior browser pairing attempt so re-clicking Sign In always works smoothly
+    // Cancel any stale prior browser pairing attempt while keying the slot by a monotonic ID +
+    // RAII guard so Attempt #1 exiting can NEVER clobber or drop Attempt #2's live cancel sender.
+    let seq = state.lyber_signin_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     {
         let mut guard = state
             .lyber_signin_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(prev) = guard.replace(cancel_tx) {
-            let _ = prev.send(true);
+        if let Some((_prev_id, prev_tx)) = guard.replace((seq, cancel_tx)) {
+            let _ = prev_tx.send(true);
         }
     }
+    let _slot_guard = LyberSignInSlotGuard {
+        slot: &state.lyber_signin_cancel,
+        seq,
+    };
 
-    let outcome = lyber_auth::run_lyber_browser_pairing(
+    lyber_auth::run_lyber_browser_pairing(
         |pairing_url| launch_system_url_sync(&pairing_url),
         cancel_rx,
         base_url.as_deref(),
     )
-    .await;
-
-    {
-        let mut guard = state
-            .lyber_signin_cancel
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        *guard = None;
-    }
-
-    outcome
+    .await
 }
 
 #[tauri::command]
@@ -2877,44 +2912,56 @@ async fn mount_workspace_folder_ui(
 }
 
 #[tauri::command]
-fn list_role_sessions(
+async fn list_role_sessions(
     workspace_root: String,
     thread_id: Option<String>,
-) -> Vec<abliterated_agent::tools::RoleSessionSummary> {
-    abliterated_agent::tools::list_role_sessions_for_workspace(
-        &workspace_root,
-        thread_id.as_deref(),
-    )
+) -> Result<Vec<abliterated_agent::tools::RoleSessionSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::tools::list_role_sessions_for_workspace(
+            &workspace_root,
+            thread_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("List role sessions task failed: {e}"))
 }
 
 #[tauri::command]
-fn delete_role_session(
+async fn delete_role_session(
     workspace_root: String,
     thread_id: Option<String>,
     role_name: Option<String>,
     origin: Option<String>,
-) -> usize {
-    abliterated_agent::tools::delete_role_session_for_workspace(
-        &workspace_root,
-        thread_id.as_deref(),
-        role_name.as_deref(),
-        origin.as_deref(),
-    )
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::tools::delete_role_session_for_workspace(
+            &workspace_root,
+            thread_id.as_deref(),
+            role_name.as_deref(),
+            origin.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Delete role session task failed: {e}"))
 }
 
 #[tauri::command]
-fn get_role_session_headers(
+async fn get_role_session_headers(
     workspace_root: String,
     thread_id: Option<String>,
     role_name: String,
     target_url: String,
 ) -> Result<Vec<(String, String)>, String> {
-    abliterated_agent::tools::get_role_session_repeater_headers(
-        &workspace_root,
-        thread_id.as_deref(),
-        &role_name,
-        &target_url,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        abliterated_agent::tools::get_role_session_repeater_headers(
+            &workspace_root,
+            thread_id.as_deref(),
+            &role_name,
+            &target_url,
+        )
+    })
+    .await
+    .map_err(|e| format!("Get role session headers task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3182,26 +3229,53 @@ async fn backup_database(
 
 #[tauri::command]
 async fn quarantine_and_reinit_database(state: State<'_, AppState>) -> Result<String, String> {
+    let Ok(_recovery_guard) = state.db_recovery_lock.try_lock() else {
+        return Err("Database recovery is already in progress.".into());
+    };
     if let Some(db) = state.db_arc() {
-        let q_path = tauri::async_runtime::spawn_blocking(move || db.quarantine_and_reinit())
+        let res = tauri::async_runtime::spawn_blocking(move || db.quarantine_and_reinit())
             .await
-            .map_err(|e| format!("Quarantine database task failed: {e}"))??;
-        if let Ok(mut err_g) = state.db_boot_error.lock() {
-            *err_g = None;
+            .map_err(|e| format!("Quarantine database task failed: {e}"))?;
+        match res {
+            Ok(q_path) => {
+                if let Ok(mut err_g) = state.db_boot_error.lock() {
+                    *err_g = None;
+                }
+                return Ok(q_path);
+            }
+            Err(err) => {
+                // If quarantine/reinit failed after dropping the previous handle, clear `state.db`
+                // and surface the error rather than leaving callers bound to an uninitialized handle.
+                if let Ok(mut g) = state.db.write() {
+                    *g = None;
+                }
+                if let Ok(mut err_g) = state.db_boot_error.lock() {
+                    *err_g = Some(err.clone());
+                }
+                return Err(err);
+            }
         }
-        return Ok(q_path);
     }
-    let (fresh_db, q_path) =
-        tauri::async_runtime::spawn_blocking(Database::quarantine_default_db_and_open)
-            .await
-            .map_err(|e| format!("Quarantine database task failed: {e}"))??;
-    if let Ok(mut g) = state.db.write() {
-        *g = Some(Arc::new(fresh_db));
+    let res = tauri::async_runtime::spawn_blocking(Database::quarantine_default_db_and_open)
+        .await
+        .map_err(|e| format!("Quarantine database task failed: {e}"))?;
+    match res {
+        Ok((fresh_db, q_path)) => {
+            if let Ok(mut g) = state.db.write() {
+                *g = Some(Arc::new(fresh_db));
+            }
+            if let Ok(mut err_g) = state.db_boot_error.lock() {
+                *err_g = None;
+            }
+            Ok(q_path)
+        }
+        Err(err) => {
+            if let Ok(mut err_g) = state.db_boot_error.lock() {
+                *err_g = Some(err.clone());
+            }
+            Err(err)
+        }
     }
-    if let Ok(mut err_g) = state.db_boot_error.lock() {
-        *err_g = None;
-    }
-    Ok(q_path)
 }
 
 #[tauri::command]
@@ -4634,11 +4708,13 @@ pub fn run() {
             agent_runs,
             db: std::sync::RwLock::new(db),
             db_boot_error: Mutex::new(db_boot_error),
+            db_recovery_lock: tokio::sync::Mutex::new(()),
             proxy,
             mcp: Arc::new(McpRegistry::with_persistence(mcp_store_path)),
             watcher: Arc::new(WorkspaceWatcher::new()),
             native_menu_checks: Mutex::new(HashMap::new()),
             lyber_signin_cancel: Mutex::new(None),
+            lyber_signin_seq: std::sync::atomic::AtomicU64::new(0),
         })
         .setup(|app| {
             // Attach native OS menu bar only on macOS (global top menu bar).
@@ -4693,7 +4769,7 @@ pub fn run() {
                         }
                         let state = window.state::<AppState>();
                         if let Ok(mut guard) = state.lyber_signin_cancel.lock() {
-                            if let Some(tx) = guard.take() {
+                            if let Some((_id, tx)) = guard.take() {
                                 let _ = tx.send(true);
                             }
                         }

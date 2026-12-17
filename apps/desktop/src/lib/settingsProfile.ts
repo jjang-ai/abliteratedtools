@@ -8,6 +8,7 @@ import type {
   EditorRenderWhitespace,
   ExecutionPolicy,
   OrchestrationMode,
+  ProviderId,
   ThemeId,
   UiLanguagePreference,
 } from "@abliterated/contracts";
@@ -56,6 +57,36 @@ const VALID_SANDBOX_MODES = new Set<AppSettings["sandboxMode"]>([
   "container",
 ]);
 const VALID_PROXY_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1"]);
+const VALID_PROVIDER_IDS = new Set<ProviderId>([
+  "lyber",
+  "anthropic",
+  "openai",
+  "gemini",
+  "deepseek",
+  "openrouter",
+  "ollama",
+  "lmstudio",
+  "custom",
+]);
+
+function sanitizeDefaultModelByProvider(
+  raw: unknown,
+  fallback?: Partial<Record<ProviderId, string>>
+): Partial<Record<ProviderId, string>> | undefined {
+  if (raw === undefined) return fallback;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return fallback;
+  }
+  const out: Partial<Record<ProviderId, string>> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!VALID_PROVIDER_IDS.has(k as ProviderId)) continue;
+    if (typeof v !== "string") continue;
+    const clean = v.trim();
+    if (clean.length === 0 || clean.length > 200 || /[\x00-\x1f\x7f]/.test(clean)) continue;
+    out[k as ProviderId] = clean;
+  }
+  return out;
+}
 
 function resolveThemeIdOrNull(raw: unknown): ThemeId | null {
   if (typeof raw !== "string") return null;
@@ -373,6 +404,18 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
       p.customPromptSnippets !== undefined
         ? sanitizeCustomPromptSnippets(p.customPromptSnippets)
         : base.customPromptSnippets,
+    desktopNotificationsEnabled:
+      typeof p.desktopNotificationsEnabled === "boolean"
+        ? p.desktopNotificationsEnabled
+        : (base.desktopNotificationsEnabled ?? true),
+    ...(p.defaultModelByProvider !== undefined || base.defaultModelByProvider !== undefined
+      ? {
+          defaultModelByProvider: sanitizeDefaultModelByProvider(
+            p.defaultModelByProvider,
+            base.defaultModelByProvider
+          ),
+        }
+      : {}),
   };
 }
 
