@@ -56,7 +56,7 @@ import type { FuzzResultRow, GitFileCommitEntry, IntentNode, Severity } from "@a
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { ipc, isTauriRuntime, type GitBlameLine, type SymbolReference, type WorkspaceSymbol } from "@/lib/ipc";
 import {
-  decodeMonacoModelPath,
+  decodeMonacoModelUri,
   isVirtualDiffPath,
   pathBasename,
   pathsEqualCrossPlatform,
@@ -1862,6 +1862,31 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
   const inspectorDragRef = useRef<{ startY: number; origH: number } | null>(null);
   const selected = intentNodes.find((n) => n.id === selectedId) ?? intentNodes[0];
   const bounds = useMemo(() => computeGraphBounds(intentNodes), [intentNodes]);
+  const isEditingAssetKindRef = useRef(false);
+  const isEditingEvidenceRefsRef = useRef(false);
+  const [assetKindDraft, setAssetKindDraft] = useState<string>(() => selected?.assetKind ?? "");
+  const [evidenceRefsDraft, setEvidenceRefsDraft] = useState<string>(() =>
+    (selected?.evidenceRefs ?? []).join(", ")
+  );
+
+  useEffect(() => {
+    isEditingAssetKindRef.current = false;
+    isEditingEvidenceRefsRef.current = false;
+    setAssetKindDraft(selected?.assetKind ?? "");
+    setEvidenceRefsDraft((selected?.evidenceRefs ?? []).join(", "));
+  }, [selected?.id]);
+
+  const selectedAssetKind = selected?.assetKind ?? "";
+  useEffect(() => {
+    if (isEditingAssetKindRef.current) return;
+    setAssetKindDraft(selectedAssetKind);
+  }, [selected?.id, selectedAssetKind]);
+
+  const selectedEvidenceRefsSerialized = (selected?.evidenceRefs ?? []).join(", ");
+  useEffect(() => {
+    if (isEditingEvidenceRefsRef.current) return;
+    setEvidenceRefsDraft(selectedEvidenceRefsSerialized);
+  }, [selected?.id, selectedEvidenceRefsSerialized]);
 
   useEffect(() => {
     if (!selected && editingInspector) {
@@ -2426,6 +2451,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
       <div
         ref={canvasWrapRef}
         className="graph-grid"
+        data-custom-pinch-zoom="true"
         role="region"
         tabIndex={intentNodes.length > 0 ? 0 : undefined}
         aria-label="Exploration and Intent DAG canvas (press [ or ] to cycle nodes, 0 to fit graph)"
@@ -3155,10 +3181,21 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                           type="text"
                           className="field-input"
                           placeholder="endpoint, host, contract, auth…"
-                          value={selected.assetKind ?? ""}
-                          onChange={(e) =>
-                            updateIntentNode(selected.id, { assetKind: e.target.value.trim() || undefined })
-                          }
+                          value={assetKindDraft}
+                          onFocus={() => {
+                            isEditingAssetKindRef.current = true;
+                          }}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setAssetKindDraft(raw);
+                            updateIntentNode(selected.id, { assetKind: raw.trim() || undefined });
+                          }}
+                          onBlur={() => {
+                            isEditingAssetKindRef.current = false;
+                            const clean = assetKindDraft.trim();
+                            setAssetKindDraft(clean);
+                            updateIntentNode(selected.id, { assetKind: clean || undefined });
+                          }}
                         />
                       </label>
                     </div>
@@ -3210,12 +3247,26 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                         type="text"
                         className="field-input mono"
                         placeholder="src/auth.rs:42, http:req-123"
-                        value={(selected.evidenceRefs ?? []).join(", ")}
+                        value={evidenceRefsDraft}
+                        onFocus={() => {
+                          isEditingEvidenceRefsRef.current = true;
+                        }}
                         onChange={(e) => {
-                          const refs = e.target.value
+                          const raw = e.target.value;
+                          setEvidenceRefsDraft(raw);
+                          const refs = raw
                             .split(/[,\n]+/)
                             .map((s) => s.trim())
                             .filter(Boolean);
+                          updateIntentNode(selected.id, { evidenceRefs: refs.length > 0 ? refs : undefined });
+                        }}
+                        onBlur={() => {
+                          isEditingEvidenceRefsRef.current = false;
+                          const refs = evidenceRefsDraft
+                            .split(/[,\n]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          setEvidenceRefsDraft(refs.join(", "));
                           updateIntentNode(selected.id, { evidenceRefs: refs.length > 0 ? refs : undefined });
                         }}
                       />
@@ -3351,6 +3402,10 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
   const findingMountedRef = useRef(true);
   const isEditingTraceRef = useRef(false);
   const [traceDraft, setTraceDraft] = useState<string>(() => (finding ? finding.sourceSinkTrace.join("\n") : ""));
+  const isEditingEvidenceHttpIdsRef = useRef(false);
+  const [evidenceHttpIdsDraft, setEvidenceHttpIdsDraft] = useState<string>(() =>
+    finding ? (finding.evidenceHttpIds ?? []).join(", ") : ""
+  );
 
   useEffect(() => {
     findingMountedRef.current = true;
@@ -3375,6 +3430,8 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
     if (!finding) return;
     isEditingTraceRef.current = false;
     setTraceDraft(finding.sourceSinkTrace.join("\n"));
+    isEditingEvidenceHttpIdsRef.current = false;
+    setEvidenceHttpIdsDraft((finding.evidenceHttpIds ?? []).join(", "));
     setConfirmDeleteFinding(false);
   }, [finding?.id]);
 
@@ -3383,6 +3440,12 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
     if (!finding || isEditingTraceRef.current) return;
     setTraceDraft(traceSerialized);
   }, [finding?.id, traceSerialized]);
+
+  const evidenceHttpIdsSerialized = finding ? (finding.evidenceHttpIds ?? []).join(", ") : "";
+  useEffect(() => {
+    if (!finding || isEditingEvidenceHttpIdsRef.current) return;
+    setEvidenceHttpIdsDraft(evidenceHttpIdsSerialized);
+  }, [finding?.id, evidenceHttpIdsSerialized]);
 
   if (!finding) {
     return (
@@ -3886,12 +3949,26 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
           <input
             type="text"
             className="field-input mono"
-            value={(finding.evidenceHttpIds ?? []).join(", ")}
+            value={evidenceHttpIdsDraft}
+            onFocus={() => {
+              isEditingEvidenceHttpIdsRef.current = true;
+            }}
             onChange={(e) => {
-              const ids = e.target.value
+              const raw = e.target.value;
+              setEvidenceHttpIdsDraft(raw);
+              const ids = raw
                 .split(/[,\s]+/)
                 .map((s) => s.trim())
                 .filter(Boolean);
+              updateFinding(finding.id, { evidenceHttpIds: ids.length > 0 ? ids : undefined });
+            }}
+            onBlur={() => {
+              isEditingEvidenceHttpIdsRef.current = false;
+              const ids = evidenceHttpIdsDraft
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              setEvidenceHttpIdsDraft(ids.join(", "));
               updateFinding(finding.id, { evidenceHttpIds: ids.length > 0 ? ids : undefined });
             }}
             placeholder="rep-..., prx-..."
@@ -4039,12 +4116,19 @@ function saveMonacoViewState(key: string | undefined, ed: { saveViewState?: () =
 }
 function scheduleSaveMonacoViewState(
   key: string | undefined,
-  ed: { saveViewState?: () => unknown } | null
+  ed: {
+    saveViewState?: () => unknown;
+    getModel?: () => { uri?: { toString?: () => string } } | null;
+  } | null
 ) {
   if (!key || !ed?.saveViewState) return;
   if (MONACO_VIEW_STATE_TIMERS.has(key)) return;
+  const expectedUri = ed.getModel?.()?.uri?.toString?.();
   const t = setTimeout(() => {
     MONACO_VIEW_STATE_TIMERS.delete(key);
+    if (expectedUri && ed.getModel?.()?.uri?.toString?.() !== expectedUri) {
+      return;
+    }
     saveMonacoViewState(key, ed);
   }, 200);
   MONACO_VIEW_STATE_TIMERS.set(key, t);
@@ -4229,7 +4313,7 @@ export const CenterWorkbench: React.FC = () => {
     getPosition?: () => { lineNumber: number; column: number } | null;
     getSelection: () => { startLineNumber: number; endLineNumber: number; startColumn?: number; endColumn?: number } | null;
     getModel: () => {
-      uri?: { path?: string };
+      uri?: { authority?: string; path?: string; toString?: () => string };
       isDisposed?: () => boolean;
       getValueInRange: (r: unknown) => string;
       getLineContent?: (lineNumber: number) => string;
@@ -4358,21 +4442,35 @@ export const CenterWorkbench: React.FC = () => {
   const [fileHistoryOpen, setFileHistoryOpen] = useState(false);
   const [imageZoom, setImageZoom] = useState<"fit" | number>("fit");
   const [imageNaturalWidth, setImageNaturalWidth] = useState<number | null>(null);
+  const imageElRef = useRef<HTMLImageElement | null>(null);
+  const activeTabForEffects = openTabs.find((t) => t.id === activeTabId) ?? null;
 
   useEffect(() => {
     setImageZoom("fit");
-    setImageNaturalWidth(null);
-  }, [activeTabId]);
+    const img = imageElRef.current;
+    setImageNaturalWidth(img && img.complete && img.naturalWidth > 0 ? img.naturalWidth : null);
+  }, [activeTabId, activeTabForEffects?.imageDataUrl]);
 
   useEffect(() => {
     if (!monaco?.editor?.getModels) return;
     const activePrimaryPaths = new Set<string>();
     const activeSplitPaths = new Set<string>();
+    const activeUris = new Set<string>();
     for (const tab of openTabs) {
       if (tab.kind === "editor" && tab.filePath) {
         activePrimaryPaths.add(tab.filePath);
+        try {
+          activeUris.add(monaco.Uri.parse(toMonacoFileUri(tab.filePath, false)).toString());
+        } catch {
+          // ignore malformed URI
+        }
         if (tab.id === splitTabId) {
           activeSplitPaths.add(tab.filePath);
+          try {
+            activeUris.add(monaco.Uri.parse(toMonacoFileUri(tab.filePath, true)).toString());
+          } catch {
+            // ignore malformed URI
+          }
         }
       }
     }
@@ -4385,12 +4483,8 @@ export const CenterWorkbench: React.FC = () => {
     for (const model of monaco.editor.getModels()) {
       const scheme = model.uri?.scheme;
       if (scheme !== "file" && scheme !== "abliterated-split") continue;
-      const decoded = decodeMonacoModelPath(model.uri.path ?? "");
-      if (!decoded) continue;
-      const keep =
-        scheme === "abliterated-split"
-          ? matchesAny(activeSplitPaths, decoded)
-          : matchesAny(activePrimaryPaths, decoded);
+      const uriStr = model.uri.toString();
+      const keep = activeUris.has(uriStr);
       if (!keep && !model.isDisposed?.()) {
         try {
           model.dispose();
@@ -4488,8 +4582,26 @@ export const CenterWorkbench: React.FC = () => {
   const splitEditorDragActiveRef = useRef(false);
   const diffEditorRef = useRef<{
     goToDiff?: (target: "next" | "previous") => void;
-    getModifiedEditor?: () => { focus?: () => void } | null;
+    getOriginalEditor?: () => {
+      getModel?: () => { updateOptions?: (opts: { tabSize?: number; insertSpaces?: boolean }) => void } | null;
+    } | null;
+    getModifiedEditor?: () => {
+      focus?: () => void;
+      getModel?: () => { updateOptions?: (opts: { tabSize?: number; insertSpaces?: boolean }) => void } | null;
+    } | null;
   } | null>(null);
+
+  useEffect(() => {
+    if (activeTabForEffects?.kind !== "diff") return;
+    const ed = diffEditorRef.current;
+    if (!ed) return;
+    const indentOpts = {
+      tabSize: settings.editorTabSize ?? 2,
+      insertSpaces: settings.editorInsertSpaces ?? true,
+    };
+    ed.getOriginalEditor?.()?.getModel?.()?.updateOptions?.(indentOpts);
+    ed.getModifiedEditor?.()?.getModel?.()?.updateOptions?.(indentOpts);
+  }, [activeTabForEffects?.id, activeTabForEffects?.kind, settings.editorTabSize, settings.editorInsertSpaces]);
   const [editorMountNonce, setEditorMountNonce] = useState(0);
   const [tabCtxMenu, setTabCtxMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const [wbExtraCtx, setWbExtraCtx] = useState<{
@@ -4708,7 +4820,7 @@ export const CenterWorkbench: React.FC = () => {
   useEffect(() => {
     const ed = editorRef.current;
     const model = ed?.getModel?.();
-    const rawUriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+    const rawUriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     const matchesActive = Boolean(
       activeTab?.filePath && cleanUriPath && pathsEqualCrossPlatform(cleanUriPath, activeTab.filePath)
@@ -4943,7 +5055,7 @@ export const CenterWorkbench: React.FC = () => {
       try {
         const model = ed.getModel?.();
         const modelUriPath =
-          typeof model?.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+          typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
         if (modelUriPath && !pathsEqualCrossPlatform(modelUriPath, expectedPath)) {
           return;
         }
@@ -5078,7 +5190,7 @@ export const CenterWorkbench: React.FC = () => {
       return;
     }
     const rawUriPath =
-      typeof model.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+      typeof model.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     if (
       targetTab.filePath &&
@@ -5326,7 +5438,7 @@ export const CenterWorkbench: React.FC = () => {
       clearBlameDeco();
       return;
     }
-    const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+    const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     if (cleanUriPath && !pathsEqualCrossPlatform(cleanUriPath, activeTab.filePath)) {
       clearBlameDeco();
@@ -5376,7 +5488,7 @@ export const CenterWorkbench: React.FC = () => {
     const ed = editorRef.current;
     const model = ed?.getModel?.() ?? null;
     if (ed && model && !model.isDisposed?.()) {
-      const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+      const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
       const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
       if (cleanUriPath && pathsEqualCrossPlatform(cleanUriPath, filePath)) {
         return ed.getPosition?.()?.lineNumber ?? primaryCursorLine;
@@ -5394,7 +5506,7 @@ export const CenterWorkbench: React.FC = () => {
     const ed = editorRef.current;
     const model = ed?.getModel?.() ?? null;
     if (ed && model && !model.isDisposed?.()) {
-      const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+      const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
       const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
       if (!cleanUriPath || pathsEqualCrossPlatform(cleanUriPath, filePath)) {
         const maxLine = Math.max(1, model.getLineCount?.() ?? 1);
@@ -5542,7 +5654,7 @@ export const CenterWorkbench: React.FC = () => {
 
     const ed = editorRef.current;
     const model = ed?.getModel?.() ?? null;
-    const rawUriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+    const rawUriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     const canUseMonacoEdit = Boolean(
       monaco &&
@@ -5631,7 +5743,7 @@ export const CenterWorkbench: React.FC = () => {
       clearHunkDeco();
       return;
     }
-    const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+    const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     if (cleanUriPath && !pathsEqualCrossPlatform(cleanUriPath, activeTab.filePath)) {
       clearHunkDeco();
@@ -5809,7 +5921,7 @@ export const CenterWorkbench: React.FC = () => {
     const verifiedPos = (() => {
       if (!activePath) return { line: 1, col: 1 };
       const model = ed?.getModel?.() ?? null;
-      const rawUri = typeof model?.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+      const rawUri = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
       const cleanUri = rawUri ? rawUri.replace(/#split$/i, "") : null;
       if (model && !model.isDisposed?.() && (!cleanUri || pathsEqualCrossPlatform(cleanUri, activePath))) {
         const pos = ed?.getPosition?.();
@@ -5893,7 +6005,7 @@ export const CenterWorkbench: React.FC = () => {
     const diag = resolvedActiveProblem.diagnostic;
     const ed = editorRef.current;
     const model = ed?.getModel?.() ?? null;
-    const rawUriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+    const rawUriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     const verifiedModel = Boolean(
       monaco &&
@@ -6036,7 +6148,7 @@ export const CenterWorkbench: React.FC = () => {
       clearProblemDeco();
       return;
     }
-    const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelPath(model.uri.path) : null;
+    const rawUriPath = typeof model.uri?.path === "string" ? decodeMonacoModelUri(model.uri) : null;
     const cleanUriPath = rawUriPath ? rawUriPath.replace(/#split$/i, "") : null;
     if (cleanUriPath && !pathsEqualCrossPlatform(cleanUriPath, activeTab.filePath)) {
       clearProblemDeco();
@@ -7004,7 +7116,7 @@ export const CenterWorkbench: React.FC = () => {
     if (targetPaths.length === 0) return;
     const models = monaco.editor.getModels();
     for (const model of models) {
-      const modelPath = decodeMonacoModelPath(model.uri.path);
+      const modelPath = decodeMonacoModelUri(model.uri);
       const matchedPath = targetPaths.find((tp) => pathsEqualCrossPlatform(modelPath, tp));
       if (!matchedPath) continue;
       const fileDiags = sastDiagnostics.filter((d) => pathsEqualCrossPlatform(d.filePath, matchedPath));
@@ -7055,7 +7167,7 @@ export const CenterWorkbench: React.FC = () => {
       const models = monaco.editor.getModels();
       for (const model of models) {
         if ((model as unknown as { isDisposed?: () => boolean }).isDisposed?.()) continue;
-        const modelPath = decodeMonacoModelPath(model.uri.path);
+        const modelPath = decodeMonacoModelUri(model.uri);
         const tabMatch = editorTabs.find((t) => pathsEqualCrossPlatform(modelPath, t.filePath));
         if (!tabMatch) {
           if (monaco.editor.getModelMarkers({ resource: model.uri, owner: "abliterated-policy" }).length > 0) {
@@ -7155,7 +7267,7 @@ export const CenterWorkbench: React.FC = () => {
         if (!ed || typeof ed.createDecorationsCollection !== "function") return;
         const model = ed.getModel();
         if (!model) return;
-        const modelPath = model.uri?.path ? decodeMonacoModelPath(model.uri.path) : "";
+        const modelPath = model.uri?.path ? decodeMonacoModelUri(model.uri) : "";
         if (modelPath && !pathsEqualCrossPlatform(modelPath, targetPath)) {
           clearGutter();
           return;
@@ -7271,7 +7383,7 @@ export const CenterWorkbench: React.FC = () => {
 
     const provider = monaco.languages.registerCodeActionProvider("*", {
       provideCodeActions(model, range) {
-        const modelPath = decodeMonacoModelPath(model.uri.path);
+        const modelPath = decodeMonacoModelUri(model.uri);
         const markers = monaco.editor
           .getModelMarkers({ resource: model.uri, owner: "abliterated-sast" })
           .filter((m) => m.startLineNumber <= range.endLineNumber && m.endLineNumber >= range.startLineNumber);
@@ -12268,6 +12380,8 @@ export const CenterWorkbench: React.FC = () => {
           >
             {activeTab.imageDataUrl ? (
               <img
+                key={activeTab.id}
+                ref={imageElRef}
                 src={activeTab.imageDataUrl}
                 alt={activeTab.subtitle ?? activeTab.title}
                 onLoad={(e) => {

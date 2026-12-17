@@ -66,6 +66,24 @@ export function decodeMonacoModelPath(uriPath: string): string {
 }
 
 /**
+ * Extracts a normalized filesystem path directly from a parsed Monaco `URI` object (`{ authority, path }`).
+ * Unlike `decodeMonacoModelPath(uri.path)`, this preserves Windows UNC host `authority` (`//server/share/...`)
+ * and does NOT double-decode `uri.path` (which Monaco's `URI.parse` has already percent-decoded once),
+ * so filenames containing literal `%20` / `%XX` sequences match their on-disk paths accurately.
+ */
+export function decodeMonacoModelUri(
+  uri: { authority?: string | null; path?: string | null } | null | undefined
+): string {
+  if (!uri || typeof uri.path !== "string" || !uri.path) return "";
+  const rawPath = uri.path;
+  const auth = typeof uri.authority === "string" ? uri.authority.trim() : "";
+  const combined = auth ? `//${auth}${rawPath.startsWith("/") ? rawPath : `/${rawPath}`}` : rawPath;
+  return stripWindowsVerbatimPrefix(combined)
+    .replace(/^\/([A-Za-z]:)/, "$1")
+    .replace(/\\/g, "/");
+}
+
+/**
  * Cross-platform path equality (handles Windows verbatim prefixes, `\` vs `/`,
  * trailing slashes, and Windows drive/UNC case-insensitivity).
  */

@@ -338,6 +338,8 @@ const SinglePtyView: React.FC<{
         if (ev.shiftKey && !ev.altKey) {
           const lowerKey = ev.key.toLowerCase();
           if (lowerKey === "c" && term.hasSelection()) {
+            ev.preventDefault();
+            ev.stopPropagation();
             const sel = term.getSelection();
             if (sel) {
               void copyTextToClipboard(sel);
@@ -345,11 +347,13 @@ const SinglePtyView: React.FC<{
             return false;
           }
           if (lowerKey === "v") {
+            ev.preventDefault();
+            ev.stopPropagation();
             if (navigator.clipboard?.readText) {
               void navigator.clipboard
                 .readText()
                 .then((txt) => {
-                  if (txt) term.paste(txt);
+                  if (!disposed && txt) term.paste(txt);
                 })
                 .catch(() => {});
             }

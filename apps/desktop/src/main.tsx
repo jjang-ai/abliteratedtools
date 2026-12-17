@@ -26,6 +26,9 @@ applyThemeToDocument(initSettings.themeId, {
 const safeBootOverrides = sanitizeSafeCustomThemeOverrides(initSettings.customThemeOverrides);
 if (safeBootOverrides) {
   for (const [k, v] of Object.entries(safeBootOverrides)) {
+    if (initSettings.highContrastBorders && (k === "--border-hairline" || k === "--border-strong")) {
+      continue;
+    }
     document.documentElement.style.setProperty(k, v);
   }
 }

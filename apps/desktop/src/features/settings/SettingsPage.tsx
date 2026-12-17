@@ -520,6 +520,7 @@ export const SettingsPage: React.FC = () => {
   const [profileImportError, setProfileImportError] = useState<string | null>(null);
   const [confirmImportProfile, setConfirmImportProfile] = useState(false);
   const [fontFamilyDraft, setFontFamilyDraft] = useState(settings.editorFontFamily);
+  const skipFontBlurCommitRef = useRef(false);
   useEffect(() => {
     setFontFamilyDraft(settings.editorFontFamily);
   }, [settings.editorFontFamily]);
@@ -2824,6 +2825,10 @@ export const SettingsPage: React.FC = () => {
                 value={fontFamilyDraft}
                 onChange={(e) => setFontFamilyDraft(e.target.value)}
                 onBlur={() => {
+                  if (skipFontBlurCommitRef.current) {
+                    skipFontBlurCommitRef.current = false;
+                    return;
+                  }
                   const trimmed = fontFamilyDraft.trim();
                   if (!trimmed) {
                     setFontFamilyDraft(settings.editorFontFamily);
@@ -2839,6 +2844,9 @@ export const SettingsPage: React.FC = () => {
                   if (e.key === "Enter" && !isImeComposing(e)) {
                     e.currentTarget.blur();
                   } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    skipFontBlurCommitRef.current = true;
                     setFontFamilyDraft(settings.editorFontFamily);
                     e.currentTarget.blur();
                   }

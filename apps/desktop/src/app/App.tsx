@@ -639,7 +639,7 @@ export const App: React.FC = () => {
             if (droppedOverAgent) {
               void (async () => {
                 let attached = 0;
-                const imgExtRe = /\.(png|jpe?g|gif|webp|bmp)$/i;
+                const imgExtRe = /\.(png|jpe?g|gif|webp)$/i;
                 for (const filePath of pathsToHandle) {
                   try {
                     const rel = st.workspaceRoot ? relativeToRoot(st.workspaceRoot, filePath) : pathBasename(filePath);
@@ -1220,7 +1220,7 @@ export const App: React.FC = () => {
       if (!e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       // Allow SVG/canvas graph views to handle their own pinch-zoom
-      if (target?.closest?.(".graph-canvas, .dag-canvas, [data-custom-pinch-zoom='true']")) return;
+      if (target?.closest?.(".graph-grid, .graph-canvas, .dag-canvas, [data-custom-pinch-zoom='true']")) return;
       e.preventDefault();
       const now = Date.now();
       if (now - lastPinchZoomAt < 120) return;

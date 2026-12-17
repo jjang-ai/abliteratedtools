@@ -582,6 +582,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
 
   // Keep selected lane thread synchronized when switching swarms or spawning new lanes
   useEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
     if (!activeSession) {
       setSelectedThreadId(null);
       return;
@@ -603,7 +604,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     if (!selectedThreadId || !validIds.has(selectedThreadId)) {
       setSelectedThreadId(activeSession.lanes[0]?.threadId ?? activeSession.coordinatorThreadId);
     }
-  }, [activeSession, selectedThreadId, threads]);
+  }, [activeSession, selectedThreadId, threads, boundWorkspace, workspaceRoot]);
 
   const checkpointById = useMemo(() => {
     const map = new Map<string, (typeof checkpoints)[number]>();

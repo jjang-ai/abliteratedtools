@@ -554,6 +554,9 @@ export interface ExecutiveReportFindingPayload {
   filePath: string | null;
   lineNumber: number | null;
   cwe: string | null;
+  verificationStatus: string | null;
+  pocCommand: string | null;
+  evidenceHttpIds: string[];
   snippet: string | null;
   description: string;
   sourceSinkTrace: string[];
@@ -595,6 +598,9 @@ export function buildExecutiveReportFindings(
       filePath: f.filePath ?? null,
       lineNumber: f.lineNumber ?? null,
       cwe: f.cwe ?? null,
+      verificationStatus: f.verificationStatus ?? null,
+      pocCommand: f.pocCommand ?? null,
+      evidenceHttpIds: Array.isArray(f.evidenceHttpIds) ? f.evidenceHttpIds : [],
       snippet: f.poc ? f.poc.slice(0, 1200) : null,
       description: f.description,
       sourceSinkTrace: f.sourceSinkTrace,
@@ -619,6 +625,9 @@ export function buildExecutiveReportFindings(
         filePath: d.filePath,
         lineNumber: d.lineNumber,
         cwe: d.cwe ?? null,
+        verificationStatus: "static",
+        pocCommand: null,
+        evidenceHttpIds: [],
         snippet: d.snippet ?? null,
         description: `${d.title} (${d.scanner}${cweTag})${baselineTag}`,
         sourceSinkTrace: [`${d.relativePath}:${d.lineNumber}:${d.column}`],

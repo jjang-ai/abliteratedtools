@@ -1131,7 +1131,7 @@ const EMPTY_PROXY_POOL: ProxyPoolSnapshot = {
   entries: [],
 };
 
-export const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+export const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 
 export function isImageFilePath(path: string): boolean {
   return IMAGE_FILE_EXT_RE.test(path.trim());
@@ -1372,7 +1372,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   terminalFontSize: 12,
   terminalVisibleToAgentByDefault: true,
   autoCheckUpdates: true,
-  includeBetaUpdates: false,
+  includeBetaUpdates: APP_VERSION.includes("-"),
   skippedUpdateVersion: null,
   updateSnoozedUntil: null,
   customThemeName: null,
@@ -10356,8 +10356,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           } else if (key === "quarantine_target_data" && typeof val === "boolean") {
             get().updateSettings({ defaultQuarantineUntrusted: val }, { skipBackendSync: true });
             const curS = get();
+            const rustUpdated = new Set<string>([
+              ev.threadId,
+              ...collectDescendantThreadIds(curS.threads, ev.threadId),
+            ]);
             const anc = collectAncestorChainIds(curS.threads, ev.threadId);
-            const fam = new Set<string>([ev.threadId, ...collectDescendantThreadIds(curS.threads, ev.threadId)]);
+            const fam = new Set<string>([...rustUpdated, ...anc]);
             for (const sw of curS.swarmSessions) {
               if (anc.some((cid) => sw.coordinatorThreadId === cid || sw.lanes.some((l) => l.threadId === cid))) {
                 for (const d of collectDescendantThreadIds(curS.threads, sw.coordinatorThreadId)) fam.add(d);
@@ -10371,11 +10375,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 fam.has(t.id) ? { ...t, config: { ...t.config, quarantineTargetData: val } } : t
               ),
             }));
+            for (const tid of fam) {
+              if (!rustUpdated.has(tid)) {
+                void ipc.updateLiveRuntimeSafety({ threadId: tid, quarantineTargetData: val }).catch(() => {});
+              }
+            }
           } else if (key === "scrub_worker_env" && typeof val === "boolean") {
             get().updateSettings({ defaultScrubWorkerEnv: val }, { skipBackendSync: true });
             const curS = get();
+            const rustUpdated = new Set<string>([
+              ev.threadId,
+              ...collectDescendantThreadIds(curS.threads, ev.threadId),
+            ]);
             const anc = collectAncestorChainIds(curS.threads, ev.threadId);
-            const fam = new Set<string>([ev.threadId, ...collectDescendantThreadIds(curS.threads, ev.threadId)]);
+            const fam = new Set<string>([...rustUpdated, ...anc]);
             for (const sw of curS.swarmSessions) {
               if (anc.some((cid) => sw.coordinatorThreadId === cid || sw.lanes.some((l) => l.threadId === cid))) {
                 for (const d of collectDescendantThreadIds(curS.threads, sw.coordinatorThreadId)) fam.add(d);
@@ -10389,6 +10402,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 fam.has(t.id) ? { ...t, config: { ...t.config, scrubWorkerEnv: val } } : t
               ),
             }));
+            for (const tid of fam) {
+              if (!rustUpdated.has(tid)) {
+                void ipc.updateLiveRuntimeSafety({ threadId: tid, scrubWorkerEnv: val }).catch(() => {});
+              }
+            }
           } else if (key === "proxy_mitm" && typeof val === "boolean") {
             set({ proxyMitmEnabled: val });
             get().updateSettings({ proxyMitmEnabled: val }, { skipBackendSync: true });
@@ -10402,7 +10420,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             const affectedList = Array.isArray(p.affectedThreadIds)
               ? p.affectedThreadIds.filter((x): x is string => typeof x === "string")
               : [ev.threadId, ...collectDescendantThreadIds(curS.threads, ev.threadId)];
-            const affectedSet = new Set(affectedList);
+            const rustAffectedSet = new Set(affectedList);
+            const affectedSet = new Set([...rustAffectedSet, ...anc]);
             for (const sw of curS.swarmSessions) {
               if (anc.some((cid) => sw.coordinatorThreadId === cid || sw.lanes.some((l) => l.threadId === cid))) {
                 for (const d of collectDescendantThreadIds(curS.threads, sw.coordinatorThreadId)) affectedSet.add(d);
@@ -10448,6 +10467,41 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 };
               }),
             }));
+            for (const tid of affectedSet) {
+              if (!rustAffectedSet.has(tid)) {
+                void ipc
+                  .setThreadLivePolicy(tid, val)
+                  .then((extraResolved) => {
+                    if (!extraResolved || extraResolved.length === 0) return;
+                    const extraSet = new Set(extraResolved);
+                    set((s) => ({
+                      threads: s.threads.map((t) => ({
+                        ...t,
+                        messages: t.messages.map((m) =>
+                          m.toolCalls?.some(
+                            (tc) =>
+                              tc.status === "awaiting-approval" &&
+                              tc.approvalId !== undefined &&
+                              extraSet.has(tc.approvalId)
+                          )
+                            ? {
+                                ...m,
+                                toolCalls: m.toolCalls.map((tc) =>
+                                  tc.status === "awaiting-approval" &&
+                                  tc.approvalId !== undefined &&
+                                  extraSet.has(tc.approvalId)
+                                    ? { ...tc, status: "running" as const, approvalId: undefined }
+                                    : tc
+                                ),
+                              }
+                            : m
+                        ),
+                      })),
+                    }));
+                  })
+                  .catch(() => {});
+              }
+            }
             void get().persistToSqlite();
           } else if (
             key === "orchestration_mode" &&
@@ -14338,7 +14392,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const run = (async (): Promise<AppUpdateCheckResult | null> => {
       try {
         const st = get();
-        const includeBeta = Boolean(st.settings.includeBetaUpdates || APP_VERSION.includes("-"));
+        const includeBeta = Boolean(st.settings.includeBetaUpdates);
         const res = await ipc.checkAppUpdate(includeBeta);
         const isManual = pendingManualUpdateCheck;
         const nowMs = Date.now();

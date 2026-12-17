@@ -6477,6 +6477,11 @@ const EngagementView: React.FC = () => {
           cvss: f.cvss,
           cvssVector: f.cvssVector ?? null,
           status: f.status,
+          cwe: f.cwe ?? null,
+          verificationStatus: f.verificationStatus ?? null,
+          pocCommand: f.pocCommand ?? null,
+          evidenceHttpIds: Array.isArray(f.evidenceHttpIds) ? f.evidenceHttpIds : [],
+          snippet: f.poc ? f.poc.slice(0, 1200) : null,
           target: f.target ?? null,
           filePath: f.filePath ?? null,
           lineNumber: f.lineNumber ?? null,
@@ -7799,6 +7804,7 @@ const ScannersView: React.FC = () => {
     radarScanEpochRef.current += 1;
     scanningRadarRef.current = false;
     setScanningRadar(false);
+    setRadarCtx(null);
     setRadarCategoryFilter("all");
     setRadarReviewFilter("all");
     setRadarVisibleLimit(50);
@@ -7976,8 +7982,14 @@ const ScannersView: React.FC = () => {
     const useHttpProxy =
       curState.proxyRunning &&
       (scannerProfile === "nuclei" || scannerProfile === "httpx" || scannerProfile === "katana");
+    const rawProxyHost = (curState.settings.proxyHost || "127.0.0.1").trim();
+    const safeProxyHost =
+      rawProxyHost.includes(":") && !rawProxyHost.startsWith("[") ? `[${rawProxyHost}]` : rawProxyHost;
+    const proxyBind = curState.activeProxyAddr || `${safeProxyHost}:${curState.settings.proxyPort || 8080}`;
     const proxyUrl = useHttpProxy
-      ? `http://${curState.settings.proxyHost || "127.0.0.1"}:${curState.settings.proxyPort || 8080}`
+      ? proxyBind.startsWith("http://") || proxyBind.startsWith("https://")
+        ? proxyBind
+        : `http://${proxyBind}`
       : null;
     try {
       const res = await ipc.runScannerProfile({
