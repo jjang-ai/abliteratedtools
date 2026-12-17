@@ -154,6 +154,17 @@ test("httpExport hardens HTTPie with -- terminator + @file escape and generates 
   assert.ok(ps.includes("a''b"), "single quotes in PowerShell single-quoted literals must be doubled");
   assert.ok(ps.includes(" -- "), "expected -- option terminator before URL");
   assert.ok(ps.includes("--data-raw '"), "single-line body should use PowerShell single-quoted literal");
+
+  // Unicode typographic quotes are real PowerShell string delimiters and must be escaped too
+  const psCurly = formatAsPowerShellCurl(
+    "POST",
+    "https://target.example/x\u2019;calc.exe;#",
+    { "X-Test": "\u2018test\u2019" },
+    "line1\n\u201d;calc.exe;#"
+  );
+  assert.ok(psCurly.includes("\u2019\u2019"), `expected doubled U+2019 in PowerShell URL: ${psCurly}`);
+  assert.ok(psCurly.includes("\u2018\u2018"), `expected doubled U+2018 in PowerShell header: ${psCurly}`);
+  assert.ok(psCurly.includes("`\u201d"), `expected backtick-escaped U+201D in multiline body: ${psCurly}`);
 });
 
 test("threadExport scrubs API keys, Bearer tokens, AWS keys, and PEM blocks from exports", () => {

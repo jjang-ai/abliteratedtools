@@ -265,7 +265,7 @@ impl PtyManager {
         // while keeping 0ms first-byte latency for interactive typing via a dedicated flusher channel.
         let (emit_tx, emit_rx) = std::sync::mpsc::channel::<String>();
         let sid_for_emit = session_id.clone();
-        thread::spawn(move || {
+        let flusher_handle = thread::spawn(move || {
             const COALESCE_WINDOW: Duration = Duration::from_millis(12);
             const COALESCE_MAX_BYTES: usize = 32 * 1024;
             let mut batch = String::new();
@@ -350,6 +350,8 @@ impl PtyManager {
                 }
             }
             drop(emit_tx);
+            // Join the coalescing flusher before reaping / emitting on_exit so trailing buffered bytes are never lost or reordered.
+            let _ = flusher_handle.join();
             // Reap naturally exited shells on EOF so they do not leak session slots, FDs, or Unix zombies,
             // and notify the UI with the shell's exit code so dead tabs show a clear Restart Shell prompt (Fixes Status H5).
             let mut exit_code: Option<u32> = None;

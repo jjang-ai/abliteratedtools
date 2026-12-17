@@ -81,15 +81,24 @@ def _is_app_bundle_running(app_path: Path) -> bool:
         needle = str(app_path.resolve())
     except OSError:
         needle = str(app_path)
+    if not needle:
+        return False
+    # Use plain substring matching against `ps -eo command=` rather than `pgrep -f`
+    # so ERE metacharacters (., [, (, +) in custom --dir paths never mis-match or return exit code 2.
     try:
         res = subprocess.run(
-            ["/usr/bin/pgrep", "-f", needle],
+            ["/bin/ps", "-eo", "command="],
             capture_output=True,
             text=True,
             timeout=3,
             check=False,
         )
-        return res.returncode == 0 and bool(res.stdout.strip())
+        if res.returncode != 0:
+            return False
+        for line in res.stdout.splitlines():
+            if needle in line:
+                return True
+        return False
     except Exception:
         return False
 
@@ -326,7 +335,7 @@ def install_macos(
     # upgrade it in place rather than creating a split-brain second copy in ~/Applications.
     if target_dir is None:
         detected = find_installed_app()
-        if detected is not None and detected.parent.exists() and (detected.parent / ".abliterated-write-probe" or True):
+        if detected is not None and detected.parent.exists():
             import os
             if os.access(detected.parent, os.W_OK):
                 target_dir = detected.parent

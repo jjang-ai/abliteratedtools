@@ -146,14 +146,23 @@ fn shared_repeater_client(insecure_tls: bool) -> Result<&'static reqwest::Client
     Ok(REPEATER_CLIENT.get_or_init(|| built))
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepeaterRequest {
     pub method: String,
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub headers: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ordered_headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Option<String>,
@@ -539,23 +548,28 @@ pub async fn send_repeater_request_with_redirects(
             next_url.port_or_known_default(),
         ));
         if next_origin != initial_origin {
-            req.headers.retain(|k, _| {
-                !k.eq_ignore_ascii_case("authorization")
-                    && !k.eq_ignore_ascii_case("proxy-authorization")
-                    && !k.eq_ignore_ascii_case("cookie")
-                    && !k.eq_ignore_ascii_case("x-api-key")
-                    && !k.eq_ignore_ascii_case("x-auth-token")
-                    && !k.eq_ignore_ascii_case("x-csrf-token")
-                    && !k.eq_ignore_ascii_case("x-xsrf-token")
-                    && !k.eq_ignore_ascii_case("host")
-            });
+            let is_sensitive = |k: &str| {
+                k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("proxy-authorization")
+                    || k.eq_ignore_ascii_case("cookie")
+                    || k.eq_ignore_ascii_case("x-api-key")
+                    || k.eq_ignore_ascii_case("x-auth-token")
+                    || k.eq_ignore_ascii_case("x-csrf-token")
+                    || k.eq_ignore_ascii_case("x-xsrf-token")
+                    || k.eq_ignore_ascii_case("host")
+            };
+            req.headers.retain(|k, _| !is_sensitive(k));
+            req.ordered_headers.retain(|(k, _)| !is_sensitive(k));
         }
         if matches!(resp.status, 301..=303) && !req.method.eq_ignore_ascii_case("HEAD") {
             req.method = "GET".to_string();
             req.body = None;
-            req.headers.retain(|k, _| {
-                !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
-            });
+            req.body_base64 = None;
+            let is_body_hdr = |k: &str| {
+                k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-length")
+            };
+            req.headers.retain(|k, _| !is_body_hdr(k));
+            req.ordered_headers.retain(|(k, _)| !is_body_hdr(k));
         }
         req.url = next_url.to_string();
         hops += 1;
@@ -1158,22 +1172,110 @@ fn extract_raw_request_target(raw_url: &str) -> Result<String, String> {
         return Err("Missing URL scheme for raw-wire request".to_string());
     };
     let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
-    let target = if let Some(slash_idx) = no_frag.find('/') {
-        &no_frag[slash_idx..]
-    } else if let Some(q_idx) = no_frag.find('?') {
-        // Normalize `http://host?a=1` -> `/?a=1`
-        let q = &no_frag[q_idx..];
-        if q.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err("Raw request target contains whitespace or control bytes".to_string());
-        }
-        return Ok(format!("/{q}"));
-    } else {
-        "/"
+    // Find the EARLIEST delimiter among '/' and '?' so `https://host?x=/admin` resolves to `/?x=/admin`
+    // (matching RFC 3986 / url::Url / RoE scope evaluation) rather than `/admin`.
+    let target: String = match no_frag.find(['/', '?']) {
+        Some(idx) if no_frag.as_bytes()[idx] == b'?' => format!("/{}", &no_frag[idx..]),
+        Some(idx) => no_frag[idx..].to_string(),
+        None => "/".to_string(),
     };
     if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("Raw request target contains whitespace or control bytes".to_string());
     }
-    Ok(target.to_string())
+    Ok(target)
+}
+
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Scans `buf` past any interim `1xx` response header blocks (except `101 Switching Protocols`)
+/// and returns `(block_start, hdr_end, status, is_chunked, content_length)` for the final response header block.
+fn find_final_raw_header_block(buf: &[u8]) -> Option<(usize, usize, u16, bool, Option<usize>)> {
+    let mut cursor = 0usize;
+    for _ in 0..8 {
+        let rel = buf.get(cursor..)?.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr_end = cursor + rel;
+        let head = String::from_utf8_lossy(&buf[cursor..hdr_end]);
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if (100..=199).contains(&status) && status != 101 {
+            cursor = hdr_end + 4;
+            continue;
+        }
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt.eq_ignore_ascii_case("transfer-encoding")
+                    && vt.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if kt.eq_ignore_ascii_case("content-length") {
+                    if let Ok(n) = vt.parse::<usize>() {
+                        content_length = Some(n);
+                    }
+                }
+            }
+        }
+        return Some((cursor, hdr_end, status, is_chunked, content_length));
+    }
+    None
+}
+
+fn has_complete_chunked_body(raw: &[u8]) -> bool {
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(rel_crlf) = raw[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_line = String::from_utf8_lossy(&raw[cursor..cursor + rel_crlf]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        cursor += rel_crlf + 2;
+        if chunk_len == 0 {
+            // Terminal chunk followed by empty trailer (`\r\n`) or trailer lines ending in `\r\n\r\n`.
+            let rem = &raw[cursor..];
+            return rem.starts_with(b"\r\n") || rem.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let Some(next) = cursor.checked_add(chunk_len).and_then(|v| v.checked_add(2)) else {
+            return false;
+        };
+        if next > raw.len() {
+            return false;
+        }
+        if &raw[cursor + chunk_len..next] != b"\r\n" {
+            return false;
+        }
+        cursor = next;
+    }
+    false
 }
 
 fn decode_chunked_bytes(raw: &[u8], max_out: usize) -> (Vec<u8>, bool) {
@@ -1252,8 +1354,22 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
                     truncated = true;
                     break;
                 }
-                if is_head && raw_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                if let Some((_, hdr_end, status, is_chunked, content_length)) =
+                    find_final_raw_header_block(&raw_buf)
+                {
+                    let body_slice = &raw_buf[hdr_end + 4..];
+                    if is_head || (100..=199).contains(&status) || status == 204 || status == 304 {
+                        break;
+                    }
+                    if is_chunked {
+                        if has_complete_chunked_body(body_slice) {
+                            break;
+                        }
+                    } else if let Some(cl) = content_length {
+                        if body_slice.len() >= cl {
+                            break;
+                        }
+                    }
                 }
             }
             Ok(Err(e)) => {
@@ -1271,10 +1387,10 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    let Some(hdr_end) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some((block_start, hdr_end, _, _, parsed_cl)) = find_final_raw_header_block(&raw_buf) else {
         return Err("Malformed raw-wire HTTP response (missing CRLF header terminator)".to_string());
     };
-    let head = String::from_utf8_lossy(&raw_buf[..hdr_end]);
+    let head = String::from_utf8_lossy(&raw_buf[block_start..hdr_end]);
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let status = status_line
@@ -1314,7 +1430,16 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
                 .or_insert(val);
         }
     }
-    let body_slice = &raw_buf[hdr_end + 4..];
+    let raw_body_slice = &raw_buf[hdr_end + 4..];
+    let body_slice = if !is_chunked {
+        if let Some(cl) = parsed_cl {
+            &raw_body_slice[..raw_body_slice.len().min(cl)]
+        } else {
+            raw_body_slice
+        }
+    } else {
+        raw_body_slice
+    };
     let (mut body_buf, chunk_trunc) = if is_head || (100..=199).contains(&status) || status == 204 || status == 304 {
         (Vec::new(), false)
     } else if is_chunked {
@@ -1378,9 +1503,20 @@ async fn send_raw_wire_http1(
     }
     let mut has_user_agent = false;
     for (k, v) in effective_headers {
-        let kt: String = k.trim().chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect();
-        if kt.is_empty()
-            || kt.eq_ignore_ascii_case("connection")
+        let kt = k.trim();
+        if kt.is_empty() {
+            continue;
+        }
+        // Strictly validate RFC 9110 tchar tokens to prevent ':' or whitespace header injection
+        // (e.g. "Transfer-Encoding: chunked" smuggling past hop-by-hop filters).
+        if !kt.bytes().all(is_rfc9110_tchar) {
+            return err_resp(
+                false,
+                scope_reason,
+                format!("Invalid HTTP header name '{kt}' (must contain only RFC 9110 token characters)"),
+            );
+        }
+        if kt.eq_ignore_ascii_case("connection")
             || kt.eq_ignore_ascii_case("content-length")
             || kt.eq_ignore_ascii_case("transfer-encoding")
             || kt.eq_ignore_ascii_case("keep-alive")
@@ -1790,5 +1926,80 @@ mod tests {
         assert!(wire.contains("Host: internal.admin.local\r\n"), "wire was: {wire}");
         assert!(wire.contains("X-Custom-Dup: first\r\n"), "wire was: {wire}");
         assert!(wire.contains("X-Custom-Dup: second\r\n"), "wire was: {wire}");
+    }
+
+    #[tokio::test]
+    async fn raw_wire_hardens_null_ordered_headers_query_slash_100_continue_and_colon_headers() {
+        // C1: explicit null orderedHeaders from JSON IPC must deserialize cleanly as empty vec
+        let parsed: RepeaterRequest = serde_json::from_str(
+            r#"{"method":"GET","url":"https://example.com","headers":null,"orderedHeaders":null,"enforceScope":true}"#,
+        )
+        .expect("null orderedHeaders/headers must deserialize cleanly");
+        assert!(parsed.ordered_headers.is_empty());
+        assert!(parsed.headers.is_empty());
+
+        // C3: '?' before '/' in authority must not let query string become request path
+        assert_eq!(
+            extract_raw_request_target("https://api.target.com?x=/admin/delete").unwrap(),
+            "/?x=/admin/delete"
+        );
+
+        // M2: 100 Continue + keep-alive server (does not close socket) returns immediately on Content-Length
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nDONE")
+                    .await;
+                let _ = sock.flush().await;
+                // Keep socket open briefly to prove client stops at Content-Length rather than waiting for EOF
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        let started = Instant::now();
+        let resp = send_repeater_request_with_pool(
+            RepeaterRequest {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:{port}/check"),
+                enforce_scope: false,
+                preserve_raw_path: true,
+                timeout_secs: Some(10),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        assert!(resp.ok, "raw wire 100-continue error: {:?}", resp.error);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "DONE");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "keep-alive response should finish immediately on Content-Length, took {:?}",
+            started.elapsed()
+        );
+        srv.abort();
+
+        // M2: header name containing ':' must be rejected fail-closed
+        let bad = send_repeater_request_with_pool(
+            RepeaterRequest {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:{port}/check"),
+                ordered_headers: vec![("Transfer-Encoding: chunked".into(), "1".into())],
+                enforce_scope: false,
+                preserve_raw_path: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        assert!(!bad.ok);
+        assert!(
+            bad.error.as_deref().unwrap_or("").contains("Invalid HTTP header name"),
+            "expected RFC 9110 header name rejection, got: {:?}",
+            bad.error
+        );
     }
 }

@@ -394,6 +394,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       setInspectorCollapsed(mem.inspectorCollapsed);
       setLaneCtxMenu(null);
       setConfirmDeleteSwarm(false);
+      setConfirmStopSwarm(false);
+      setConfirmClearBb(false);
       setPendingRevertCheckpointId(null);
       setAddingLane(false);
       setBoundWorkspace(workspaceRoot);
@@ -402,8 +404,14 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   useEffect(() => {
     setLaneCtxMenu(null);
     setConfirmDeleteSwarm(false);
+    setConfirmStopSwarm(false);
     setPendingRevertCheckpointId(null);
   }, [activeSwarmId]);
+  useEffect(() => {
+    if (blackboardEntries.length === 0) {
+      setConfirmClearBb(false);
+    }
+  }, [blackboardEntries.length]);
   useEffect(() => {
     if (boundWorkspace !== workspaceRoot) return;
     readSwarmViewMemory(workspaceRoot).viewMode = viewMode;
@@ -883,6 +891,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       activeSession.status === "synthesizing" ||
       (stats?.runningLanes ?? 0) > 0 ||
       !!stats?.coordinatorRunning);
+
+  useEffect(() => {
+    if (!isAnyLaneActive) {
+      setConfirmStopSwarm(false);
+    }
+  }, [isAnyLaneActive]);
 
   const pausedOrErrorCount = useMemo(
     () =>

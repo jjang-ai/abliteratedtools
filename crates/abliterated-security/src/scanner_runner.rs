@@ -447,16 +447,37 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             };
         }
     };
-    // RAII cleanup guard for temp JSON reports written by gitleaks / aderyn
-    struct TempReportGuard(Option<PathBuf>);
+    // RAII cleanup guard for private 0700 temp directory + JSON reports written by gitleaks / aderyn
+    struct TempReportGuard(Option<PathBuf>, Option<PathBuf>);
     impl Drop for TempReportGuard {
         fn drop(&mut self) {
             if let Some(p) = self.0.take() {
                 let _ = std::fs::remove_file(p);
             }
+            if let Some(dir) = self.1.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
-    let mut temp_report_guard = TempReportGuard(None);
+    let make_private_report_path = |prefix: &str| -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ablit-{prefix}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        let file = dir.join("report.json");
+        (file, dir)
+    };
+    let mut temp_report_guard = TempReportGuard(None, None);
     let mut extra_warnings: Vec<String> = Vec::new();
     let mut redacted_header_values: Vec<String> = Vec::new();
     let local_scan_target = if !is_network {
@@ -580,13 +601,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             )
         }
         "gitleaks" => {
-            let report_file = std::env::temp_dir().join(format!(
-                "ablit-gitleaks-{}-{}.json",
-                std::process::id(),
-                Uuid::new_v4().simple()
-            ));
+            let (report_file, report_dir) = make_private_report_path("gitleaks");
             let report_str = report_file.to_string_lossy().to_string();
             temp_report_guard.0 = Some(report_file);
+            temp_report_guard.1 = Some(report_dir);
             let mut g_args = vec!["detect".into(), "--source".into(), local_scan_target.clone()];
             if !req.scan_git.unwrap_or(false) {
                 g_args.push("--no-git".into());
@@ -620,13 +638,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             ],
         ),
         "aderyn" => {
-            let report_file = std::env::temp_dir().join(format!(
-                "ablit-aderyn-{}-{}.json",
-                std::process::id(),
-                Uuid::new_v4().simple()
-            ));
+            let (report_file, report_dir) = make_private_report_path("aderyn");
             let report_str = report_file.to_string_lossy().to_string();
             temp_report_guard.0 = Some(report_file);
+            temp_report_guard.1 = Some(report_dir);
             (
                 "aderyn",
                 vec![
@@ -765,6 +780,11 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             ];
             if !req.follow_redirects.unwrap_or(false) {
                 n_args.push("-disable-redirects".into());
+            } else if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules) {
+                n_args.push("-disable-redirects".into());
+                extra_warnings.push(format!(
+                    "Disabled nuclei redirect-following for '{host}' because path/port-scoped DENY rules are active."
+                ));
             } else {
                 n_args.push("-follow-host-redirects".into());
                 n_args.push("-max-redirects".into());

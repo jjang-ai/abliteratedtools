@@ -7702,6 +7702,7 @@ const ScannersView: React.FC = () => {
     openOrCreateWorkspacePolicyFile,
     refreshSandboxBrowserStatus,
     scannerRunning,
+    activeScannerRun,
     lastScannerResult,
     runScannerProfileInStore,
     clearScannerOutput,
@@ -7743,6 +7744,7 @@ const ScannersView: React.FC = () => {
       openOrCreateWorkspacePolicyFile: s.openOrCreateWorkspacePolicyFile,
       refreshSandboxBrowserStatus: s.refreshSandboxBrowserStatus,
       scannerRunning: s.scannerRunning,
+      activeScannerRun: s.activeScannerRun,
       lastScannerResult: s.lastScannerResult,
       runScannerProfileInStore: s.runScannerProfileInStore,
       clearScannerOutput: s.clearScannerOutput,
@@ -8026,43 +8028,6 @@ const ScannersView: React.FC = () => {
         setScannerBlockedHost(host || null);
       } else {
         setScannerBlockedHost(null);
-        if (res.rows.length > 0) {
-          const stAfter = useWorkbenchStore.getState();
-          const existingLabels = new Set(
-            stAfter.intentNodes.map((n) => `${n.role}:${n.label.toLowerCase()}`)
-          );
-          let addedAssets = 0;
-          const isWeb3Tool =
-            scannerProfile === "slither" || scannerProfile === "aderyn" || scannerProfile === "forge";
-          for (const row of res.rows) {
-            if (addedAssets >= 20) break;
-            const assetLabel = (row.target || row.filePath || row.title || "").trim();
-            if (!assetLabel) continue;
-            const key = `asset:${assetLabel.toLowerCase()}`;
-            if (existingLabels.has(key)) continue;
-            existingLabels.add(key);
-            stAfter.addIntentNode({
-              role: "asset",
-              status: "completed",
-              label: assetLabel.slice(0, 120),
-              assetKind: isWeb3Tool
-                ? "contract"
-                : scannerProfile === "subfinder" || scannerProfile === "nmap"
-                  ? "host"
-                  : isNetworkScannerProfile
-                    ? "endpoint"
-                    : "file",
-              detail: `[${scannerProfile}] ${row.title}${row.detail ? ` — ${row.detail.slice(0, 180)}` : ""}`,
-              evidenceRefs: row.filePath
-                ? [`${row.filePath}${row.lineNumber ? `:${row.lineNumber}` : ""}`]
-                : undefined,
-            });
-            addedAssets += 1;
-          }
-          setActiveBottomTab("tool-runs");
-        } else if (!res.error) {
-          setActiveBottomTab("tool-runs");
-        }
       }
     } finally {
       runningCliRef.current = false;
@@ -8077,30 +8042,7 @@ const ScannersView: React.FC = () => {
     if (!startRoot || runningLyberWfRef.current || lyberWorkflowRunning) return;
     runningLyberWfRef.current = true;
     try {
-      const res = await runLyberSecurityReviewInStore(startRoot);
-      if (!res || !scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      pushToast("success", "Lyber /v1/workflows/security-review completed");
-      focusAgentStage();
-      const serializedReceipt = JSON.stringify(res, null, 2).slice(0, 6000);
-      attachContextChip({
-        id: `lyber-sec-review-${Date.now()}`,
-        kind: "target",
-        label: "@lyber-security-review",
-        detail: "Lyber /v1/workflows/security-review JSON receipt",
-        payload: serializedReceipt,
-      });
-      const summaryPrompt =
-        "Summarize the attached Lyber Security Review workflow receipt (@lyber-security-review) and prioritize defensive remediation steps.";
-      const latestSt = useWorkbenchStore.getState();
-      if (
-        latestSt.activeRunIdsByThread[latestSt.activeThreadId] ||
-        latestSt.compactingThreads[latestSt.activeThreadId]
-      ) {
-        seedComposerDraft(summaryPrompt);
-        pushToast("info", "Active thread is busy — attached quarantined Lyber receipt and placed summary prompt in composer draft");
-      } else {
-        sendUserMessage(summaryPrompt);
-      }
+      await runLyberSecurityReviewInStore(startRoot);
     } finally {
       runningLyberWfRef.current = false;
       if (scannersMountedRef.current) {
@@ -8943,7 +8885,7 @@ const ScannersView: React.FC = () => {
               <Play size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span className="pill-btn-label">
                 {runningCli
-                  ? `Running ${scannerProfile}…`
+                  ? `Running ${activeScannerRun?.toolId ?? scannerProfile}…`
                   : !workspaceRoot
                     ? "Open Workspace to Scan"
                     : `Run ${scannerProfile} → Tool Runs`}

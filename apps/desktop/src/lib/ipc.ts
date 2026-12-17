@@ -88,7 +88,7 @@ export interface DatabaseHealthStatus {
 
 export interface GlobalSearchHit {
   workspaceRoot: string;
-  entityKind: "thread" | "finding" | "scope" | "swarm" | string;
+  entityKind: "thread" | "finding" | "http" | "scope" | "swarm" | string;
   entityId: string;
   title: string;
   snippet: string;
@@ -1219,7 +1219,7 @@ export const ipc = {
       method: string;
       url: string;
       headers: Record<string, string>;
-      orderedHeaders?: Array<[string, string]> | null;
+      orderedHeaders?: Array<[string, string]>;
       body: string;
       bodyBase64?: string | null;
       enforceScope: boolean;
@@ -1461,9 +1461,12 @@ export const ipc = {
     return tauriInvoke("delete_checkpoints_for_threads", { threadIds });
   },
 
-  async getCheckpoint(id: string): Promise<CheckpointRecord | null> {
+  async getCheckpoint(id: string, workspaceRoot?: string | null): Promise<CheckpointRecord | null> {
     if (!isTauriRuntime()) return null;
-    return tauriInvoke("get_checkpoint", { id });
+    return tauriInvoke("get_checkpoint", {
+      id,
+      workspaceRoot: workspaceRoot?.trim() ? workspaceRoot : null,
+    });
   },
 
   async revertCheckpoint(

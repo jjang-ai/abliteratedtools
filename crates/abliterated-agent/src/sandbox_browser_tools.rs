@@ -2934,7 +2934,7 @@ async fn spawn_chromium_cdp(
     let _ = session
         .call(
             "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
         )
         .await;
     // SBX-H1 & SBX-R2: Fail closed if per-request CDP Fetch interception cannot be armed!

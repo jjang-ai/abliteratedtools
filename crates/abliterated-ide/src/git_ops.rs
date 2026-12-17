@@ -151,40 +151,119 @@ fn build_base_git_command(git_bin: &Path, clean_dir: &Path) -> Command {
 
 /// Safe non-executing pre-scan of repository `.git/config` keys that can trigger arbitrary
 /// command execution via `.gitattributes` (`filter.*.(clean|smudge|process)`, `merge.*.driver`,
-/// `diff.*.(textconv|command)`). Returns `-c <key>=` override pairs to neutralize them completely.
-fn discover_executable_git_driver_keys(git_bin: &Path, clean_dir: &Path) -> Vec<String> {
+/// `diff.*.(textconv|command)`). Uses NUL-delimited output (`-z`), matches dotted/arbitrary
+/// subsection names, bounds execution time, and fails closed on scan errors or decoy floods.
+fn discover_executable_git_driver_keys(
+    git_bin: &Path,
+    clean_dir: &Path,
+) -> Result<Vec<String>, String> {
+    const MAX_DRIVER_KEYS: usize = 512;
+    const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+    const MAX_SCAN_STDOUT: u64 = 256 * 1024;
+
     let mut scan = build_base_git_command(git_bin, clean_dir);
     scan.args([
         "config",
         "--name-only",
+        "-z",
         "--get-regexp",
-        r"^(filter\.[^.]+\.(clean|smudge|process)|merge\.[^.]+\.driver|diff\.[^.]+\.(textconv|command))$",
+        r"^(filter\..+\.(clean|smudge|process)|merge\..+\.driver|diff\..+\.(textconv|command))$",
     ])
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    let Ok(out) = scan.output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut keys = Vec::new();
-    for line in text.lines() {
-        let key = line.trim();
-        if !key.is_empty()
-            && key.len() <= 160
-            && !key.contains('=')
-            && !key.chars().any(char::is_control)
-            && !keys.iter().any(|k: &String| k == key)
-        {
-            keys.push(key.to_string());
-            if keys.len() >= 64 {
-                break;
+    .stderr(Stdio::piped());
+
+    let mut child = scan
+        .spawn()
+        .map_err(|e| format!("Failed to scan git config for executable driver keys: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        if let Some(mut stdout) = stdout_pipe {
+            let _ = (&mut stdout).take(MAX_SCAN_STDOUT + 1).read_to_end(&mut buf);
+            if buf.len() as u64 > MAX_SCAN_STDOUT {
+                buf.truncate(MAX_SCAN_STDOUT as usize);
+                truncated = true;
             }
         }
+        (buf, truncated)
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut stderr) = stderr_pipe {
+            let _ = (&mut stderr).take(8192).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= SCAN_TIMEOUT {
+                    kill_git_process_group(&mut child);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err("Timed out scanning git config for executable driver keys".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                kill_git_process_group(&mut child);
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Failed waiting on git config driver scan: {e}"));
+            }
+        }
+    };
+
+    let (stdout_bytes, truncated) = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    // `git config --get-regexp` exits 1 when no keys match; any other non-zero exit is a real error.
+    if status.code() == Some(1) {
+        return Ok(Vec::new());
     }
-    keys
+    if !status.success() {
+        let err_msg = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!(
+            "Refusing to run git: config driver pre-scan failed (exit {:?}): {}",
+            status.code(),
+            err_msg.trim()
+        ));
+    }
+    if truncated {
+        return Err(
+            "Refusing to run git: config driver pre-scan output exceeded safety limit".into(),
+        );
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    for raw_key in stdout_bytes.split(|&b| b == 0) {
+        if raw_key.is_empty() {
+            continue;
+        }
+        let Ok(key) = std::str::from_utf8(raw_key) else {
+            return Err(
+                "Refusing to run git: non-UTF-8 executable driver key in git config".into(),
+            );
+        };
+        if key.contains('\0') {
+            return Err("Refusing to run git: invalid NUL in executable driver key".into());
+        }
+        if seen.insert(key.to_string()) {
+            if keys.len() >= MAX_DRIVER_KEYS {
+                return Err(format!(
+                    "Refusing to run git: repository defines more than {MAX_DRIVER_KEYS} executable filter/merge/diff driver keys"
+                ));
+            }
+            keys.push(key.to_string());
+        }
+    }
+    Ok(keys)
 }
 
 fn build_hardened_git_command(root_path: &str) -> Result<Command, String> {
@@ -194,9 +273,16 @@ fn build_hardened_git_command(root_path: &str) -> Result<Command, String> {
     // Resolve git strictly from absolute PATH directories (blocks Windows CWD git.exe hijacking)
     let git_bin = resolve_in_path("git")
         .ok_or_else(|| "Git executable was not found in trusted absolute PATH directories".to_string())?;
+    let driver_keys = discover_executable_git_driver_keys(&git_bin, &clean_dir)?;
     let mut cmd = build_base_git_command(&git_bin, &clean_dir);
-    for key in discover_executable_git_driver_keys(&git_bin, &clean_dir) {
-        cmd.arg("-c").arg(format!("{key}="));
+    // Neutralize discovered filter/merge/diff driver keys via GIT_CONFIG_COUNT / KEY / VALUE
+    // so subsections containing '=', dots, or arbitrary characters cannot bypass `-c key=val` splitting.
+    if !driver_keys.is_empty() {
+        cmd.env("GIT_CONFIG_COUNT", driver_keys.len().to_string());
+        for (idx, key) in driver_keys.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key);
+            cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), "");
+        }
     }
     Ok(cmd)
 }

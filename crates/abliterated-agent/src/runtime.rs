@@ -2320,11 +2320,28 @@ pub struct AgentRunRegistry {
     live_safety: Mutex<LiveSafetyState>,
     live_thread_tools: Mutex<HashMap<String, LiveThreadToolsEntry>>,
     live_thread_orchestration: Mutex<HashMap<String, String>>,
+    paused_for_resume_runs: Mutex<std::collections::HashSet<String>>,
 }
 
 impl AgentRunRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn mark_run_paused_for_resume(&self, run_id: &str) {
+        let mut set = match self.paused_for_resume_runs.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        set.insert(run_id.to_string());
+    }
+
+    pub(crate) fn take_run_paused_for_resume(&self, run_id: &str) -> bool {
+        let mut set = match self.paused_for_resume_runs.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        set.remove(run_id)
     }
 
     pub fn attach_host_services(
@@ -5719,6 +5736,7 @@ where
     };
 
     undrained_exit_guard.flush_now();
+    let paused_for_resume = registry.take_run_paused_for_resume(&run_id);
     if let Err(err) = result {
         emit(AgentStreamEvent::Error {
             run_id: run_id.clone(),
@@ -5728,7 +5746,7 @@ where
         });
     } else {
         let was_cancelled = *cancel_rx.borrow();
-        if !was_cancelled && req.subagent_depth == 0 {
+        if !was_cancelled && !paused_for_resume && req.subagent_depth == 0 {
             if let Some(d) = db_for_chk {
                 let ws_c = req.workspace_root.clone();
                 let tid_c = req.thread_id.clone();
@@ -6000,6 +6018,18 @@ where
         if round > 0 && (cumulative_turn_tokens >= MAX_TURN_TOTAL_TOKENS_SAFETY_CAP
             || turn_wall_started.elapsed().as_secs() >= MAX_TURN_WALL_CLOCK_SECS)
         {
+            persist_turn_round_checkpoint(
+                &db,
+                req,
+                round as u32,
+                &accumulated_turn_text,
+                last_round_tool_count,
+                "safety-cap",
+            )
+            .await;
+            if req.subagent_depth == 0 {
+                registry.mark_run_paused_for_resume(run_id);
+            }
             emit(AgentStreamEvent::TextDelta {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -7434,7 +7464,15 @@ where
         messages.push(assistant_msg);
         messages.extend(tool_result_msgs);
         last_round_tool_count = round_tool_result_count;
-        persist_turn_round_checkpoint(&db, req, (round + 1) as u32, &accumulated_turn_text, round_tool_result_count);
+        persist_turn_round_checkpoint(
+            &db,
+            req,
+            (round + 1) as u32,
+            &accumulated_turn_text,
+            round_tool_result_count,
+            "round-progress",
+        )
+        .await;
 
         if !unlimited_rounds && round + 1 == max_rounds {
             emit(AgentStreamEvent::TextDelta {
@@ -9253,12 +9291,15 @@ fn strip_reasoning_fields_from_payload_messages(payload: &mut Value) -> bool {
 
 /// Persists a lightweight round-level checkpoint into SQLite (`turn_checkpoints`) for top-level
 /// turns so an app crash, network drop, or operator pause surfaces a 1-click Resume banner.
-fn persist_turn_round_checkpoint(
+/// Awaited synchronously with `spawn_blocking` so checkpoint writes are strictly ordered ahead
+/// of any post-turn `clear_turn_checkpoint` call.
+async fn persist_turn_round_checkpoint(
     db: &Option<Arc<Database>>,
     req: &AgentRunRequest,
     completed_rounds: u32,
     accumulated_text: &str,
     last_round_tools: usize,
+    reason: &str,
 ) {
     if req.subagent_depth > 0 || req.workspace_root.trim().is_empty() || req.thread_id.trim().is_empty() {
         return;
@@ -9268,6 +9309,7 @@ fn persist_turn_round_checkpoint(
     };
     let ws = req.workspace_root.clone();
     let tid = req.thread_id.clone();
+    let reason_owned = reason.to_string();
     let payload = json!({
         "prompt": safe_truncate_prefix(&req.prompt, 1_500),
         "modelId": req.model_id,
@@ -9277,9 +9319,10 @@ fn persist_turn_round_checkpoint(
         "progressTail": safe_truncate_head_tail(accumulated_text, 1_600),
     })
     .to_string();
-    tokio::task::spawn_blocking(move || {
-        let _ = d.save_turn_checkpoint(&ws, &tid, completed_rounds, "round-progress", &payload);
-    });
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = d.save_turn_checkpoint(&ws, &tid, completed_rounds, &reason_owned, &payload);
+    })
+    .await;
 }
 
 /// RAII two-phase commit guard for mid-turn peer inbox messages: if the upcoming LLM round fails
@@ -12332,6 +12375,18 @@ where
         if round > 0 && (cumulative_turn_tokens >= MAX_TURN_TOTAL_TOKENS_SAFETY_CAP
             || turn_wall_started.elapsed().as_secs() >= MAX_TURN_WALL_CLOCK_SECS)
         {
+            persist_turn_round_checkpoint(
+                &db,
+                req,
+                round as u32,
+                &accumulated_turn_text,
+                last_round_tool_count,
+                "safety-cap",
+            )
+            .await;
+            if req.subagent_depth == 0 {
+                registry.mark_run_paused_for_resume(run_id);
+            }
             emit(AgentStreamEvent::TextDelta {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -13503,7 +13558,15 @@ where
             }));
         }
         last_round_tool_count = round_tool_result_count;
-        persist_turn_round_checkpoint(&db, req, (round + 1) as u32, &accumulated_turn_text, round_tool_result_count);
+        persist_turn_round_checkpoint(
+            &db,
+            req,
+            (round + 1) as u32,
+            &accumulated_turn_text,
+            round_tool_result_count,
+            "round-progress",
+        )
+        .await;
 
         if !unlimited_rounds && round + 1 == max_rounds {
             emit(AgentStreamEvent::TextDelta {
@@ -13663,6 +13726,18 @@ where
         if round > 0 && (cumulative_turn_tokens >= MAX_TURN_TOTAL_TOKENS_SAFETY_CAP
             || turn_wall_started.elapsed().as_secs() >= MAX_TURN_WALL_CLOCK_SECS)
         {
+            persist_turn_round_checkpoint(
+                &db,
+                req,
+                round as u32,
+                &accumulated_turn_text,
+                last_round_tool_count,
+                "safety-cap",
+            )
+            .await;
+            if req.subagent_depth == 0 {
+                registry.mark_run_paused_for_resume(run_id);
+            }
             emit(AgentStreamEvent::TextDelta {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -15188,7 +15263,15 @@ where
         let round_tool_cnt = tool_result_blocks.len();
         msgs.push(json!({ "role": "assistant", "content": assistant_blocks }));
         msgs.push(json!({ "role": "user", "content": tool_result_blocks }));
-        persist_turn_round_checkpoint(&db, req, (round + 1) as u32, &accumulated_turn_text, round_tool_cnt);
+        persist_turn_round_checkpoint(
+            &db,
+            req,
+            (round + 1) as u32,
+            &accumulated_turn_text,
+            round_tool_cnt,
+            "round-progress",
+        )
+        .await;
 
         if !unlimited_rounds && round + 1 == max_rounds {
             emit(AgentStreamEvent::TextDelta {

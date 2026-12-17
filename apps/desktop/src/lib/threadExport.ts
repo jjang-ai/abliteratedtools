@@ -63,8 +63,8 @@ export function exportThreadToMarkdown(thread: AgentThread, workspaceName?: stri
   const tel = computeThreadTelemetry(thread);
   const cfg = thread.config;
   const effectiveModel = cfg.customModelOverride.trim() || cfg.modelId.trim() || "auto";
-  const safeTitle = sanitizeMarkdownTableCell(thread.title || "Agent Thread");
-  const safeWs = workspaceName ? sanitizeMarkdownTableCell(workspaceName) : null;
+  const safeTitle = sanitizeMarkdownTableCell(scrubSecretsForExport(thread.title || "Agent Thread"));
+  const safeWs = workspaceName ? sanitizeMarkdownTableCell(scrubSecretsForExport(workspaceName)) : null;
 
   let totalCompletion = 0;
   for (const m of thread.messages) {
@@ -97,7 +97,7 @@ export function exportThreadToMarkdown(thread: AgentThread, workspaceName?: stri
 
     if (m.contextChips && m.contextChips.length > 0) {
       const chipList = m.contextChips
-        .map((c) => formatSafeInlineCode(`${c.label} (${c.detail})`))
+        .map((c) => formatSafeInlineCode(`${scrubSecretsForExport(c.label)} (${scrubSecretsForExport(c.detail)})`))
         .join(", ");
       lines.push(`> **Attached Context:** ${chipList}`, "");
     }
@@ -162,10 +162,10 @@ export function exportThreadToJson(thread: AgentThread, workspaceName?: string):
   const payload = {
     schemaVersion: "1.0",
     exportedAt: new Date().toISOString(),
-    workspaceName: workspaceName || null,
+    workspaceName: workspaceName ? scrubSecretsForExport(workspaceName) : null,
     thread: {
       id: thread.id,
-      title: thread.title,
+      title: scrubSecretsForExport(thread.title),
       createdAt: thread.createdAt,
       pinned: Boolean(thread.pinned),
       swarmId: thread.swarmId ?? null,
@@ -239,7 +239,7 @@ export function exportThreadToJson(thread: AgentThread, workspaceName?: string):
         scopeStatus: tc.scopeStatus ?? null,
         summary: scrubSecretsForExport(tc.summary),
         durationMs: tc.durationMs ?? null,
-        filePath: tc.filePath ?? null,
+        filePath: tc.filePath ? scrubSecretsForExport(tc.filePath) : null,
       })),
     })),
   };
@@ -257,7 +257,7 @@ export function buildThreadDiffDocument(thread: AgentThread): string {
   const effectiveModel = cfg.customModelOverride.trim() || cfg.modelId.trim() || "auto";
   const safeEffectiveModel = sanitizeMarkdownInline(effectiveModel);
   const lines: string[] = [
-    `# Thread: ${sanitizeMarkdownInline(thread.title || "Agent Thread")}`,
+    `# Thread: ${sanitizeMarkdownInline(scrubSecretsForExport(thread.title || "Agent Thread"))}`,
     `# Model: ${sanitizeMarkdownInline(cfg.provider)}/${safeEffectiveModel} · Effort: ${sanitizeMarkdownInline(cfg.reasoningEffort)} · Wire: ${sanitizeMarkdownInline(cfg.wireFormat)}`,
     `# Telemetry: ${tel.turns} turns · ${formatTokenCount(tel.totalTokens)} tok${tel.cacheHitPct !== null ? ` (${tel.cacheHitPct}% cache)` : ""} · ${tel.toolCallsCount} tools`,
     "",
@@ -283,7 +283,7 @@ export function buildThreadDiffDocument(thread: AgentThread): string {
     if (m.toolCalls && m.toolCalls.length > 0) {
       lines.push("[Tools]");
       for (const tc of m.toolCalls) {
-        lines.push(`- ${sanitizeMarkdownInline(tc.toolName)} [${sanitizeMarkdownInline(tc.status)}]: ${sanitizeMarkdownInline(tc.summary)}`);
+        lines.push(`- ${sanitizeMarkdownInline(tc.toolName)} [${sanitizeMarkdownInline(tc.status)}]: ${sanitizeMarkdownInline(scrubSecretsForExport(tc.summary))}`);
       }
     }
     lines.push("");

@@ -151,7 +151,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     toggleScopeRule,
     removeScopeRule,
     createFinding,
-    promoteAndOpenFinding,
+    promoteSastToFinding,
     deleteFinding,
     setSastDiagnostics,
     refreshWorkspaceSastDiagnostics,
@@ -235,7 +235,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       toggleScopeRule: s.toggleScopeRule,
       removeScopeRule: s.removeScopeRule,
       createFinding: s.createFinding,
-      promoteAndOpenFinding: s.promoteAndOpenFinding,
+      promoteSastToFinding: s.promoteSastToFinding,
       deleteFinding: s.deleteFinding,
       setSastDiagnostics: s.setSastDiagnostics,
       refreshWorkspaceSastDiagnostics: s.refreshWorkspaceSastDiagnostics,
@@ -589,12 +589,21 @@ export const PureHarnessWorkspace: React.FC = () => {
     setBbTitleDraft("");
     setBbContentDraft("");
     setConfirmDeleteSwarmId(null);
+    setConfirmStopSwarmId(null);
+    setConfirmDeleteScopeRuleId(null);
     setConfirmRevertChkId(null);
     setTodoDraft("");
     setPeekedBgLogId(null);
     setPeekedBgLogText("");
     setScanningHarnessSast(false);
   }, [workspaceRoot, activeThreadId]);
+
+  useEffect(() => {
+    setConfirmStopSwarmId(null);
+    setConfirmDeleteScopeRuleId(null);
+    setConfirmDeleteMemKey(null);
+    setConfirmClearBlackboard(false);
+  }, [inspectorTab]);
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? threads[0],
@@ -3127,15 +3136,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   label: "Promote to Findings Ledger",
                                   icon: <ShieldAlert size={12} />,
                                   onSelect: () => {
-                                    promoteAndOpenFinding({
-                                      title: `${d.ruleId}: ${d.title}`,
-                                      severity: d.severity,
-                                      description: d.snippet || d.title,
-                                      remediation: d.remediation || "",
-                                      filePath: d.filePath,
-                                      lineNumber: d.lineNumber,
-                                      cwe: d.cwe,
-                                    });
+                                    promoteSastToFinding(d);
                                   },
                                 },
                                 {

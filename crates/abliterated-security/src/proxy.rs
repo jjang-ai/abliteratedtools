@@ -2763,20 +2763,30 @@ where
                     if !edited_host.is_empty() {
                         if let Ok(parsed_for_host) = url::Url::parse(&url) {
                             let scheme_str = parsed_for_host.scheme();
-                            if validate_request_authority(edited_host, scheme_str).is_ok() {
-                                let host_check_url =
-                                    format!("{scheme_str}://{edited_host}{}", parsed_for_host.path());
-                                let host_decision = evaluate_scope_with_policy(
-                                    &host_check_url,
-                                    &latest_rules,
-                                    mandatory_scope_attestation.load(Ordering::SeqCst),
-                                );
-                                if !host_decision.allowed {
-                                    let msg = format!(
-                                        "Blocked by RoE Scope Broker: intercept-modified Host '{}' is out of scope ({})",
-                                        edited_host, host_decision.reason
+                            match validate_request_authority(edited_host, scheme_str) {
+                                Ok(_) => {
+                                    let host_check_url =
+                                        format!("{scheme_str}://{edited_host}{}", parsed_for_host.path());
+                                    let host_decision = evaluate_scope_with_policy(
+                                        &host_check_url,
+                                        &latest_rules,
+                                        mandatory_scope_attestation.load(Ordering::SeqCst),
                                     );
-                                    write_simple_http_error(stream, "403 Forbidden", &msg).await;
+                                    if !host_decision.allowed {
+                                        let msg = format!(
+                                            "Blocked by RoE Scope Broker: intercept-modified Host '{}' is out of scope ({})",
+                                            edited_host, host_decision.reason
+                                        );
+                                        write_simple_http_error(stream, "403 Forbidden", &msg).await;
+                                        return Ok(false);
+                                    }
+                                }
+                                Err(reason) => {
+                                    let msg = format!(
+                                        "Blocked invalid intercept-modified Host '{}': {}",
+                                        edited_host, reason
+                                    );
+                                    write_simple_http_error(stream, "400 Bad Request", &msg).await;
                                     return Ok(false);
                                 }
                             }
@@ -3470,15 +3480,21 @@ where
                 let _ = stream.flush().await;
                 let mut capture_buf = Vec::new();
                 let mut total_bytes = 0usize;
+                let mut stream_err: Option<String> = None;
+                let mut client_closed = false;
                 let stream_deadline = tokio::time::Instant::now() + PASSTHROUGH_CONNECT_TIMEOUT;
                 loop {
                     let now = tokio::time::Instant::now();
                     if now >= stream_deadline {
+                        stream_err = Some("Upstream stream exceeded 300s max duration".to_string());
                         break;
                     }
                     let wait_for = Duration::from_secs(60).min(stream_deadline.saturating_duration_since(now));
                     let next_chunk = tokio::select! {
-                        _ = shutdown_rx.changed() => break,
+                        _ = shutdown_rx.changed() => {
+                            stream_err = Some("Proxy shutting down".to_string());
+                            break;
+                        }
                         c = tokio::time::timeout(wait_for, resp.chunk()) => c,
                     };
                     match next_chunk {
@@ -3497,18 +3513,38 @@ where
                                 || stream.write_all(b"\r\n").await.is_err()
                                 || stream.flush().await.is_err()
                             {
+                                client_closed = true;
                                 break;
                             }
                         }
-                        _ => break,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                        Err(_) => {
+                            stream_err = Some("Upstream stream idle timeout".to_string());
+                            break;
+                        }
                     }
                 }
-                let _ = stream.write_all(b"0\r\n\r\n").await;
-                let _ = stream.flush().await;
+                if stream_err.is_none() && !client_closed {
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                    let _ = stream.flush().await;
+                }
                 let _ = stream.shutdown().await;
+                if let Some(ref raw_err_msg) = stream_err {
+                    if let Some(ref sel) = active_proxy {
+                        let clean = sanitize_proxy_error(raw_err_msg, sel);
+                        global_proxy_pool().record_outcome(&sel.id, false, None, Some(clean));
+                    }
+                }
                 let passive_body = preview_bytes_utf8_bounded(&capture_buf, MAX_PASSIVE_SCAN_BYTES);
                 let mut tags = run_passive_workflows(&path, &req_headers, &res_headers, &passive_body, status);
                 tags.push(if is_sse_stream { "SSE".into() } else { "STREAMED".into() });
+                if stream_err.is_some() && !tags.iter().any(|t| t == "BODY-STREAM-ERR") {
+                    tags.push("BODY-STREAM-ERR".into());
+                }
                 if default_scheme == "https" && !tags.iter().any(|t| t == "HTTPS-MITM") {
                     tags.insert(0, "HTTPS-MITM".into());
                 }
@@ -3621,6 +3657,11 @@ where
                 if stream_err.is_none() {
                     let _ = stream.write_all(b"0\r\n\r\n").await;
                     let _ = stream.flush().await;
+                } else if let Some(ref raw_err_msg) = stream_err {
+                    if let Some(ref sel) = active_proxy {
+                        let clean = sanitize_proxy_error(raw_err_msg, sel);
+                        global_proxy_pool().record_outcome(&sel.id, false, None, Some(clean));
+                    }
                 }
                 let _ = stream.shutdown().await;
                 let passive_body = preview_bytes_utf8_bounded(&body_bytes, MAX_PASSIVE_SCAN_BYTES);

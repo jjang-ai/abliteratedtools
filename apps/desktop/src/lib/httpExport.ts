@@ -120,7 +120,8 @@ export function formatAsCurl(
 }
 
 function escapeSingleQuotePs(s: string): string {
-  return s.replace(/'/g, "''");
+  // PowerShell treats Unicode typographic single quotes (U+2018..U+201B) as string delimiters too.
+  return s.replace(/['\u2018\u2019\u201a\u201b]/g, (ch) => ch + ch);
 }
 
 function escapeHttpieHeaderArg(ck: string, cv: string): string {
@@ -172,9 +173,10 @@ export function formatAsPowerShellCurl(
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
   if (cleanedBody.trim().length > 0) {
     if (/[\r\n]/.test(cleanedBody)) {
+      // PowerShell treats Unicode curly double quotes (U+201C..U+201E) as double-quote delimiters too.
       const psEscaped = cleanedBody
         .replace(/`/g, "``")
-        .replace(/"/g, '`"')
+        .replace(/["\u201c\u201d\u201e]/g, (ch) => "`" + ch)
         .replace(/\$/g, "`$")
         .replace(/\r/g, "`r")
         .replace(/\n/g, "`n");

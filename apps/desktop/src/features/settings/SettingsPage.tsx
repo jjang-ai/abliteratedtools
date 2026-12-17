@@ -586,12 +586,18 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     if (section !== "providers") setPendingDeleteKeyProvider(null);
+    if (section !== "safety") {
+      setPendingDeleteScopeRuleId(null);
+      setConfirmUnmountAll(false);
+    }
     if (section !== "proxy") {
       setConfirmRegenCa(false);
       setConfirmClearProxyPool(false);
+      setConfirmReplaceProxyPool(false);
     }
     if (section !== "keybindings") {
       setPendingHygieneAction(null);
+      setPruneAllWorkspaces(false);
       setPendingDeleteSession(null);
       setConfirmImportProfile(false);
       setConfirmImportBundle(false);
@@ -602,6 +608,14 @@ export const SettingsPage: React.FC = () => {
       setPendingRemoveMcpServer(null);
     }
   }, [section]);
+
+  useEffect(() => {
+    setPendingDeleteScopeRuleId(null);
+    setConfirmUnmountAll(false);
+    setConfirmReplaceProxyPool(false);
+    setPendingHygieneAction(null);
+    setPruneAllWorkspaces(false);
+  }, [workspaceRoot]);
 
   const restoreFocusSafe = React.useCallback(
     (
@@ -1187,8 +1201,8 @@ export const SettingsPage: React.FC = () => {
     setRulesSaving(true);
     let saved = false;
     try {
-      // Check on-disk baseline before writing so edits made in Monaco or by the agent aren't silently clobbered
-      if (!forceOverwrite && rulesExists) {
+      // Check on-disk baseline before writing so edits or external file creations aren't silently clobbered
+      if (!forceOverwrite) {
         try {
           const latestOnDisk = await ipc.readWorkspaceRules(targetRoot);
           if (
@@ -1198,7 +1212,10 @@ export const SettingsPage: React.FC = () => {
           ) {
             return;
           }
-          if (latestOnDisk.exists && latestOnDisk.content !== rulesSavedContent) {
+          const externalChanged = rulesExists
+            ? latestOnDisk.exists && latestOnDisk.content !== rulesSavedContent
+            : latestOnDisk.exists;
+          if (externalChanged) {
             setRulesExternalConflict(true);
             pushToast(
               "warning",
@@ -7258,6 +7275,7 @@ export const SettingsPage: React.FC = () => {
                       e.nativeEvent.stopPropagation();
                       const prev = pendingHygieneAction;
                       setPendingHygieneAction(null);
+                      setPruneAllWorkspaces(false);
                       restoreFocusSafe(() => hygieneBtnRefs.current[prev], () => storageRefreshBtnRef.current);
                     }
                   }}

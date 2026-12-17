@@ -2978,11 +2978,16 @@ fn dir_size_bounded(root: &std::path::Path, max_files: usize) -> u64 {
             if seen > max_files {
                 return total;
             }
-            let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            // Use symlink_metadata (lstat) so symlinked files/dirs are never followed or traversed.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
-            } else if meta.is_dir() && !meta.file_type().is_symlink() {
-                stack.push(entry.path());
+            } else if meta.is_dir() {
+                stack.push(path);
             }
         }
     }
@@ -3000,7 +3005,8 @@ fn sweep_stale_cdp_temp_dirs(workspace_root: Option<&str>) -> (usize, u64) {
                 continue;
             }
             let p = entry.path();
-            if p.is_symlink() || !p.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 continue;
             }
             // Skip if Chromium currently holds SingletonLock or directory was touched in last 60s
@@ -3008,11 +3014,9 @@ fn sweep_stale_cdp_temp_dirs(workspace_root: Option<&str>) -> (usize, u64) {
             if lock.exists() || lock.is_symlink() {
                 continue;
             }
-            if let Ok(meta) = p.metadata() {
-                if let Ok(modified) = meta.modified() {
-                    if modified.elapsed().map(|d| d.as_secs() < 60).unwrap_or(false) {
-                        continue;
-                    }
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().map(|d| d.as_secs() < 60).unwrap_or(false) {
+                    continue;
                 }
             }
             let sz = dir_size_bounded(&p, 2000);
@@ -3023,16 +3027,34 @@ fn sweep_stale_cdp_temp_dirs(workspace_root: Option<&str>) -> (usize, u64) {
         }
     }
     if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let shots = std::path::Path::new(ws).join(".abliterated").join("browser-shots");
-        if shots.is_dir() && !shots.is_symlink() {
-            if let Ok(rd) = std::fs::read_dir(&shots) {
-                for entry in rd.flatten() {
-                    let ep = entry.path();
-                    if ep.is_file() && !ep.is_symlink() {
-                        let sz = ep.metadata().map(|m| m.len()).unwrap_or(0);
-                        if std::fs::remove_file(&ep).is_ok() {
-                            removed_dirs += 1;
-                            reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+        let ws_path = std::path::Path::new(ws);
+        if !abliterated_platform::is_protected_credential_path(ws_path) {
+            let ablit_dir = ws_path.join(".abliterated");
+            let shots = ablit_dir.join("browser-shots");
+            let ablit_safe = std::fs::symlink_metadata(&ablit_dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            let shots_safe = ablit_safe
+                && std::fs::symlink_metadata(&shots)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+            let confined = shots_safe
+                && std::fs::canonicalize(ws_path)
+                    .ok()
+                    .zip(std::fs::canonicalize(&shots).ok())
+                    .map(|(c_ws, c_shots)| c_shots.starts_with(&c_ws) && c_shots != c_ws)
+                    .unwrap_or(false);
+            if confined {
+                if let Ok(rd) = std::fs::read_dir(&shots) {
+                    for entry in rd.flatten() {
+                        let ep = entry.path();
+                        let Ok(em) = std::fs::symlink_metadata(&ep) else { continue };
+                        if em.is_file() && !em.file_type().is_symlink() {
+                            let sz = em.len();
+                            if std::fs::remove_file(&ep).is_ok() {
+                                removed_dirs += 1;
+                                reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+                            }
                         }
                     }
                 }
@@ -3191,17 +3213,20 @@ async fn get_checkpoint(
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         return Ok(None);
     };
+    let Some(ws_clean) = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err("Refusing unscoped checkpoint lookup without an active workspace root".into());
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        let mounted: Vec<String> = workspace_root
-            .as_deref()
-            .map(|ws| {
-                abliterated_agent::tools::list_mounted_workspace_folders(ws)
-                    .into_iter()
-                    .map(|m| m.path.to_string_lossy().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        db.get_checkpoint_for_workspace(&id, workspace_root.as_deref(), &mounted)
+        let mounted: Vec<String> = abliterated_agent::tools::list_mounted_workspace_folders(&ws_clean)
+            .into_iter()
+            .map(|m| m.path.to_string_lossy().to_string())
+            .collect();
+        db.get_checkpoint_for_workspace(&id, Some(&ws_clean), &mounted)
     })
     .await
     .map_err(|e| format!("Get checkpoint task failed: {e}"))?
@@ -3476,7 +3501,16 @@ async fn revert_checkpoint(
     };
     let force_overwrite = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(chk) = db.get_checkpoint(&id)? else {
+        let mounted: Vec<String> = workspace_root
+            .as_deref()
+            .map(|ws| {
+                abliterated_agent::tools::list_mounted_workspace_folders(ws)
+                    .into_iter()
+                    .map(|m| m.path.to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(chk) = db.get_checkpoint_for_workspace(&id, workspace_root.as_deref(), &mounted)? else {
             return Err(format!("Checkpoint '{id}' not found"));
         };
         if chk.reverted {
@@ -3489,7 +3523,9 @@ async fn revert_checkpoint(
         // to single-checkpoint revert if the linked partner is missing (would delete destination
         // without restoring the source!).
         if let Some(ref linked_id) = chk.linked_checkpoint_id {
-            let Some(linked_chk) = db.get_checkpoint(linked_id)? else {
+            let Some(linked_chk) =
+                db.get_checkpoint_for_workspace(linked_id, workspace_root.as_deref(), &mounted)?
+            else {
                 return Err(format!(
                     "Cannot safely revert move checkpoint '{id}': linked partner checkpoint '{linked_id}' is missing from history."
                 ));
@@ -3639,22 +3675,30 @@ async fn revert_checkpoint(
         }
 
         if force_overwrite {
-            // Non-destructive safety: record a pre-revert shadow snapshot when force-overwriting manual edits
+            // Non-destructive safety: record a pre-revert shadow snapshot when force-overwriting manual edits.
+            // When reverting a newly-created file (`chk.before_content.is_none()`), the revert deletes the file,
+            // so tag the shadow snapshot as `pre_revert_snapshot_delete` so both undo and redo stay symmetric.
             if let Ok(cur_disk) = fs_ops::read_file_text(&primary_target.to_string_lossy()) {
                 if cur_disk != chk.after_content {
+                    let shadow_tool = if chk.before_content.is_none() {
+                        "pre_revert_snapshot_delete"
+                    } else {
+                        "pre_revert_snapshot"
+                    };
                     let _ = db.record_checkpoint_in_workspace(
                         &chk.thread_id,
                         workspace_root.as_deref().unwrap_or(""),
                         &chk.file_path,
-                        "pre_revert_snapshot",
+                        shadow_tool,
                         Some(&cur_disk),
                         chk.before_content.as_deref().unwrap_or(""),
                     );
                 }
             }
         } else {
-            let expect_missing =
-                chk.tool_name == "fs_delete_file" || chk.tool_name == "fs_move_file_src";
+            let expect_missing = chk.tool_name == "fs_delete_file"
+                || chk.tool_name == "fs_move_file_src"
+                || chk.tool_name == "pre_revert_snapshot_delete";
             check_checkpoint_external_modification(&primary_target, &chk, expect_missing)?;
         }
 
@@ -3690,7 +3734,16 @@ async fn reapply_checkpoint(
     };
     let force_overwrite = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(chk) = db.get_checkpoint(&id)? else {
+        let mounted: Vec<String> = workspace_root
+            .as_deref()
+            .map(|ws| {
+                abliterated_agent::tools::list_mounted_workspace_folders(ws)
+                    .into_iter()
+                    .map(|m| m.path.to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(chk) = db.get_checkpoint_for_workspace(&id, workspace_root.as_deref(), &mounted)? else {
             return Err(format!("Checkpoint '{id}' not found"));
         };
         if !chk.reverted {
@@ -3726,7 +3779,8 @@ async fn reapply_checkpoint(
         if !db.claim_checkpoint_for_reapply(&id)? {
             return Err("Checkpoint was already reapplied".into());
         }
-        let is_delete = chk.tool_name == "fs_delete_file";
+        let is_delete = chk.tool_name == "fs_delete_file"
+            || chk.tool_name == "pre_revert_snapshot_delete";
         let disk_res = if is_delete {
             execute_checkpoint_disk_revert(&primary_target, None)
         } else {

@@ -62,7 +62,15 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchEntry[] = [
     sectionLabel: "Providers & Models",
     title: "Custom OpenAI-Compatible Provider Base URL",
     description: "Point any provider slot at a self-hosted vLLM, LiteLLM, or custom OpenAI-compatible gateway.",
-    keywords: ["custom", "base url", "vllm", "litellm", "local", "ollama", "gateway", "self-hosted"],
+    keywords: ["custom", "base url", "vllm", "litellm", "local", "ollama", "lmstudio", "gateway", "self-hosted"],
+  },
+  {
+    id: "providers.custom-tls",
+    section: "providers",
+    sectionLabel: "Providers & Models",
+    title: "Allow Self-Signed TLS for Custom / Local LLM Endpoints",
+    description: "Accept self-signed or private-CA TLS certificates exclusively for Custom / Ollama / LM Studio LLM endpoints, independent of MITM proxy TLS verification.",
+    keywords: ["tls", "ssl", "self-signed", "certificate", "ca", "insecure", "https", "custom", "vllm", "ollama", "lmstudio", "local"],
   },
   // 2. Protocol & Parser Lab
   {

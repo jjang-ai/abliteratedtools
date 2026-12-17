@@ -5270,11 +5270,11 @@ pub async fn execute_tool(
                 let wrapped_ps_cmd = if let Some(ref cwd_file) = cwd_state_guard.0 {
                     let ps_path = cwd_file.to_string_lossy().replace('\'', "''");
                     format!(
-                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; try {{ {command_str} }} finally {{ try {{ [System.IO.File]::WriteAllText('{ps_path}', (Get-Location).Path, [System.Text.Encoding]::UTF8) }} catch {{}} }}"
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; try {{\n{command_str}\n}} finally {{ try {{ [System.IO.File]::WriteAllText('{ps_path}', (Get-Location).Path, (New-Object System.Text.UTF8Encoding($false))) }} catch {{}} }}"
                     )
                 } else {
                     format!(
-                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {command_str}"
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{command_str}"
                     )
                 };
                 let mut c = Command::new(ps_bin);
@@ -5433,7 +5433,10 @@ pub async fn execute_tool(
                                             &mut std::io::Read::take(file, 8192),
                                             &mut raw_pwd,
                                         );
-                                        let trimmed_pwd = raw_pwd.trim().to_string();
+                                        let trimmed_pwd = raw_pwd
+                                            .trim_start_matches('\u{feff}')
+                                            .trim()
+                                            .to_string();
                                         if !trimmed_pwd.is_empty()
                                             && resolve_confined_workspace_path(&ws_for_cwd, &trimmed_pwd)
                                                 .is_ok()
@@ -7625,7 +7628,31 @@ pub async fn execute_tool(
                 }
                 last_req_headers = hop_headers.clone();
                 last_req_body = cur_body.clone().unwrap_or_default();
-                let hop_ordered = if hops.is_empty() { ordered_headers.clone() } else { Vec::new() };
+                let mut hop_ordered = if hops.is_empty() { ordered_headers.clone() } else { Vec::new() };
+                if !hop_ordered.is_empty() && session_name.is_some() {
+                    // Merge session-jar Cookie / auth headers into ordered_headers so combining
+                    // `session_name` with `ordered_headers` never drops session credentials.
+                    for (sk, sv) in &hop_headers {
+                        let is_cookie = sk.eq_ignore_ascii_case("cookie");
+                        let is_session_auth = sk.eq_ignore_ascii_case("authorization")
+                            || sk.eq_ignore_ascii_case("proxy-authorization")
+                            || is_persisted_session_header(sk);
+                        if is_cookie {
+                            if let Some((_, existing_val)) = hop_ordered
+                                .iter_mut()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                            {
+                                *existing_val = sv.clone();
+                            } else {
+                                hop_ordered.push((sk.clone(), sv.clone()));
+                            }
+                        } else if is_session_auth
+                            && !hop_ordered.iter().any(|(k, _)| k.eq_ignore_ascii_case(sk))
+                        {
+                            hop_ordered.push((sk.clone(), sv.clone()));
+                        }
+                    }
+                }
                 resp = send_repeater_request_with_pool(
                     RepeaterRequest {
                         method: cur_method.clone(),

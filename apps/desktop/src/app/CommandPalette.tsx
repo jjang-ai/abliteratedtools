@@ -846,8 +846,8 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           },
         },
       ];
-      const mapGlobalHitToItem = (hit: GlobalSearchHit, idx: number): PaletteItem => ({
-        id: `fts:${hit.entityKind}:${hit.entityId}:${idx}`,
+      const mapGlobalHitToItem = (hit: GlobalSearchHit, idx: number, idPrefix = "fts"): PaletteItem => ({
+        id: `${idPrefix}:${hit.entityKind}:${hit.entityId}:${idx}`,
         group: `Global Index (${hit.entityKind})`,
         label: hit.title || hit.entityId,
         detail: `${hit.snippet || hit.workspaceRoot}`,
@@ -870,6 +870,16 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
                 cur.focusAgentStage({ threadId: th.id });
                 return;
               }
+            } else if (hit.entityKind === "http") {
+              const rec = cur.httpRecords.find((r) => r.id === hit.entityId);
+              if (rec) {
+                cur.loadIntoRepeater(rec);
+                return;
+              }
+              cur.setShellMode("ide");
+              cur.setBottomOpen(true);
+              cur.setActiveBottomTab("proxy-stream");
+              return;
             } else if (hit.entityKind === "swarm") {
               cur.openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                 subtitle: "Multi-Lane Harness & DAG",
@@ -900,7 +910,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         .filter((x): x is { item: PaletteItem; score: number } => x.score !== null)
         .sort((a, b) => b.score - a.score)
         .map((x) => x.item);
-      const ftsItems = globalHits.map(mapGlobalHitToItem);
+      const ftsItems = globalHits.map((hit, idx) => mapGlobalHitToItem(hit, idx, "fts"));
       return [...matchedShortcuts, ...ftsItems];
     }
     if (paletteMode === "global-search") {
@@ -928,6 +938,16 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
                 cur.focusAgentStage({ threadId: th.id });
                 return;
               }
+            } else if (hit.entityKind === "http") {
+              const rec = cur.httpRecords.find((r) => r.id === hit.entityId);
+              if (rec) {
+                cur.loadIntoRepeater(rec);
+                return;
+              }
+              cur.setShellMode("ide");
+              cur.setBottomOpen(true);
+              cur.setActiveBottomTab("proxy-stream");
+              return;
             } else if (hit.entityKind === "swarm") {
               cur.openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                 subtitle: "Multi-Lane Harness & DAG",
@@ -2972,7 +2992,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
                       : "No matching symbols in workspace."
                   : paletteMode === "global-search"
                     ? globalFtsQuery.length < 2
-                      ? "Type at least 2 characters after find: to search findings, threads, scopes & swarms across workspaces."
+                      ? "Type at least 2 characters after find: to search findings, threads & captured HTTP across workspaces."
                       : globalHitsLoading
                         ? "Searching SQLite FTS5 global index…"
                         : "No cross-workspace matches found."
@@ -3155,7 +3175,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             <button
               type="button"
               aria-pressed={paletteMode === "global-search"}
-              title="Search findings, threads, scopes & swarms across all workspaces (find:)"
+              title="Search findings, threads & captured HTTP across all workspaces (find:)"
               onMouseDown={(e) => e.preventDefault()}
               className={`code-action-btn ${paletteMode === "global-search" ? "gold" : ""}`}
               onClick={() => setPrefixMode("find:")}

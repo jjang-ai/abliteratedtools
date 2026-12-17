@@ -552,6 +552,68 @@ let dagSyncSeq = 0;
 let findingIdHighWater = 0;
 let confirmCloseInFlight = false;
 let confirmCloseCancelled = false;
+let checkpointRedoInFlight = false;
+let fuzzBatchSeq = 0;
+
+function hasPendingNonEditorBlockers(
+  pending: NonNullable<WorkbenchState["pendingCloseConfirm"]>
+): boolean {
+  if (pending.mode !== "switch-workspace" && pending.mode !== "quit-app") return false;
+  return (
+    (pending.activeRunCount ?? 0) > 0 ||
+    (pending.heldInterceptCount ?? 0) > 0 ||
+    (pending.activeScannerCount ?? 0) > 0 ||
+    Boolean(pending.fuzzRunning) ||
+    (pending.mode === "quit-app" && (pending.runningBgCount ?? 0) > 0)
+  );
+}
+
+const SENSITIVE_HTTP_CAPTURE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+]);
+const SENSITIVE_HTTP_QUERY_PARAM_RE =
+  /^(?:api[_-]?key|token|access[_-]?token|auth|secret|key|password|passwd|jwt|session[_-]?id|sig|signature)$/i;
+
+function parseOrderedHeadersText(raw: string): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) continue;
+    const k = trimmed.slice(0, colon).trim();
+    const v = trimmed.slice(colon + 1).trim();
+    if (k) out.push([k, v]);
+  }
+  return out;
+}
+
+function redactHttpCaptureHeaders(hdrs: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(hdrs)) {
+    out[k] = SENSITIVE_HTTP_CAPTURE_HEADERS.has(k.toLowerCase()) ? "[REDACTED]" : v;
+  }
+  return out;
+}
+
+function redactHttpCaptureUrl(rawUrl: string): { url: string; path: string; host: string } {
+  const parsed = new URL(rawUrl);
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    if (SENSITIVE_HTTP_QUERY_PARAM_RE.test(key)) {
+      parsed.searchParams.set(key, "[REDACTED]");
+    }
+  }
+  return {
+    url: parsed.toString(),
+    path: `${parsed.pathname}${parsed.search}`,
+    host: parsed.host,
+  };
+}
 
 function normalizePeekOpen(
   s: Pick<WorkbenchState, "harnessPeekOpen" | "newFilePromptOpen">,
@@ -701,7 +763,7 @@ function prunePendingCloseConfirm(
   if (!pending) return null;
   if (pending.mode === "switch-workspace" || pending.mode === "quit-app") {
     const dirtyIds = openTabs.filter((t) => t.kind === "editor" && t.dirty).map((t) => t.id);
-    if (dirtyIds.length > 0 || (pending.activeRunCount ?? 0) > 0) {
+    if (dirtyIds.length > 0 || hasPendingNonEditorBlockers(pending)) {
       return { ...pending, tabIds: dirtyIds };
     }
     return null;
@@ -4491,12 +4553,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         .resolveProxyIntercept(item.id, { action })
         .catch(() => {});
     }
-    set((s) => ({
-      interceptQueue: [],
-      pendingCloseConfirm: s.pendingCloseConfirm
-        ? { ...s.pendingCloseConfirm, heldInterceptCount: 0 }
-        : null,
-    }));
+    set((s) => {
+      const updatedPending = s.pendingCloseConfirm
+        ? prunePendingCloseConfirm(
+            { ...s.pendingCloseConfirm, heldInterceptCount: 0 },
+            s.openTabs
+          )
+        : null;
+      return {
+        interceptQueue: [],
+        pendingCloseConfirm: updatedPending,
+        ...normalizePeekOpen(s, s.openTabs, updatedPending),
+      };
+    });
     get().pushToast(
       "info",
       `${action === "forward" ? "Forwarded" : "Dropped"} ${queue.length} held intercept${queue.length === 1 ? "" : "s"}`
@@ -5861,7 +5930,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         pendingCloseConfirm.tabIds.includes(id)
       ) {
         const remainingIds = pendingCloseConfirm.tabIds.filter((tid) => tid !== id);
-        pendingCloseConfirm = remainingIds.length > 0 ? { ...pendingCloseConfirm, tabIds: remainingIds } : null;
+        pendingCloseConfirm =
+          remainingIds.length > 0 || hasPendingNonEditorBlockers(pendingCloseConfirm)
+            ? { ...pendingCloseConfirm, tabIds: remainingIds }
+            : null;
       }
       return { openTabs, pendingCloseConfirm };
     }),
@@ -6228,7 +6300,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       if (!effectiveModel) {
         if (!opts?.silent) {
-          const isKeyless = cfg.provider === "ollama" || cfg.provider === "custom";
+          const isKeyless =
+            cfg.provider === "ollama" || cfg.provider === "lmstudio" || cfg.provider === "custom";
           s.pushToast(
             "error",
             isKeyless
@@ -7309,7 +7382,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           }
         : {}),
     }));
-    if (!st.hasKey && st.providerId !== "ollama" && st.providerId !== "custom") {
+    if (!st.hasKey && st.providerId !== "ollama" && st.providerId !== "lmstudio" && st.providerId !== "custom") {
       get().setRemoteModels(st.providerId, []);
     } else if (st.hasKey && PROVIDER_PRESETS.some((p) => p.id === st.providerId)) {
       // Non-Lyber first-run unblock: if active thread is a brand-new empty session stuck on an
@@ -8863,7 +8936,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const startRoot = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     try {
-      const chk = await ipc.getCheckpoint(checkpointId);
+      const chk = await ipc.getCheckpoint(checkpointId, startRoot);
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
       if (!chk) {
         get().pushToast("error", `Checkpoint ${checkpointId} not found`);
@@ -8906,7 +8979,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     let chkMeta = get().checkpoints.find((c) => c.id === checkpointId) ?? null;
     if (!chkMeta && isTauriRuntime()) {
       try {
-        chkMeta = await ipc.getCheckpoint(checkpointId);
+        chkMeta = await ipc.getCheckpoint(checkpointId, startRoot);
       } catch {
         chkMeta = null;
       }
@@ -8920,7 +8993,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         : null;
     if (chkMeta?.linkedCheckpointId && !linkedChkMeta && isTauriRuntime()) {
       try {
-        linkedChkMeta = await ipc.getCheckpoint(chkMeta.linkedCheckpointId);
+        linkedChkMeta = await ipc.getCheckpoint(chkMeta.linkedCheckpointId, startRoot);
       } catch {
         linkedChkMeta = null;
       }
@@ -9019,7 +9092,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (reverted.linkedCheckpointId) {
         let linked = linkedChkMeta;
         if (!linked && isTauriRuntime()) {
-          linked = await ipc.getCheckpoint(reverted.linkedCheckpointId).catch(() => null);
+          linked = await ipc.getCheckpoint(reverted.linkedCheckpointId, startRoot).catch(() => null);
         }
         if (linked && workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
           syncRevertedFile(linked);
@@ -9057,7 +9130,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   reapplyCheckpointById: async (checkpointId, opts) => {
     const silent = Boolean(opts?.silent);
-    if (get().revertingCheckpoints) {
+    if (get().revertingCheckpoints || checkpointRedoInFlight) {
       const msg = "Wait for active checkpoint operation to finish";
       if (!silent) get().pushToast("info", msg);
       return { ok: false, error: msg };
@@ -9069,6 +9142,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     const startRoot = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
+    checkpointRedoInFlight = true;
     try {
       let reapplied: CheckpointRecord | null;
       try {
@@ -9122,7 +9196,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             ...normalizePeekOpen(s, nextTabs, s.pendingCloseConfirm),
           };
         });
-        if (rec.toolName === "fs_delete_file" || rec.toolName === "fs_move_file:source") {
+        if (
+          rec.toolName === "fs_delete_file" ||
+          rec.toolName === "fs_move_file_src" ||
+          rec.toolName === "pre_revert_snapshot_delete"
+        ) {
           get().closeTabsUnderPath(normPath, false);
         } else {
           const matchedTab = findOpenEditorTab(get().openTabs, normPath);
@@ -9134,7 +9212,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       };
       syncReapplied(reapplied);
       if (reapplied.linkedCheckpointId && isTauriRuntime()) {
-        const linked = await ipc.getCheckpoint(reapplied.linkedCheckpointId).catch(() => null);
+        const linked = await ipc.getCheckpoint(reapplied.linkedCheckpointId, startRoot).catch(() => null);
         if (linked && workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
           syncReapplied(linked);
         }
@@ -9143,6 +9221,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       void get().refreshGitSummary();
       get().bumpGitRefresh();
       await get().refreshCheckpoints();
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+        return { ok: false, stale: true, error: "Workspace changed during redo" };
+      }
       if (!silent) {
         const msg = `Re-applied checkpoint ${reapplied.id} (${pathBasename(reapplied.filePath)})`;
         get().pushToast("success", msg);
@@ -9156,6 +9237,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const errText = String(e);
       if (!silent) get().pushToast("error", `Redo checkpoint failed: ${errText}`);
       return { ok: false, error: errText };
+    } finally {
+      checkpointRedoInFlight = false;
     }
   },
 
@@ -12097,7 +12180,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         rollbackSwarmOnAbort(resolvedThread.id);
         const syncErr = latestState.providerSyncErrorsByProvider[resolvedThread.config.provider];
-        const isKeyless = resolvedThread.config.provider === "ollama" || resolvedThread.config.provider === "custom";
+        const isKeyless =
+          resolvedThread.config.provider === "ollama" ||
+          resolvedThread.config.provider === "lmstudio" ||
+          resolvedThread.config.provider === "custom";
         latestState.pushToast(
           "error",
           syncErr ||
@@ -12872,23 +12958,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   deleteFinding: (id) => {
     const ws = get().workspaceRoot;
-    if (ws) {
-      ipc.acknowledgeFindingDeleted(ws, id).catch(() => {});
-    }
+    const startEpoch = workspaceLifecycleSeq;
     set((s) => {
       const deletedIds = new Set(s.openTabs.filter((t) => t.findingId === id).map((t) => t.id));
       const nextTabs = s.openTabs.filter((t) => t.findingId !== id);
       const activeDeleted = s.activeTabId !== null && deletedIds.has(s.activeTabId);
       const splitDeleted = s.splitTabId !== null && deletedIds.has(s.splitTabId);
       const nextSplit = splitDeleted ? null : s.splitTabId;
-      let nextPending = s.pendingCloseConfirm;
-      if (nextPending) {
-        const remainingPending = nextPending.tabIds.filter((tid) => !deletedIds.has(tid));
-        nextPending =
-          remainingPending.length > 0 && (!nextPending.keepId || !deletedIds.has(nextPending.keepId))
-            ? { ...nextPending, tabIds: remainingPending }
-            : null;
-      }
+      const nextPending = prunePendingCloseConfirm(s.pendingCloseConfirm, nextTabs);
       const nextChipsMap = pruneChipsMap(
         s.attachedChipsByThread,
         (c) => c.kind === "finding" && (c.id === `finding:${id}` || c.id === id)
@@ -12913,7 +12990,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ...normalizePeekOpen(s, nextTabs, nextPending),
       };
     });
-    void get().persistToSqlite();
+    // Serialize Rust finding deletion acknowledgement strictly ahead of SQLite snapshot persistence
+    // so recent_agent_findings can never resurrect a user-deleted agent finding.
+    if (ws) {
+      void ipc
+        .acknowledgeFindingDeleted(ws, id)
+        .catch(() => {})
+        .finally(() => {
+          if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === ws) {
+            void get().persistToSqlite();
+          }
+        });
+    } else {
+      void get().persistToSqlite();
+    }
   },
 
   addIntentNode: (opts) => {
@@ -14442,14 +14532,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   resumeTurnFromCheckpoint: async (threadId) => {
+    const startEpoch = workspaceLifecycleSeq;
+    const startRoot = get().workspaceRoot;
     const rec = get().turnCheckpointsByThread[threadId];
     if (!rec) return;
     await get().dismissTurnCheckpoint(threadId);
+    if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
     let summaryHint = "";
     try {
-      const parsed = JSON.parse(rec.payloadJson) as { textPreview?: string; toolCount?: number };
-      if (parsed.textPreview?.trim()) {
-        summaryHint = `\nLast saved progress excerpt:\n${parsed.textPreview.slice(0, 600)}`;
+      const parsed = JSON.parse(rec.payloadJson) as {
+        progressTail?: string;
+        textPreview?: string;
+        lastRoundTools?: number;
+      };
+      const excerpt = (parsed.progressTail || parsed.textPreview || "").trim();
+      if (excerpt) {
+        summaryHint = `\nLast saved progress excerpt:\n${excerpt.slice(0, 600)}`;
       }
     } catch {
       // ignore invalid checkpoint payload preview
@@ -14473,12 +14571,68 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const res = await ipc.runScannerProfile(req);
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
       set({ lastScannerResult: res, scannerRunning: false, activeScannerRun: null });
-      if (res.rows && res.rows.length > 0) {
-        get().addScannerRows(res.rows);
+      const stAfter = get();
+      if (res.blockedByScope) {
+        const msg = res.error || `${req.toolId} blocked by RoE Scope Broker`;
+        stAfter.pushToast("error", msg);
+        stAfter.announce(msg);
+      } else if (res.rows && res.rows.length > 0) {
+        stAfter.addScannerRows(res.rows);
+        const existingLabels = new Set(
+          stAfter.intentNodes.map((n) => `${n.role}:${n.label.toLowerCase()}`)
+        );
+        const isWeb3Tool = req.toolId === "slither" || req.toolId === "aderyn" || req.toolId === "forge";
+        const isNetworkTool =
+          req.toolId === "nmap" ||
+          req.toolId === "nuclei" ||
+          req.toolId === "httpx" ||
+          req.toolId === "subfinder" ||
+          req.toolId === "katana";
+        let addedAssets = 0;
+        for (const row of res.rows) {
+          if (addedAssets >= 20) break;
+          const assetLabel = (row.target || row.filePath || row.title || "").trim();
+          if (!assetLabel) continue;
+          const key = `asset:${assetLabel.toLowerCase()}`;
+          if (existingLabels.has(key)) continue;
+          existingLabels.add(key);
+          stAfter.addIntentNode({
+            role: "asset",
+            status: "completed",
+            label: assetLabel.slice(0, 120),
+            assetKind: isWeb3Tool
+              ? "contract"
+              : req.toolId === "subfinder" || req.toolId === "nmap"
+                ? "host"
+                : isNetworkTool
+                  ? "endpoint"
+                  : "file",
+            detail: `[${req.toolId}] ${row.title}${row.detail ? ` — ${row.detail.slice(0, 180)}` : ""}`,
+            evidenceRefs: row.filePath
+              ? [`${row.filePath}${row.lineNumber ? `:${row.lineNumber}` : ""}`]
+              : undefined,
+          });
+          addedAssets += 1;
+        }
+        stAfter.setActiveBottomTab("tool-runs");
+        const msg = res.partial
+          ? `${req.toolId} hit timeout — preserved ${res.rows.length} partial result${res.rows.length === 1 ? "" : "s"}`
+          : `${req.toolId} finished: ${res.rows.length} result${res.rows.length === 1 ? "" : "s"} (${(res.durationMs / 1000).toFixed(1)}s)`;
+        stAfter.pushToast(res.partial ? "warning" : "success", msg);
+        stAfter.announce(msg);
+      } else if (res.error) {
+        stAfter.pushToast("error", `${req.toolId}: ${res.error}`);
+        stAfter.announce(`${req.toolId}: ${res.error}`);
+      } else {
+        stAfter.setActiveBottomTab("tool-runs");
+        const msg = `${req.toolId} completed with 0 findings (${(res.durationMs / 1000).toFixed(1)}s)`;
+        stAfter.pushToast("success", msg);
+        stAfter.announce(msg);
       }
       return res;
     } catch (e) {
       if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        const errMsg = String(e);
         set({
           scannerRunning: false,
           activeScannerRun: null,
@@ -14490,9 +14644,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             durationMs: 0,
             rows: [],
             rawSummary: "",
-            error: String(e),
+            error: errMsg,
           },
         });
+        get().pushToast("error", `${req.toolId} failed: ${errMsg}`);
+        get().announce(`${req.toolId} failed: ${errMsg}`);
       }
       return null;
     }
@@ -14613,12 +14769,40 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       );
       if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
         set({ lyberWorkflowResult: result, lyberWorkflowRunning: false, lyberWorkflowError: null });
+        const cur = get();
+        cur.pushToast("success", "Lyber /v1/workflows/security-review completed");
+        cur.focusAgentStage();
+        const serializedReceipt = JSON.stringify(result, null, 2).slice(0, 6000);
+        cur.attachContextChip({
+          id: `lyber-sec-review-${Date.now()}`,
+          kind: "target",
+          label: "@lyber-security-review",
+          detail: "Lyber /v1/workflows/security-review JSON receipt",
+          payload: serializedReceipt,
+        });
+        const summaryPrompt =
+          "Summarize the attached Lyber Security Review workflow receipt (@lyber-security-review) and prioritize defensive remediation steps.";
+        const latestSt = get();
+        if (
+          latestSt.activeRunIdsByThread[latestSt.activeThreadId] ||
+          latestSt.compactingThreads[latestSt.activeThreadId]
+        ) {
+          latestSt.seedComposerDraft(summaryPrompt);
+          latestSt.pushToast(
+            "info",
+            "Active thread is busy — attached quarantined Lyber receipt and placed summary prompt in composer draft"
+          );
+        } else {
+          latestSt.sendUserMessage(summaryPrompt);
+        }
         return result;
       }
       return null;
     } catch (e) {
       if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
-        set({ lyberWorkflowRunning: false, lyberWorkflowError: String(e) });
+        const errMsg = String(e);
+        set({ lyberWorkflowRunning: false, lyberWorkflowError: errMsg });
+        get().pushToast("error", `Lyber security review failed: ${errMsg}`);
       }
       return null;
     }
@@ -14636,12 +14820,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     set({ repeaterSending: true });
     try {
       const headers = parseHeadersText(draft.headersText);
+      const orderedHeaders = opts?.orderedHeaders ?? parseOrderedHeadersText(draft.headersText);
       const resp = await ipc.sendHttpRepeater(
         {
           method: draft.method,
           url: draft.url.trim(),
           headers,
-          orderedHeaders: opts?.orderedHeaders ?? null,
+          orderedHeaders,
           body: draft.body,
           bodyBase64: opts?.bodyBase64 ?? null,
           enforceScope,
@@ -14655,24 +14840,31 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       );
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
       get().setRepeaterTabResponse(tabId, resp);
+      let safeAuditUrl = draft.url.trim();
+      try {
+        safeAuditUrl = redactHttpCaptureUrl(draft.url.trim()).url;
+      } catch {
+        // leave unparseable URL as-is
+      }
       if (!resp.blockedByScope) {
         try {
-          const parsedU = new URL(draft.url.trim());
+          const redactedTarget = redactHttpCaptureUrl(draft.url.trim());
+          safeAuditUrl = redactedTarget.url;
           get().addCapturedHttpRecord({
             id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             method: draft.method,
-            url: draft.url.trim(),
-            host: parsedU.host,
-            path: `${parsedU.pathname}${parsedU.search}`,
+            url: redactedTarget.url,
+            host: redactedTarget.host,
+            path: redactedTarget.path,
             status: resp.status || 0,
             length: resp.sizeBytes || 0,
             durationMs: resp.durationMs || 0,
             tags: ["repeater", ...(resp.status >= 500 ? ["5XX"] : resp.status >= 400 ? [String(resp.status)] : [])],
             timestamp: new Date().toTimeString().slice(0, 8),
             workspaceRoot: startRoot || null,
-            reqHeaders: headers,
+            reqHeaders: redactHttpCaptureHeaders(headers),
             reqBody: draft.body,
-            resHeaders: resp.headers ?? {},
+            resHeaders: redactHttpCaptureHeaders(resp.headers ?? {}),
             resBody: resp.body ?? "",
           });
         } catch {
@@ -14685,7 +14877,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().addAuditLog({
         kind: "http",
         verdict: resp.blockedByScope ? "blocked" : resp.ok ? "allowed" : "info",
-        summary: `Repeater ${draft.method} ${draft.url.trim()} -> ${resp.blockedByScope ? "BLOCKED" : resp.status || "ERR"}`,
+        summary: `Repeater ${draft.method} ${safeAuditUrl} -> ${resp.blockedByScope ? "BLOCKED" : resp.status || "ERR"}`,
         detail: resp.scopeReason,
       });
       set({ repeaterSending: false });
@@ -14706,6 +14898,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const startEpoch = workspaceLifecycleSeq;
     const startRoot = get().workspaceRoot;
     const st = get();
+    if (st.fuzzRunning) return [];
     const draft = st.repeaterDraft;
     const payloads = st.fuzzPayloadsText
       .split(/\r?\n/)
@@ -14715,6 +14908,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       set({ fuzzStatusMsg: "Enter a URL (with §FUZZ§ marker) and at least one payload." });
       return [];
     }
+    const seq = ++fuzzBatchSeq;
     const enforceScope = st.settings.mandatoryScopeAttestation ? true : (opts?.enforceScope ?? true);
     set({ fuzzRunning: true, fuzzStatusMsg: `Running ${payloads.length} payloads…`, fuzzResults: [] });
     try {
@@ -14732,7 +14926,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         st.settings.mandatoryScopeAttestation,
         Math.max(1, Math.min(120, Math.round(st.settings.maxAgentRps || 15)))
       );
-      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
+      if (seq !== fuzzBatchSeq || workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+        return [];
+      }
       const blocked = rows.filter((r) => r.blockedByScope).length;
       set({
         fuzzRunning: false,
@@ -14741,7 +14937,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       });
       return rows;
     } catch (e) {
-      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+      if (seq === fuzzBatchSeq && workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
         set({ fuzzRunning: false, fuzzStatusMsg: `Batch error: ${String(e)}` });
       }
       return [];
@@ -14749,6 +14945,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   cancelFuzzBatchInStore: async () => {
+    fuzzBatchSeq += 1;
     await ipc.cancelHttpBatch().catch(() => {});
     set({ fuzzRunning: false, fuzzStatusMsg: "Fuzz batch cancelled" });
   },

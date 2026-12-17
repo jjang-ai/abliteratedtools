@@ -1347,7 +1347,12 @@ pub fn is_windows_reserved_device_name(name: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    // Win32 strips trailing spaces before the first '.' or NTFS ADS ':' (e.g. "CON .txt", "CON:stream").
+    let stem = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),

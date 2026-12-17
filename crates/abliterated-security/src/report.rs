@@ -30,11 +30,12 @@ fn report_secret_regex() -> &'static Regex {
             r"|\bAKIA[0-9A-Z]{16}\b",
             r"|\bxox[baprs]-[A-Za-z0-9-]{12,}",
             r"|\bAIza[0-9A-Za-z_-]{30,}",
-            r"|\blyb_[A-Za-z0-9_-]{16,}",
+            r"|\blyber_[A-Za-z0-9_-]{8,}",
             r"|\bpypi-[A-Za-z0-9_-]{24,}",
             r"|\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}",
             r"|(?i:\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,})",
-            r"|(?i:\b(?:cookie|set-cookie|x-api-key)\s*:\s*[^\r\n']{12,})"
+            r"|(?i:\b(?:cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n']{12,})",
+            r"|(?i:([?&](?:api[_-]?key|token|access[_-]?token|auth|secret|key|password|passwd|jwt|session[_-]?id|sig|signature)=)[^&\s\x22'`<>]+)"
         ))
         .expect("valid report secret redaction regex")
     })
@@ -70,7 +71,13 @@ fn scrub_report_text(raw: &str, workspace_root: &str, redact_secrets: bool) -> S
     s = report_home_path_regex().replace_all(&s, "~").into_owned();
     if redact_secrets {
         s = report_secret_regex()
-            .replace_all(&s, "[REDACTED_SECRET]")
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                if let Some(qp_prefix) = caps.get(1) {
+                    format!("{}[REDACTED]", qp_prefix.as_str())
+                } else {
+                    "[REDACTED_SECRET]".to_string()
+                }
+            })
             .into_owned();
     }
     s
@@ -81,11 +88,17 @@ fn sanitize_report_request_for_export(req: &ExportReportRequest) -> ExportReport
     let ws_root = &req.workspace_root;
     let mut cloned = req.clone();
     cloned.workspace_root = relativize_workspace_display(ws_root);
+    cloned.engagement_name = scrub_report_text(&req.engagement_name, ws_root, redact);
     cloned.findings = req
         .findings
         .iter()
         .map(|f| {
             let mut nf = f.clone();
+            nf.title = scrub_report_text(&f.title, ws_root, redact);
+            nf.target = f
+                .target
+                .as_deref()
+                .map(|t| scrub_report_text(t, ws_root, redact));
             nf.file_path = f.file_path.as_deref().map(|fp| {
                 let rel = normalize_sarif_uri(fp, ws_root);
                 report_home_path_regex().replace_all(&rel, "~").into_owned()

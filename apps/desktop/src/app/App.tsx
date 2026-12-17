@@ -1743,6 +1743,9 @@ export const App: React.FC = () => {
                 if (closeGuardPrompt.proxyRunning) {
                   items.push("local MITM proxy listener active");
                 }
+                if (items.length === 0) {
+                  return "All pending work has been resolved. Ready to close and flush session state to SQLite.";
+                }
                 return `Active work in progress: ${items.join(", ")}. Closing will stop active tasks and flush session state to SQLite.`;
               })()}
             </p>

@@ -280,7 +280,7 @@ export const ProcessesTabView: React.FC = () => {
         }
       }
     },
-    [restartingId, workspaceRoot, canonicalWorkspaceRoot, stopBgProcess, startBgProcess, pushToast]
+    [restartingId, workspaceRoot, canonicalWorkspaceRoot, mountedFolders, stopBgProcess, startBgProcess, pushToast]
   );
 
   const handleSendStdin = async () => {

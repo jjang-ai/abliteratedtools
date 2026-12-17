@@ -200,14 +200,32 @@ export const StatusBar: React.FC = () => {
   const [liveTelemetryLoading, setLiveTelemetryLoading] = useState(false);
   const [sweepingTemp, setSweepingTemp] = useState(false);
   const [statusCtx, setStatusCtx] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const liveTelemetrySeqRef = useRef(0);
+
+  useEffect(() => {
+    liveTelemetrySeqRef.current += 1;
+    setLiveTelemetry(null);
+  }, [workspaceRoot]);
 
   const refreshLiveTelemetry = async () => {
+    const seq = ++liveTelemetrySeqRef.current;
+    const targetRoot = workspaceRoot || "";
     setLiveTelemetryLoading(true);
     try {
-      const snap = await ipc.getLiveRuntimeTelemetry(workspaceRoot || undefined);
-      if (mountedRef.current) setLiveTelemetry(snap);
+      const snap = await ipc.getLiveRuntimeTelemetry(targetRoot || undefined);
+      if (
+        mountedRef.current &&
+        liveTelemetrySeqRef.current === seq &&
+        (useWorkbenchStore.getState().workspaceRoot || "") === targetRoot
+      ) {
+        setLiveTelemetry(snap);
+      }
+    } catch {
+      // Ignore transient telemetry fetch errors cleanly without unhandled promise rejections
     } finally {
-      if (mountedRef.current) setLiveTelemetryLoading(false);
+      if (mountedRef.current && liveTelemetrySeqRef.current === seq) {
+        setLiveTelemetryLoading(false);
+      }
     }
   };
 
@@ -842,7 +860,10 @@ export const StatusBar: React.FC = () => {
               aria-haspopup="dialog"
               aria-expanded={liveOpsOpen}
               aria-controls={liveOpsOpen ? "status-live-ops-popover" : undefined}
-              onClick={() => setLiveOpsOpen((v) => !v)}
+              onClick={() => {
+                setUpdatePopoverOpen(false);
+                setLiveOpsOpen((v) => !v);
+              }}
               aria-label={`Live runtime operations (${totalLiveOps} active). Open Live Ops telemetry`}
               title={`Live Ops: runs, swarms, scanners, fuzz, MCP, browsers, proxy & temp artifacts (${totalLiveOps} active)`}
               style={{ color: totalLiveOps > 0 ? "var(--accent-gold)" : "var(--ink-secondary)" }}
@@ -864,7 +885,10 @@ export const StatusBar: React.FC = () => {
             aria-controls={updatePopoverOpen ? "status-update-popover" : undefined}
             aria-label={`Update v${appUpdateInfo.latestVersion} available. Open update options`}
             title={`abliterated.tools v${appUpdateInfo.latestVersion} available (current v${appUpdateInfo.currentVersion}) — click to view, snooze, or skip`}
-            onClick={() => setUpdatePopoverOpen((v) => !v)}
+            onClick={() => {
+              setLiveOpsOpen(false);
+              setUpdatePopoverOpen((v) => !v);
+            }}
             style={{ color: "var(--accent-gold)" }}
           >
             <ArrowUpCircle size={12} aria-hidden="true" style={{ flexShrink: 0 }} />

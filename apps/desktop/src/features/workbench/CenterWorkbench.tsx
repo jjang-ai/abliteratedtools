@@ -650,9 +650,11 @@ const RepeaterAndDecoderView: React.FC = () => {
   }, [workspaceRoot, batchRows.length]);
 
   useEffect(() => {
+    if (interceptQueue.length <= 1) {
+      setConfirmDropAllIntercepts(false);
+    }
     if (interceptQueue.length === 0) {
       setSelectedInterceptId(null);
-      setConfirmDropAllIntercepts(false);
     } else if (selectedInterceptId && !interceptQueue.some((i) => i.id === selectedInterceptId)) {
       setSelectedInterceptId(interceptQueue[0]?.id ?? null);
     }
@@ -4083,24 +4085,39 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
             <RefreshCw size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>Re-verify with Agent</span>
           </button>
-          {(finding.target ?? "").trim() && (
-            <button
-              type="button"
-              className="pill-btn"
-              title={`Open ${finding.target} in HTTP Repeater`}
-              onClick={() => {
-                const raw = (finding.target ?? "").trim();
-                const targetUrl = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-                setRepeaterDraft({ method: "GET", url: targetUrl });
-                openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
-                  subtitle: finding.id.toUpperCase(),
-                });
-              }}
-            >
-              <ExternalLink size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>Open Target in Repeater</span>
-            </button>
-          )}
+          {(() => {
+            const rawTarget = (finding.target ?? "").trim();
+            const isRepeaterUrlTarget =
+              rawTarget.length > 0 &&
+              (/^https?:\/\//i.test(rawTarget) ||
+                (!finding.filePath &&
+                  !rawTarget.startsWith("/") &&
+                  !rawTarget.startsWith("./") &&
+                  !rawTarget.startsWith("../") &&
+                  !/^[A-Za-z]:[\\/]/.test(rawTarget) &&
+                  !/\.[a-z0-9]{1,8}:\d+$/i.test(rawTarget) &&
+                  /^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d{1,5})?(?:\/.*)?$/i.test(
+                    rawTarget
+                  )));
+            if (!isRepeaterUrlTarget) return null;
+            return (
+              <button
+                type="button"
+                className="pill-btn"
+                title={`Open ${rawTarget} in HTTP Repeater`}
+                onClick={() => {
+                  const targetUrl = /^https?:\/\//i.test(rawTarget) ? rawTarget : `https://${rawTarget}`;
+                  setRepeaterDraft({ method: "GET", url: targetUrl });
+                  openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                    subtitle: finding.id.toUpperCase(),
+                  });
+                }}
+              >
+                <ExternalLink size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>Open Target in Repeater</span>
+              </button>
+            );
+          })()}
           {(finding.pocCommand ?? "").trim() && (
             <button
               type="button"
@@ -8551,15 +8568,26 @@ export const CenterWorkbench: React.FC = () => {
         </div>
       )}
 
-      {/* Non-blocking Unsaved Changes & Active Run Workspace-Switch Confirmation Banner */}
+      {/* Non-blocking Unsaved Changes & Active Run / Proxy / Scanner Confirmation Banner */}
       {pendingCloseConfirm && (() => {
         const dirtyTabs = pendingCloseConfirm.tabIds
           .map((id) => openTabs.find((t) => t.id === id))
           .filter((t): t is NonNullable<typeof t> => !!t && !!t.dirty);
         const activeRunCount = pendingCloseConfirm.activeRunCount ?? 0;
+        const heldInterceptCount = pendingCloseConfirm.heldInterceptCount ?? 0;
+        const activeScannerCount = pendingCloseConfirm.activeScannerCount ?? 0;
+        const fuzzRunningFlag = Boolean(pendingCloseConfirm.fuzzRunning);
+        const runningBgCount = pendingCloseConfirm.runningBgCount ?? 0;
         const isWorkspaceSwitch = pendingCloseConfirm.mode === "switch-workspace";
         const isQuitApp = pendingCloseConfirm.mode === "quit-app";
-        if (dirtyTabs.length === 0 && !((isWorkspaceSwitch || isQuitApp) && activeRunCount > 0)) return null;
+        const hasNonEditorBlockers =
+          (isWorkspaceSwitch || isQuitApp) &&
+          (activeRunCount > 0 ||
+            heldInterceptCount > 0 ||
+            activeScannerCount > 0 ||
+            fuzzRunningFlag ||
+            (isQuitApp && runningBgCount > 0));
+        if (dirtyTabs.length === 0 && !hasNonEditorBlockers) return null;
         const switchTargetName = pendingCloseConfirm.targetWorkspaceRoot
           ? pathBasename(pendingCloseConfirm.targetWorkspaceRoot)
           : "another workspace";
@@ -8569,13 +8597,29 @@ export const CenterWorkbench: React.FC = () => {
             : dirtyTabs.length === 1
               ? `"${dirtyTabs[0].title}" has unsaved changes.`
               : `${dirtyTabs.length} tabs have unsaved changes (${dirtyTabs.slice(0, 2).map((t) => t.title).join(", ")}${dirtyTabs.length > 2 ? "…" : ""}).`;
-        const runLabel =
-          activeRunCount > 0
+        const blockerParts: string[] = [];
+        if (activeRunCount > 0) {
+          blockerParts.push(`${activeRunCount} active agent run${activeRunCount === 1 ? "" : "s"}`);
+        }
+        if (heldInterceptCount > 0) {
+          blockerParts.push(`${heldInterceptCount} held proxy intercept${heldInterceptCount === 1 ? "" : "s"}`);
+        }
+        if (activeScannerCount > 0) {
+          blockerParts.push("an active security scanner");
+        }
+        if (fuzzRunningFlag) {
+          blockerParts.push("an active HTTP fuzz batch");
+        }
+        if (isQuitApp && runningBgCount > 0) {
+          blockerParts.push(`${runningBgCount} running background process${runningBgCount === 1 ? "" : "es"}`);
+        }
+        const blockerLabel =
+          blockerParts.length > 0
             ? isQuitApp
-              ? `${activeRunCount} active agent run${activeRunCount === 1 ? "" : "s"} will be stopped when quitting.`
-              : `${activeRunCount} active agent run${activeRunCount === 1 ? "" : "s"} will be stopped when switching to ${switchTargetName}.`
+              ? `Active work (${blockerParts.join(", ")}) will be stopped when quitting.`
+              : `Active work (${blockerParts.join(", ")}) will be interrupted when switching to ${switchTargetName}.`
             : "";
-        const label = [dirtyLabel, runLabel].filter(Boolean).join(" ");
+        const label = [dirtyLabel, blockerLabel].filter(Boolean).join(" ");
         const restoreWorkbenchFocus = () => {
           restoreFocusSafe(
             () => {
@@ -8650,6 +8694,34 @@ export const CenterWorkbench: React.FC = () => {
               </span>
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}>
+              {heldInterceptCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={savingPendingClose}
+                    onClick={() => {
+                      void useWorkbenchStore
+                        .getState()
+                        .resolvePendingInterceptsAndContinue("forward");
+                    }}
+                  >
+                    Forward All ({heldInterceptCount})
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    disabled={savingPendingClose}
+                    onClick={() => {
+                      void useWorkbenchStore
+                        .getState()
+                        .resolvePendingInterceptsAndContinue("drop");
+                    }}
+                  >
+                    Drop All
+                  </button>
+                </>
+              )}
               {dirtyTabs.length > 0 && (
               <button
                 type="button"
@@ -8697,16 +8769,16 @@ export const CenterWorkbench: React.FC = () => {
               >
                 {isQuitApp
                   ? dirtyTabs.length > 0
-                    ? activeRunCount > 0
-                      ? "Stop Runs, Discard & Quit"
+                    ? hasNonEditorBlockers
+                      ? "Stop Tasks, Discard & Quit"
                       : "Discard & Quit"
-                    : "Stop Runs & Quit"
+                    : "Stop Tasks & Quit"
                   : isWorkspaceSwitch
                     ? dirtyTabs.length > 0
-                      ? activeRunCount > 0
-                        ? "Stop Runs, Discard & Switch"
+                      ? hasNonEditorBlockers
+                        ? "Stop Tasks, Discard & Switch"
                         : "Discard & Switch"
-                      : "Stop Runs & Switch"
+                      : "Stop Tasks & Switch"
                     : "Discard"}
               </button>
               <button

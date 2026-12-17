@@ -62,7 +62,7 @@ fn secret_scrub_regex() -> &'static Regex {
 fn header_secret_scrub_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?im)^(\s*(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)([^\r\n]{4,})")
+        Regex::new(r"(?im)^(\s*(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*)([^\r\n]{4,})")
             .expect("valid header scrub regex")
     })
 }
@@ -73,6 +73,37 @@ pub fn scrub_secrets_for_export(raw: &str) -> String {
     header_secret_scrub_regex()
         .replace_all(&pass1, "${1}[REDACTED]")
         .into_owned()
+}
+
+/// Parses a JSON blob and scrubs secrets inside every unescaped `Value::String` leaf,
+/// ensuring `\n`-escaped HTTP headers and multi-line PEM keys inside compact JSON are
+/// properly redacted without corrupting JSON syntax.
+fn scrub_json_string_leaves(raw_json: &str) -> String {
+    fn walk(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) => {
+                *s = scrub_secrets_for_export(s);
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    walk(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values_mut() {
+                    walk(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(raw_json) {
+        Ok(mut val) => {
+            walk(&mut val);
+            serde_json::to_string(&val).unwrap_or_else(|_| scrub_secrets_for_export(raw_json))
+        }
+        Err(_) => scrub_secrets_for_export(raw_json),
+    }
 }
 
 fn hash_json_value(v: &serde_json::Value) -> String {
@@ -637,7 +668,7 @@ fn validate_swarm_sessions_json(raw: &str) -> Result<String, String> {
 struct RecentAgentFindingEntry {
     finding_id: String,
     payload_hash: String,
-    prior_hash: Option<String>,
+    prior_hashes: Vec<String>,
     finding: serde_json::Value,
     recorded_at: std::time::Instant,
 }
@@ -957,6 +988,32 @@ impl Database {
                 [],
             )
             .map_err(|e| format!("SQLite index idx_checkpoints_linked_id failed: {e}"))?;
+            // Backfill FTS5 cross-workspace index on upgrade if existing workspaces haven't been indexed yet.
+            let fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM abliterated_fts", [], |r| r.get(0))
+                .unwrap_or(0);
+            if fts_count == 0 {
+                let mut rows_to_index: Vec<(String, String, String, String)> = Vec::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT workspace_root, findings_json, threads_json, http_records_json FROM workspace_state",
+                ) {
+                    if let Ok(iter) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        for row in iter.flatten() {
+                            rows_to_index.push(row);
+                        }
+                    }
+                }
+                for (ws, findings, threads, http) in rows_to_index {
+                    Self::refresh_fts_for_workspace_tx(&conn, &ws, &findings, &threads, &http);
+                }
+            }
             conn.execute_batch("PRAGMA user_version = 8;")
                 .map_err(|e| format!("SQLite user_version update failed: {e}"))?;
             Ok(())
@@ -1130,9 +1187,9 @@ impl Database {
                                         acked_finding_ids.push(entry.finding_id.clone());
                                     }
                                     Some(inc_hash)
-                                        if entry.prior_hash.as_deref() == Some(inc_hash.as_str()) =>
+                                        if entry.prior_hashes.iter().any(|h| h == inc_hash) =>
                                     {
-                                        // Frontend still holds the stale pre-update revision — keep agent's update!
+                                        // Frontend still holds a stale pre-update revision — keep agent's update!
                                         pending_updates
                                             .insert(entry.finding_id.clone(), entry.finding.clone());
                                     }
@@ -1452,9 +1509,36 @@ impl Database {
                     return Err(format!("Failed committing finding upsert transaction: {e}"));
                 }
                 // Update in-memory recent_agent_findings cache strictly AFTER COMMIT succeeds!
+                // Retain all unacknowledged ancestor hashes across consecutive agent updates (H0 -> H1 -> H2)
+                // so a stale frontend snapshot still holding H0 never clobbers H2.
                 if let Ok(mut recent) = self.recent_agent_findings.lock() {
                     let now_inst = std::time::Instant::now();
                     let list = recent.entry(committed_key).or_default();
+                    let mut carried_priors: Vec<String> = Vec::new();
+                    for existing in list.iter() {
+                        if existing.finding_id == finding_id
+                            && now_inst.duration_since(existing.recorded_at).as_secs() < 30
+                        {
+                            for h in &existing.prior_hashes {
+                                if !carried_priors.contains(h) {
+                                    carried_priors.push(h.clone());
+                                }
+                            }
+                            if !carried_priors.contains(&existing.payload_hash) {
+                                carried_priors.push(existing.payload_hash.clone());
+                            }
+                        }
+                    }
+                    if let Some(ph) = prior_hash {
+                        if !carried_priors.contains(&ph) {
+                            carried_priors.push(ph);
+                        }
+                    }
+                    if carried_priors.len() > 16 {
+                        let excess = carried_priors.len() - 16;
+                        // Preserve the earliest ancestor hash at index 0 while trimming middle revisions.
+                        carried_priors.drain(1..=excess);
+                    }
                     list.retain(|e| {
                         e.finding_id != finding_id
                             && now_inst.duration_since(e.recorded_at).as_secs() < 30
@@ -1462,7 +1546,7 @@ impl Database {
                     list.push(RecentAgentFindingEntry {
                         finding_id,
                         payload_hash,
-                        prior_hash,
+                        prior_hashes: carried_priors,
                         finding: finding_for_cache,
                         recorded_at: now_inst,
                     });
@@ -2018,12 +2102,12 @@ impl Database {
             workspace_root: display_root,
             engagement_name: scrub_secrets_for_export(&snap.engagement_name),
             scope_rules_json: snap.scope_rules_json,
-            findings_json: scrub_secrets_for_export(&snap.findings_json),
-            threads_json: scrub_secrets_for_export(&snap.threads_json),
-            intent_nodes_json: scrub_secrets_for_export(&snap.intent_nodes_json),
-            swarm_sessions_json: scrub_secrets_for_export(&snap.swarm_sessions_json),
-            blackboard_json: blackboard_json.map(|s| scrub_secrets_for_export(&s)),
-            memories_json: memories_json.map(|s| scrub_secrets_for_export(&s)),
+            findings_json: scrub_json_string_leaves(&snap.findings_json),
+            threads_json: scrub_json_string_leaves(&snap.threads_json),
+            intent_nodes_json: scrub_json_string_leaves(&snap.intent_nodes_json),
+            swarm_sessions_json: scrub_json_string_leaves(&snap.swarm_sessions_json),
+            blackboard_json: blackboard_json.map(|s| scrub_json_string_leaves(&s)),
+            memories_json: memories_json.map(|s| scrub_json_string_leaves(&s)),
         };
         let approx_len = bundle.findings_json.len()
             + bundle.threads_json.len()
@@ -3199,7 +3283,46 @@ impl Database {
             return Ok(());
         }
         let capped_payload = if payload_json.len() > 256 * 1024 {
-            abliterated_platform::safe_truncate_prefix(payload_json, 256 * 1024)
+            // Preserve valid JSON rather than slicing mid-string at the byte cap.
+            let fallback = || {
+                serde_json::json!({
+                    "round": round_idx,
+                    "reason": reason,
+                    "truncated": true,
+                    "progressTail": abliterated_platform::safe_truncate_prefix(payload_json, 4096),
+                })
+                .to_string()
+            };
+            match serde_json::from_str::<serde_json::Value>(payload_json) {
+                Ok(mut val) => {
+                    fn trim_json_strings(v: &mut serde_json::Value, max_leaf: usize) {
+                        match v {
+                            serde_json::Value::String(s) => {
+                                if s.len() > max_leaf {
+                                    *s = abliterated_platform::safe_truncate_prefix(s, max_leaf);
+                                }
+                            }
+                            serde_json::Value::Array(arr) => {
+                                for item in arr.iter_mut() {
+                                    trim_json_strings(item, max_leaf);
+                                }
+                            }
+                            serde_json::Value::Object(map) => {
+                                for item in map.values_mut() {
+                                    trim_json_strings(item, max_leaf);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    trim_json_strings(&mut val, 8 * 1024);
+                    match serde_json::to_string(&val) {
+                        Ok(s) if s.len() <= 256 * 1024 => s,
+                        _ => fallback(),
+                    }
+                }
+                Err(_) => fallback(),
+            }
         } else {
             payload_json.to_string()
         };
@@ -3357,7 +3480,7 @@ impl Database {
     ) -> Result<Vec<GlobalSearchHit>, String> {
         let tokens: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.chars().any(char::is_alphanumeric))
             .take(8)
             .map(|s| format!("\"{}\"*", s.replace('"', "")))
             .collect();

@@ -1004,9 +1004,11 @@ export const BottomDrawer: React.FC = () => {
   const [proxyHttpqlError, setProxyHttpqlError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (interceptQueue.length <= 1) {
+      setConfirmDropAllIntercepts(false);
+    }
     if (interceptQueue.length === 0) {
       setSelectedInterceptId(null);
-      setConfirmDropAllIntercepts(false);
     } else if (selectedInterceptId && !interceptQueue.some((q) => q.id === selectedInterceptId)) {
       setSelectedInterceptId(interceptQueue[0]?.id ?? null);
     }
@@ -1068,6 +1070,8 @@ export const BottomDrawer: React.FC = () => {
       ? "ps"
       : "zsh";
   const [shellPrefix, setShellPrefix] = useState(fallbackShellPrefix);
+  const shellPrefixRef = useRef(fallbackShellPrefix);
+  shellPrefixRef.current = shellPrefix;
 
   useEffect(() => {
     let cancelled = false;
@@ -1076,10 +1080,11 @@ export const BottomDrawer: React.FC = () => {
       .then((info) => {
         if (cancelled || !info?.defaultShell) return;
         const base = pathBasename(info.defaultShell).replace(/\.exe$/i, "") || fallbackShellPrefix;
+        shellPrefixRef.current = base;
         setShellPrefix(base);
         setPtyTabs((prev) =>
           prev.map((tab) =>
-            tab.id === "pty-1" && tab.label === `${fallbackShellPrefix} · main`
+            tab.label === `${fallbackShellPrefix} · main`
               ? { ...tab, label: `${base} · main` }
               : tab
           )
@@ -1321,6 +1326,12 @@ export const BottomDrawer: React.FC = () => {
     setProblemsNewOnly(false);
     setConfirmClearAudit(false);
     setConfirmClearBaseline(false);
+    setConfirmClearHttpHistory(false);
+    setConfirmKillPtyId(null);
+    setConfirmDropAllIntercepts(false);
+    setProxyHttpql("");
+    setProxyHttpqlMatches(null);
+    setProxyHttpqlError(null);
     setSarifCompareBaseline(null);
     setSarifDiffTab("introduced");
     setTermSearchOpen(false);
@@ -1335,7 +1346,7 @@ export const BottomDrawer: React.FC = () => {
     setSnippetCmdDraft("");
     setSnippetError(null);
     setWorkspaceManifestNames([]);
-    setCustomTermSnippets(workspaceRoot ? loadWorkspaceTerminalSnippets(workspaceRoot, shellPrefix) : []);
+    setCustomTermSnippets(workspaceRoot ? loadWorkspaceTerminalSnippets(workspaceRoot, shellPrefixRef.current) : []);
     setExpandedWaterfallKey(null);
     setWaterfallToolFilter("");
     setWaterfallStatus("all");
@@ -1360,7 +1371,7 @@ export const BottomDrawer: React.FC = () => {
         return [
           {
             id: freshId,
-            label: `${shellPrefix} · main`,
+            label: `${shellPrefixRef.current} · main`,
             sessionId: null,
             visibleToAgent: curSettings.terminalVisibleToAgentByDefault,
             scrubbed: curSettings.defaultScrubWorkerEnv,
@@ -1376,7 +1387,7 @@ export const BottomDrawer: React.FC = () => {
       setPtyTabs([
         {
           id: freshId,
-          label: `${shellPrefix} · main`,
+          label: `${shellPrefixRef.current} · main`,
           sessionId: null,
           visibleToAgent: curSettings.terminalVisibleToAgentByDefault,
           scrubbed: curSettings.defaultScrubWorkerEnv,
@@ -1384,12 +1395,25 @@ export const BottomDrawer: React.FC = () => {
       ]);
       setActivePtyId(freshId);
     }
+  }, [workspaceRoot]);
+
+  // Keep custom terminal snippets aligned when the detected OS default shell resolves asynchronously
+  useEffect(() => {
+    setCustomTermSnippets(workspaceRoot ? loadWorkspaceTerminalSnippets(workspaceRoot, shellPrefix) : []);
   }, [workspaceRoot, shellPrefix]);
 
   useEffect(() => {
     if (!bottomOpen || activeBottomTab !== "terminal") {
       setTermSnippetsOpen(false);
       setTermLinksOpen(false);
+      setConfirmKillPtyId(null);
+    }
+    if (!bottomOpen || activeBottomTab !== "proxy-stream") {
+      setConfirmClearHttpHistory(false);
+      setConfirmDropAllIntercepts(false);
+    }
+    if (httpRecords.length === 0) {
+      setConfirmClearHttpHistory(false);
     }
     if (activeBottomTab !== "audit-log" || auditLogs.length === 0) {
       setConfirmClearAudit(false);
@@ -1397,7 +1421,13 @@ export const BottomDrawer: React.FC = () => {
     if (activeBottomTab !== "problems" || !sastBaseline) {
       setConfirmClearBaseline(false);
     }
-  }, [bottomOpen, activeBottomTab, auditLogs.length, sastBaseline]);
+  }, [bottomOpen, activeBottomTab, auditLogs.length, sastBaseline, httpRecords.length]);
+
+  useEffect(() => {
+    if (confirmKillPtyId && (ptyTabs.length <= 1 || !ptyTabs.some((t) => t.id === confirmKillPtyId))) {
+      setConfirmKillPtyId(null);
+    }
+  }, [confirmKillPtyId, ptyTabs]);
 
   // Keep detected terminal file links synchronized when switching active PTY tabs while popover is already open
   useEffect(() => {
@@ -1949,10 +1979,11 @@ export const BottomDrawer: React.FC = () => {
 
   const { t: tI18n } = useI18n();
   const runningBgCount = bgProcesses.filter((p) => p.status === "running").length;
+  const openFindingsCount = findings.filter((f) => f.status !== "patched").length;
   const TABS: Array<{ id: BottomTabId; label: string; count?: number; liveBadge?: boolean }> = [
     { id: "terminal", label: tI18n("drawer.terminal"), count: ptyTabs.length },
     { id: "processes", label: tI18n("drawer.processes"), count: bgProcesses.length, liveBadge: runningBgCount > 0 },
-    { id: "problems", label: tI18n("drawer.problems"), count: findings.length + sastDiagnostics.length },
+    { id: "problems", label: tI18n("drawer.problems"), count: openFindingsCount + sastDiagnostics.length },
     { id: "proxy-stream", label: tI18n("drawer.proxy"), count: httpRecords.length + interceptQueue.length },
     { id: "tool-runs", label: tI18n("drawer.tools"), count: scannerRows.length + totalAgentToolCalls },
     { id: "audit-log", label: tI18n("drawer.auditLog"), count: auditLogs.length },

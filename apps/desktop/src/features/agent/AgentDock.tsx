@@ -2945,60 +2945,6 @@ export const AgentDock: React.FC<{
         )}
       </div>
 
-      {/* Actionable Setup Strip for Non-Lyber Providers When Unconfigured (suppressed when bottom banner already handles sync error / Ollama empty) */}
-      {cfg.provider !== "lyber" &&
-        cfg.provider !== "ollama" &&
-        liveModels.length === 0 &&
-        !isSyncingProvider &&
-        !providerSyncErrorsByProvider[cfg.provider] && (
-        <div
-          role="region"
-          aria-label={`Configure ${providerPreset.name}`}
-          style={{
-            padding: "5px 8px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-surface)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
-            flexWrap: "wrap",
-            fontSize: "var(--fs-2xs)",
-            flexShrink: 0,
-          }}
-        >
-          <span
-            title={
-              cfg.provider === "custom"
-                ? `${providerPreset.name}: configure endpoint URL (optional API key) to discover live models`
-                : `${providerPreset.name}: configure API key or endpoint URL to discover live models`
-            }
-            style={{ color: "var(--ink-secondary)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-          >
-            {cfg.provider === "custom"
-              ? `${providerPreset.name}: configure endpoint URL to discover live models`
-              : `${providerPreset.name}: configure API key or endpoint URL to discover live models`}
-          </span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <button
-              type="button"
-              className="code-action-btn gold"
-              onClick={() => openSettingsAtSection("providers")}
-            >
-              <KeyRound size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>Open Settings → Providers</span>
-            </button>
-            <button
-              type="button"
-              className="code-action-btn"
-              onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
-            >
-              Sync
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Sleek 1-Line Parent Breadcrumb when inspecting/steering a nested Sub-Agent thread */}
       {activeThread.parentThreadId && (() => {
         const parentThread = threads.find((t) => t.id === activeThread.parentThreadId);
@@ -6993,7 +6939,7 @@ export const AgentDock: React.FC<{
                 {isLastAssistant &&
                   !activeRunId &&
                   !compactingThreadId &&
-                  msg.content.includes("**Error:**") && (
+                  /(?:^|\n)\*\*Error:\*\*/.test(msg.content) && (
                     <div
                       role="alert"
                       style={{
@@ -8178,8 +8124,14 @@ export const AgentDock: React.FC<{
             ? discoveredAll.find((m) => m.id === configuredId)
             : undefined;
           const isKeyless = cfg.provider === "ollama" || cfg.provider === "lmstudio" || cfg.provider === "custom";
+          const keyStatusLoaded = cfg.provider in providerKeyStatuses;
           const hasKey = Boolean(providerKeyStatuses[cfg.provider]?.hasKey);
-          const missingApiKey = !isKeyless && !hasKey && discoveredAll.length === 0;
+          const missingApiKey =
+            !isKeyless &&
+            !isSyncingProvider &&
+            keyStatusLoaded &&
+            !hasKey &&
+            discoveredAll.length === 0;
           const modelPausedOrMissing =
             !isSyncingProvider &&
             !syncErr &&
