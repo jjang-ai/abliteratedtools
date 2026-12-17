@@ -903,6 +903,19 @@ function clearEditorDraftTimerAndRow(workspaceRoot: string | null, filePath: str
   }
 }
 
+function pickPreferredReadyModel(
+  models: ReadonlyArray<RemoteModelDescriptor> | undefined,
+  rememberedModelId?: string | null
+): RemoteModelDescriptor | undefined {
+  if (!models || models.length === 0) return undefined;
+  const liveReady = models.filter((m) => m.ready);
+  if (liveReady.length === 0) return undefined;
+  const cleanId = rememberedModelId?.trim();
+  const rememberedReady = cleanId ? liveReady.find((m) => m.id === cleanId) : undefined;
+  const selectableReady = liveReady.filter((m) => !m.selectionAlias);
+  return rememberedReady ?? selectableReady[0] ?? liveReady[0];
+}
+
 export interface QueuedPromptItem {
   id: string;
   text: string;
@@ -1765,6 +1778,7 @@ export interface WorkbenchState {
   refreshEditorDrafts: () => Promise<EditorDraftRecord[]>;
   restoreEditorDrafts: () => Promise<number>;
   discardEditorDrafts: () => Promise<void>;
+  discardOpenDirtyTabDrafts: () => Promise<void>;
   registeredWorkspaces: string[];
   workspaceCatalog: WorkspaceSessionSummary[];
   engagementName: string;
@@ -2676,10 +2690,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
   discardEditorDrafts: async () => {
     const root = get().workspaceRoot;
+    clearAllEditorDraftTimers();
     set({ pendingEditorDrafts: [] });
     if (root) {
       await ipc.deleteEditorDraft(root, null).catch(() => {});
     }
+  },
+  discardOpenDirtyTabDrafts: async () => {
+    const root = get().workspaceRoot;
+    const dirtyPaths = get()
+      .openTabs.filter((t) => t.kind === "editor" && t.dirty && t.filePath)
+      .map((t) => t.filePath!);
+    clearAllEditorDraftTimers();
+    if (!root || dirtyPaths.length === 0 || !isTauriRuntime()) return;
+    await Promise.all(dirtyPaths.map((fp) => ipc.deleteEditorDraft(root, fp).catch(() => {})));
   },
   registeredWorkspaces: loadRegisteredWorkspaces(),
   workspaceCatalog: [],
@@ -3318,6 +3342,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       activeBatchRevertToken = 0;
       scopeRulesSeq += 1;
       clearPendingStreamDeltas();
+      clearAllEditorDraftTimers();
       get().stopAllRuns();
       recentlyStoppedRuns.clear();
       const prevThreadIds = get().threads.map((t) => t.id);
@@ -3425,8 +3450,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         clearAllEditorDraftTimers();
         persistPending = false;
         const defaultCfg = createDefaultAgentConfig(get().settings);
-        const liveReady = (get().remoteModelsByProvider[defaultCfg.provider] ?? []).filter((m) => m.ready);
-        const preferred = liveReady[0];
+        const preferred = pickPreferredReadyModel(
+          get().remoteModelsByProvider[defaultCfg.provider],
+          get().settings.defaultModelByProvider?.[defaultCfg.provider]
+        );
         const freshCfg = preferred
           ? applyDiscoveredModelToConfig(defaultCfg, preferred, true)
           : defaultCfg;
@@ -3704,8 +3731,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     if (workspaceLifecycleSeq !== openEpoch) return false;
     if (!sameWorkspace) {
-      const prevLyberModels = (get().remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
-      const preferred = prevLyberModels[0];
+      const preferred = pickPreferredReadyModel(
+        get().remoteModelsByProvider.lyber,
+        get().settings.defaultModelByProvider?.lyber
+      );
       const baseCfg = preferred
         ? applyDiscoveredModelToConfig(createDefaultAgentConfig(get().settings), preferred, true)
         : createDefaultAgentConfig(get().settings);
@@ -4657,7 +4686,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   requestPreCommitGuardScan: () => set({ pendingPreCommitGuardScan: true }),
   clearPreCommitGuardScan: () => set({ pendingPreCommitGuardScan: false }),
 
-  closeOtherTabs: (keepId) =>
+  closeOtherTabs: (keepId) => {
+    const stBefore = get();
+    const toCloseBefore = getCloseOthersCandidates(stBefore.openTabs, keepId);
+    for (const t of toCloseBefore) {
+      if (t.kind === "editor" && t.dirty && t.filePath) {
+        clearEditorDraftTimerAndRow(stBefore.workspaceRoot, t.filePath);
+      }
+    }
     set((s) => {
       const toClose = getCloseOthersCandidates(s.openTabs, keepId);
       if (toClose.length === 0) return s;
@@ -4689,9 +4725,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         pendingCloseConfirm: null,
         agentActivity: pruneTouchedTabs(s.agentActivity, remaining),
       };
-    }),
+    });
+  },
 
-  closeTabsToRight: (anchorId) =>
+  closeTabsToRight: (anchorId) => {
+    const stBefore = get();
+    const toCloseBefore = getCloseToRightCandidates(stBefore.openTabs, anchorId);
+    for (const t of toCloseBefore) {
+      if (t.kind === "editor" && t.dirty && t.filePath) {
+        clearEditorDraftTimerAndRow(stBefore.workspaceRoot, t.filePath);
+      }
+    }
     set((s) => {
       const toClose = getCloseToRightCandidates(s.openTabs, anchorId);
       if (toClose.length === 0) return s;
@@ -4724,7 +4768,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         pendingCloseConfirm: null,
         agentActivity: pruneTouchedTabs(s.agentActivity, kept),
       };
-    }),
+    });
+  },
 
   closeSavedTabs: () =>
     set((s) => {
@@ -4981,6 +5026,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       set({ pendingCloseConfirm: null });
       if (pending.mode === "quit-app") {
+        if (!saveFirst) {
+          await get().discardOpenDirtyTabDrafts();
+        }
         get().stopAllRuns();
         ipc.cancelActiveScanners().catch(() => {});
         ipc.cancelHttpBatch().catch(() => {});
@@ -4990,6 +5038,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ]);
         await ipc.confirmAppQuit();
       } else if (pending.mode === "switch-workspace" && pending.targetWorkspaceRoot) {
+        if (!saveFirst) {
+          await get().discardOpenDirtyTabDrafts();
+        }
         await get().openWorkspace(pending.targetWorkspaceRoot, {
           force: true,
           targetThreadId: pending.targetThreadId,
@@ -6306,8 +6357,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     let maxCtx = active?.maxContextTokens ?? 131072;
     let maxOut = active?.maxOutputTokens;
     if (!cfg.modelId && !cfg.customModelOverride.trim()) {
-      const liveReady = (st.remoteModelsByProvider[cfg.provider] ?? []).filter((m) => m.ready);
-      const preferred = liveReady[0];
+      const preferred = pickPreferredReadyModel(
+        st.remoteModelsByProvider[cfg.provider],
+        stSettings.defaultModelByProvider?.[cfg.provider]
+      );
       if (preferred) {
         cfg = applyDiscoveredModelToConfig(cfg, preferred, true);
         if (preferred.contextLength > 0) maxCtx = preferred.contextLength;
@@ -6892,8 +6945,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       let remaining = s.threads.filter((t) => !deletedSet.has(t.id));
       if (remaining.length === 0) {
         const defaultCfg = createDefaultAgentConfig(s.settings);
-        const liveList = (s.remoteModelsByProvider[defaultCfg.provider] ?? []).filter((m) => m.ready);
-        const preferred = liveList[0];
+        const preferred = pickPreferredReadyModel(
+          s.remoteModelsByProvider[defaultCfg.provider],
+          s.settings.defaultModelByProvider?.[defaultCfg.provider]
+        );
         const freshCfg = preferred
           ? applyDiscoveredModelToConfig(defaultCfg, preferred, true)
           : defaultCfg;
@@ -7324,12 +7379,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (patch.maxCostMicroUsdc === undefined) nextConfig.maxCostMicroUsdc = null;
           if (patch.chatTemplateKwargsJson === undefined) nextConfig.chatTemplateKwargsJson = "";
 
-          const discovered = (s.remoteModelsByProvider[nextProv] ?? []).filter((m) => m.ready);
-          const rememberedDefault = s.settings.defaultModelByProvider?.[nextProv]?.trim();
-          const requestedModel = patch.modelId?.trim() || rememberedDefault;
-          const matched = requestedModel
-            ? discovered.find((m) => m.id === requestedModel) ?? discovered[0]
-            : discovered[0];
+          const requestedModel = patch.modelId?.trim() || s.settings.defaultModelByProvider?.[nextProv]?.trim();
+          const matched = pickPreferredReadyModel(s.remoteModelsByProvider[nextProv], requestedModel);
           if (matched) {
             const applied = applyDiscoveredModelToConfig(nextConfig, matched, true);
             nextConfig = {
@@ -7783,12 +7834,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   setRemoteModels: (providerId, models) =>
     set((s) => {
       const liveReady = models.filter((m) => m.ready);
-      const selectableReady = liveReady.filter((m) => !m.selectionAlias);
-      const rememberedDefaultId = s.settings.defaultModelByProvider?.[providerId as ProviderId]?.trim();
-      const rememberedReady = rememberedDefaultId
-        ? liveReady.find((m) => m.id === rememberedDefaultId)
-        : undefined;
-      const preferred = rememberedReady ?? selectableReady[0] ?? liveReady[0];
+      const preferred = pickPreferredReadyModel(
+        models,
+        s.settings.defaultModelByProvider?.[providerId as ProviderId]
+      );
       const threads = s.threads.map((t) => {
         if (t.config.provider !== providerId) return t;
         if (!preferred) {
@@ -8218,8 +8267,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       let remainingThreads = s.threads.filter((t) => !ownedSet.has(t.id));
       if (remainingThreads.length === 0) {
         const defaultCfg = createDefaultAgentConfig(s.settings);
-        const liveList = (s.remoteModelsByProvider[defaultCfg.provider] ?? []).filter((m) => m.ready);
-        const preferred = liveList[0];
+        const preferred = pickPreferredReadyModel(
+          s.remoteModelsByProvider[defaultCfg.provider],
+          s.settings.defaultModelByProvider?.[defaultCfg.provider]
+        );
         const freshCfg = preferred
           ? applyDiscoveredModelToConfig(defaultCfg, preferred, true)
           : defaultCfg;
@@ -9758,6 +9809,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       memoriesSeq += 1;
       activeBatchRevertToken = 0;
       clearPendingStreamDeltas();
+      clearAllEditorDraftTimers();
       get().stopAllRuns();
       recentlyStoppedRuns.clear();
       activeDispatchSeqByThread.clear();
@@ -9833,6 +9885,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const sanitized = sanitizeHydratedSnapshot(snap, {
         createDefaultConfig: () => createDefaultAgentConfig(get().settings),
         remoteModelsByProvider: get().remoteModelsByProvider,
+        defaultModelByProvider: get().settings.defaultModelByProvider,
         applyDiscoveredModel: applyDiscoveredModelToConfig,
       });
 
@@ -9857,8 +9910,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           nextThreads = safeThreads;
         } else if (opts?.forceStopRuns && sanitized.threads !== null) {
           const defaultCfg = createDefaultAgentConfig(s.settings);
-          const liveReady = (s.remoteModelsByProvider[defaultCfg.provider] ?? []).filter((m) => m.ready);
-          const preferred = liveReady[0];
+          const preferred = pickPreferredReadyModel(
+            s.remoteModelsByProvider[defaultCfg.provider],
+            s.settings.defaultModelByProvider?.[defaultCfg.provider]
+          );
           const freshCfg = preferred
             ? applyDiscoveredModelToConfig(defaultCfg, preferred, true)
             : defaultCfg;

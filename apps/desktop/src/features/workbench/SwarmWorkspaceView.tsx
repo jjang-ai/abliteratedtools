@@ -4682,7 +4682,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                                 value={denyFeedbackText}
                                                 onChange={(e) => setDenyFeedbackText(e.target.value)}
                                                 onKeyDown={(e) => {
-                                                  if (e.key === "Enter" && !(e.nativeEvent as KeyboardEvent).isComposing) {
+                                                  if (e.key === "Enter" && !isImeComposing(e)) {
                                                     e.preventDefault();
                                                     resolveToolApproval(tc.approvalId!, false, {
                                                       feedback: denyFeedbackText.trim() || undefined,

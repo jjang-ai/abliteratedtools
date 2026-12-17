@@ -131,26 +131,47 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     const vh = window.innerHeight;
     const pad = 8;
     const desiredWidth = Math.min(360, Math.max(rect.width, 260), Math.max(180, vw - pad * 2));
-    const left = Math.max(pad, Math.min(rect.left, vw - desiredWidth - pad));
+    const left = Math.round(Math.max(pad, Math.min(rect.left, vw - desiredWidth - pad)));
+    const width = Math.round(desiredWidth);
     const spaceBelow = vh - rect.bottom - pad - 4;
     const spaceAbove = rect.top - pad - 4;
     const openDown = spaceBelow >= 220 || spaceBelow >= spaceAbove;
-    if (openDown) {
-      setMenuPos({
-        top: Math.round(rect.bottom + 4),
-        left: Math.round(left),
-        width: Math.round(desiredWidth),
-        maxHeight: Math.max(140, Math.min(340, Math.floor(spaceBelow))),
-      });
-    } else {
-      setMenuPos({
-        bottom: Math.round(vh - rect.top + 4),
-        left: Math.round(left),
-        width: Math.round(desiredWidth),
-        maxHeight: Math.max(140, Math.min(340, Math.floor(spaceAbove))),
-      });
-    }
+    const nextPos: PopoverPos = openDown
+      ? {
+          top: Math.round(rect.bottom + 4),
+          left,
+          width,
+          maxHeight: Math.max(140, Math.min(340, Math.floor(spaceBelow))),
+        }
+      : {
+          bottom: Math.round(vh - rect.top + 4),
+          left,
+          width,
+          maxHeight: Math.max(140, Math.min(340, Math.floor(spaceAbove))),
+        };
+    setMenuPos((prev) =>
+      prev &&
+      prev.top === nextPos.top &&
+      prev.bottom === nextPos.bottom &&
+      prev.left === nextPos.left &&
+      prev.width === nextPos.width &&
+      prev.maxHeight === nextPos.maxHeight
+        ? prev
+        : nextPos
+    );
   }, []);
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+    }
+  }, [open]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -163,28 +184,34 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   }, [filteredModels.length, activeIdx]);
 
   useEffect(() => {
-    if (!open || safeActiveIdx < 0) return;
+    if (!open || disabled || safeActiveIdx < 0) return;
     const el = optionRefs.current[safeActiveIdx];
     el?.scrollIntoView({ block: "nearest" });
-  }, [open, safeActiveIdx]);
+  }, [open, disabled, safeActiveIdx]);
 
   useLayoutEffect(() => {
-    if (!open) {
+    if (!open || disabled) {
       setMenuPos(null);
       return;
     }
     computeMenuPosition();
-    const onViewportChange = () => computeMenuPosition();
-    window.addEventListener("resize", onViewportChange);
-    window.addEventListener("scroll", onViewportChange, true);
-    return () => {
-      window.removeEventListener("resize", onViewportChange);
-      window.removeEventListener("scroll", onViewportChange, true);
+    const onResize = () => computeMenuPosition();
+    const onScroll = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      computeMenuPosition();
     };
-  }, [open, computeMenuPosition]);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [open, disabled, computeMenuPosition]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || disabled) return;
     const raf = requestAnimationFrame(() => {
       searchInputRef.current?.focus();
     });
@@ -231,7 +258,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         ref={triggerRef}
         type="button"
         disabled={disabled}
-        className={`ui-dropdown-trigger${compact ? " compact" : ""}`}
+        className={`ui-dropdown-trigger${compact ? " compact" : ""}${open ? " open" : ""}`}
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}

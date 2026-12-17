@@ -163,6 +163,7 @@ export interface SanitizedSnapshotResult {
 export interface SanitizeSnapshotOptions {
   createDefaultConfig: () => AgentConfig;
   remoteModelsByProvider?: Record<string, RemoteModelDescriptor[]>;
+  defaultModelByProvider?: Partial<Record<ProviderId, string>>;
   applyDiscoveredModel?: (cfg: AgentConfig, model: RemoteModelDescriptor, applyDefaults: boolean) => AgentConfig;
 }
 
@@ -653,7 +654,10 @@ export function sanitizeAgentThreads(raw: unknown, opts: SanitizeSnapshotOptions
     const { config: baseCfg } = sanitizeAgentConfig(rawCfg, defaultCfg);
     const catalog = opts.remoteModelsByProvider?.[baseCfg.provider] ?? [];
     const live = catalog.filter((m) => m.ready);
-    const preferred = live[0];
+    const selectableLive = live.filter((m) => !m.selectionAlias);
+    const rememberedId = opts.defaultModelByProvider?.[baseCfg.provider]?.trim();
+    const rememberedReady = rememberedId ? live.find((m) => m.id === rememberedId) : undefined;
+    const preferred = rememberedReady ?? selectableLive[0] ?? live[0];
     let nextCfg = baseCfg;
     const matchedLive = nextCfg.modelId ? live.find((m) => m.id === nextCfg.modelId) : undefined;
     const matchedOffline = nextCfg.modelId

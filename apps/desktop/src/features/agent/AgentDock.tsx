@@ -9407,24 +9407,11 @@ export const AgentDock: React.FC<{
               }
               if (e.key === "Enter" && !isImeComposing(e)) {
                 e.preventDefault();
-                const trimmedVal = composerText.trim().toLowerCase();
                 const picked = slashMatches[safeSlashIdx] ?? slashMatches[0];
-                const isInteractiveExact = [
-                  "/clear",
-                  "/new",
-                  "/model",
-                  "/mode",
-                  "/policy",
-                  "/stop",
-                  "/cancel",
-                  "/undo",
-                  "/diff",
-                  "/help",
-                ].includes(trimmedVal);
-                if (isInteractiveExact && picked && picked.cmd.toLowerCase() !== trimmedVal) {
-                  handleSend();
-                } else {
+                if (picked) {
                   runSlashCommand(picked);
+                } else {
+                  handleSend();
                 }
                 return;
               }

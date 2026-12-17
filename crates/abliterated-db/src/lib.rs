@@ -3738,11 +3738,17 @@ impl Database {
                 if base.is_empty() {
                     continue;
                 }
+                #[cfg(windows)]
+                if trimmed_fp.eq_ignore_ascii_case(base) {
+                    return Some(canon_new.clone());
+                }
+                #[cfg(not(windows))]
                 if trimmed_fp == base {
                     return Some(canon_new.clone());
                 }
                 #[cfg(windows)]
                 let matches_prefix = trimmed_fp.len() > base.len()
+                    && trimmed_fp.is_char_boundary(base.len())
                     && trimmed_fp[..base.len()].eq_ignore_ascii_case(base)
                     && matches!(trimmed_fp.as_bytes()[base.len()], b'/' | b'\\');
                 #[cfg(not(windows))]
@@ -5007,9 +5013,11 @@ mod tests {
 
         // 8. M9-3: Editor drafts, hot VACUUM INTO backup, workspace relocation, and live quarantine+reinit
         db.save_editor_draft(ws, "/tmp/ws-m8-test/a.rs", "fn draft_v1() {}").expect("save draft");
+        // Multi-byte UTF-8 draft path outside old prefix must never panic on char boundary checks
+        db.save_editor_draft(ws, "/tmp/日本語フォルダ/b.rs", "fn utf8_ok() {}").expect("save utf8 draft");
         let drafts = db.list_editor_drafts(ws).expect("list drafts");
-        assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].content, "fn draft_v1() {}");
+        assert_eq!(drafts.len(), 2);
+        assert!(drafts.iter().any(|d| d.content == "fn draft_v1() {}"));
 
         let backup_file = std::env::temp_dir().join(format!("abliterated-m9-bak-{}.db", Uuid::new_v4()));
         let bak_bytes = db.backup_database_to(&backup_file).expect("backup db");
@@ -5025,12 +5033,15 @@ mod tests {
         let moved_canon = fs::canonicalize(&moved_dir).unwrap().to_string_lossy().to_string();
         assert!(db.load_workspace_snapshot(&moved_canon).unwrap().is_some());
         let relocated_drafts = db.list_editor_drafts(&moved_canon).unwrap();
-        assert_eq!(relocated_drafts.len(), 1);
-        // Verify file_path prefix was rewritten to moved_canon (A1-M2)
+        assert_eq!(relocated_drafts.len(), 2);
+        // Verify file_path prefix was rewritten to moved_canon (A1-M2) while unrelated UTF-8 path stayed intact
         assert!(
-            relocated_drafts[0].file_path.starts_with(&moved_canon),
-            "expected rewritten file_path, got {}",
-            relocated_drafts[0].file_path
+            relocated_drafts.iter().any(|d| d.file_path.starts_with(&moved_canon) && d.file_path.ends_with("/a.rs")),
+            "expected rewritten file_path under {moved_canon}, got {relocated_drafts:?}"
+        );
+        assert!(
+            relocated_drafts.iter().any(|d| d.file_path == "/tmp/日本語フォルダ/b.rs"),
+            "expected unrelated UTF-8 path preserved, got {relocated_drafts:?}"
         );
         // Verify delete_workspace_snapshot cascades editor_drafts (A2-H3 DB)
         assert!(db.delete_workspace_snapshot(&moved_canon).unwrap());

@@ -842,7 +842,10 @@ export const App: React.FC = () => {
           return;
         }
       }
-      st.stopAllRuns();
+        if (!saveDirtyFirst) {
+          await st.discardOpenDirtyTabDrafts();
+        }
+        st.stopAllRuns();
       ipc.cancelActiveScanners().catch(() => {});
       ipc.cancelHttpBatch().catch(() => {});
       if (st.interceptQueue.length > 0) {
@@ -1560,7 +1563,7 @@ export const App: React.FC = () => {
               type="button"
               className="pill-btn gold"
               style={{ fontSize: "var(--fs-2xs)", padding: "2px 8px" }}
-              onClick={() => openSettingsAtSection("data")}
+              onClick={() => openSettingsAtSection("sessions")}
             >
               Open DB Recovery
             </button>

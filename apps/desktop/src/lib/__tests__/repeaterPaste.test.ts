@@ -69,6 +69,7 @@ test("parseRepeaterPasteInput returns null for plain URLs or unrelated text", ()
   assert.equal(parseRepeaterPasteInput("https://example.com/api"), null);
   assert.equal(parseRepeaterPasteInput("hello world"), null);
   assert.equal(parseRepeaterPasteInput("Copy https://example.com/doc"), null);
+  assert.equal(parseRepeaterPasteInput("Copy https://example.com/doc\nNotes for review"), null);
   assert.equal(parseRepeaterPasteInput("Get https://example.com"), null);
   assert.equal(parseRepeaterPasteInput(""), null);
 });
@@ -80,4 +81,11 @@ test("parseRepeaterPasteInput handles homebrew/Windows curl paths, merged -b + -
   assert.equal(parsed.source, "curl");
   assert.equal(parsed.url, "https://api.example.test/v1");
   assert.match(parsed.headersText, /Cookie: a=1; b=2/);
+
+  const winCurl = `"C:\\Program Files\\curl\\bin\\curl.exe" -X POST https://api.example.test/v2 -d 'a=1'`;
+  const winParsed = parseRepeaterPasteInput(winCurl);
+  assert.ok(winParsed);
+  assert.equal(winParsed.source, "curl");
+  assert.equal(winParsed.method, "POST");
+  assert.equal(winParsed.url, "https://api.example.test/v2");
 });

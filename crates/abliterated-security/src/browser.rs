@@ -377,11 +377,8 @@ pub fn kill_lab_browser_sessions(pid_filter: Option<u32>) -> usize {
 
 pub fn reset_lab_browser_profile(workspace_root: Option<&str>) -> Result<String, String> {
     let base_profile_dir = resolve_private_lab_browser_dir();
-    if let Ok(base_meta) = std::fs::symlink_metadata(&base_profile_dir) {
-        if base_meta.file_type().is_symlink() {
-            return Err("Refusing to reset browser profile under symlinked cache root.".into());
-        }
-    }
+    // Validate cache root ownership, real-directory status & 0700 permissions before deleting anything beneath it.
+    abliterated_platform::ensure_private_dir(&base_profile_dir, "lab browser cache root")?;
     let profile_dir = resolve_lab_browser_profile_dir(workspace_root);
     let target_str = profile_dir.to_string_lossy().to_string();
     // Synchronously terminate & reap any live Lab Browser sessions holding locks on this profile first.
@@ -422,7 +419,7 @@ pub fn reset_lab_browser_profile(workspace_root: Option<&str>) -> Result<String,
         }
     }
     if let Some(parent) = profile_dir.parent() {
-        let _ = abliterated_platform::ensure_private_dir(parent, "lab browser cache root");
+        abliterated_platform::ensure_private_dir(parent, "lab browser cache root")?;
     }
     abliterated_platform::ensure_private_dir(&profile_dir, "lab browser profile directory")?;
     Ok(target_str)
@@ -481,7 +478,18 @@ pub fn launch_lab_browser_for_workspace(
     // partitioned per canonical workspace hash (or `default/` when no workspace is open) so cookies/sessions never bleed.
     let profile_dir = resolve_lab_browser_profile_dir(workspace_root);
     if let Some(parent) = profile_dir.parent() {
-        let _ = abliterated_platform::ensure_private_dir(parent, "lab browser cache root");
+        if let Err(err) =
+            abliterated_platform::ensure_private_dir(parent, "lab browser cache root")
+        {
+            return LabBrowserLaunchResult {
+                ok: false,
+                browser_name: browser_name.to_string(),
+                binary_path: bin.to_string_lossy().to_string(),
+                proxy_url,
+                profile_dir: profile_dir.to_string_lossy().to_string(),
+                error: Some(err),
+            };
+        }
     }
     if let Err(err) =
         abliterated_platform::ensure_private_dir(&profile_dir, "lab browser profile directory")

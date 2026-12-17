@@ -7375,11 +7375,16 @@ where
                             payload["messages"] = Value::Array(messages.clone());
                             apply_cached_param_stripping_zdr(&mut payload, &cache_key, req.zdr_enabled);
                             if let Some(retry_max_tokens) = retry_max_opt {
-                                if openai_reasoning_active {
-                                    payload["max_completion_tokens"] = json!(retry_max_tokens);
+                                let tok_key = if payload.get("max_completion_tokens").is_some() {
+                                    "max_completion_tokens"
+                                } else if payload.get("max_tokens").is_some() {
+                                    "max_tokens"
+                                } else if use_max_completion_tokens {
+                                    "max_completion_tokens"
                                 } else {
-                                    payload["max_tokens"] = json!(retry_max_tokens);
-                                }
+                                    "max_tokens"
+                                };
+                                payload[tok_key] = json!(retry_max_tokens);
                             }
                             continue;
                         }
@@ -7871,11 +7876,16 @@ where
                             payload["messages"] = Value::Array(messages.clone());
                             apply_cached_param_stripping_zdr(&mut payload, &cache_key, req.zdr_enabled);
                             if let Some(retry_max) = retry_max_opt {
-                                if openai_reasoning_active {
-                                    payload["max_completion_tokens"] = json!(retry_max);
+                                let tok_key = if payload.get("max_completion_tokens").is_some() {
+                                    "max_completion_tokens"
+                                } else if payload.get("max_tokens").is_some() {
+                                    "max_tokens"
+                                } else if use_max_completion_tokens {
+                                    "max_completion_tokens"
                                 } else {
-                                    payload["max_tokens"] = json!(retry_max);
-                                }
+                                    "max_tokens"
+                                };
+                                payload[tok_key] = json!(retry_max);
                             }
                             continue;
                         }
@@ -18708,22 +18718,23 @@ async fn enrich_ollama_models_via_show(
     client: &reqwest::Client,
     root_base: &str,
     api_key: Option<&str>,
+    custom_headers: &[(String, String)],
     models: &mut [RemoteModelDescriptor],
 ) {
-    let show_url = format!("{root_base}/api/show");
+    let show_url = join_endpoint_preserving_query(root_base, "/api/show");
+    let custom_owned: Vec<(String, String)> = custom_headers.to_vec();
     let futs = models.iter().take(24).enumerate().map(|(idx, m)| {
         let model_name = m.id.clone();
         let url = show_url.clone();
         let key_opt = api_key.map(String::from);
+        let hdrs_clone = custom_owned.clone();
         async move {
-            let mut req = client
+            let req = client
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .json(&json!({ "name": model_name }));
-            if let Some(ref k) = key_opt {
-                req = req.bearer_auth(k);
-            }
+            let req = apply_bearer_and_custom_headers(req, key_opt.as_deref(), &hdrs_clone);
             let resp = tokio::time::timeout(Duration::from_millis(2500), req.send())
                 .await
                 .ok()?
@@ -18897,7 +18908,7 @@ pub async fn fetch_rich_provider_models(
             .ok()
             .is_some_and(|u| u.path().trim_end_matches('/').is_empty())
         {
-            format!("{native_base}/v1beta")
+            join_endpoint_preserving_query(native_base, "/v1beta")
         } else {
             native_base.to_string()
         };
@@ -19027,14 +19038,21 @@ pub async fn fetch_rich_provider_models(
         }
     }
 
-    // Ollama / local fallback to /api/tags when /v1/models returns 404
-    let ollama_root = base.strip_suffix("/v1").unwrap_or(&base).to_string();
+    // Ollama / local fallback to /api/tags when /v1/models returns 404 (preserving any query string)
+    let ollama_root = match base.split_once('?') {
+        Some((p, q)) => match p.strip_suffix("/v1") {
+            Some(r) => format!("{r}?{q}"),
+            None => base.clone(),
+        },
+        None => base.strip_suffix("/v1").unwrap_or(&base).to_string(),
+    };
     if !resp.status().is_success() && (provider_id == "ollama" || provider_id == "custom") && resp.status().as_u16() == 404 {
-        let tags_url = format!("{ollama_root}/api/tags");
-        let mut tags_req = client.get(&tags_url).header("Accept", "application/json");
-        if let Some(ref key) = api_key {
-            tags_req = tags_req.bearer_auth(key);
-        }
+        let tags_url = join_endpoint_preserving_query(&ollama_root, "/api/tags");
+        let tags_req = apply_bearer_and_custom_headers(
+            client.get(&tags_url).header("Accept", "application/json"),
+            api_key.as_deref(),
+            &custom_headers,
+        );
         if let Ok(Ok(tags_resp)) = tokio::time::timeout(Duration::from_secs(10), tags_req.send()).await {
             if tags_resp.status().is_success() {
                 if let Ok(tags_text) = read_response_text_capped_strict(tags_resp, 4 * 1024 * 1024).await {
@@ -19051,7 +19069,14 @@ pub async fn fetch_rich_provider_models(
                             }
                         }
                         if provider_id == "ollama" && !out.is_empty() {
-                            enrich_ollama_models_via_show(client, &ollama_root, api_key.as_deref(), &mut out).await;
+                            enrich_ollama_models_via_show(
+                                client,
+                                &ollama_root,
+                                api_key.as_deref(),
+                                &custom_headers,
+                                &mut out,
+                            )
+                            .await;
                         }
                         return Ok(out);
                     }
@@ -19084,7 +19109,14 @@ pub async fn fetch_rich_provider_models(
         }
     }
     if provider_id == "ollama" && !out.is_empty() {
-        enrich_ollama_models_via_show(client, &ollama_root, api_key.as_deref(), &mut out).await;
+        enrich_ollama_models_via_show(
+            client,
+            &ollama_root,
+            api_key.as_deref(),
+            &custom_headers,
+            &mut out,
+        )
+        .await;
     }
     if matches!(provider_id, "openai" | "gemini") {
         out.sort_by_key(|m| chat_model_sort_rank(provider_id, &m.id));

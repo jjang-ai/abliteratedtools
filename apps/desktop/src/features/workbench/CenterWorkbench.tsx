@@ -629,9 +629,11 @@ const RepeaterAndDecoderView: React.FC = () => {
   const [pasteImportText, setPasteImportText] = useState("");
   const [roleSessionsOpen, setRoleSessionsOpen] = useState(false);
   const [roleSessions, setRoleSessions] = useState<RoleSessionSummary[]>([]);
+  const roleSessionsSeqRef = useRef(0);
   const activeThreadIdForRoles = useWorkbenchStore((s) => s.activeThreadId);
 
   const refreshRoleSessions = () => {
+    const seq = ++roleSessionsSeqRef.current;
     if (!workspaceRoot) {
       setRoleSessions([]);
       return;
@@ -639,7 +641,9 @@ const RepeaterAndDecoderView: React.FC = () => {
     void ipc
       .listRoleSessions(workspaceRoot, activeThreadIdForRoles)
       .then((list) => {
-        if (mountedRef.current) setRoleSessions(list);
+        if (mountedRef.current && roleSessionsSeqRef.current === seq) {
+          setRoleSessions(list);
+        }
       })
       .catch(() => {});
   };
@@ -1546,9 +1550,17 @@ const RepeaterAndDecoderView: React.FC = () => {
                   type="button"
                   className="code-action-btn danger"
                   onClick={async () => {
-                    await ipc.deleteRoleSession(workspaceRoot, { threadId: activeThreadIdForRoles });
-                    refreshRoleSessions();
-                    pushToast("info", "Cleared all HTTP role sessions for workspace");
+                    try {
+                      await ipc.deleteRoleSession(workspaceRoot, { threadId: activeThreadIdForRoles });
+                      refreshRoleSessions();
+                      if (mountedRef.current) {
+                        pushToast("info", "Cleared all HTTP role sessions for workspace");
+                      }
+                    } catch (err) {
+                      if (mountedRef.current) {
+                        pushToast("error", `Failed clearing role sessions: ${String(err)}`);
+                      }
+                    }
                   }}
                 >
                   Clear All
@@ -1623,12 +1635,18 @@ const RepeaterAndDecoderView: React.FC = () => {
                       type="button"
                       className="code-action-btn danger"
                       onClick={async () => {
-                        await ipc.deleteRoleSession(workspaceRoot, {
-                          threadId: activeThreadIdForRoles,
-                          roleName: rs.roleName,
-                          origin: rs.origin,
-                        });
-                        refreshRoleSessions();
+                        try {
+                          await ipc.deleteRoleSession(workspaceRoot, {
+                            threadId: activeThreadIdForRoles,
+                            roleName: rs.roleName,
+                            origin: rs.origin,
+                          });
+                          refreshRoleSessions();
+                        } catch (err) {
+                          if (mountedRef.current) {
+                            pushToast("error", `Failed removing role session '${rs.roleName}': ${String(err)}`);
+                          }
+                        }
                       }}
                     >
                       Remove
@@ -9040,7 +9058,7 @@ export const CenterWorkbench: React.FC = () => {
         );
       })()}
 
-      {pendingEditorDrafts.length > 0 && (
+      {shellMode !== "harness" && pendingEditorDrafts.length > 0 && (
         <div
           role="status"
           style={{

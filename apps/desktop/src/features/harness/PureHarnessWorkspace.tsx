@@ -54,6 +54,7 @@ import {
   getPendingApprovalForThread,
 } from "@/lib/toolPresentation";
 import { useI18n } from "@/hooks/useI18n";
+import { isImeComposing } from "@/lib/ime";
 import type { ToolCallCard } from "@abliterated/contracts";
 
 function isProcInCurrentWorkspace(
@@ -1707,7 +1708,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                         value={denyFeedbackText}
                                         onChange={(e) => setDenyFeedbackText(e.target.value)}
                                         onKeyDown={(e) => {
-                                          if (e.key === "Enter" && !(e.nativeEvent as KeyboardEvent).isComposing) {
+                                          if (e.key === "Enter" && !isImeComposing(e)) {
                                             e.preventDefault();
                                             resolveToolApproval(tc.approvalId!, false, {
                                               feedback: denyFeedbackText.trim() || undefined,

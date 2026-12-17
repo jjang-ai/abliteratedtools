@@ -282,16 +282,18 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
   if (lines.length === 0) return null;
 
   const first = lines[0].trim();
-  const hasHeadersOrBody = lines.length > 1 || body.length > 0;
-  // For a standalone single line without headers/body, require either an explicit UPPERCASE
-  // HTTP method (`GET https://...`) OR an explicit `HTTP/x.y` suffix so plain prose like
-  // `"Copy https://example.com/doc"` or `"Get https://example.com"` never triggers a false positive.
+  const hasRealHeaderLine = lines
+    .slice(1)
+    .some((l) => /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+:\s*.+/.test(l) || /^:[a-z-]+:\s*.+/i.test(l));
+  // Require either an explicit UPPERCASE HTTP method (`GET https://...`), an explicit `HTTP/x.y`
+  // version suffix, OR at least one valid HTTP `Header-Name: value` line so multiline plain prose
+  // like `"Copy https://example.com/doc\nNotes for review"` never triggers a false positive.
   const reqLineMatch = /^([A-Za-z]{3,12})\s+(\S+)(\s+HTTP\/[0-9.]+)?$/i.exec(first);
   if (!reqLineMatch) return null;
 
   const rawMethodToken = reqLineMatch[1];
   const hasHttpVersion = Boolean(reqLineMatch[3]);
-  if (!hasHeadersOrBody && !hasHttpVersion && rawMethodToken !== rawMethodToken.toUpperCase()) {
+  if (!hasRealHeaderLine && !hasHttpVersion && rawMethodToken !== rawMethodToken.toUpperCase()) {
     return null;
   }
   const method = rawMethodToken.toUpperCase();
@@ -357,8 +359,12 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
 export function parseRepeaterPasteInput(raw: string): ParsedRepeaterRequest | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  // Match bare `curl`, `curl.exe`, or any Unix/Windows path ending in `/curl` or `\curl.exe`
-  if (/^(?:(?:["']?[^\s"']*[/\\])?curl(?:\.exe)?["']?)\s+/i.test(trimmed)) {
+  // Match bare `curl`, `curl.exe`, unquoted paths, or quoted paths containing spaces (e.g. `"C:\Program Files\curl\bin\curl.exe"`)
+  if (
+    /^(?:curl(?:\.exe)?|[^\s"']*[/\\]curl(?:\.exe)?|"[^"]*[/\\]curl(?:\.exe)?"|'[^']*[/\\]curl(?:\.exe)?')\s+/i.test(
+      trimmed
+    )
+  ) {
     return parseCurlCommand(trimmed);
   }
   return parseRawHttpRequest(raw);

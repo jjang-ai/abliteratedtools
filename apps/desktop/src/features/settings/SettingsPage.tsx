@@ -148,6 +148,7 @@ function resolveCanonicalTab(id: string): CanonicalSettingsTab {
       return "proxy";
     case "keybindings":
     case "sessions":
+    case "data":
       return "keybindings";
     case "system":
     case "protocol-lab":
@@ -812,7 +813,8 @@ export const SettingsPage: React.FC = () => {
       scrollJumpRafRef.current = requestAnimationFrame(() => {
         scrollJumpRafRef.current = null;
         if (!mountedRef.current) return;
-        const anchor = document.getElementById(`settings-anchor-${rawTarget}`);
+        const anchorKey = rawTarget === "data" ? "sessions" : rawTarget;
+        const anchor = document.getElementById(`settings-anchor-${anchorKey}`);
         if (anchor) {
           anchor.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
         } else {
@@ -7720,7 +7722,8 @@ export const SettingsPage: React.FC = () => {
                   disabled={storageBusy || !storageStats}
                   title="Write a hot, WAL-consistent SQLite backup snapshot (.db) via VACUUM INTO"
                   onClick={async () => {
-                    if (storageBusy) return;
+                    if (storageBusyRef.current || storageBusy) return;
+                    storageBusyRef.current = true;
                     setStorageBusy(true);
                     try {
                       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
@@ -7738,6 +7741,7 @@ export const SettingsPage: React.FC = () => {
                         pushToast("error", `SQLite backup failed: ${String(err)}`);
                       }
                     } finally {
+                      storageBusyRef.current = false;
                       if (mountedRef.current) setStorageBusy(false);
                     }
                   }}
@@ -7760,24 +7764,38 @@ export const SettingsPage: React.FC = () => {
                       className="pill-btn danger"
                       disabled={storageBusy}
                       onClick={async () => {
-                        if (storageBusy) return;
+                        if (storageBusyRef.current || storageBusy) return;
                         setConfirmQuarantineDb(false);
+                        storageBusyRef.current = true;
                         setStorageBusy(true);
                         try {
                           const qPath = await ipc.quarantineAndReinitDatabase();
                           const st = useWorkbenchStore.getState();
-                          useWorkbenchStore.setState({ sqliteCorruptColumns: [] });
+                          useWorkbenchStore.setState({
+                            sqliteCorruptColumns: [],
+                            pendingEditorDrafts: [],
+                            hydratedWorkspaceRoot: st.workspaceRoot || null,
+                          });
                           await st.refreshDbHealth();
+                          if (st.workspaceRoot) {
+                            await st.persistToSqlite().catch(() => false);
+                          }
                           await st.refreshWorkspaceCatalog();
-                          await loadStorageStats(undefined, { manual: true });
+                          await loadWorkspaceSessions();
+                          const refreshedStats = await ipc.getStorageStats().catch(() => null);
+                          if (mountedRef.current && refreshedStats) {
+                            setStorageStats(refreshedStats);
+                          }
                           if (mountedRef.current) {
                             pushToast("success", `Quarantined DB to ${qPath.split(/[\\/]/).pop()} and initialized fresh SQLite cleanly`);
                           }
                         } catch (err) {
+                          void useWorkbenchStore.getState().refreshDbHealth();
                           if (mountedRef.current) {
                             pushToast("error", `DB quarantine failed: ${String(err)}`);
                           }
                         } finally {
+                          storageBusyRef.current = false;
                           if (mountedRef.current) setStorageBusy(false);
                         }
                       }}
