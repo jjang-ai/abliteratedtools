@@ -36,7 +36,8 @@ import {
   X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { resolvePathWithinWorkspace, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { resolvePathWithinWorkspaceOrMounts } from "@/lib/pathUtils";
+import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { AgentDock } from "@/features/agent/AgentDock";
 import { CenterWorkbench } from "@/features/workbench/CenterWorkbench";
@@ -58,12 +59,20 @@ import type { ToolCallCard } from "@abliterated/contracts";
 function isProcInCurrentWorkspace(
   procCwd: string,
   workspaceRoot: string,
-  canonicalWorkspaceRoot?: string | null
+  canonicalWorkspaceRoot?: string | null,
+  mountedFolders?: ReadonlyArray<{ path: string; canonicalPath?: string | null }>
 ): boolean {
   if (!workspaceRoot || !procCwd) return true;
   if (pathsEqualCrossPlatform(procCwd, workspaceRoot)) return true;
   if (canonicalWorkspaceRoot && pathsEqualCrossPlatform(procCwd, canonicalWorkspaceRoot)) return true;
-  return resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, procCwd) !== null;
+  return (
+    resolvePathWithinWorkspaceOrMounts(
+      workspaceRoot,
+      canonicalWorkspaceRoot,
+      mountedFolders ?? [],
+      procCwd
+    ) !== null
+  );
 }
 
 type InspectorTabId = "trajectory" | "plan" | "changes" | "swarm";
@@ -2663,7 +2672,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                         const inCurrentWs = isProcInCurrentWorkspace(
                           proc.cwd,
                           workspaceRoot,
-                          canonicalWorkspaceRoot
+                          canonicalWorkspaceRoot,
+                          mountedFolders
                         );
                         const isPeekingLogs = peekedBgLogId === proc.id;
                         return (

@@ -74,7 +74,6 @@ import {
   MAX_SARIF_BYTES,
   mergeSastDiagnostics,
   parseSarifToDiagnostics,
-  replaceBuiltinSastDiagnostics,
 } from "@/lib/sarifImport";
 import { diffSarifDiagnosticSets, renderSarifDiffMarkdown } from "@/lib/sarifDiff";
 import {
@@ -115,6 +114,7 @@ interface PtyMatch {
 
 interface PtyHandle {
   clear: () => void;
+  paste: (text: string) => void;
   findMatches: (query: string) => PtyMatch[];
   highlightMatch: (match: PtyMatch) => void;
   clearSelection: () => void;
@@ -306,6 +306,27 @@ const SinglePtyView: React.FC<{
       ),
       minimumContrastRatio: 4.5,
       scrollback: 5000,
+      linkHandler: {
+        activate: (_event, uri) => {
+          let parsed: URL;
+          try {
+            parsed = new URL(uri);
+          } catch {
+            return;
+          }
+          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            useWorkbenchStore
+              .getState()
+              .pushToast("warning", `Blocked non-HTTP(S) terminal hyperlink (${parsed.protocol})`);
+            return;
+          }
+          if (window.confirm(`Open external URL from terminal output?\n\n${parsed.href}`)) {
+            void ipc.openExternalUrl(parsed.href).catch(() => {
+              useWorkbenchStore.getState().pushToast("error", "Failed to open external URL");
+            });
+          }
+        },
+      },
     });
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== "keydown") return true;
@@ -314,6 +335,27 @@ const SinglePtyView: React.FC<{
         return false;
       }
       if (!mac && ev.ctrlKey && !ev.metaKey) {
+        if (ev.shiftKey && !ev.altKey) {
+          const lowerKey = ev.key.toLowerCase();
+          if (lowerKey === "c" && term.hasSelection()) {
+            const sel = term.getSelection();
+            if (sel) {
+              void copyTextToClipboard(sel);
+            }
+            return false;
+          }
+          if (lowerKey === "v") {
+            if (navigator.clipboard?.readText) {
+              void navigator.clipboard
+                .readText()
+                .then((txt) => {
+                  if (txt) term.paste(txt);
+                })
+                .catch(() => {});
+            }
+            return false;
+          }
+        }
         if (ev.shiftKey || ev.altKey || ev.code === "Backquote" || ev.key === "`") {
           return false;
         }
@@ -342,6 +384,9 @@ const SinglePtyView: React.FC<{
           ipc.clearPtyBuffer(sessionRef.current).catch(() => {});
         }
         scheduleSnapshotSync();
+      },
+      paste: (text: string) => {
+        if (text) term.paste(text);
       },
       findMatches: (query: string) => {
         const q = query.trim().toLowerCase();
@@ -432,6 +477,7 @@ const SinglePtyView: React.FC<{
       try {
         const fn = await ipc.onPtyOutput((sid, data) => {
           if (sid === sessionRef.current && !disposed) {
+            receivedLiveOutputForSessionRef.current = sid;
             term.write(data);
             scheduleSnapshotSync();
           }
@@ -564,6 +610,7 @@ const SinglePtyView: React.FC<{
     }
   };
 
+  const receivedLiveOutputForSessionRef = useRef<string | null>(null);
   const [shellExitState, setShellExitState] = useState<{ exited: boolean; exitCode: number | null }>({
     exited: false,
     exitCode: null,
@@ -587,6 +634,7 @@ const SinglePtyView: React.FC<{
           if (info && cancelled) ipc.killPty(info.sessionId).catch(() => {});
           return;
         }
+        receivedLiveOutputForSessionRef.current = null;
         sessionRef.current = info.sessionId;
         spawnRootRef.current = cwd;
         if (info.cwd) cwdRef.current = info.cwd;
@@ -597,7 +645,11 @@ const SinglePtyView: React.FC<{
           .readPtyBuffer(info.sessionId, 6000)
           .then((initialBuf) => {
             if (cancelled || sessionRef.current !== info.sessionId) return;
-            if (initialBuf && initialBuf.trim()) {
+            if (
+              initialBuf &&
+              initialBuf.trim() &&
+              receivedLiveOutputForSessionRef.current !== info.sessionId
+            ) {
               term.write(initialBuf);
             }
             syncSnapshotNow();
@@ -1179,6 +1231,11 @@ export const BottomDrawer: React.FC = () => {
     setConfirmClearBaseline(false);
     setSarifCompareBaseline(null);
     setSarifDiffTab("introduced");
+    setTermSearchOpen(false);
+    setTermSearchQuery("");
+    setTermMatches([]);
+    setTermMatchIdx(0);
+    setDrawerExtraCtx(null);
     setTermSnippetsOpen(false);
     setTermLinksOpen(false);
     setDetectedTermLinks([]);
@@ -1399,7 +1456,7 @@ export const BottomDrawer: React.FC = () => {
     const scanSeq = ++sastScanSeqRef.current;
     setScanningSast(true);
     try {
-      const diags = await ipc.runSastScan(targetRoot);
+      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
       if (
         !mountedRef.current ||
         workspaceEpochRef.current !== opEpoch ||
@@ -1408,9 +1465,9 @@ export const BottomDrawer: React.FC = () => {
       ) {
         return;
       }
-      setSastDiagnostics(replaceBuiltinSastDiagnostics(useWorkbenchStore.getState().sastDiagnostics, diags));
-      pushToast("success", `SAST scan complete (${diags.length} diagnostic${diags.length === 1 ? "" : "s"})`);
-      announce(`SAST scan found ${diags.length} diagnostics`);
+      const total = useWorkbenchStore.getState().sastDiagnostics.length;
+      pushToast("success", `SAST & Web3 scan complete (${total} diagnostic${total === 1 ? "" : "s"})`);
+      announce(`SAST and Web3 scan found ${total} diagnostics`);
     } catch (e) {
       if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
         pushToast("error", `SAST scan failed: ${String(e)}`);
@@ -1818,6 +1875,16 @@ export const BottomDrawer: React.FC = () => {
     restoreFocusSafe(() => termSearchInputRef.current);
   };
 
+  const clearTerminalTab = (tabId: string) => {
+    ptyHandlesRef.current[tabId]?.clear();
+    if (tabId === activePtyId) {
+      setTermMatches([]);
+      setTermMatchIdx(0);
+      setDetectedTermLinks([]);
+    }
+    announce("Cleared terminal scrollback");
+  };
+
   return (
     <section
       ref={drawerRef}
@@ -2066,13 +2133,7 @@ export const BottomDrawer: React.FC = () => {
                 className="icon-btn"
                 aria-label="Clear terminal scrollback"
                 title="Clear Terminal Scrollback"
-                onClick={() => {
-                  ptyHandlesRef.current[activePtyId]?.clear();
-                  setTermMatches([]);
-                  setTermMatchIdx(0);
-                  setDetectedTermLinks([]);
-                  announce("Cleared terminal scrollback");
-                }}
+                onClick={() => clearTerminalTab(activePtyId)}
               >
                 <Eraser size={12} aria-hidden="true" />
               </button>
@@ -2152,7 +2213,11 @@ export const BottomDrawer: React.FC = () => {
                         navigator.clipboard
                           .readText()
                           .then((txt) => {
-                            if (txt && cur.sessionId) {
+                            if (!txt) return;
+                            const handle = ptyHandlesRef.current[cur.id];
+                            if (handle) {
+                              handle.paste(txt);
+                            } else if (cur.sessionId) {
                               void ipc.writePty(cur.sessionId, txt);
                             }
                           })
@@ -2189,7 +2254,7 @@ export const BottomDrawer: React.FC = () => {
                       id: "clear-term",
                       label: "Clear Terminal Buffer",
                       icon: <Eraser size={12} />,
-                      onSelect: () => ptyHandlesRef.current[cur.id]?.clear(),
+                      onSelect: () => clearTerminalTab(cur.id),
                     },
                     {
                       id: "open-bg",
@@ -2850,7 +2915,7 @@ export const BottomDrawer: React.FC = () => {
                           id: "clear",
                           label: "Clear Terminal Buffer",
                           icon: <Eraser size={12} />,
-                          onSelect: () => ptyHandlesRef.current[t.id]?.clear(),
+                          onSelect: () => clearTerminalTab(t.id),
                         },
                         {
                           id: "kill",

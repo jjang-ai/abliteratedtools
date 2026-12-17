@@ -186,14 +186,13 @@ export const App: React.FC = () => {
       })
       .catch(() => {});
 
-    // Immediately push persisted runtime safety & proxy TLS flags before awaiting workspace/keychain IPCs
+    // Immediately push persisted runtime safety & proxy TLS flags before awaiting workspace/keychain IPCs.
+    // Omit quarantineTargetData & scrubWorkerEnv so per-thread config values are never shadowed globally.
     const stInitial = useWorkbenchStore.getState();
     ipc
       .updateLiveRuntimeSafety({
         mandatoryScopeAttestation: stInitial.settings.mandatoryScopeAttestation,
         maxAgentRps: Math.max(1, Math.min(120, Math.round(stInitial.settings.maxAgentRps || 15))),
-        quarantineTargetData: stInitial.settings.defaultQuarantineUntrusted,
-        scrubWorkerEnv: stInitial.settings.defaultScrubWorkerEnv,
         defaultSandboxRuntime: stInitial.settings.sandboxMode || "none",
       })
       .catch(() => {});
@@ -341,6 +340,9 @@ export const App: React.FC = () => {
       if (cancelled) fn();
       else unlistenInterceptResolved = fn;
     });
+    let sastFsTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingSastFsPaths = new Set<string>();
+    let pendingSastFull = false;
     ipc.onFsChanged((ev) => {
       if (cancelled) return;
       const st = useWorkbenchStore.getState();
@@ -356,8 +358,50 @@ export const App: React.FC = () => {
             doesWatchedEventMatchTab(targetRoot, ev.paths, tab.filePath)
           ) {
             void st.reloadOpenTabFromDisk(tab.filePath, false);
+          } else if (
+            tab.kind === "diff" &&
+            !tab.checkpointId &&
+            tab.filePath &&
+            doesWatchedEventMatchTab(targetRoot, ev.paths, tab.filePath)
+          ) {
+            st.closeTab(tab.id);
           }
         }
+        if (ev.paths.length > 12) {
+          pendingSastFull = true;
+        } else {
+          for (const p of ev.paths) {
+            if (/(?:^|[\\/])\.abliteratedignore$/i.test(p)) {
+              pendingSastFull = true;
+            } else {
+              pendingSastFsPaths.add(p);
+            }
+          }
+          if (pendingSastFsPaths.size > 12) {
+            pendingSastFull = true;
+          }
+        }
+        if (sastFsTimer) clearTimeout(sastFsTimer);
+        sastFsTimer = setTimeout(() => {
+          sastFsTimer = null;
+          if (cancelled || useWorkbenchStore.getState().workspaceRoot !== targetRoot) {
+            pendingSastFsPaths.clear();
+            pendingSastFull = false;
+            return;
+          }
+          const latest = useWorkbenchStore.getState();
+          if (pendingSastFull) {
+            pendingSastFull = false;
+            pendingSastFsPaths.clear();
+            void latest.refreshWorkspaceSastDiagnostics();
+          } else {
+            const batch = Array.from(pendingSastFsPaths);
+            pendingSastFsPaths.clear();
+            for (const changedPath of batch) {
+              void latest.refreshFileSastDiagnostics(changedPath);
+            }
+          }
+        }, 700);
       }
       if (gitRefreshTimer) clearTimeout(gitRefreshTimer);
       gitRefreshTimer = setTimeout(() => {
@@ -376,9 +420,23 @@ export const App: React.FC = () => {
       if (cancelled) fn();
       else unlistenFs = fn;
     });
+    const onOnline = () => {
+      if (cancelled) return;
+      const latest = useWorkbenchStore.getState();
+      if (isTauriRuntime()) {
+        void latest.refreshLyberAccountStatus();
+        const activeThread = latest.threads.find((t) => t.id === latest.activeThreadId);
+        if (activeThread && !latest.syncingProviders[activeThread.config.provider]) {
+          void latest.syncProviderModels(activeThread.config.provider);
+        }
+      }
+    };
+    window.addEventListener("online", onOnline);
     return () => {
       cancelled = true;
+      window.removeEventListener("online", onOnline);
       if (gitRefreshTimer) clearTimeout(gitRefreshTimer);
+      if (sastFsTimer) clearTimeout(sastFsTimer);
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (unlistenAgent) unlistenAgent();
       if (unlistenProxy) unlistenProxy();
@@ -570,9 +628,9 @@ export const App: React.FC = () => {
                 ? (document.elementFromPoint(pos.x / dpr, pos.y / dpr) ??
                     document.elementFromPoint(pos.x, pos.y))
                 : null;
-            const droppedOverAgent = Boolean(
-              el?.closest(".agent-dock, .pure-harness-shell, .agent-composer-card")
-            );
+            const droppedOverAgent =
+              !el?.closest("#harness-peek-sheet") &&
+              Boolean(el?.closest(".agent-dock, .pure-harness-shell, .agent-composer-card"));
             const st = useWorkbenchStore.getState();
             const pathsToHandle = rawPaths.slice(0, 6);
             if (droppedOverAgent) {
@@ -582,8 +640,14 @@ export const App: React.FC = () => {
                 for (const filePath of pathsToHandle) {
                   try {
                     const rel = st.workspaceRoot ? relativeToRoot(st.workspaceRoot, filePath) : pathBasename(filePath);
-                    if (imgExtRe.test(filePath) && st.workspaceRoot) {
-                      const dataUrl = await ipc.readWorkspaceImageDataUrl(st.workspaceRoot, filePath);
+                    if (imgExtRe.test(filePath)) {
+                      let dataUrl: string | null = null;
+                      if (st.workspaceRoot) {
+                        dataUrl = await ipc.readWorkspaceImageDataUrl(st.workspaceRoot, filePath).catch(() => null);
+                      }
+                      if (!dataUrl) {
+                        dataUrl = await ipc.readDroppedImageDataUrl(filePath);
+                      }
                       st.attachContextChip({
                         id: `img:${filePath}`,
                         kind: "image",
@@ -617,14 +681,16 @@ export const App: React.FC = () => {
                 } else {
                   st.pushToast(
                     "warning",
-                    "Dropped item(s) could not be attached (directory, outside workspace image, or unreadable binary)."
+                    "Dropped item(s) could not be attached (directory, oversized image >6 MiB, or unreadable binary)."
                   );
                 }
               })();
             } else {
-              for (const filePath of pathsToHandle) {
-                void st.openFileAtLine(filePath, 1);
-              }
+              void (async () => {
+                for (const filePath of pathsToHandle) {
+                  await useWorkbenchStore.getState().openFileAtLine(filePath, 1);
+                }
+              })();
             }
           });
           if (disposed) unDrop();
@@ -991,7 +1057,9 @@ export const App: React.FC = () => {
       } else if (matches("togglePinTab") && st.activeTabId) {
         if (st.shellMode === "ide" || st.harnessPeekOpen) {
           e.preventDefault();
-          st.togglePinTab(st.activeTabId);
+          const targetTabId =
+            st.splitTabId && st.focusedEditorPane === "split" ? st.splitTabId : st.activeTabId;
+          st.togglePinTab(targetTabId);
         }
       } else if (matches("reopenClosedTab")) {
         e.preventDefault();
@@ -1144,8 +1212,28 @@ export const App: React.FC = () => {
     };
 
     window.addEventListener("keydown", onKeyDown);
+    let lastPinchZoomAt = 0;
+    const onWheelPinchZoom = (e: WheelEvent) => {
+      if (!e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      // Allow SVG/canvas graph views to handle their own pinch-zoom
+      if (target?.closest?.(".graph-canvas, .dag-canvas, [data-custom-pinch-zoom='true']")) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastPinchZoomAt < 120) return;
+      if (Math.abs(e.deltaY) < 1) return;
+      lastPinchZoomAt = now;
+      const st = useWorkbenchStore.getState();
+      const cur = st.settings.uiZoom ?? 100;
+      const next = e.deltaY < 0 ? Math.min(130, cur + 5) : Math.max(80, cur - 5);
+      if (next !== cur) {
+        st.updateSettings({ uiZoom: next });
+      }
+    };
+    window.addEventListener("wheel", onWheelPinchZoom, { passive: false });
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("wheel", onWheelPinchZoom);
       if (focusRescueRaf) cancelAnimationFrame(focusRescueRaf);
     };
   }, []);

@@ -55,7 +55,16 @@ import { THEMES, buildMonacoTheme, mergeCustomOverridesIntoPalette } from "@abli
 import type { FuzzResultRow, GitFileCommitEntry, IntentNode, Severity } from "@abliterated/contracts";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { ipc, isTauriRuntime, type GitBlameLine, type SymbolReference, type WorkspaceSymbol } from "@/lib/ipc";
-import { decodeMonacoModelPath, isVirtualDiffPath, pathBasename, pathsEqualCrossPlatform, relativeToRoot, resolvePathWithinWorkspace } from "@/lib/pathUtils";
+import {
+  decodeMonacoModelPath,
+  isVirtualDiffPath,
+  pathBasename,
+  pathsEqualCrossPlatform,
+  relativeToRoot,
+  resolvePathWithinWorkspace,
+  resolvePathWithinWorkspaceOrMounts,
+  toMonacoFileUri,
+} from "@/lib/pathUtils";
 import { isImeComposing } from "@/lib/ime";
 import {
   formatEditorNavLabel,
@@ -123,6 +132,7 @@ import {
 import {
   extractBearerJwt,
   formatAsCurl,
+  formatAsHttpie,
   formatAsJsFetch,
   formatAsPythonRequests,
   parseHeadersText,
@@ -528,14 +538,23 @@ const RepeaterAndDecoderView: React.FC = () => {
   const parsedHeaders = parseHeadersText(repeaterDraft.headersText);
   const detectedJwt = extractBearerJwt(parsedHeaders);
 
-  const handleCopyExport = (kind: "curl" | "python" | "fetch") => {
+  const handleCopyExport = (kind: "curl" | "python" | "fetch" | "httpie") => {
     const text =
       kind === "curl"
         ? formatAsCurl(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
         : kind === "python"
           ? formatAsPythonRequests(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
-          : formatAsJsFetch(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body);
-    const label = kind === "curl" ? "cURL" : kind === "python" ? "Python requests" : "JS fetch";
+          : kind === "httpie"
+            ? formatAsHttpie(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
+            : formatAsJsFetch(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body);
+    const label =
+      kind === "curl"
+        ? "cURL"
+        : kind === "python"
+          ? "Python requests"
+          : kind === "httpie"
+            ? "HTTPie"
+            : "JS fetch";
     void copyTextToClipboard(text).then((ok) => {
       if (mountedRef.current) {
         const msg = ok ? `Copied request as ${label}` : "Clipboard write failed";
@@ -559,6 +578,7 @@ const RepeaterAndDecoderView: React.FC = () => {
 
   const [enforceScope, setEnforceScope] = useState(true);
   const [allowInsecureTls, setAllowInsecureTls] = useState(Boolean(settings.proxyAllowInsecureTls));
+  const [followRedirects, setFollowRedirects] = useState(false);
   const mandatoryScopeLocked = Boolean(settings.mandatoryScopeAttestation);
   const effectiveEnforceScope = mandatoryScopeLocked ? true : enforceScope;
   const [sending, setSending] = useState(false);
@@ -622,7 +642,8 @@ const RepeaterAndDecoderView: React.FC = () => {
           scopeRules: reqScopeRules,
           insecureTls: allowInsecureTls,
         },
-        reqMandatoryScope
+        reqMandatoryScope,
+        Math.max(1, Math.min(120, Math.round(curState.settings.maxAgentRps || 15)))
       );
       if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
         setBatchRows(rows);
@@ -682,7 +703,8 @@ const RepeaterAndDecoderView: React.FC = () => {
           scopeRules: reqScopeRules,
           insecureTls: allowInsecureTls,
         },
-        reqMandatoryScope
+        reqMandatoryScope,
+        followRedirects
       );
       if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       setRepeaterTabResponse(targetTabId, res);
@@ -700,6 +722,7 @@ const RepeaterAndDecoderView: React.FC = () => {
             durationMs: res.durationMs || 0,
             tags: ["repeater", ...(res.status >= 500 ? ["5XX"] : res.status >= 400 ? [String(res.status)] : [])],
             timestamp: new Date().toTimeString().slice(0, 8),
+            workspaceRoot: startRoot || null,
             reqHeaders: headers,
             reqBody,
             resHeaders: res.headers ?? {},
@@ -1156,6 +1179,18 @@ const RepeaterAndDecoderView: React.FC = () => {
           />
         </div>
 
+        <div
+          style={{ flexShrink: 0 }}
+          title="Follow HTTP 3xx redirects (each hop re-validated against RoE scope)"
+        >
+          <ToggleSwitch
+            checked={followRedirects}
+            onChange={setFollowRedirects}
+            label="Redirects"
+            accent="ok"
+          />
+        </div>
+
         <button ref={sendBtnRef} type="button" className="pill-btn gold" onClick={handleSend} disabled={sending}>
           <Play size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span>{sending ? "Sending…" : "Send"}</span>
@@ -1177,14 +1212,15 @@ const RepeaterAndDecoderView: React.FC = () => {
           width="calc(82px * var(--ui-zoom, 1))"
           value=""
           placeholder="Copy…"
-          ariaLabel="Copy request as code snippet (cURL, Python, or JS fetch)"
+          ariaLabel="Copy request as code snippet (cURL, Python, HTTPie, or JS fetch)"
           onChange={(kind) => {
-            if (kind === "curl" || kind === "python" || kind === "fetch") {
+            if (kind === "curl" || kind === "python" || kind === "httpie" || kind === "fetch") {
               handleCopyExport(kind);
             }
           }}
           options={[
             { value: "curl", label: "Copy cURL" },
+            { value: "httpie", label: "Copy HTTPie" },
             { value: "python", label: "Copy Python" },
             { value: "fetch", label: "Copy JS fetch" },
           ]}
@@ -3113,6 +3149,18 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                           options={parentOptions}
                         />
                       </div>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                        <span className="eyebrow">Asset Kind</span>
+                        <input
+                          type="text"
+                          className="field-input"
+                          placeholder="endpoint, host, contract, auth…"
+                          value={selected.assetKind ?? ""}
+                          onChange={(e) =>
+                            updateIntentNode(selected.id, { assetKind: e.target.value.trim() || undefined })
+                          }
+                        />
+                      </label>
                     </div>
                     <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
                       <span className="eyebrow">Node Detail / Notes</span>
@@ -3122,6 +3170,54 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                         placeholder="Describe objectives, inputs, checks, or key artifacts…"
                         value={selected.detail}
                         onChange={(e) => updateIntentNode(selected.id, { detail: e.target.value })}
+                      />
+                    </label>
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(180px * var(--ui-zoom, 1)), 100%), 1fr))",
+                        gap: 8,
+                      }}
+                    >
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                        <span className="eyebrow">Hypothesis</span>
+                        <textarea
+                          className="field-textarea selectable"
+                          rows={2}
+                          placeholder="Specific security hypothesis being tested…"
+                          value={selected.hypothesis ?? ""}
+                          onChange={(e) =>
+                            updateIntentNode(selected.id, { hypothesis: e.target.value || undefined })
+                          }
+                        />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                        <span className="eyebrow">Observation / Outcome</span>
+                        <textarea
+                          className="field-textarea selectable"
+                          rows={2}
+                          placeholder="Observed result (or why refuted as a dead-end)…"
+                          value={selected.observation ?? ""}
+                          onChange={(e) =>
+                            updateIntentNode(selected.id, { observation: e.target.value || undefined })
+                          }
+                        />
+                      </label>
+                    </div>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                      <span className="eyebrow">Evidence Refs (comma or newline separated)</span>
+                      <input
+                        type="text"
+                        className="field-input mono"
+                        placeholder="src/auth.rs:42, http:req-123"
+                        value={(selected.evidenceRefs ?? []).join(", ")}
+                        onChange={(e) => {
+                          const refs = e.target.value
+                            .split(/[,\n]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          updateIntentNode(selected.id, { evidenceRefs: refs.length > 0 ? refs : undefined });
+                        }}
                       />
                     </label>
                   </div>
@@ -3216,6 +3312,7 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
     findings,
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     openWorkspaceFileRef,
     openFileAtLine,
     attachContextChip,
@@ -3229,6 +3326,7 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
       findings: s.findings,
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       openWorkspaceFileRef: s.openWorkspaceFileRef,
       openFileAtLine: s.openFileAtLine,
       attachContextChip: s.attachContextChip,
@@ -3379,6 +3477,60 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
           >
             <ShieldCheck size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>CVSS 3.1 Calc</span>
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            title="Copy finding PoC command or verification snippet"
+            disabled={!((finding.pocCommand ?? "").trim() || (finding.poc ?? "").trim())}
+            onClick={() => {
+              const snippet = (finding.pocCommand ?? "").trim() || (finding.poc ?? "").trim();
+              void copyTextToClipboard(snippet).then((ok) => {
+                if (findingMountedRef.current) {
+                  pushToast(ok ? "info" : "error", ok ? "Copied PoC to clipboard" : "Clipboard write failed");
+                  if (ok) announce("Copied PoC to clipboard", "verbose");
+                }
+              });
+            }}
+          >
+            <Copy size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>Copy PoC</span>
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            title="Copy structured Markdown summary of this finding"
+            onClick={() => {
+              const lines = [
+                `## [${finding.severity.toUpperCase()}] ${finding.title} (${finding.id.toUpperCase()})`,
+                `- **Status:** ${finding.status}${finding.verificationStatus ? ` · **Verification:** ${finding.verificationStatus}` : ""}`,
+                `- **CVSS:** ${finding.cvss.toFixed(1)}${finding.cvssVector ? ` (\`${finding.cvssVector}\`)` : ""}${finding.cwe ? ` · **CWE:** ${finding.cwe}` : ""}`,
+                ...(finding.target ? [`- **Target:** \`${finding.target}\``] : []),
+                ...(finding.filePath ? [`- **Location:** \`${finding.filePath}${finding.lineNumber ? `:${finding.lineNumber}` : ""}\``] : []),
+                ...(finding.evidenceHttpIds?.length ? [`- **Evidence HTTP IDs:** ${finding.evidenceHttpIds.map((id) => `\`${id}\``).join(", ")}`] : []),
+                "",
+                "### Technical Description",
+                finding.description || "_None_",
+                ...(finding.sourceSinkTrace.length
+                  ? ["", "### Source → Sink Trace", ...finding.sourceSinkTrace.map((step, i) => `${i + 1}. ${step}`)]
+                  : []),
+                ...(finding.pocCommand ? ["", "### Reproduction Command", "```sh", finding.pocCommand, "```"] : []),
+                ...(finding.poc ? ["", "### Verification Evidence / PoC", "```", finding.poc, "```"] : []),
+                ...(finding.remediation ? ["", "### Remediation", finding.remediation] : []),
+              ];
+              void copyTextToClipboard(lines.join("\n")).then((ok) => {
+                if (findingMountedRef.current) {
+                  pushToast(
+                    ok ? "info" : "error",
+                    ok ? `Copied ${finding.id.toUpperCase()} Markdown` : "Clipboard write failed"
+                  );
+                  if (ok) announce(`Copied finding ${finding.id.toUpperCase()} Markdown`, "verbose");
+                }
+              });
+            }}
+          >
+            <Copy size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>Copy Markdown</span>
           </button>
           <button
             type="button"
@@ -3680,6 +3832,8 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
             onChange={(status) => updateFinding(finding.id, { status: status as typeof finding.status })}
             options={[
               { value: "draft", label: "Draft" },
+              { value: "triaged", label: "Triaged" },
+              { value: "validated", label: "Validated" },
               { value: "confirmed", label: "Confirmed" },
               { value: "reported", label: "Reported" },
               { value: "patched", label: "Patched" },
@@ -3697,6 +3851,64 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
           />
         </label>
       </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(150px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 8 }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+          <span className="eyebrow">CWE</span>
+          <input
+            type="text"
+            className="field-input mono"
+            value={finding.cwe ?? ""}
+            onChange={(e) => updateFinding(finding.id, { cwe: e.target.value.trim() || undefined })}
+            placeholder="CWE-89"
+          />
+        </label>
+        <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+          <span className="eyebrow">Verification</span>
+          <Dropdown
+            ariaLabel="Finding verification status"
+            value={finding.verificationStatus ?? ""}
+            onChange={(verificationStatus) =>
+              updateFinding(finding.id, {
+                verificationStatus: (verificationStatus || undefined) as typeof finding.verificationStatus,
+              })
+            }
+            options={[
+              { value: "", label: "Unset" },
+              { value: "hypothesis", label: "Hypothesis" },
+              { value: "static", label: "Static Analysis" },
+              { value: "dynamically_verified", label: "Dynamically Verified" },
+            ]}
+          />
+        </div>
+        <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+          <span className="eyebrow">Evidence HTTP IDs</span>
+          <input
+            type="text"
+            className="field-input mono"
+            value={(finding.evidenceHttpIds ?? []).join(", ")}
+            onChange={(e) => {
+              const ids = e.target.value
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              updateFinding(finding.id, { evidenceHttpIds: ids.length > 0 ? ids : undefined });
+            }}
+            placeholder="rep-..., prx-..."
+          />
+        </label>
+      </div>
+
+      <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+        <span className="eyebrow">Reproducible PoC Command</span>
+        <input
+          type="text"
+          className="field-input mono"
+          value={finding.pocCommand ?? ""}
+          onChange={(e) => updateFinding(finding.id, { pocCommand: e.target.value || undefined })}
+          placeholder="curl -sk https://target/api/... or forge test --match-test ..."
+        />
+      </label>
 
       {finding.filePath && (
         <div
@@ -3720,7 +3932,12 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
             type="button"
             className="pill-btn gold-outline"
             onClick={() => {
-              const safe = resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, finding.filePath!);
+              const safe = resolvePathWithinWorkspaceOrMounts(
+                workspaceRoot,
+                canonicalWorkspaceRoot,
+                mountedFolders,
+                finding.filePath!
+              );
               if (safe) {
                 void openFileAtLine(safe, finding.lineNumber ?? 1);
               } else {
@@ -3833,6 +4050,7 @@ export const CenterWorkbench: React.FC = () => {
   const {
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     shellMode,
     openTabs,
     activeTabId,
@@ -3865,7 +4083,7 @@ export const CenterWorkbench: React.FC = () => {
     swapSplitWithActiveTab,
     reorderOpenTabs,
     clearRecentFiles,
-    pruneRecentFile,
+    openFileAtLine,
     closedTabsHistory,
     pendingCloseConfirm,
     requestCloseTab,
@@ -3908,6 +4126,7 @@ export const CenterWorkbench: React.FC = () => {
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       shellMode: s.shellMode,
       openTabs: s.openTabs,
       activeTabId: s.activeTabId,
@@ -3940,7 +4159,7 @@ export const CenterWorkbench: React.FC = () => {
       swapSplitWithActiveTab: s.swapSplitWithActiveTab,
       reorderOpenTabs: s.reorderOpenTabs,
       clearRecentFiles: s.clearRecentFiles,
-      pruneRecentFile: s.pruneRecentFile,
+      openFileAtLine: s.openFileAtLine,
       closedTabsHistory: s.closedTabsHistory,
       pendingCloseConfirm: s.pendingCloseConfirm,
       requestCloseTab: s.requestCloseTab,
@@ -4119,10 +4338,60 @@ export const CenterWorkbench: React.FC = () => {
   const newFileInputRef = useRef<HTMLInputElement>(null);
   const [fileHistoryOpen, setFileHistoryOpen] = useState(false);
   const [imageZoom, setImageZoom] = useState<"fit" | number>("fit");
+  const [imageNaturalWidth, setImageNaturalWidth] = useState<number | null>(null);
 
   useEffect(() => {
     setImageZoom("fit");
+    setImageNaturalWidth(null);
   }, [activeTabId]);
+
+  useEffect(() => {
+    if (!monaco?.editor?.getModels) return;
+    const activePrimaryPaths = new Set<string>();
+    const activeSplitPaths = new Set<string>();
+    for (const tab of openTabs) {
+      if (tab.kind === "editor" && tab.filePath) {
+        activePrimaryPaths.add(tab.filePath);
+        if (tab.id === splitTabId) {
+          activeSplitPaths.add(tab.filePath);
+        }
+      }
+    }
+    const matchesAny = (set: Set<string>, candidate: string) => {
+      for (const p of set) {
+        if (pathsEqualCrossPlatform(p, candidate)) return true;
+      }
+      return false;
+    };
+    for (const model of monaco.editor.getModels()) {
+      const scheme = model.uri?.scheme;
+      if (scheme !== "file" && scheme !== "abliterated-split") continue;
+      const decoded = decodeMonacoModelPath(model.uri.path ?? "");
+      if (!decoded) continue;
+      const keep =
+        scheme === "abliterated-split"
+          ? matchesAny(activeSplitPaths, decoded)
+          : matchesAny(activePrimaryPaths, decoded);
+      if (!keep && !model.isDisposed?.()) {
+        try {
+          model.dispose();
+        } catch {
+          // ignore disposal races
+        }
+      }
+    }
+    for (const cacheKey of Array.from(MONACO_VIEW_STATE_CACHE.keys())) {
+      if (cacheKey.startsWith("primary:")) {
+        if (!matchesAny(activePrimaryPaths, cacheKey.slice(8))) {
+          MONACO_VIEW_STATE_CACHE.delete(cacheKey);
+        }
+      } else if (cacheKey.startsWith("split:")) {
+        if (!matchesAny(activeSplitPaths, cacheKey.slice(6))) {
+          MONACO_VIEW_STATE_CACHE.delete(cacheKey);
+        }
+      }
+    }
+  }, [monaco, openTabs, splitTabId, workspaceRoot]);
   const [fileHistoryLoading, setFileHistoryLoading] = useState(false);
   const [fileHistoryEntries, setFileHistoryEntries] = useState<GitFileCommitEntry[]>([]);
   const [fileHistoryError, setFileHistoryError] = useState<string | null>(null);
@@ -4325,7 +4594,12 @@ export const CenterWorkbench: React.FC = () => {
     workspaceRoot &&
       bookmarkTargetTab?.kind === "editor" &&
       bookmarkTargetTab.filePath &&
-      resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, bookmarkTargetTab.filePath)
+      resolvePathWithinWorkspaceOrMounts(
+        workspaceRoot,
+        canonicalWorkspaceRoot,
+        mountedFolders,
+        bookmarkTargetTab.filePath
+      )
   );
   const bookmarkTargetPos =
     canBookmarkTarget && bookmarkTargetTab?.kind === "editor"
@@ -7916,28 +8190,16 @@ export const CenterWorkbench: React.FC = () => {
                       onClick={async () => {
                         const startRoot = workspaceRoot;
                         const neighborPath = (arr[idx + 1] ?? arr[idx - 1])?.filePath;
-                        try {
-                          const text = await ipc.readFileText(entry.filePath);
-                          if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                          openFileTab(entry.filePath, text);
-                        } catch (err) {
-                          if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                          const msg = err instanceof Error ? err.message : String(err);
-                          if (/not found|no such file|enoent|does not exist|os error 2|os error 3/i.test(msg)) {
-                            pruneRecentFile(entry.filePath);
-                            pushToast("info", `Removed missing recent file: ${entry.relativePath}`);
-                            announce(`Removed missing recent file ${entry.relativePath}`);
-                            restoreFocusSafe(
-                              () =>
-                                neighborPath
-                                  ? recentFileBtnRefs.current[neighborPath]
-                                  : document.querySelector<HTMLButtonElement>('[data-empty-primary-action="true"]'),
-                              () => document.querySelector<HTMLButtonElement>('[data-empty-primary-action="true"]'),
-                              { guardRef: workbenchMountedRef }
-                            );
-                          } else {
-                            pushToast("error", `Failed opening ${entry.relativePath}: ${msg}`);
-                          }
+                        const ok = await openFileAtLine(entry.filePath, 1);
+                        if (!ok && useWorkbenchStore.getState().workspaceRoot === startRoot) {
+                          restoreFocusSafe(
+                            () =>
+                              neighborPath
+                                ? recentFileBtnRefs.current[neighborPath]
+                                : document.querySelector<HTMLButtonElement>('[data-empty-primary-action="true"]'),
+                            () => document.querySelector<HTMLButtonElement>('[data-empty-primary-action="true"]'),
+                            { guardRef: workbenchMountedRef }
+                          );
                         }
                       }}
                       style={{
@@ -10696,13 +10958,18 @@ export const CenterWorkbench: React.FC = () => {
               <Editor
                 height="100%"
                 keepCurrentModel={true}
-                path={activeTab.filePath}
+                path={activeTab.filePath ? toMonacoFileUri(activeTab.filePath, false) : undefined}
                 language={activeTab.language ?? "plaintext"}
                 value={activeTab.content ?? ""}
                 theme={`abliterated-${resolvedThemeId}`}
                 onChange={(val) => updateTabContent(activeTab.id, val ?? "")}
                 onMount={(editor, monacoInstance) => {
                   editorRef.current = editor as unknown as typeof editorRef.current;
+                  const mountedModel = editor.getModel();
+                  const expectedContent = activeTab.content ?? "";
+                  if (mountedModel && mountedModel.getValue() !== expectedContent) {
+                    mountedModel.setValue(expectedContent);
+                  }
                   restoreMonacoViewState(activeTab.filePath ? `primary:${activeTab.filePath}` : undefined, editor);
                   setPrimaryCursorLine(editor.getPosition()?.lineNumber ?? 1);
                   setEditorMountNonce((n) => n + 1);
@@ -10829,6 +11096,7 @@ export const CenterWorkbench: React.FC = () => {
                   lineHeight: Math.round(settings.editorFontSize * ((settings.uiZoom ?? 100) / 100) * 1.52),
                   tabSize: settings.editorTabSize ?? 2,
                   insertSpaces: settings.editorInsertSpaces ?? true,
+                  detectIndentation: false,
                   minimap: { enabled: settings.editorMinimap },
                   wordWrap: settings.editorWordWrap ? "on" : "off",
                   stickyScroll: { enabled: settings.editorStickyScroll ?? true },
@@ -11153,13 +11421,18 @@ export const CenterWorkbench: React.FC = () => {
                   <Editor
                     height="100%"
                     keepCurrentModel={true}
-                    path={splitTab.filePath ? `${splitTab.filePath}#split` : undefined}
+                    path={splitTab.filePath ? toMonacoFileUri(splitTab.filePath, true) : undefined}
                     language={splitTab.language ?? "plaintext"}
                     value={splitTab.content ?? ""}
                     theme={`abliterated-${resolvedThemeId}`}
                     onChange={(val) => updateTabContent(splitTab.id, val ?? "")}
                     onMount={(editor, monacoInstance) => {
                       splitEditorRef.current = editor as unknown as MonacoEditorHandle;
+                      const mountedSplitModel = editor.getModel();
+                      const expectedSplitContent = splitTab.content ?? "";
+                      if (mountedSplitModel && mountedSplitModel.getValue() !== expectedSplitContent) {
+                        mountedSplitModel.setValue(expectedSplitContent);
+                      }
                       restoreMonacoViewState(splitTab.filePath ? `split:${splitTab.filePath}` : undefined, editor);
                       setSplitMountNonce((n) => n + 1);
                       splitEditorDisposablesRef.current.forEach((d) => d.dispose());
@@ -11282,6 +11555,7 @@ export const CenterWorkbench: React.FC = () => {
                       lineHeight: Math.round(settings.editorFontSize * ((settings.uiZoom ?? 100) / 100) * 1.52),
                       tabSize: settings.editorTabSize ?? 2,
                       insertSpaces: settings.editorInsertSpaces ?? true,
+                      detectIndentation: false,
                       minimap: { enabled: false },
                       wordWrap: settings.editorWordWrap ? "on" : "off",
                       stickyScroll: { enabled: settings.editorStickyScroll ?? true },
@@ -11645,12 +11919,18 @@ export const CenterWorkbench: React.FC = () => {
                       setPendingDiffAction(null);
                       if (action === "apply" && activeTab.filePath && !isVirtualDiffPath(activeTab.filePath)) {
                         const targetPath = activeTab.filePath;
-                        const startRoot = useWorkbenchStore.getState().workspaceRoot;
-                        const safePath = startRoot ? resolvePathWithinWorkspace(startRoot, useWorkbenchStore.getState().canonicalWorkspaceRoot, targetPath) : null;
+                        const curApplySt = useWorkbenchStore.getState();
+                        const startRoot = curApplySt.workspaceRoot;
+                        const safePath = startRoot
+                          ? resolvePathWithinWorkspaceOrMounts(
+                              startRoot,
+                              curApplySt.canonicalWorkspaceRoot,
+                              curApplySt.mountedFolders,
+                              targetPath
+                            )
+                          : null;
                         if (!safePath) {
-                          useWorkbenchStore
-                            .getState()
-                            .pushToast("error", "Refusing to apply diff outside the active workspace");
+                          curApplySt.pushToast("error", "Refusing to apply diff outside the active workspace or mounted folders");
                           restoreFocusSafe(
                             () => applyModifiedBtnRef.current,
                             () => document.querySelector<HTMLButtonElement>(".tab-item.active .tab-item-btn"),
@@ -11658,22 +11938,18 @@ export const CenterWorkbench: React.FC = () => {
                           );
                           return;
                         }
-                        const dirtyTargetTab = useWorkbenchStore
-                          .getState()
-                          .openTabs.find(
-                            (t) =>
-                              t.kind === "editor" &&
-                              t.dirty &&
-                              t.filePath &&
-                              pathsEqualCrossPlatform(t.filePath, safePath)
+                        const dirtyTargetTab = curApplySt.openTabs.find(
+                          (t) =>
+                            t.kind === "editor" &&
+                            t.dirty &&
+                            t.filePath &&
+                            pathsEqualCrossPlatform(t.filePath, safePath)
+                        );
+                        if (dirtyTargetTab && dirtyTargetTab.content !== (activeTab.diffModified ?? "")) {
+                          curApplySt.pushToast(
+                            "warning",
+                            `Save or discard unsaved editor edits in ${dirtyTargetTab.title} before applying diff.`
                           );
-                        if (dirtyTargetTab) {
-                          useWorkbenchStore
-                            .getState()
-                            .pushToast(
-                              "warning",
-                              `Save or discard unsaved editor edits in ${dirtyTargetTab.title} before applying diff.`
-                            );
                           restoreFocusSafe(
                             () => applyModifiedBtnRef.current,
                             () => document.querySelector<HTMLButtonElement>(".tab-item.active .tab-item-btn"),
@@ -11768,9 +12044,21 @@ export const CenterWorkbench: React.FC = () => {
               onMount={(ed) => {
                 const typed = ed as unknown as {
                   goToDiff?: (target: "next" | "previous") => void;
-                  getModifiedEditor?: () => { focus?: () => void } | null;
+                  getOriginalEditor?: () => {
+                    getModel?: () => { updateOptions?: (opts: { tabSize?: number; insertSpaces?: boolean }) => void } | null;
+                  } | null;
+                  getModifiedEditor?: () => {
+                    focus?: () => void;
+                    getModel?: () => { updateOptions?: (opts: { tabSize?: number; insertSpaces?: boolean }) => void } | null;
+                  } | null;
                 };
                 diffEditorRef.current = typed;
+                const indentOpts = {
+                  tabSize: settings.editorTabSize ?? 2,
+                  insertSpaces: settings.editorInsertSpaces ?? true,
+                };
+                typed.getOriginalEditor?.()?.getModel?.()?.updateOptions?.(indentOpts);
+                typed.getModifiedEditor?.()?.getModel?.()?.updateOptions?.(indentOpts);
                 restoreFocusSafe(
                   () => {
                     const modEd = typed.getModifiedEditor?.();
@@ -11790,6 +12078,8 @@ export const CenterWorkbench: React.FC = () => {
                 wordWrap: diffWordWrap ? "on" : "off",
                 diffWordWrap: diffWordWrap ? "on" : "off",
                 ignoreTrimWhitespace: diffIgnoreWhitespace,
+                minimap: { enabled: settings.editorMinimap },
+                stickyScroll: { enabled: settings.editorStickyScroll ?? true },
                 renderWhitespace: settings.editorRenderWhitespace ?? "selection",
                 guides: {
                   bracketPairs: settings.editorBracketPairGuides ?? true,
@@ -11909,18 +12199,24 @@ export const CenterWorkbench: React.FC = () => {
                     onClick={() => {
                       attachContextChip({
                         id: `img:${activeTab.filePath}`,
-                        kind: "file",
+                        kind: activeTab.imageDataUrl ? "image" : "file",
                         label: `@${activeTab.title}`,
                         detail: activeTab.subtitle ?? activeTab.filePath ?? activeTab.title,
                         payload: `Image artifact path: ${activeTab.subtitle ?? activeTab.filePath}`,
+                        imageDataUrl: activeTab.imageDataUrl,
                       });
                       useWorkbenchStore.getState().focusAgentStage();
-                      pushToast("info", `Attached ${activeTab.title} path to Agent`);
-                      announce(`Attached ${activeTab.title} path to Agent`, "verbose");
+                      pushToast(
+                        "info",
+                        activeTab.imageDataUrl
+                          ? `Attached ${activeTab.title} image to Agent`
+                          : `Attached ${activeTab.title} path to Agent`
+                      );
+                      announce(`Attached ${activeTab.title} to Agent`, "verbose");
                     }}
                   >
                     <Paperclip size={10} aria-hidden="true" />
-                    <span>Attach Path → Agent</span>
+                    <span>{activeTab.imageDataUrl ? "Attach Image → Agent" : "Attach Path → Agent"}</span>
                   </button>
                 </>
               )}
@@ -11945,10 +12241,19 @@ export const CenterWorkbench: React.FC = () => {
               <img
                 src={activeTab.imageDataUrl}
                 alt={activeTab.subtitle ?? activeTab.title}
+                onLoad={(e) => {
+                  const nw = e.currentTarget.naturalWidth;
+                  if (nw > 0) setImageNaturalWidth(nw);
+                }}
                 style={{
                   maxWidth: imageZoom === "fit" ? "100%" : "none",
                   maxHeight: imageZoom === "fit" ? "100%" : "none",
-                  width: imageZoom === "fit" ? undefined : `${imageZoom}%`,
+                  width:
+                    imageZoom === "fit"
+                      ? undefined
+                      : imageNaturalWidth
+                        ? `${Math.round((imageNaturalWidth * imageZoom) / 100)}px`
+                        : `${imageZoom}%`,
                   objectFit: "contain",
                   borderRadius: 6,
                   border: "1px solid var(--border-hairline)",

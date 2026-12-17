@@ -71,8 +71,80 @@ import {
   pathsEqualCrossPlatform,
   relativeToRoot,
   resolvePathWithinWorkspace,
+  resolvePathWithinWorkspaceOrMounts,
   stripWindowsVerbatimPrefix,
 } from "@/lib/pathUtils";
+
+async function attachWorkspaceFileWithContent(
+  filePath: string,
+  opts?: { lineNumber?: number; focusDock?: boolean }
+): Promise<void> {
+  const st = useWorkbenchStore.getState();
+  const startRoot = st.workspaceRoot;
+  const name = pathBasename(filePath);
+  const rel = startRoot ? relativeToRoot(startRoot, filePath) : name;
+  if (opts?.focusDock) {
+    st.setRightOpen(true);
+  }
+  if (isImageFilePath(filePath)) {
+    try {
+      let dataUrl: string | null = null;
+      if (startRoot) {
+        dataUrl = await ipc.readWorkspaceImageDataUrl(startRoot, filePath).catch(() => null);
+      }
+      if (!dataUrl) {
+        dataUrl = await ipc.readDroppedImageDataUrl(filePath);
+      }
+      if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+      const latest = useWorkbenchStore.getState();
+      latest.attachContextChip({
+        id: `img:${filePath}`,
+        kind: "image",
+        label: `IMG ${name}`,
+        detail: rel,
+        imageDataUrl: dataUrl,
+        payload: `[Attached image: ${rel}]`,
+      });
+      latest.pushToast("info", `Attached image ${name} to Agent context`);
+      latest.announce(`Attached image ${name} to Agent context`);
+      return;
+    } catch {
+      // Fall through to path reference if unreadable
+    }
+  }
+  try {
+    const content = await ipc.readFileText(filePath);
+    if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+    const bounded =
+      content.length > 24000
+        ? `${content.slice(0, 24000)}\n...[truncated ${content.length - 24000} chars]`
+        : content;
+    const lineTag = opts?.lineNumber && opts.lineNumber > 0 ? ` (L${opts.lineNumber})` : "";
+    const latest = useWorkbenchStore.getState();
+    latest.attachContextChip({
+      id: `file:${filePath}`,
+      kind: "file",
+      label: `@${name}`,
+      detail: `${filePath}${lineTag}`,
+      payload: `File: ${rel}${lineTag}\n\`\`\`\n${bounded}\n\`\`\``,
+    });
+    latest.pushToast("info", `Attached @${name} to Agent context`);
+    latest.announce(`Attached ${name} to Agent context`);
+  } catch {
+    if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+    const lineTag = opts?.lineNumber && opts.lineNumber > 0 ? ` (L${opts.lineNumber})` : "";
+    const latest = useWorkbenchStore.getState();
+    latest.attachContextChip({
+      id: `file:${filePath}`,
+      kind: "file",
+      label: `@${name}`,
+      detail: `${filePath}${lineTag}`,
+      payload: `File path reference: ${rel}${lineTag}`,
+    });
+    latest.pushToast("info", `Attached @${name} path reference to Agent context`);
+    latest.announce(`Attached ${name} to Agent context`);
+  }
+}
 import { isImeComposing } from "@/lib/ime";
 import { formatAsCurl, formatAsPythonRequests } from "@/lib/httpExport";
 import {
@@ -585,7 +657,9 @@ const ExplorerView: React.FC = () => {
       openFileTab(entry.path, content);
     } catch (err) {
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      announce(`Could not open ${entry.name}: ${String(err)}`);
+      const msg = `Could not open ${entry.name}: ${String(err)}`;
+      pushToast("error", msg);
+      announce(msg);
     }
   };
 
@@ -702,6 +776,41 @@ const ExplorerView: React.FC = () => {
         resolvePathWithinWorkspace(startRoot, stRen.canonicalWorkspaceRoot, rawActualPath) ?? rawActualPath;
       renamedPath = actualPath;
       renameOpenFileTab(entry.path, actualPath, entry.isDir);
+      if (entry.isDir) {
+        const cleanOldFwd = stripWindowsVerbatimPrefix(entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
+        const normNew = stripWindowsVerbatimPrefix(actualPath).replace(/[\\/]+$/, "");
+        const newUsesBackslash = normNew.includes("\\") && !normNew.includes("/");
+        const caseInsensitive = /^[A-Za-z]:\//.test(cleanOldFwd) || cleanOldFwd.startsWith("//");
+        const cmpOld = caseInsensitive ? cleanOldFwd.toLowerCase() : cleanOldFwd;
+        const remapDirKey = (k: string): string => {
+          const cleanKFwd = stripWindowsVerbatimPrefix(k).replace(/\\/g, "/").replace(/\/+$/, "");
+          const cmpK = caseInsensitive ? cleanKFwd.toLowerCase() : cleanKFwd;
+          if (cmpK === cmpOld) return normNew;
+          if (cmpK.startsWith(`${cmpOld}/`)) {
+            const suffix = cleanKFwd.slice(cleanOldFwd.length);
+            return newUsesBackslash ? `${normNew}${suffix.replace(/\//g, "\\")}` : `${normNew}${suffix}`;
+          }
+          return k;
+        };
+        setExpanded((prev) => {
+          const next: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            next[remapDirKey(k)] = v;
+          }
+          return next;
+        });
+        setTreeCache((prev) => {
+          const next: Record<string, FileEntry[]> = {};
+          for (const [k, list] of Object.entries(prev)) {
+            const mappedK = remapDirKey(k);
+            next[mappedK] = list.map((item) => ({
+              ...item,
+              path: remapDirKey(item.path),
+            }));
+          }
+          return next;
+        });
+      }
       void stRen.refreshFileSastDiagnostics(actualPath);
       void stRen.refreshGitSummary();
       if (
@@ -826,14 +935,7 @@ const ExplorerView: React.FC = () => {
               label: "Attach @file to Agent",
               icon: <Paperclip size={12} />,
               onSelect: () => {
-                attachContextChip({
-                  id: `file:${entry.path}`,
-                  kind: "file",
-                  label: `@${entry.name}`,
-                  detail: entry.path,
-                });
-                pushToast("info", `Attached @${entry.name} to Agent context`);
-                announce(`Attached ${entry.name} to Agent context`);
+                void attachWorkspaceFileWithContent(entry.path);
               },
             },
             { id: "div-1", divider: true },
@@ -1226,14 +1328,7 @@ const ExplorerView: React.FC = () => {
                 title="Attach @file to Right Agent Dock"
                 aria-label={`Attach ${entry.name} to Agent`}
                 onClick={() => {
-                  attachContextChip({
-                    id: `file:${entry.path}`,
-                    kind: "file",
-                    label: `@${entry.name}`,
-                    detail: entry.path,
-                  });
-                  pushToast("info", `Attached @${entry.name} to Agent context`);
-                  announce(`Attached ${entry.name} to Agent context`);
+                  void attachWorkspaceFileWithContent(entry.path);
                 }}
               >
                 <Paperclip size={11} aria-hidden="true" />
@@ -2225,14 +2320,10 @@ const SearchView: React.FC = () => {
           label: `Attach @${pathBasename(m.filePath)} to Agent`,
           icon: <Paperclip size={12} />,
           onSelect: () => {
-            setRightOpen(true);
-            attachContextChip({
-              id: `file:${m.filePath}`,
-              kind: "file",
-              label: `@${pathBasename(m.filePath)}`,
-              detail: `${m.relativePath}:${m.lineNumber}`,
+            void attachWorkspaceFileWithContent(m.filePath, {
+              lineNumber: m.lineNumber,
+              focusDock: true,
             });
-            pushToast("info", `Attached @${pathBasename(m.filePath)} to Agent`);
           },
         },
         { id: "div-1", divider: true },
@@ -2333,6 +2424,11 @@ const SearchView: React.FC = () => {
 
   useEffect(() => {
     searchSeqRef.current += 1;
+    setSearchCtx(null);
+    setPattern("");
+    setReplacement("");
+    setIncludeGlob("");
+    setExcludeGlob("");
     setResults([]);
     setHasSearched(false);
     setLastSearchMeta(null);
@@ -2432,6 +2528,16 @@ const SearchView: React.FC = () => {
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       if (normalizedModifiedPaths.length > 0) {
         const st = useWorkbenchStore.getState();
+        for (const tab of st.openTabs) {
+          if (
+            tab.kind === "diff" &&
+            !tab.checkpointId &&
+            tab.filePath &&
+            normalizedModifiedPaths.some((p) => pathsEqualCrossPlatform(tab.filePath!, p))
+          ) {
+            st.closeTab(tab.id);
+          }
+        }
         if (normalizedModifiedPaths.length <= 12) {
           for (const p of normalizedModifiedPaths) {
             void st.refreshFileSastDiagnostics(p);
@@ -3080,6 +3186,7 @@ const GitView: React.FC = () => {
   const {
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     gitSummary,
     gitRefreshNonce,
     checkpoints,
@@ -3111,6 +3218,7 @@ const GitView: React.FC = () => {
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       gitSummary: s.gitSummary,
       gitRefreshNonce: s.gitRefreshNonce,
       checkpoints: s.checkpoints,
@@ -3262,6 +3370,15 @@ const GitView: React.FC = () => {
     refreshSeqRef.current += 1;
     stashMutationSeqRef.current += 1;
     invalidateGuardScan();
+    setGitCtx(null);
+    setWorktrees([]);
+    setBranches([]);
+    setCommits([]);
+    setStashes([]);
+    setCommitMsg("");
+    setCreateBranchDraft("");
+    setNewBranch("");
+    setLoadingCommitHash(null);
     setPendingDiscard(null);
     setPendingRemoveWorktree(null);
     setPendingRevertCheckpointId(null);
@@ -3327,9 +3444,18 @@ const GitView: React.FC = () => {
   const enrichedCheckpoints = React.useMemo(
     () =>
       checkpoints
-        .filter((c) => !workspaceRoot || resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, c.filePath) !== null)
+        .filter(
+          (c) =>
+            !workspaceRoot ||
+            resolvePathWithinWorkspaceOrMounts(
+              workspaceRoot,
+              canonicalWorkspaceRoot,
+              mountedFolders,
+              c.filePath
+            ) !== null
+        )
         .map((c) => enrichCheckpointWithStats(c, workspaceRoot)),
-    [checkpoints, workspaceRoot]
+    [checkpoints, workspaceRoot, canonicalWorkspaceRoot, mountedFolders]
   );
   const activeCheckpointsCount = React.useMemo(
     () => enrichedCheckpoints.filter((e) => !e.checkpoint.reverted).length,
@@ -3699,7 +3825,18 @@ const GitView: React.FC = () => {
       const discardedPath = joinPath(targetRoot, relPath);
       await reloadOpenTabFromDisk(discardedPath);
       if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
-      void useWorkbenchStore.getState().refreshFileSastDiagnostics(discardedPath);
+      const stAfterDiscard = useWorkbenchStore.getState();
+      for (const tab of stAfterDiscard.openTabs) {
+        if (
+          tab.kind === "diff" &&
+          !tab.checkpointId &&
+          tab.filePath &&
+          pathsEqualCrossPlatform(tab.filePath, discardedPath)
+        ) {
+          stAfterDiscard.closeTab(tab.id);
+        }
+      }
+      void stAfterDiscard.refreshFileSastDiagnostics(discardedPath);
       await refresh(targetRoot);
       pushToast("info", `Discarded changes in ${relPath}`);
       announce(`Discarded changes in ${relPath}`);
@@ -3797,6 +3934,14 @@ const GitView: React.FC = () => {
     if (mountedRef.current) setGuardScanning(true);
     try {
       const staged = await ipc.getGitStagedDiff(startRoot);
+      if (
+        !mountedRef.current ||
+        guardScanSeqRef.current !== seq ||
+        useWorkbenchStore.getState().workspaceRoot !== startRoot
+      ) {
+        return null;
+      }
+      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
       if (
         !mountedRef.current ||
         guardScanSeqRef.current !== seq ||
@@ -4686,11 +4831,29 @@ const GitView: React.FC = () => {
                           id: "stage",
                           label: f.staged ? "Unstage File" : "Stage File",
                           icon: <Plus size={12} />,
-                          onSelect: () => {
-                            const action = f.staged
-                              ? ipc.unstageGitFile(workspaceRoot, f.path)
-                              : ipc.stageGitFile(workspaceRoot, f.path);
-                            void action.then(() => refresh()).catch(() => {});
+                          disabled: gitBusy,
+                          onSelect: async () => {
+                            const targetRoot = workspaceRoot;
+                            if (!targetRoot || gitBusyRef.current || gitBusy) return;
+                            gitBusyRef.current = true;
+                            setGitBusy(true);
+                            try {
+                              if (f.staged) {
+                                await ipc.unstageGitFile(targetRoot, f.path);
+                              } else {
+                                await ipc.stageGitFile(targetRoot, f.path);
+                              }
+                              if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
+                              invalidateGuardScan();
+                              await refresh(targetRoot);
+                            } catch (err) {
+                              if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                                pushToast("error", String(err));
+                              }
+                            } finally {
+                              gitBusyRef.current = false;
+                              if (mountedRef.current) setGitBusy(false);
+                            }
                           },
                         },
                         {
@@ -4698,14 +4861,7 @@ const GitView: React.FC = () => {
                           label: `Attach @${pathBasename(f.path)} to Agent`,
                           icon: <Paperclip size={12} />,
                           onSelect: () => {
-                            setRightOpen(true);
-                            attachContextChip({
-                              id: `file:${full}`,
-                              kind: "file",
-                              label: `@${pathBasename(f.path)}`,
-                              detail: f.path,
-                            });
-                            pushToast("info", `Attached @${pathBasename(f.path)} to Agent`);
+                            void attachWorkspaceFileWithContent(full, { focusDock: true });
                           },
                         },
                         { id: "div-1", divider: true },
@@ -5613,6 +5769,10 @@ const GitView: React.FC = () => {
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
               {worktrees.map((wt, wtIdx) => {
                 const wtConfirmId = `git-wt-remove-confirm-${wtIdx}`;
+                const isActiveWorktree = Boolean(
+                  (workspaceRoot && pathsEqualCrossPlatform(wt.path, workspaceRoot)) ||
+                    (canonicalWorkspaceRoot && pathsEqualCrossPlatform(wt.path, canonicalWorkspaceRoot))
+                );
                 return (
                 <React.Fragment key={wt.path}>
                   <div
@@ -5631,7 +5791,7 @@ const GitView: React.FC = () => {
                     <button
                       type="button"
                       className="search-hit-row"
-                      aria-current={wt.path === workspaceRoot ? "true" : undefined}
+                      aria-current={isActiveWorktree ? "true" : undefined}
                       onClick={() => openWorkspace(wt.path)}
                       title={`Switch workspace to ${wt.path}`}
                       style={{
@@ -5641,7 +5801,7 @@ const GitView: React.FC = () => {
                         borderRadius: 3,
                         textAlign: "left",
                         border: "none",
-                        color: wt.path === workspaceRoot ? "var(--accent-gold)" : "var(--ink-secondary)",
+                        color: isActiveWorktree ? "var(--accent-gold)" : "var(--ink-secondary)",
                         font: "inherit",
                         cursor: "pointer",
                         overflow: "hidden",
@@ -5651,7 +5811,7 @@ const GitView: React.FC = () => {
                     >
                       {wt.branch} {wt.isMain ? "(main)" : ""}
                     </button>
-                    {!wt.isMain && (
+                    {!wt.isMain && !isActiveWorktree && (
                       <button
                         ref={(el) => {
                           worktreeTrashRefs.current[wt.path] = el;
@@ -6209,6 +6369,7 @@ const EngagementView: React.FC = () => {
   const {
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     engagementName,
     scopeRules,
     findings,
@@ -6231,6 +6392,7 @@ const EngagementView: React.FC = () => {
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       engagementName: s.engagementName,
       scopeRules: s.scopeRules,
       findings: s.findings,
@@ -6946,9 +7108,14 @@ const EngagementView: React.FC = () => {
                         icon: <FileCode size={12} />,
                         onSelect: () => {
                           const fp = findingCtx.finding.filePath!;
-                          const confined = resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, fp);
+                          const confined = resolvePathWithinWorkspaceOrMounts(
+                            workspaceRoot,
+                            canonicalWorkspaceRoot,
+                            mountedFolders,
+                            fp
+                          );
                           if (!confined) {
-                            pushToast("error", "Finding file path is outside the active workspace root");
+                            pushToast("error", "Finding file path is outside the active workspace or mounted folders");
                             return;
                           }
                           openFileAtLine(confined, findingCtx.finding.lineNumber ?? 1);

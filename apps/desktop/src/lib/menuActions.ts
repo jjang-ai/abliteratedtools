@@ -83,7 +83,9 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
           return;
         }
         if (st.activeTabId) {
-          st.requestCloseTab(st.activeTabId);
+          const targetCloseId =
+            st.splitTabId && st.focusedEditorPane === "split" ? st.splitTabId : st.activeTabId;
+          st.requestCloseTab(targetCloseId);
         } else {
           st.setHarnessPeekOpen(false);
         }
@@ -94,7 +96,9 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
         return;
       }
       if (st.activeTabId) {
-        st.requestCloseTab(st.activeTabId);
+        const targetCloseId =
+          st.splitTabId && st.focusedEditorPane === "split" ? st.splitTabId : st.activeTabId;
+        st.requestCloseTab(targetCloseId);
       }
       return;
     case "reopen-closed-tab":

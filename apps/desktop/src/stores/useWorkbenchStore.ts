@@ -3413,7 +3413,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ) {
           return false;
         }
-        get().pushToast("error", `Failed opening image ${pathBasename(filePath)}: ${String(e)}`);
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/not found|no such file|enoent|does not exist|os error 2|os error 3/i.test(msg)) {
+          get().pruneRecentFile(filePath);
+        }
+        get().pushToast("error", `Failed opening image ${pathBasename(filePath)}: ${msg}`);
         return false;
       }
     }
@@ -3438,7 +3442,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ) {
           return false;
         }
-        get().pushToast("error", `Failed to open ${pathBasename(filePath)}: ${String(e)}`);
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/not found|no such file|enoent|does not exist|os error 2|os error 3/i.test(msg)) {
+          get().pruneRecentFile(filePath);
+        }
+        get().pushToast("error", `Failed to open ${pathBasename(filePath)}: ${msg}`);
         return false;
       }
     } else {
@@ -4809,7 +4817,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           if (c.kind === "file" && c.id.startsWith("file:")) {
             const up = mapPath(c.id.slice(5));
             if (up) {
-              return { ...c, id: `file:${up}`, label: pathBasename(up) };
+              const rel = s.workspaceRoot ? relativeToRoot(s.workspaceRoot, up) : up;
+              return { ...c, id: `file:${up}`, label: `@${pathBasename(up)}`, detail: rel };
+            }
+          } else if (c.kind === "image" && c.id.startsWith("img:")) {
+            const up = mapPath(c.id.slice(4));
+            if (up) {
+              const rel = s.workspaceRoot ? relativeToRoot(s.workspaceRoot, up) : up;
+              return { ...c, id: `img:${up}`, label: `IMG ${pathBasename(up)}`, detail: rel };
             }
           } else if (c.kind === "file" && c.id.startsWith("sel:")) {
             const rest = c.id.slice(4);
@@ -4818,10 +4833,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             const up = mapPath(origFp);
             if (up) {
               const suffix = colonLine ? `:${colonLine[1]}` : "";
+              const lineTagMatch = /\(L\d+(?:-L\d+)?\)$/.exec(c.detail);
+              const detailSuffix = lineTagMatch ? ` ${lineTagMatch[0]}` : "";
               return {
                 ...c,
                 id: `sel:${up}${suffix}`,
-                label: colonLine ? `${pathBasename(up)}:${colonLine[1]}` : pathBasename(up),
+                label: colonLine ? `@${pathBasename(up)}:${colonLine[1]}` : `@${pathBasename(up)}`,
+                detail: `${up}${detailSuffix}`,
               };
             }
           }

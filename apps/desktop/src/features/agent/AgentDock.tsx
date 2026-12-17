@@ -112,7 +112,12 @@ import {
 } from "@/lib/turnFileChanges";
 import { fuzzyScore } from "@/lib/fuzzyMatch";
 import { extractActiveMention, removeMentionToken } from "@/lib/mentionParser";
-import { isVirtualDiffPath, pathBasename, relativeToRoot, resolvePathWithinRoot } from "@/lib/pathUtils";
+import {
+  isVirtualDiffPath,
+  pathBasename,
+  relativeToRoot,
+  resolvePathWithinWorkspaceOrMounts,
+} from "@/lib/pathUtils";
 import { isImeComposing } from "@/lib/ime";
 import { extractUniqueOutputFileLinks } from "@/lib/terminalFileLinks";
 import { isMacPlatform } from "@/lib/platform";
@@ -416,6 +421,7 @@ export const AgentDock: React.FC<{
     rightWidth,
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     openTabs,
     activeTabId,
     activeEditorSelection,
@@ -516,6 +522,7 @@ export const AgentDock: React.FC<{
       rightWidth: s.rightWidth,
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       openTabs: s.openTabs,
       activeTabId: s.activeTabId,
       activeEditorSelection: s.activeEditorSelection,
@@ -667,6 +674,7 @@ export const AgentDock: React.FC<{
         toolCalls: readonly ToolCallCard[];
         cpSig: string;
         workspaceRoot: string;
+        mountedSig: string;
         threadId: string;
         summary: TurnFileChangesSummary;
       }
@@ -1163,6 +1171,7 @@ export const AgentDock: React.FC<{
   const turnFileChangesByMsgId = React.useMemo(() => {
     const out = new Map<string, TurnFileChangesSummary>();
     if (!workspaceRoot) return out;
+    const mountedSig = mountedFolders.map((m) => m.path).join("|");
     const cpById = buildTurnCheckpointMap(checkpoints, activeThread.id);
     const prevCache = turnChangesCacheRef.current;
     const nextCache = new Map<
@@ -1171,6 +1180,7 @@ export const AgentDock: React.FC<{
         toolCalls: readonly ToolCallCard[];
         cpSig: string;
         workspaceRoot: string;
+        mountedSig: string;
         threadId: string;
         summary: TurnFileChangesSummary;
       }
@@ -1191,6 +1201,7 @@ export const AgentDock: React.FC<{
         hit.toolCalls === m.toolCalls &&
         hit.cpSig === cpSig &&
         hit.workspaceRoot === workspaceRoot &&
+        hit.mountedSig === mountedSig &&
         hit.threadId === activeThread.id
       ) {
         summary = hit.summary;
@@ -1201,13 +1212,15 @@ export const AgentDock: React.FC<{
           workspaceRoot,
           activeThread.id,
           cpById,
-          canonicalWorkspaceRoot
+          canonicalWorkspaceRoot,
+          mountedFolders
         );
       }
       nextCache.set(m.id, {
         toolCalls: m.toolCalls,
         cpSig,
         workspaceRoot,
+        mountedSig,
         threadId: activeThread.id,
         summary,
       });
@@ -1217,7 +1230,7 @@ export const AgentDock: React.FC<{
     }
     turnChangesCacheRef.current = nextCache;
     return out;
-  }, [activeThread.messages, activeThread.id, checkpoints, workspaceRoot, canonicalWorkspaceRoot]);
+  }, [activeThread.messages, activeThread.id, checkpoints, workspaceRoot, canonicalWorkspaceRoot, mountedFolders]);
 
   const handleRevertTurnCheckpoints = async (msgId: string, checkpointIdsLifo: string[], revertKey: string) => {
     if (revertingTurnRef.current || useWorkbenchStore.getState().revertingCheckpoints || checkpointIdsLifo.length === 0) {
@@ -1947,12 +1960,17 @@ export const AgentDock: React.FC<{
     [activeRunId, activeThread, threads]
   );
 
-  // Deduplicated files modified by agent checkpoints in the active thread (confined to active workspace)
+  // Deduplicated files modified by agent checkpoints in the active thread (confined to active workspace or mounted folders)
   const threadChangedFiles = React.useMemo(() => {
     const seen = new Map<string, { cp: (typeof checkpoints)[number]; editCount: number }>();
     for (const cp of checkpoints) {
       if (cp.threadId !== activeThread.id) continue;
-      if (workspaceRoot && !resolvePathWithinRoot(workspaceRoot, cp.filePath)) continue;
+      if (
+        workspaceRoot &&
+        !resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, cp.filePath)
+      ) {
+        continue;
+      }
       const dedupKey = normalizePathDedupKey(cp.filePath);
       const existing = seen.get(dedupKey);
       if (existing) {
@@ -1965,7 +1983,7 @@ export const AgentDock: React.FC<{
       }
     }
     return Array.from(seen.values());
-  }, [checkpoints, activeThread.id, workspaceRoot]);
+  }, [checkpoints, activeThread.id, workspaceRoot, canonicalWorkspaceRoot, mountedFolders]);
 
   const runSlashCommand = (item: (typeof allSlashCommands)[number]) => {
     const isActionCmd =
@@ -2340,20 +2358,39 @@ export const AgentDock: React.FC<{
     }
     if (chip.id.startsWith("blame:")) {
       const m = chip.id.match(/^blame:(.+):(\d+)$/);
-      return Boolean(workspaceRoot && m && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+      return Boolean(
+        workspaceRoot &&
+          m &&
+          !isVirtualDiffPath(m[1]) &&
+          resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, m[1])
+      );
     }
     if (chip.id.startsWith("hunk:")) {
       const m = chip.id.match(/^hunk:(.+):(\d+)$/);
-      return Boolean(workspaceRoot && m && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+      return Boolean(
+        workspaceRoot &&
+          m &&
+          !isVirtualDiffPath(m[1]) &&
+          resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, m[1])
+      );
     }
     if (chip.id.startsWith("audit-radar:")) {
       const m = chip.id.match(/^audit-radar:[a-z-]+:(.+):(\d+)$/);
-      return Boolean(workspaceRoot && m && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+      return Boolean(
+        workspaceRoot &&
+          m &&
+          !isVirtualDiffPath(m[1]) &&
+          resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, m[1])
+      );
     }
     if (chip.id.startsWith("sast:") || chip.id.startsWith("sast-trace:")) {
       const m = chip.id.match(/^sast(?:-trace)?:(.+):(\d+)$/);
       if (m) {
-        return Boolean(workspaceRoot && !isVirtualDiffPath(m[1]) && resolvePathWithinRoot(workspaceRoot, m[1]));
+        return Boolean(
+          workspaceRoot &&
+            !isVirtualDiffPath(m[1]) &&
+            resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, m[1])
+        );
       }
     }
     if (chip.id.startsWith("refs:")) {
@@ -2369,7 +2406,10 @@ export const AgentDock: React.FC<{
       const sastLoc = /^(.+?):(\d+)(?:\s+—|$)/.exec(chip.detail);
       if (!sastLoc || !workspaceRoot) return false;
       const rawRef = sastLoc[1].trim();
-      return !isVirtualDiffPath(rawRef) && Boolean(resolvePathWithinRoot(workspaceRoot, rawRef));
+      return (
+        !isVirtualDiffPath(rawRef) &&
+        Boolean(resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, rawRef))
+      );
     }
     return (
       chip.kind === "http" ||
@@ -2426,7 +2466,12 @@ export const AgentDock: React.FC<{
     }
     if (chip.id.startsWith("audit-radar:")) {
       const match = chip.id.match(/^audit-radar:[a-z-]+:(.+):(\d+)$/);
-      if (match && workspaceRoot && !isVirtualDiffPath(match[1]) && resolvePathWithinRoot(workspaceRoot, match[1])) {
+      if (
+        match &&
+        workspaceRoot &&
+        !isVirtualDiffPath(match[1]) &&
+        resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, match[1])
+      ) {
         const lineNum = Math.max(1, parseInt(match[2], 10) || 1);
         void openWorkspaceFileRef(match[1], lineNum);
       }
@@ -2435,7 +2480,11 @@ export const AgentDock: React.FC<{
     if (chip.id.startsWith("sast:") || chip.id.startsWith("sast-trace:")) {
       const match = chip.id.match(/^sast(?:-trace)?:(.+):(\d+)$/);
       if (match) {
-        if (workspaceRoot && !isVirtualDiffPath(match[1]) && resolvePathWithinRoot(workspaceRoot, match[1])) {
+        if (
+          workspaceRoot &&
+          !isVirtualDiffPath(match[1]) &&
+          resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, match[1])
+        ) {
           const lineNum = Math.max(1, parseInt(match[2], 10) || 1);
           void openWorkspaceFileRef(match[1], lineNum);
         }
@@ -2477,7 +2526,10 @@ export const AgentDock: React.FC<{
       const sastLoc = /^(.+?):(\d+)(?:\s+—|$)/.exec(chip.detail);
       if (sastLoc && workspaceRoot) {
         const rawRef = sastLoc[1].trim();
-        if (!isVirtualDiffPath(rawRef) && resolvePathWithinRoot(workspaceRoot, rawRef)) {
+        if (
+          !isVirtualDiffPath(rawRef) &&
+          resolvePathWithinWorkspaceOrMounts(workspaceRoot, canonicalWorkspaceRoot, mountedFolders, rawRef)
+        ) {
           void openWorkspaceFileRef(rawRef, Math.max(1, Number.parseInt(sastLoc[2], 10) || 1));
         }
       }
@@ -3240,19 +3292,34 @@ export const AgentDock: React.FC<{
                 {isSelf ? "Jump to Card ↓" : "Review →"}
               </button>
               {pausedTc?.approvalId && (
-                <button
-                  type="button"
-                  className="code-action-btn"
-                  onClick={() => {
-                    resolveToolApproval(pausedTc.approvalId!, true);
-                    restoreFocusRaf(() => composerRef.current, undefined, {
-                      onlyIfDropped: true,
-                      preventScroll: true,
-                    });
-                  }}
-                >
-                  Allow Once
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="code-action-btn danger"
+                    onClick={() => {
+                      resolveToolApproval(pausedTc.approvalId!, false);
+                      restoreFocusRaf(() => composerRef.current, undefined, {
+                        onlyIfDropped: true,
+                        preventScroll: true,
+                      });
+                    }}
+                  >
+                    Deny
+                  </button>
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    onClick={() => {
+                      resolveToolApproval(pausedTc.approvalId!, true);
+                      restoreFocusRaf(() => composerRef.current, undefined, {
+                        onlyIfDropped: true,
+                        preventScroll: true,
+                      });
+                    }}
+                  >
+                    Allow Once
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -4912,7 +4979,10 @@ export const AgentDock: React.FC<{
                               id: "continue-auto",
                               label: "Switch to Full Auto & Continue",
                               icon: <Send size={12} />,
-                              disabled: Boolean(activeRunId),
+                              disabled:
+                                Boolean(activeRunId) ||
+                                Boolean(compactingThreadId) ||
+                                Boolean(compactingThreads[activeThread.id]),
                               onSelect: () => {
                                 updateActiveAgentConfig(
                                   { policy: "full-auto-lab", maxToolRounds: 0 },
@@ -5320,7 +5390,12 @@ export const AgentDock: React.FC<{
                     const canExpandDetails = tc.status !== "awaiting-approval" && hasDetails;
                     const isDetailsExpanded = canExpandDetails && detailsOpen;
                     const resolvedToolPath = tc.filePath
-                      ? resolvePathWithinRoot(workspaceRoot, tc.filePath)
+                      ? resolvePathWithinWorkspaceOrMounts(
+                          workspaceRoot,
+                          canonicalWorkspaceRoot,
+                          mountedFolders,
+                          tc.filePath
+                        )
                       : null;
                     const cpRecord = tc.checkpointId
                       ? checkpoints.find((c) => c.id === tc.checkpointId)
@@ -8611,6 +8686,35 @@ export const AgentDock: React.FC<{
               e.preventDefault();
               e.stopPropagation();
               const startRoot = workspaceRoot;
+              if (isImageFilePath(droppedPath)) {
+                void (async () => {
+                  try {
+                    let dataUrl: string | null = null;
+                    if (startRoot) {
+                      dataUrl = await ipc.readWorkspaceImageDataUrl(startRoot, droppedPath).catch(() => null);
+                    }
+                    if (!dataUrl) {
+                      dataUrl = await ipc.readDroppedImageDataUrl(droppedPath);
+                    }
+                    if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                    const rel = startRoot ? relativeToRoot(startRoot, droppedPath) : pathBasename(droppedPath);
+                    attachContextChip({
+                      id: `img:${droppedPath}`,
+                      kind: "image",
+                      label: `IMG ${pathBasename(droppedPath)}`,
+                      detail: rel,
+                      imageDataUrl: dataUrl,
+                      payload: `[Attached image: ${rel}]`,
+                    });
+                    pushToast("info", `Attached image ${pathBasename(droppedPath)} to context`);
+                  } catch {
+                    if (mountedRef.current) {
+                      pushToast("error", `Could not read dropped image ${pathBasename(droppedPath)}`);
+                    }
+                  }
+                })();
+                return;
+              }
               void ipc
                 .readFileText(droppedPath)
                 .then((content) => {
