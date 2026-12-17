@@ -3020,12 +3020,13 @@ fn execute_checkpoint_disk_revert(
 fn check_checkpoint_external_modification(
     target: &std::path::Path,
     chk: &CheckpointRecord,
+    expect_missing: bool,
 ) -> Result<(), String> {
-    if chk.tool_name == "fs_delete_file" {
+    if expect_missing {
         return match std::fs::symlink_metadata(target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Ok(_) => Err(format!(
-                "EXTERNAL_MODIFICATION: '{}' was recreated on disk after checkpoint {} deleted it. Pass force=true to overwrite current changes.",
+                "EXTERNAL_MODIFICATION: '{}' exists on disk after checkpoint {} removed/moved it. Pass force=true to overwrite current changes.",
                 chk.file_path, chk.id
             )),
             Err(e) => Err(format!(
@@ -3083,9 +3084,73 @@ async fn revert_checkpoint(
             }
             let linked_target =
                 validate_checkpoint_revert_target(&linked_chk.file_path, workspace_root.as_deref())?;
+            let is_move_src = |c: &CheckpointRecord, partner: &CheckpointRecord| -> bool {
+                if c.tool_name == "fs_move_file_src" {
+                    return true;
+                }
+                if partner.tool_name == "fs_move_file_src" {
+                    return false;
+                }
+                // Legacy move pair fallback (both recorded as "fs_move_file")
+                c.tool_name == "fs_move_file"
+                    && c.after_content.is_empty()
+                    && c.before_content.is_some()
+                    && (partner.before_content.is_none() || !partner.after_content.is_empty())
+            };
+            let primary_is_src = is_move_src(&chk, &linked_chk);
+            let linked_is_src = is_move_src(&linked_chk, &chk);
+            let same_case_alias =
+                abliterated_platform::paths_equal_platform(&primary_target, &linked_target);
             if !force_overwrite {
-                check_checkpoint_external_modification(&primary_target, &chk)?;
-                check_checkpoint_external_modification(&linked_target, &linked_chk)?;
+                if same_case_alias {
+                    // On case-insensitive filesystems (macOS/Windows), case-only renames alias
+                    // the exact same file; validate only the destination half's content.
+                    let (dst_target, dst_chk) = if primary_is_src && !linked_is_src {
+                        (&linked_target, &linked_chk)
+                    } else {
+                        (&primary_target, &chk)
+                    };
+                    check_checkpoint_external_modification(dst_target, dst_chk, false)?;
+                } else {
+                    check_checkpoint_external_modification(&primary_target, &chk, primary_is_src)?;
+                    check_checkpoint_external_modification(&linked_target, &linked_chk, linked_is_src)?;
+                }
+            }
+            if same_case_alias {
+                let (src_chk_ref, src_target_ref, dst_chk_ref, dst_target_ref) =
+                    if primary_is_src && !linked_is_src {
+                        (&chk, &primary_target, &linked_chk, &linked_target)
+                    } else {
+                        (&linked_chk, &linked_target, &chk, &primary_target)
+                    };
+                if !db.claim_checkpoint_for_revert(&src_chk_ref.id)? {
+                    return Err("Checkpoint was already reverted".into());
+                }
+                if !db.claim_checkpoint_for_revert(&dst_chk_ref.id)? {
+                    let _ = db.unmark_checkpoint_reverted(&src_chk_ref.id);
+                    return Err("Linked checkpoint was already reverted".into());
+                }
+                if src_target_ref != dst_target_ref {
+                    if let Err(e) = std::fs::rename(dst_target_ref, src_target_ref) {
+                        let _ = db.unmark_checkpoint_reverted(&src_chk_ref.id);
+                        let _ = db.unmark_checkpoint_reverted(&dst_chk_ref.id);
+                        return Err(format!("Failed reverting case-only rename: {e}"));
+                    }
+                }
+                if let Err(err) = execute_checkpoint_disk_revert(
+                    src_target_ref,
+                    src_chk_ref.before_content.as_deref(),
+                ) {
+                    if src_target_ref != dst_target_ref {
+                        let _ = std::fs::rename(src_target_ref, dst_target_ref);
+                    }
+                    let _ = db.unmark_checkpoint_reverted(&src_chk_ref.id);
+                    let _ = db.unmark_checkpoint_reverted(&dst_chk_ref.id);
+                    return Err(err);
+                }
+                let mut updated = chk;
+                updated.reverted = true;
+                return Ok(updated);
             }
             // Order so the file being restored (before_content.is_some()) executes FIRST,
             // before any destination deletion (before_content.is_none()).
@@ -3159,7 +3224,9 @@ async fn revert_checkpoint(
         }
 
         if !force_overwrite {
-            check_checkpoint_external_modification(&primary_target, &chk)?;
+            let expect_missing =
+                chk.tool_name == "fs_delete_file" || chk.tool_name == "fs_move_file_src";
+            check_checkpoint_external_modification(&primary_target, &chk, expect_missing)?;
         }
 
         // Atomically claim the revert in SQLite before mutating disk so concurrent callers cannot race

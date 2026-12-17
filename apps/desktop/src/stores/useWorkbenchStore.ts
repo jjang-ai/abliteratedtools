@@ -10361,7 +10361,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               ...collectDescendantThreadIds(curS.threads, ev.threadId),
             ]);
             const anc = collectAncestorChainIds(curS.threads, ev.threadId);
-            const fam = new Set<string>([...rustUpdated, ...anc]);
+            const rootTid = anc[anc.length - 1] ?? ev.threadId;
+            const fam = new Set<string>([
+              ...rustUpdated,
+              ...anc,
+              ...collectDescendantThreadIds(curS.threads, rootTid),
+            ]);
             for (const sw of curS.swarmSessions) {
               if (anc.some((cid) => sw.coordinatorThreadId === cid || sw.lanes.some((l) => l.threadId === cid))) {
                 for (const d of collectDescendantThreadIds(curS.threads, sw.coordinatorThreadId)) fam.add(d);
@@ -10388,7 +10393,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               ...collectDescendantThreadIds(curS.threads, ev.threadId),
             ]);
             const anc = collectAncestorChainIds(curS.threads, ev.threadId);
-            const fam = new Set<string>([...rustUpdated, ...anc]);
+            const rootTid = anc[anc.length - 1] ?? ev.threadId;
+            const fam = new Set<string>([
+              ...rustUpdated,
+              ...anc,
+              ...collectDescendantThreadIds(curS.threads, rootTid),
+            ]);
             for (const sw of curS.swarmSessions) {
               if (anc.some((cid) => sw.coordinatorThreadId === cid || sw.lanes.some((l) => l.threadId === cid))) {
                 for (const d of collectDescendantThreadIds(curS.threads, sw.coordinatorThreadId)) fam.add(d);
@@ -10417,11 +10427,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             get().updateSettings({ defaultExecutionPolicy: val }, { skipBackendSync: true });
             const curS = get();
             const anc = collectAncestorChainIds(curS.threads, ev.threadId);
+            const rootTid = anc[anc.length - 1] ?? ev.threadId;
             const affectedList = Array.isArray(p.affectedThreadIds)
               ? p.affectedThreadIds.filter((x): x is string => typeof x === "string")
               : [ev.threadId, ...collectDescendantThreadIds(curS.threads, ev.threadId)];
             const rustAffectedSet = new Set(affectedList);
-            const affectedSet = new Set([...rustAffectedSet, ...anc]);
+            const affectedSet = new Set([
+              ...rustAffectedSet,
+              ...anc,
+              ...collectDescendantThreadIds(curS.threads, rootTid),
+            ]);
             for (const sw of curS.swarmSessions) {
               if (anc.some((cid) => sw.coordinatorThreadId === cid || sw.lanes.some((l) => l.threadId === cid))) {
                 for (const d of collectDescendantThreadIds(curS.threads, sw.coordinatorThreadId)) affectedSet.add(d);

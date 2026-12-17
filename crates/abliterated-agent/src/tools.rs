@@ -354,12 +354,13 @@ fn mounted_folders_store() -> &'static Mutex<HashMap<PathBuf, Vec<MountedWorkspa
                             let norm = abliterated_platform::normalize_path_for_compare(&canon);
                             if canon.is_dir()
                                 && !is_sensitive_home_credential_target(&norm)
-                                && !abliterated_platform::is_protected_credential_path(&canon)
-                                && !abliterated_platform::is_ancestor_of_any_dir(&canon, &protected)
+                                && !abliterated_platform::is_protected_credential_path(&norm)
+                                && !abliterated_platform::is_ancestor_of_any_dir(&norm, &protected)
                                 && !is_forbidden_mount_root(&norm)
+                                && !valid.iter().any(|existing| paths_equal_platform(&existing.path, &norm))
                             {
                                 valid.push(MountedWorkspaceFolder {
-                                    path: canon,
+                                    path: norm,
                                     writable: e.writable,
                                 });
                             }
@@ -4559,7 +4560,7 @@ pub async fn execute_tool(
                     Ok(dest) => {
                         let chk_id = if let Some(ref text) = src_before {
                             let src_chk = db.as_ref().and_then(|d| {
-                                d.record_checkpoint_in_workspace(&tid, &ws_root, &full_from, "fs_move_file", Some(text), "").ok()
+                                d.record_checkpoint_in_workspace(&tid, &ws_root, &full_from, "fs_move_file_src", Some(text), "").ok()
                             });
                             let dst_chk = db.as_ref().and_then(|d| {
                                 d.record_checkpoint_in_workspace(&tid, &ws_root, &dest, "fs_move_file", dst_before.as_deref(), text).ok()
@@ -6296,8 +6297,7 @@ pub async fn execute_tool(
                                 }
                             }
                         }
-                    }
-                    if let Ok(tg) = thread_http_sessions().lock() {
+                    } else if let Ok(tg) = thread_http_sessions().lock() {
                         if let Some(tm) = tg.get(thread_id) {
                             for (k, v) in tm {
                                 merged.insert(k.clone(), (v.clone(), "thread"));
