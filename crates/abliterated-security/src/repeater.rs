@@ -1202,6 +1202,9 @@ fn extract_raw_request_target(raw_url: &str) -> Result<String, String> {
         Some(idx) => no_frag[idx..].to_string(),
         None => "/".to_string(),
     };
+    if target.split('?').next().unwrap_or(&target).contains('\\') {
+        return Err("Raw request target path cannot contain '\\' delimiter".to_string());
+    }
     if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("Raw request target contains whitespace or control bytes".to_string());
     }
@@ -1977,6 +1980,10 @@ mod tests {
         assert!(
             extract_raw_request_target("https:///api.target.com/public").is_err(),
             "triple-slash scheme authority must fail closed"
+        );
+        assert!(
+            extract_raw_request_target(r"https://api.target.com/admin/a\../../delete").is_err(),
+            "backslash inside raw-wire path before '?' must fail closed"
         );
 
         // M2: 100 Continue + keep-alive server (does not close socket) returns immediately on Content-Length

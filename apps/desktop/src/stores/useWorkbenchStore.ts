@@ -555,6 +555,7 @@ let confirmCloseCancelled = false;
 let checkpointRedoInFlight = false;
 let fuzzBatchSeq = 0;
 let turnCheckpointsRefreshSeq = 0;
+const pendingDismissTurnCheckpoints = new Map<string, number>();
 
 function hasPendingNonEditorBlockers(
   pending: NonNullable<WorkbenchState["pendingCloseConfirm"]>
@@ -14520,8 +14521,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const st = get();
       const map: Record<string, TurnCheckpointRecord> = {};
       for (const rec of list) {
-        // Never surface a Resume checkpoint for a thread that is still actively running or compacting.
-        if (st.activeRunIdsByThread[rec.threadId] || st.compactingThreads[rec.threadId]) {
+        // Never surface a Resume checkpoint for an actively running/compacting thread or one with an in-flight dismiss.
+        if (
+          st.activeRunIdsByThread[rec.threadId] ||
+          st.compactingThreads[rec.threadId] ||
+          (pendingDismissTurnCheckpoints.get(`${root}\0${rec.threadId}`) ?? 0) > 0
+        ) {
           continue;
         }
         map[rec.threadId] = rec;
@@ -14542,7 +14547,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return { turnCheckpointsByThread: next };
     });
     if (root && isTauriRuntime()) {
-      await ipc.clearTurnCheckpoint(root, threadId).catch(() => {});
+      const dismissKey = `${root}\0${threadId}`;
+      pendingDismissTurnCheckpoints.set(
+        dismissKey,
+        (pendingDismissTurnCheckpoints.get(dismissKey) ?? 0) + 1
+      );
+      try {
+        await ipc.clearTurnCheckpoint(root, threadId).catch(() => {});
+      } finally {
+        const rem = (pendingDismissTurnCheckpoints.get(dismissKey) ?? 1) - 1;
+        if (rem <= 0) pendingDismissTurnCheckpoints.delete(dismissKey);
+        else pendingDismissTurnCheckpoints.set(dismissKey, rem);
+      }
     }
   },
 
