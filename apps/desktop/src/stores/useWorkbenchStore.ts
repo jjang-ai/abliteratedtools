@@ -14509,6 +14509,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       set({ turnCheckpointsByThread: {} });
       return;
     }
+    const dismissedBeforeFetch = new Set(pendingDismissTurnCheckpoints.keys());
     try {
       const list = await ipc.listTurnCheckpoints(root);
       if (
@@ -14521,11 +14522,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const st = get();
       const map: Record<string, TurnCheckpointRecord> = {};
       for (const rec of list) {
-        // Never surface a Resume checkpoint for an actively running/compacting thread or one with an in-flight dismiss.
+        const dismissKey = `${root}\0${rec.threadId}`;
+        // Never surface a Resume checkpoint for an actively running/compacting thread or one dismissed before/during fetch.
         if (
           st.activeRunIdsByThread[rec.threadId] ||
           st.compactingThreads[rec.threadId] ||
-          (pendingDismissTurnCheckpoints.get(`${root}\0${rec.threadId}`) ?? 0) > 0
+          dismissedBeforeFetch.has(dismissKey) ||
+          (pendingDismissTurnCheckpoints.get(dismissKey) ?? 0) > 0
         ) {
           continue;
         }
