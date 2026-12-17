@@ -140,10 +140,6 @@ fn shared_repeater_client(insecure_tls: bool) -> Result<&'static reqwest::Client
     Ok(REPEATER_CLIENT.get_or_init(|| built))
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepeaterRequest {
@@ -153,7 +149,7 @@ pub struct RepeaterRequest {
     pub body: Option<String>,
     pub enforce_scope: bool,
     pub scope_rules: Vec<ScopeRule>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mandatory_scope_attestation: bool,
     #[serde(default)]
     pub insecure_tls: bool,
@@ -187,7 +183,7 @@ pub struct BatchTestRequest {
     pub payloads: Vec<String>,
     pub enforce_scope: bool,
     pub scope_rules: Vec<ScopeRule>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mandatory_scope_attestation: bool,
     #[serde(default)]
     pub insecure_tls: bool,

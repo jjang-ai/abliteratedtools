@@ -3344,6 +3344,9 @@ pub struct InlineStreamTagFilter {
     active_reasoning_close: Option<&'static str>,
     suppress_tool_markup: bool,
     emitted_live_reasoning: bool,
+    live_emitted_reasoning: String,
+    in_code_fence: bool,
+    at_line_start: bool,
 }
 
 impl Default for InlineStreamTagFilter {
@@ -3359,11 +3362,51 @@ impl InlineStreamTagFilter {
             active_reasoning_close: None,
             suppress_tool_markup: false,
             emitted_live_reasoning: false,
+            live_emitted_reasoning: String::new(),
+            in_code_fence: false,
+            at_line_start: true,
         }
     }
 
     pub fn emitted_live_reasoning(&self) -> bool {
         self.emitted_live_reasoning
+    }
+
+    pub fn live_emitted_reasoning(&self) -> &str {
+        &self.live_emitted_reasoning
+    }
+
+    /// Scans `text` to advance `in_code_fence` / `at_line_start` state cleanly across chunk boundaries
+    /// (so Markdown triple-backtick code blocks showing `<tool_call>` or `<think>` examples never
+    /// suppress live text or get falsely routed into the Thinking drawer).
+    fn advance_fence_state(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.at_line_start {
+                let mut j = i;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j + 2 < bytes.len() && bytes[j] == b'`' && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
+                    self.in_code_fence = !self.in_code_fence;
+                    self.at_line_start = false;
+                    i = j + 3;
+                    continue;
+                }
+                if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                    self.at_line_start = false;
+                }
+                i = j;
+                if i >= bytes.len() {
+                    break;
+                }
+            }
+            if bytes[i] == b'\n' {
+                self.at_line_start = true;
+            }
+            i += 1;
+        }
     }
 
     /// Consumes a raw streaming text chunk and returns `(visible_text_delta, reasoning_delta)`.
@@ -3419,9 +3462,36 @@ impl InlineStreamTagFilter {
 
         loop {
             if let Some(close_tag) = self.active_reasoning_close {
-                if let Some(pos) = self.pending.find(close_tag) {
+                let close_pos = self.pending.find(close_tag);
+                let mut earliest_tool_in_reason: Option<usize> = None;
+                for &m in LIVE_SUPPRESS_PREFIXES {
+                    if let Some(pos) = self.pending.find(m) {
+                        if earliest_tool_in_reason.is_none_or(|best| pos < best) {
+                            earliest_tool_in_reason = Some(pos);
+                        }
+                    }
+                }
+                let c_pos = close_pos.unwrap_or(usize::MAX);
+                let t_pos = earliest_tool_in_reason.unwrap_or(usize::MAX);
+                // If an open-weight model omits `</think>` before `<tool_call>`, close reasoning and
+                // immediately suppress raw tool XML so it never leaks into the Thinking UI!
+                if t_pos < c_pos && t_pos < usize::MAX {
+                    if t_pos > 0 {
+                        let seg = &self.pending[..t_pos];
+                        out_reasoning.push_str(seg);
+                        self.live_emitted_reasoning.push_str(seg);
+                        self.emitted_live_reasoning = true;
+                    }
+                    self.pending.clear();
+                    self.active_reasoning_close = None;
+                    self.suppress_tool_markup = true;
+                    break;
+                }
+                if let Some(pos) = close_pos {
                     if pos > 0 {
-                        out_reasoning.push_str(&self.pending[..pos]);
+                        let seg = &self.pending[..pos];
+                        out_reasoning.push_str(seg);
+                        self.live_emitted_reasoning.push_str(seg);
                         self.emitted_live_reasoning = true;
                     }
                     let rest = self.pending[pos + close_tag.len()..]
@@ -3429,18 +3499,81 @@ impl InlineStreamTagFilter {
                         .to_string();
                     self.pending = rest;
                     self.active_reasoning_close = None;
+                    self.at_line_start = true;
                     continue;
                 }
-                // Keep up to `close_tag.len() - 1` trailing bytes that could start `close_tag`.
-                let hold = trailing_partial_prefix_len(&self.pending, &[close_tag]);
+                // Keep trailing bytes that could start `close_tag` OR a tool-call prefix.
+                let mut hold = trailing_partial_prefix_len(&self.pending, &[close_tag]);
+                hold = hold.max(trailing_partial_prefix_len(&self.pending, LIVE_SUPPRESS_PREFIXES));
                 let emit_end = self.pending.len().saturating_sub(hold);
                 if emit_end > 0 {
-                    out_reasoning.push_str(&self.pending[..emit_end]);
+                    let seg = &self.pending[..emit_end];
+                    out_reasoning.push_str(seg);
+                    self.live_emitted_reasoning.push_str(seg);
                     self.emitted_live_reasoning = true;
                     self.pending.drain(..emit_end);
                 }
                 break;
             }
+
+            // Inside a Markdown fenced code block (` ``` `): emit text literally until the closing fence,
+            // holding only a potential partial line-start fence marker (` `` ` or `\n`` `).
+            if self.in_code_fence {
+                if let Some(nl_pos) = self.pending.find('\n') {
+                    let line_end = nl_pos + 1;
+                    let seg = self.pending[..line_end].to_string();
+                    self.pending.drain(..line_end);
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
+                    continue;
+                }
+                let trimmed = self.pending.trim_start_matches([' ', '\t']);
+                if self.at_line_start && (trimmed == "`" || trimmed == "``") {
+                    break;
+                }
+                if self.at_line_start && trimmed.starts_with("```") {
+                    let seg = std::mem::take(&mut self.pending);
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
+                    continue;
+                }
+                let seg = std::mem::take(&mut self.pending);
+                self.advance_fence_state(&seg);
+                out_text.push_str(&seg);
+                break;
+            }
+
+            // Check if a Markdown code fence opens in `self.pending` BEFORE any tag!
+            let earliest_fence: Option<usize> = {
+                let bytes = self.pending.as_bytes();
+                let mut found = None;
+                let mut i = 0usize;
+                let mut line_start = self.at_line_start;
+                while i < bytes.len() {
+                    if line_start {
+                        let mut j = i;
+                        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                            j += 1;
+                        }
+                        if j + 2 < bytes.len() && bytes[j] == b'`' && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
+                            found = Some(j);
+                            break;
+                        }
+                        if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                            line_start = false;
+                        }
+                        i = j;
+                        if i >= bytes.len() {
+                            break;
+                        }
+                    }
+                    if bytes[i] == b'\n' {
+                        line_start = true;
+                    }
+                    i += 1;
+                }
+                found
+            };
 
             // Find earliest Harmony final leader, reasoning opener, OR tool suppression opener
             // in `self.pending` and dispatch strictly by minimum byte offset so coalesced
@@ -3474,14 +3607,25 @@ impl InlineStreamTagFilter {
                 }
             }
 
+            let f_pos = earliest_fence.unwrap_or(usize::MAX);
             let l_pos = earliest_leader.map(|(p, _)| p).unwrap_or(usize::MAX);
             let r_pos = earliest_reason.map(|(p, _, _)| p).unwrap_or(usize::MAX);
             let t_pos = earliest_tool.unwrap_or(usize::MAX);
 
+            if f_pos < usize::MAX && f_pos <= l_pos && f_pos <= r_pos && f_pos <= t_pos {
+                let end = f_pos + 3;
+                let seg = self.pending[..end].to_string();
+                self.pending.drain(..end);
+                self.advance_fence_state(&seg);
+                out_text.push_str(&seg);
+                continue;
+            }
             if l_pos < usize::MAX && l_pos <= r_pos && l_pos <= t_pos {
                 let (pos, leader) = earliest_leader.unwrap();
                 if pos > 0 {
-                    out_text.push_str(&self.pending[..pos]);
+                    let seg = self.pending[..pos].to_string();
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
                 }
                 self.pending.drain(..pos + leader.len());
                 continue;
@@ -3489,7 +3633,9 @@ impl InlineStreamTagFilter {
             if r_pos < usize::MAX && r_pos <= t_pos {
                 let (pos, o_tag, c_tag) = earliest_reason.unwrap();
                 if pos > 0 {
-                    out_text.push_str(&self.pending[..pos]);
+                    let seg = self.pending[..pos].to_string();
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
                 }
                 self.pending.drain(..pos + o_tag.len());
                 self.active_reasoning_close = Some(c_tag);
@@ -3497,7 +3643,9 @@ impl InlineStreamTagFilter {
             }
             if t_pos < usize::MAX {
                 if t_pos > 0 {
-                    out_text.push_str(&self.pending[..t_pos]);
+                    let seg = self.pending[..t_pos].to_string();
+                    self.advance_fence_state(&seg);
+                    out_text.push_str(&seg);
                 }
                 self.pending.clear();
                 self.suppress_tool_markup = true;
@@ -3507,6 +3655,7 @@ impl InlineStreamTagFilter {
                 let mut hold = trailing_partial_prefix_len(
                     &self.pending,
                     &[
+                        "```",
                         "<think>",
                         "<thinking>",
                         "[THINK]",
@@ -3551,7 +3700,9 @@ impl InlineStreamTagFilter {
                     }
                     let emit_end = self.pending.len().saturating_sub(hold);
                     if emit_end > 0 {
-                        out_text.push_str(&self.pending[..emit_end]);
+                        let seg = self.pending[..emit_end].to_string();
+                        self.advance_fence_state(&seg);
+                        out_text.push_str(&seg);
                         self.pending.drain(..emit_end);
                     }
                     break;
@@ -3568,9 +3719,11 @@ impl InlineStreamTagFilter {
         }
         let rem = std::mem::take(&mut self.pending);
         if self.active_reasoning_close.is_some() {
+            self.live_emitted_reasoning.push_str(&rem);
             self.emitted_live_reasoning = true;
             (String::new(), rem)
         } else {
+            self.advance_fence_state(&rem);
             (rem, String::new())
         }
     }
@@ -4011,6 +4164,19 @@ fn normalize_tool_args_aliases(tool_name: &str, map: &mut serde_json::Map<String
         "headless_browser" => {
             copy_alias(map, "timeout_secs", &["timeout", "timeout_seconds"]);
         }
+        "web3_rpc_call" => {
+            copy_alias(map, "rpc_url", &["url", "endpoint", "rpc", "node_url"]);
+            copy_alias(map, "method", &["rpc_method", "action"]);
+            copy_alias(map, "timeout_secs", &["timeout", "timeout_seconds"]);
+        }
+        "web3_crypto_toolkit" => {
+            copy_alias(map, "operation", &["op", "action", "mode", "tool"]);
+            copy_alias(map, "input", &["signature", "hex", "data", "address", "payload", "value"]);
+        }
+        "web3_invariant_scaffold" => {
+            copy_alias(map, "framework", &["tool", "harness", "engine"]);
+            copy_alias(map, "contract_name", &["contract", "target", "name", "protocol"]);
+        }
         "spawn_subagent_task" => {
             copy_alias(map, "objective", &["prompt", "task", "instruction", "goal"]);
         }
@@ -4029,6 +4195,7 @@ fn allows_null_zero_args(tool_name: &str) -> bool {
             | "scope_list_rules"
             | "workspace_sbom"
             | "web3_detect_stack"
+            | "web3_security_scan"
             | "run_sast_scan"
             | "audit_surface_radar"
             | "fs_list_dir"

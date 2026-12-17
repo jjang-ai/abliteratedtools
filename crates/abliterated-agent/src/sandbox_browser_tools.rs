@@ -569,9 +569,21 @@ impl Drop for PgKillGuard {
                 .name("ablit-container-rm".into())
                 .spawn(move || {
                     let mut rm_cmd = std::process::Command::new(&bin);
-                    let bin_str = bin.to_string_lossy();
-                    if let Some(host_uri) = abliterated_platform::detect_container_socket_host(&bin_str) {
-                        rm_cmd.env(abliterated_platform::container_socket_env_var(&bin_str), host_uri);
+                    let bin_str = bin.to_string_lossy().to_ascii_lowercase();
+                    let is_docker = bin_str.contains("docker");
+                    let runtime_hint = if is_docker { "docker" } else { "podman" };
+                    let env_key = abliterated_platform::container_socket_env_var(runtime_hint);
+                    let has_explicit_socket = std::env::var(env_key)
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                        || (is_docker
+                            && std::env::var("DOCKER_CONTEXT")
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false));
+                    if !has_explicit_socket {
+                        if let Some(host_uri) = abliterated_platform::detect_container_socket_host(runtime_hint) {
+                            rm_cmd.env(env_key, host_uri);
+                        }
                     }
                     let _ = rm_cmd
                         .args(["rm", "-f", &cname])

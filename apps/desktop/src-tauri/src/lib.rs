@@ -280,6 +280,21 @@ fn resolve_safe_default_workspace(cwd: Option<std::path::PathBuf>, home_dir: &st
 }
 
 #[tauri::command]
+async fn consume_launch_workspace() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let candidate = launch_workspace_slot().lock().ok().and_then(|mut slot| slot.take());
+        candidate.filter(|ws| {
+            !ws.trim().is_empty()
+                && std::path::Path::new(ws).is_dir()
+                && !is_protected_credential_path(std::path::Path::new(ws))
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
 async fn get_default_workspace() -> String {
     tauri::async_runtime::spawn_blocking(|| {
         if let Ok(slot) = launch_workspace_slot().lock() {
@@ -1417,7 +1432,7 @@ fn evaluate_scope_target(
     rules: Vec<ScopeRule>,
     mandatory_scope_attestation: Option<bool>,
 ) -> ScopeDecision {
-    scope::evaluate_scope_with_policy(&target, &rules, mandatory_scope_attestation.unwrap_or(true))
+    scope::evaluate_scope_with_policy(&target, &rules, mandatory_scope_attestation.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -1470,6 +1485,27 @@ async fn run_sast_scan(root_path: String, sub_path: Option<String>) -> Result<Ve
     })
     .await
     .map_err(|e| format!("SAST scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_web3_security_scan(
+    root_path: String,
+    sub_path: Option<String>,
+    family: Option<String>,
+    include_tests: Option<bool>,
+) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        abliterated_agent::web3_tools::scan_workspace_web3_diagnostics(
+            &root_path,
+            sub_path.as_deref(),
+            family.as_deref().unwrap_or("all"),
+            include_tests.unwrap_or(false),
+            120,
+        )
+    })
+    .await
+    .map_err(|e| format!("Web3 security scan task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1556,9 +1592,12 @@ async fn start_local_proxy(
     mandatory_scope_attestation: Option<bool>,
     seq: Option<u64>,
 ) -> Result<String, String> {
-    if let Some(mand) = mandatory_scope_attestation {
-        state.proxy.set_mandatory_scope_attestation(mand);
-    }
+    let effective_mand = mandatory_scope_attestation.unwrap_or_else(|| {
+        state
+            .agent_runs
+            .effective_mandatory_scope_attestation_for(workspace_root.as_deref())
+    });
+    state.proxy.set_mandatory_scope_attestation(effective_mand);
     let applied = state
         .agent_runs
         .set_live_scope_rules_for(workspace_root.as_deref(), seq, Some(scope_rules.clone()));
@@ -1943,9 +1982,7 @@ async fn plan_agent_swarm(
     state: State<'_, AppState>,
     req: SwarmPlanRequest,
 ) -> Result<SwarmPlanResponse, String> {
-    if !req.workspace_root.trim().is_empty() {
-        assert_not_protected_credential_path_async(req.workspace_root.clone()).await?;
-    }
+    // Register `run_id` BEFORE awaiting async path validation so immediate Stop clicks are never lost.
     let reg_id = req
         .run_id
         .as_deref()
@@ -1954,10 +1991,23 @@ async fn plan_agent_swarm(
         .map(String::from);
     if let Some(ref rid) = reg_id {
         let cancel_rx = state.agent_runs.register(rid);
+        if *cancel_rx.borrow() {
+            state.agent_runs.unregister(rid);
+            return Err("Swarm planning cancelled".to_string());
+        }
+        if !req.workspace_root.trim().is_empty() {
+            if let Err(e) = assert_not_protected_credential_path_async(req.workspace_root.clone()).await {
+                state.agent_runs.unregister(rid);
+                return Err(e);
+            }
+        }
         let res = abliterated_agent::swarm::plan_swarm_lanes_cancellable(req, cancel_rx).await;
         state.agent_runs.unregister(rid);
         res
     } else {
+        if !req.workspace_root.trim().is_empty() {
+            assert_not_protected_credential_path_async(req.workspace_root.clone()).await?;
+        }
         plan_swarm_lanes(req).await
     }
 }
@@ -3170,6 +3220,7 @@ fn build_native_app_menu(
                 None::<&str>,
             )?,
             &MenuItem::with_id(app, "agent:stop", "Stop Active Agent Run", true, None::<&str>)?,
+            &MenuItem::with_id(app, "agent:stop-swarms", "Stop All Active Swarms", true, None::<&str>)?,
         ],
     )?;
 
@@ -3398,6 +3449,7 @@ pub fn run() {
             watch_workspace,
             stop_workspace_watcher,
             get_default_workspace,
+            consume_launch_workspace,
             list_directory,
             list_workspace_files,
             read_file_text,
@@ -3481,6 +3533,7 @@ pub fn run() {
             run_http_batch,
             cancel_http_batch,
             run_sast_scan,
+            run_web3_security_scan,
             append_sast_ignore_rule,
             filter_diagnostics_by_ignore,
             export_report,

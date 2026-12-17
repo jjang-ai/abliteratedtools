@@ -721,10 +721,58 @@ pub(crate) fn record_http_session_jar(
     }
 }
 
-/// Checks whether the workspace or user objective relates to Web3 / smart contracts so non-Web3
-/// coding and Web2 pentesting sessions save ~1,000 tool-schema tokens per turn without removing features.
+/// Checks whether a directory tree (bounded depth-3 walk, skipping build/vendor dirs), its mounted
+/// external folders, `Cargo.toml`/`package.json` manifests, or prompt hints relate to Web3 / smart
+/// contracts so non-Web3 coding and Web2 pentesting sessions save ~1,000 tool-schema tokens per turn
+/// without removing features or starving multi-turn / monorepo Web3 audits.
 pub fn workspace_or_prompt_needs_web3(workspace_root: &str, prompt_hint: &str) -> bool {
-    let lower = prompt_hint.to_ascii_lowercase();
+    if text_hints_web3(prompt_hint) {
+        return true;
+    }
+    let mut roots_to_scan: Vec<PathBuf> = Vec::new();
+    let root = Path::new(workspace_root);
+    if root.is_dir() {
+        roots_to_scan.push(root.to_path_buf());
+    }
+    for m in list_mounted_workspace_folders(workspace_root) {
+        if m.path.is_dir() {
+            roots_to_scan.push(m.path);
+        }
+    }
+    for scan_root in roots_to_scan {
+        if dir_tree_looks_web3(&scan_root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Request-level Web3 tool activation: always enables Web3 tools for `protocol-auditor` personas,
+/// whenever the current prompt or ANY prior turn in history references Web3/DeFi/smart contracts,
+/// or whenever the workspace / mounted folders contain Web3 manifests, crates, or contract sources.
+pub fn request_needs_web3(
+    workspace_root: &str,
+    prompt: &str,
+    persona: &str,
+    history: &[crate::runtime::ChatHistoryItem],
+) -> bool {
+    if persona.eq_ignore_ascii_case("protocol-auditor") {
+        return true;
+    }
+    if text_hints_web3(prompt) {
+        return true;
+    }
+    if history.iter().any(|h| text_hints_web3(&h.content)) {
+        return true;
+    }
+    workspace_or_prompt_needs_web3(workspace_root, "")
+}
+
+fn text_hints_web3(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
     for kw in [
         "solidity",
         "vyper",
@@ -737,11 +785,22 @@ pub fn workspace_or_prompt_needs_web3(workspace_root: &str, prompt_hint: &str) -
         "hardhat",
         "web3",
         "smart contract",
+        "smart-contract",
         "erc20",
+        "erc-20",
         "erc721",
+        "erc-721",
+        "erc1155",
         "erc4626",
+        "erc-4626",
+        "erc7201",
+        "eip1967",
+        "eip-1967",
+        "eip712",
+        "eip-712",
         "defi",
         "evm",
+        "svm",
         "keccak",
         "abi",
         "calldata",
@@ -752,61 +811,179 @@ pub fn workspace_or_prompt_needs_web3(workspace_root: &str, prompt_hint: &str) -
         "blockchain",
         "ethereum",
         "eth_call",
+        "eth_getstorageat",
         "json-rpc",
         "jsonrpc",
         "amm",
         "oracle",
+        "cosmwasm",
+        "aptos",
+        "sui",
+        "slither",
+        "aderyn",
+        "echidna",
+        "medusa",
+        "halmos",
+        "certora",
+        "kani",
+        "circom",
+        "noir",
+        "huff",
+        "yul",
+        "delegatecall",
+        "create2",
+        "pda",
+        "spl-token",
+        "lamports",
+        "uniswap",
+        "sqrtpricex96",
         "move.toml",
         "scarb.toml",
+        "anchor.toml",
+        "foundry.toml",
         ".sol",
         ".vy",
         ".cairo",
+        ".move",
+        ".circom",
+        ".huff",
+        ".yul",
     ] {
         if lower.contains(kw) {
             return true;
         }
     }
-    let root = Path::new(workspace_root);
-    if !root.is_dir() {
+    false
+}
+
+fn manifest_looks_web3(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
         return false;
+    };
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(64 * 1024)]).to_ascii_lowercase();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name == "cargo.toml" {
+        return [
+            "anchor-lang",
+            "anchor-spl",
+            "solana-program",
+            "solana-account-info",
+            "solana-pubkey",
+            "solana-cpi",
+            "pinocchio",
+            "cosmwasm-std",
+            "cw-storage-plus",
+            "alloy",
+            "ethers",
+            "revm",
+            "stylus-sdk",
+            "ink_lang",
+        ]
+        .iter()
+        .any(|k| text.contains(k));
     }
-    for manifest in [
+    if name == "package.json" {
+        return [
+            "\"hardhat\"",
+            "\"ethers\"",
+            "\"viem\"",
+            "\"wagmi\"",
+            "\"web3\"",
+            "\"@openzeppelin/",
+            "\"@solana/web3.js\"",
+            "\"@coral-xyz/anchor\"",
+            "\"@project-serum/anchor\"",
+            "\"foundry\"",
+            "\"solc\"",
+            "\"circomlib\"",
+        ]
+        .iter()
+        .any(|k| text.contains(k));
+    }
+    false
+}
+
+fn dir_tree_looks_web3(root: &Path) -> bool {
+    const MANIFESTS: &[&str] = &[
         "foundry.toml",
         "Anchor.toml",
         "hardhat.config.ts",
         "hardhat.config.js",
+        "hardhat.config.cjs",
+        "hardhat.config.mjs",
         "truffle-config.js",
         "Move.toml",
         "Scarb.toml",
         "brownie-config.yaml",
         "ape-config.yaml",
-    ] {
-        if root.join(manifest).exists() {
-            return true;
-        }
-    }
-    // Shallow check (root + common contract dirs, bounded to 120 entries)
-    let mut dirs_to_check = vec![root.to_path_buf()];
-    for sub in ["contracts", "src", "programs", "crates", "test", "script"] {
-        let p = root.join(sub);
-        if p.is_dir() {
-            dirs_to_check.push(p);
-        }
-    }
+        "aderyn.toml",
+        "halmos.toml",
+        "certora.conf",
+        "remappings.txt",
+        "Nargo.toml",
+        "echidna.yaml",
+        "medusa.json",
+    ];
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "out",
+        "artifacts",
+        "cache",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".next",
+    ];
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
     let mut checked = 0usize;
-    for dir in dirs_to_check {
+    while let Some((dir, depth)) = queue.pop_front() {
+        for manifest in MANIFESTS {
+            if dir.join(manifest).exists() {
+                return true;
+            }
+        }
+        for dep_manifest in ["Cargo.toml", "package.json"] {
+            let p = dir.join(dep_manifest);
+            if p.is_file() && manifest_looks_web3(&p) {
+                return true;
+            }
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.flatten() {
             checked += 1;
-            if checked > 160 {
+            if checked > 420 {
                 return false;
             }
-            if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+            let path = entry.path();
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    if depth < 3 {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                            queue.push_back((path, depth + 1));
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "sol" | "vy" | "cairo" | "move" | "circom" | "nr" | "yul"
+                    "sol" | "vy" | "cairo" | "move" | "circom" | "nr" | "yul" | "huff"
                 ) {
                     return true;
                 }
@@ -1038,7 +1215,7 @@ pub struct ToolExecutionResult {
     pub file_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnabledTools {
     pub filesystem: bool,
@@ -1047,6 +1224,19 @@ pub struct EnabledTools {
     pub http_workbench: bool,
     pub scanners: bool,
     pub engagement_db: bool,
+}
+
+impl Default for EnabledTools {
+    fn default() -> Self {
+        Self {
+            filesystem: true,
+            git: true,
+            terminal: true,
+            http_workbench: true,
+            scanners: true,
+            engagement_db: true,
+        }
+    }
 }
 
 pub fn is_cacheable_readonly_tool(tool_name: &str) -> bool {
@@ -1111,7 +1301,13 @@ pub fn tool_requires_approval(tool_name: &str, policy: &str) -> bool {
 /// Semi-Auto (`auto-in-scope`), and Always Ask (`ask`) for sandbox, headless/headed browser,
 /// proxy pool, shell, filesystem, HTTP, and MCP tools.
 pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) -> bool {
-    if policy == "full-auto-lab" {
+    let normalized_policy = match policy.trim() {
+        "full-auto-lab" => "full-auto-lab",
+        "auto-in-scope" => "auto-in-scope",
+        // Fail closed to "ask" on any unrecognized policy string so typos/drift never bypass prompts
+        _ => "ask",
+    };
+    if normalized_policy == "full-auto-lab" {
         return false;
     }
     let action = args
@@ -1140,6 +1336,9 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
     if tool_name == "scope_manage_rules" && matches!(action.as_str(), "list" | "") {
         return false;
     }
+    if tool_name == "agent_blackboard" && matches!(action.as_str(), "list" | "read" | "") {
+        return false;
+    }
     if tool_name == "workbench_control"
         && matches!(
             action.as_str(),
@@ -1152,8 +1351,11 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
     let is_mcp = tool_name.starts_with("mcp__");
     let is_agent_memory_mutation =
         tool_name == "agent_memory" && matches!(action.as_str(), "write" | "delete");
+    let is_blackboard_mutation =
+        tool_name == "agent_blackboard" && matches!(action.as_str(), "post" | "send" | "clear");
     let is_mutating_or_active = is_mcp
         || is_agent_memory_mutation
+        || is_blackboard_mutation
         || matches!(
             tool_name,
             "fs_write_file"
@@ -1184,14 +1386,28 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
                 | "engagement_prove_goal"
                 | "intent_dag_upsert_node"
         );
-    if policy == "ask" {
+    if normalized_policy == "ask" {
         return is_mutating_or_active;
     }
-    // auto-in-scope (Semi-Auto): auto-approve reads + in-scope HTTP/headless browser + workspace edits + findings/plan;
-    // ask before destructive delete, shell/sandbox exec, external CLI scanners, proxy/pool mutation, headed visible browser launch, and external MCP calls.
+    // auto-in-scope (Semi-Auto): auto-approve reads + in-scope HTTP/headless browser + read-only Web3 RPC + workspace edits + findings/plan;
+    // ask before destructive delete, shell/sandbox exec, external CLI scanners, proxy/pool/scope/workbench mutations,
+    // state-changing Web3 RPC, write-capable subagent delegation, headed browser launch, and external MCP calls.
     if tool_name == "headless_browser" {
         let is_headed = args.get("headless").and_then(Value::as_bool) == Some(false);
         return is_headed;
+    }
+    if tool_name == "web3_rpc_call" {
+        if let Some(batch) = args.get("batch").and_then(Value::as_array) {
+            return batch.iter().any(|item| {
+                let m = item.get("method").and_then(Value::as_str).unwrap_or("");
+                !crate::web3_tools::is_read_only_web3_rpc_method(m)
+            });
+        }
+        let method = args.get("method").and_then(Value::as_str).unwrap_or("");
+        return !crate::web3_tools::is_read_only_web3_rpc_method(method);
+    }
+    if tool_name == "spawn_subagent_task" {
+        return args.get("read_only").and_then(Value::as_bool) == Some(false);
     }
     is_mcp
         || matches!(
@@ -1241,7 +1457,6 @@ pub fn is_tool_allowed(tool_name: &str, enabled: &EnabledTools, read_only_only: 
                 | "http_fuzz_batch"
                 | "http_security_audit"
                 | "run_scanner"
-                | "web3_rpc_call"
                 | "spawn_subagent_task"
                 | "intent_dag_upsert_node"
                 | "engagement_upsert_finding"
@@ -1321,6 +1536,14 @@ pub fn openai_tool_definitions_for_workspace(
     prompt_hint: &str,
 ) -> Vec<Value> {
     let include_web3 = workspace_or_prompt_needs_web3(workspace_root, prompt_hint);
+    openai_tool_definitions_with_options(enabled, read_only_only, include_web3)
+}
+
+pub fn openai_tool_definitions_for_workspace_web3(
+    enabled: &EnabledTools,
+    read_only_only: bool,
+    include_web3: bool,
+) -> Vec<Value> {
     openai_tool_definitions_with_options(enabled, read_only_only, include_web3)
 }
 
@@ -6234,6 +6457,7 @@ pub async fn execute_tool(
                 args,
                 workspace_root,
                 thread_id,
+                read_only_only,
                 scope_rules,
                 quarantine_target_data,
                 extras,

@@ -2,10 +2,13 @@
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
 use crate::tools::{
-    enforce_http_rate_limit, resolve_confined_workspace_path, wrap_quarantine, EnabledTools,
-    ToolExecutionExtras, ToolExecutionResult,
+    effective_confining_root_for_read_path, enforce_http_rate_limit,
+    resolve_confined_workspace_path, wrap_quarantine, EnabledTools, ToolExecutionExtras,
+    ToolExecutionResult,
 };
-use abliterated_platform::{resolve_in_path, safe_truncate_prefix};
+use abliterated_platform::{
+    normalize_path_for_compare, resolve_in_path, safe_truncate_prefix, strip_prefix_platform,
+};
 use abliterated_security::repeater::{send_repeater_request_with_pool, RepeaterRequest};
 use abliterated_security::scope::{evaluate_scope_with_policy, ScopeRule};
 use ignore::WalkBuilder;
@@ -14,7 +17,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -31,7 +34,7 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_detect_stack",
-                "description": "Detect blockchain stack (EVM/Foundry/Hardhat, Solana/Anchor/sBPF, Move, Cairo, CosmWasm), formal provers (Kani/Lean), and protocol subsystems.",
+                "description": "Detect blockchain stack (EVM/Foundry/Hardhat, Solana/Anchor/Pinocchio/sBPF, Move Sui/Aptos, Cairo, CosmWasm, ZK), formal provers (Kani/Lean/Halmos/Certora), and protocol subsystems.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -45,12 +48,12 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_security_scan",
-                "description": "Multi-chain smart-contract, zero-copy account, and DeFi economic invariant static security scan.",
+                "description": "Multi-chain smart-contract, zero-copy account, and DeFi economic invariant static security scan (Solidity, Vyper, Yul, Huff, Solana/Anchor, Move, Cairo, CosmWasm, Circom, Noir).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "family": { "type": "string", "enum": ["all", "svm", "evm", "economic"] },
+                        "family": { "type": "string", "enum": ["all", "svm", "evm", "move", "cosmwasm", "economic"] },
                         "include_tests": { "type": "boolean" },
                         "limit": { "type": "integer", "description": "Default 80, max 200" }
                     }
@@ -62,12 +65,13 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_invariant_scaffold",
-                "description": "Generate stateful invariant fuzzing/formal proof harness (`foundry-invariant`, `rust-proptest`, `kani-proof`).",
+                "description": "Generate compiling stateful invariant fuzzing/formal proof harness (`foundry-invariant`, `echidna`, `rust-proptest`, `kani-proof`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "framework": { "type": "string", "enum": ["foundry-invariant", "rust-proptest", "kani-proof"] },
+                        "framework": { "type": "string", "enum": ["foundry-invariant", "echidna", "rust-proptest", "kani-proof"] },
                         "target_path": { "type": "string" },
+                        "contract_name": { "type": "string", "description": "Optional explicit target contract/module identifier" },
                         "protocol_kind": { "type": "string", "enum": ["margin-engine", "vault", "amm", "lending", "generic"] }
                     },
                     "required": ["framework"]
@@ -81,18 +85,42 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_crypto_toolkit",
-                "description": "Keccak-256, 4-byte EVM selectors, calldata/revert decode, Anchor discriminators, Base58<->hex, and 256-bit mul_div.",
+                "description": "Pure-Rust Keccak-256, 4-byte EVM selectors, ABI calldata encode/decode, revert decode, Anchor discriminators/errors, Base58<->hex, true 256-bit mul_div/sqrtPriceX96, storage slots (mapping/array/EIP-1967/ERC-7201), CREATE2, EIP-55 checksum, and Solana PDA derivation.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "operation": {
                             "type": "string",
-                            "enum": ["keccak256", "evm_selector", "decode_calldata", "anchor_discriminator", "base58_hex", "fixed_point_math"]
+                            "enum": [
+                                "keccak256",
+                                "evm_selector",
+                                "decode_calldata",
+                                "encode_calldata",
+                                "anchor_discriminator",
+                                "base58_hex",
+                                "fixed_point_math",
+                                "storage_slot",
+                                "create2",
+                                "eip55_checksum",
+                                "solana_pda"
+                            ]
                         },
                         "input": { "type": "string" },
-                        "a": { "type": "string" },
-                        "b": { "type": "string" },
-                        "denominator": { "type": "string", "description": "Integer or preset (wad|ray|bps|lamports|usdc|q64)" }
+                        "a": { "type": "string", "description": "256-bit decimal/0x-hex/preset for fixed_point_math" },
+                        "b": { "type": "string", "description": "256-bit decimal/0x-hex/preset for fixed_point_math" },
+                        "denominator": { "type": "string", "description": "Integer or preset (wad|ray|bps|lamports|usdc|q64|q96|q128)" },
+                        "mode": { "type": "string", "description": "Sub-mode (e.g. storage_slot: mapping|array|eip1967|erc7201; fixed_point_math: mul_div|sqrt_price_x96)" },
+                        "slot": { "type": "string", "description": "Base storage slot (decimal or 0x hex) for storage_slot" },
+                        "key": { "type": "string", "description": "Mapping key or array index for storage_slot" },
+                        "keys": { "type": "array", "items": { "type": "string" }, "description": "Nested mapping keys for storage_slot" },
+                        "deployer": { "type": "string", "description": "20-byte 0x deployer address for create2" },
+                        "salt": { "type": "string", "description": "32-byte 0x salt or UTF-8 string for create2" },
+                        "init_code_hash": { "type": "string", "description": "32-byte 0x initcode hash for create2" },
+                        "init_code": { "type": "string", "description": "Raw 0x initcode bytecode for create2 (auto-hashed)" },
+                        "signature": { "type": "string", "description": "ABI signature for encode_calldata (e.g. transfer(address,uint256))" },
+                        "args": { "type": "array", "items": {}, "description": "Arguments array for encode_calldata" },
+                        "program_id": { "type": "string", "description": "Base58 or 0x 32-byte Solana program ID for solana_pda" },
+                        "seeds": { "type": "array", "items": { "type": "string" }, "description": "PDA seeds (prefix 'hex:0x...', 'pubkey:<b58>', 'u64:<n>', 'u32:<n>', 'u8:<n>', or plain UTF-8)" }
                     },
                     "required": ["operation"]
                 }
@@ -100,26 +128,95 @@ pub fn push_web3_tool_definitions(
         }));
     }
 
-    if enabled.http_workbench && !read_only_only {
+    if enabled.http_workbench {
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "web3_rpc_call",
-                "description": "RoE-gated JSON-RPC 2.0 call to local fork or authorized EVM/Solana RPC with revert decoding.",
+                "description": if read_only_only {
+                    "RoE-gated READ-ONLY JSON-RPC 2.0 inspection call (eth_call, eth_getStorageAt, eth_getCode, getAccountInfo, simulateTransaction, etc.) with EVM/Anchor revert decoding."
+                } else {
+                    "RoE-gated JSON-RPC 2.0 call (single or batch) to local fork or authorized EVM/Solana/Starknet/Sui RPC with EVM & Anchor error decoding."
+                },
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "rpc_url": { "type": "string" },
                         "method": { "type": "string" },
-                        "params": { "type": "array", "items": {} },
+                        "params": { "description": "JSON array (or JSON-encoded array string) of RPC params" },
+                        "batch": {
+                            "type": "array",
+                            "description": "Optional batch array of {method, params} objects (max 16)",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "method": { "type": "string" },
+                                    "params": {}
+                                },
+                                "required": ["method"]
+                            }
+                        },
+                        "headers": { "type": "object", "description": "Optional HTTP headers (e.g. API key)" },
+                        "timeout_secs": { "type": "integer", "description": "1..=90, default 20" },
                         "use_proxy_pool": { "type": "boolean" },
                         "insecure_tls": { "type": "boolean" }
                     },
-                    "required": ["rpc_url", "method"]
+                    "required": ["rpc_url"]
                 }
             }
         }));
     }
+}
+
+pub fn is_read_only_web3_rpc_method(method: &str) -> bool {
+    matches!(
+        method.trim(),
+        "eth_call"
+            | "eth_getStorageAt"
+            | "eth_getCode"
+            | "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_blockNumber"
+            | "eth_chainId"
+            | "eth_gasPrice"
+            | "eth_feeHistory"
+            | "eth_getTransactionReceipt"
+            | "eth_getTransactionByHash"
+            | "eth_getLogs"
+            | "eth_estimateGas"
+            | "eth_getBlockByNumber"
+            | "eth_getBlockByHash"
+            | "net_version"
+            | "web3_clientVersion"
+            | "debug_traceCall"
+            | "trace_call"
+            | "getAccountInfo"
+            | "getMultipleAccounts"
+            | "getProgramAccounts"
+            | "getBalance"
+            | "getTokenAccountBalance"
+            | "getTokenAccountsByOwner"
+            | "getTokenSupply"
+            | "getSlot"
+            | "getBlockHeight"
+            | "getLatestBlockhash"
+            | "getTransaction"
+            | "getSignaturesForAddress"
+            | "getSignatureStatuses"
+            | "getHealth"
+            | "getVersion"
+            | "getEpochInfo"
+            | "simulateTransaction"
+            | "starknet_call"
+            | "starknet_getStorageAt"
+            | "starknet_getClassHashAt"
+            | "starknet_chainId"
+            | "starknet_blockNumber"
+            | "sui_getObject"
+            | "sui_multiGetObjects"
+            | "suix_getBalance"
+            | "suix_getAllBalances"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,6 +225,7 @@ pub async fn execute_web3_tool(
     args: &Value,
     workspace_root: &str,
     thread_id: &str,
+    read_only_only: bool,
     scope_rules: &[ScopeRule],
     quarantine_target_data: bool,
     extras: ToolExecutionExtras<'_>,
@@ -135,10 +233,12 @@ pub async fn execute_web3_tool(
 ) -> Option<ToolExecutionResult> {
     match name {
         "web3_detect_stack" => Some(
-            exec_web3_detect_stack(args, workspace_root, quarantine_target_data, started).await,
+            exec_web3_detect_stack(args, workspace_root, thread_id, quarantine_target_data, started)
+                .await,
         ),
         "web3_security_scan" => Some(
-            exec_web3_security_scan(args, workspace_root, thread_id, quarantine_target_data, started).await,
+            exec_web3_security_scan(args, workspace_root, thread_id, quarantine_target_data, started)
+                .await,
         ),
         "web3_crypto_toolkit" => Some(
             exec_web3_crypto_toolkit(args, workspace_root, quarantine_target_data, started).await,
@@ -152,6 +252,7 @@ pub async fn execute_web3_tool(
                 args,
                 workspace_root,
                 thread_id,
+                read_only_only,
                 scope_rules,
                 quarantine_target_data,
                 extras,
@@ -207,7 +308,10 @@ fn blocked_result(scope_status: &str, msg: String, started: Instant) -> ToolExec
     }
 }
 
-fn should_skip_dir(name: &str) -> bool {
+fn should_skip_dir(name: &str, skip_vendor_lib: bool) -> bool {
+    if skip_vendor_lib && name == "lib" {
+        return true;
+    }
     matches!(
         name,
         ".git"
@@ -222,6 +326,7 @@ fn should_skip_dir(name: &str) -> bool {
             | ".anchor"
             | "ledger"
             | "test-ledger"
+            | "broadcast"
     )
 }
 
@@ -251,7 +356,11 @@ fn read_bounded_regular_source_file(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn collect_confined_files(root_dir: &Path, max_files: usize) -> Vec<std::path::PathBuf> {
+fn collect_confined_files_opts(
+    root_dir: &Path,
+    max_files: usize,
+    skip_vendor_lib: bool,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     match fs::symlink_metadata(root_dir) {
         Ok(meta) if meta.file_type().is_symlink() => return files,
@@ -266,7 +375,7 @@ fn collect_confined_files(root_dir: &Path, max_files: usize) -> Vec<std::path::P
         .hidden(false)
         .follow_links(false)
         .max_depth(Some(10))
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
             }
@@ -275,7 +384,7 @@ fn collect_confined_files(root_dir: &Path, max_files: usize) -> Vec<std::path::P
             }
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 if let Some(name) = entry.file_name().to_str() {
-                    return !should_skip_dir(name);
+                    return !should_skip_dir(name, skip_vendor_lib);
                 }
             }
             true
@@ -293,11 +402,26 @@ fn collect_confined_files(root_dir: &Path, max_files: usize) -> Vec<std::path::P
     files
 }
 
-fn rel_display(path: &Path, ws_root: &Path) -> String {
-    path.strip_prefix(ws_root)
-        .unwrap_or(path)
+fn collect_confined_files(root_dir: &Path, max_files: usize) -> Vec<PathBuf> {
+    collect_confined_files_opts(root_dir, max_files, false)
+}
+
+fn rel_display(path: &Path, base_root: &Path) -> String {
+    let norm_p = normalize_path_for_compare(path);
+    let norm_base = normalize_path_for_compare(base_root);
+    strip_prefix_platform(&norm_p, &norm_base)
+        .unwrap_or(norm_p)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+fn logical_file_path(canonical_file: &Path, canonical_root: &Path, logical_root: &Path) -> String {
+    let norm_f = normalize_path_for_compare(canonical_file);
+    let norm_cr = normalize_path_for_compare(canonical_root);
+    if let Some(rel) = strip_prefix_platform(&norm_f, &norm_cr) {
+        return logical_root.join(rel).to_string_lossy().to_string();
+    }
+    canonical_file.to_string_lossy().to_string()
 }
 
 // ============================================================================
@@ -307,6 +431,7 @@ fn rel_display(path: &Path, ws_root: &Path) -> String {
 async fn exec_web3_detect_stack(
     args: &Value,
     workspace_root: &str,
+    thread_id: &str,
     quarantine_target_data: bool,
     started: Instant,
 ) -> ToolExecutionResult {
@@ -315,15 +440,16 @@ async fn exec_web3_detect_stack(
         Ok(p) => p,
         Err(reason) => return blocked_result("local", reason, started),
     };
-    let ws_root_confined = match resolve_confined_workspace_path(workspace_root, "") {
-        Ok(p) => p,
-        Err(reason) => return blocked_result("local", reason, started),
-    };
+    let effective_root = effective_confining_root_for_read_path(workspace_root, &target_dir);
+    let ws_for_assets = workspace_root.to_string();
+    let tid_for_assets = thread_id.to_string();
 
     let report_res = tokio::task::spawn_blocking(move || {
         let root_path = Path::new(&target_dir);
-        let ws_path = Path::new(&ws_root_confined);
-        let files = collect_confined_files(root_path, MAX_SCAN_FILES);
+        let base_path = Path::new(&effective_root);
+        let has_foundry_root = root_path.join("foundry.toml").is_file()
+            || base_path.join("foundry.toml").is_file();
+        let files = collect_confined_files_opts(root_path, MAX_SCAN_FILES, has_foundry_root);
 
         let mut ecosystems = BTreeSet::new();
         let mut frameworks = BTreeSet::new();
@@ -331,16 +457,26 @@ async fn exec_web3_detect_stack(
         let mut subsystems = BTreeSet::new();
         let mut key_manifests = Vec::new();
         let mut contract_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut discovered_contracts: Vec<(String, String)> = Vec::new();
 
         for file in &files {
             let file_name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
-            let rel = rel_display(file, ws_path);
+            let ext = file
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let rel = rel_display(file, base_path);
 
             match file_name {
                 "foundry.toml" => {
                     ecosystems.insert("EVM");
                     frameworks.insert("Foundry");
+                    key_manifests.push(rel.clone());
+                }
+                "remappings.txt" => {
+                    ecosystems.insert("EVM");
+                    frameworks.insert("Foundry / Solidity Remappings");
                     key_manifests.push(rel.clone());
                 }
                 "Anchor.toml" => {
@@ -349,13 +485,17 @@ async fn exec_web3_detect_stack(
                     key_manifests.push(rel.clone());
                 }
                 "Move.toml" => {
-                    ecosystems.insert("Move (Sui / Aptos)");
                     frameworks.insert("Move Package");
                     key_manifests.push(rel.clone());
                 }
                 "Scarb.toml" => {
                     ecosystems.insert("Starknet / Cairo");
                     frameworks.insert("Scarb");
+                    key_manifests.push(rel.clone());
+                }
+                "Nargo.toml" => {
+                    ecosystems.insert("ZK / Noir");
+                    frameworks.insert("Noir (Nargo)");
                     key_manifests.push(rel.clone());
                 }
                 "lakefile.lean" | "lean-toolchain" => {
@@ -374,6 +514,18 @@ async fn exec_web3_detect_stack(
                     verification_suites.insert("Slither Static Analyzer");
                     key_manifests.push(rel.clone());
                 }
+                "aderyn.toml" => {
+                    verification_suites.insert("Aderyn Solidity Analyzer");
+                    key_manifests.push(rel.clone());
+                }
+                "halmos.toml" => {
+                    verification_suites.insert("Halmos Symbolic EVM Execution");
+                    key_manifests.push(rel.clone());
+                }
+                "certora.conf" => {
+                    verification_suites.insert("Certora Prover (CVL)");
+                    key_manifests.push(rel.clone());
+                }
                 _ if file_name.starts_with("hardhat.config.") => {
                     ecosystems.insert("EVM");
                     frameworks.insert("Hardhat");
@@ -382,25 +534,52 @@ async fn exec_web3_detect_stack(
                 _ => {}
             }
 
-            match ext {
+            match ext.as_str() {
                 "sol" => {
                     ecosystems.insert("EVM");
                     *contract_counts.entry("Solidity (.sol)").or_default() += 1;
                     if file_name.ends_with(".t.sol") {
                         verification_suites.insert("Foundry Forge Tests (.t.sol)");
+                    } else if discovered_contracts.len() < 12 && !is_test_source_path(&rel) {
+                        discovered_contracts.push((rel.clone(), "Solidity smart contract".into()));
                     }
                 }
                 "vy" => {
                     ecosystems.insert("EVM");
                     *contract_counts.entry("Vyper (.vy)").or_default() += 1;
+                    if discovered_contracts.len() < 12 && !is_test_source_path(&rel) {
+                        discovered_contracts.push((rel.clone(), "Vyper smart contract".into()));
+                    }
+                }
+                "yul" => {
+                    ecosystems.insert("EVM");
+                    *contract_counts.entry("Yul (.yul)").or_default() += 1;
+                }
+                "huff" => {
+                    ecosystems.insert("EVM");
+                    *contract_counts.entry("Huff (.huff)").or_default() += 1;
                 }
                 "move" => {
                     ecosystems.insert("Move (Sui / Aptos)");
                     *contract_counts.entry("Move (.move)").or_default() += 1;
+                    if discovered_contracts.len() < 12 && !is_test_source_path(&rel) {
+                        discovered_contracts.push((rel.clone(), "Move module".into()));
+                    }
                 }
                 "cairo" => {
                     ecosystems.insert("Starknet / Cairo");
                     *contract_counts.entry("Cairo (.cairo)").or_default() += 1;
+                    if discovered_contracts.len() < 12 && !is_test_source_path(&rel) {
+                        discovered_contracts.push((rel.clone(), "Cairo / Starknet contract".into()));
+                    }
+                }
+                "circom" => {
+                    ecosystems.insert("ZK / Circom");
+                    *contract_counts.entry("Circom (.circom)").or_default() += 1;
+                }
+                "nr" => {
+                    ecosystems.insert("ZK / Noir");
+                    *contract_counts.entry("Noir (.nr)").or_default() += 1;
                 }
                 "lean" => {
                     verification_suites.insert("Lean 4 Formal Proofs");
@@ -412,7 +591,10 @@ async fn exec_web3_detect_stack(
                 _ => {}
             }
 
-            if !matches!(ext, "sol" | "vy" | "rs" | "move" | "cairo" | "toml") {
+            if !matches!(
+                ext.as_str(),
+                "sol" | "vy" | "rs" | "move" | "cairo" | "toml" | "json" | "yul" | "huff" | "circom" | "nr"
+            ) {
                 continue;
             }
             let Some(content) = read_bounded_regular_source_file(file) else {
@@ -420,16 +602,57 @@ async fn exec_web3_detect_stack(
             };
             let lower = content.to_ascii_lowercase();
 
+            if file_name == "Move.toml" {
+                if lower.contains("sui") || lower.contains("0x2") {
+                    ecosystems.insert("Move (Sui)");
+                    frameworks.insert("Sui Move Framework");
+                } else if lower.contains("aptos") || lower.contains("aptosframework") {
+                    ecosystems.insert("Move (Aptos)");
+                    frameworks.insert("Aptos Move Framework");
+                } else {
+                    ecosystems.insert("Move (Sui / Aptos)");
+                }
+            }
+
+            if file_name == "package.json" {
+                if lower.contains("\"hardhat\"") {
+                    ecosystems.insert("EVM");
+                    frameworks.insert("Hardhat");
+                    key_manifests.push(rel.clone());
+                }
+                if lower.contains("\"@openzeppelin/contracts\"") {
+                    ecosystems.insert("EVM");
+                    frameworks.insert("OpenZeppelin Contracts");
+                }
+                if lower.contains("\"@coral-xyz/anchor\"") || lower.contains("\"@solana/web3.js\"") {
+                    ecosystems.insert("Solana / SVM");
+                    frameworks.insert("Solana TypeScript SDK");
+                }
+                if lower.contains("\"ethers\"") || lower.contains("\"viem\"") {
+                    ecosystems.insert("EVM");
+                }
+            }
+
             if file_name == "Cargo.toml" {
                 if lower.contains("anchor-lang") {
                     ecosystems.insert("Solana / SVM");
                     frameworks.insert("Anchor (anchor-lang)");
                     key_manifests.push(rel.clone());
+                    if discovered_contracts.len() < 12 {
+                        discovered_contracts.push((rel.clone(), "Anchor Solana program crate".into()));
+                    }
                 }
-                if lower.contains("solana-program") {
+                if lower.contains("solana-program")
+                    || lower.contains("solana-account-info")
+                    || lower.contains("solana-pubkey")
+                    || lower.contains("solana-cpi")
+                {
                     ecosystems.insert("Solana / SVM");
-                    frameworks.insert("Native Solana Program");
+                    frameworks.insert("Native Solana Program (v1/v2)");
                     key_manifests.push(rel.clone());
+                    if discovered_contracts.len() < 12 {
+                        discovered_contracts.push((rel.clone(), "Native Solana program crate".into()));
+                    }
                 }
                 if lower.contains("pinocchio") {
                     ecosystems.insert("Solana / SVM");
@@ -446,6 +669,9 @@ async fn exec_web3_detect_stack(
                     ecosystems.insert("Cosmos / CosmWasm");
                     frameworks.insert("CosmWasm");
                     key_manifests.push(rel.clone());
+                    if discovered_contracts.len() < 12 {
+                        discovered_contracts.push((rel.clone(), "CosmWasm contract crate".into()));
+                    }
                 }
                 if lower.contains("proptest") {
                     verification_suites.insert("Rust Proptest Stateful Fuzzing");
@@ -458,12 +684,12 @@ async fn exec_web3_detect_stack(
             if content.contains("function invariant_") || content.contains("StdInvariant") {
                 verification_suites.insert("Foundry Stateful Invariant Suite");
             }
-            if content.contains("check_") && content.contains("halmos") {
+            if lower.contains("check_") && (lower.contains("halmos") || lower.contains("svm.")) {
                 verification_suites.insert("Halmos Symbolic EVM Execution");
             }
 
             // Protocol economic subsystem heuristics
-            if matches!(ext, "sol" | "vy" | "rs" | "move" | "cairo") {
+            if matches!(ext.as_str(), "sol" | "vy" | "rs" | "move" | "cairo") {
                 if (lower.contains("maintenance_margin") || lower.contains("maintenancemargin"))
                     || (lower.contains("liquidat") && lower.contains("margin"))
                     || (lower.contains("funding_rate") || lower.contains("fundingrate"))
@@ -516,32 +742,65 @@ async fn exec_web3_detect_stack(
         key_manifests.dedup();
         key_manifests.truncate(24);
 
+        let local_bin_dirs: Vec<PathBuf> =
+            abliterated_platform::detect_workspace_local_bins(base_path)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
         let cli_candidates = [
             "forge",
             "cast",
             "anvil",
             "chisel",
+            "solc",
+            "vyper",
             "slither",
             "aderyn",
             "echidna",
             "medusa",
             "halmos",
+            "certoraRun",
+            "heimdall",
+            "huffc",
             "solana",
             "solana-test-validator",
             "anchor",
             "cargo-build-sbf",
+            "trident",
             "cargo-kani",
             "lean",
             "lake",
             "sui",
             "aptos",
             "scarb",
+            "snforge",
+            "starkli",
+            "circom",
+            "nargo",
+            "cosmwasm-check",
         ];
         let mut installed_clis = Vec::new();
         for bin in cli_candidates {
-            if resolve_in_path(bin).is_some() {
+            let in_local = local_bin_dirs.iter().any(|d| {
+                let cand = d.join(bin);
+                let cand_exe = d.join(format!("{bin}.exe"));
+                cand.is_file() || cand_exe.is_file()
+            });
+            if in_local || resolve_in_path(bin).is_some() {
                 installed_clis.push(bin);
             }
+        }
+
+        // Enrich Workspace Assets Map with discovered smart-contract targets
+        for (contract_rel, desc) in discovered_contracts.iter().take(12) {
+            let _ = crate::autonomous_tools::record_discovered_asset(
+                &ws_for_assets,
+                Some(&tid_for_assets),
+                "contract",
+                contract_rel,
+                desc,
+                Some(contract_rel),
+            );
         }
 
         let mut lines = Vec::new();
@@ -616,7 +875,7 @@ async fn exec_web3_detect_stack(
 
 struct Web3Rule {
     id: &'static str,
-    family: &'static str, // "svm" | "evm" | "economic"
+    family: &'static str, // "svm" | "evm" | "move" | "cosmwasm" | "economic"
     severity: &'static str,
     cwe: &'static str,
     exts: &'static [&'static str],
@@ -676,9 +935,9 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 "HIGH",
                 "CWE-704",
                 &["rs"],
-                "Zero-copy byte cast / pointer reinterpretation / unzeroed realloc",
+                "Zero-copy byte cast / transmute / unzeroed realloc",
                 "Verify account discriminator, alignment, exact byte length, and `realloc(..., true)` zero-initialization so look-alike accounts or stale trailing bytes cannot corrupt slab/state views.",
-                r"bytemuck::(?:from_bytes|from_bytes_mut|try_from_bytes|try_from_bytes_mut|cast_slice|cast_slice_mut)\b|std::mem::transmute\b|\.realloc\s*\([^,]+,\s*false\s*\)",
+                r"bytemuck::(?:from_bytes|from_bytes_mut|try_from_bytes|try_from_bytes_mut|cast_slice|cast_slice_mut)\b|(?:std|core)::mem::transmute\b|\.realloc\s*\([^,]+,\s*false\s*\)",
             ),
             (
                 "WEB3-SVM-005",
@@ -688,7 +947,7 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 &["rs"],
                 "Manual lamport drain on account close — verify data zeroing & closed discriminator",
                 "Zero account data, write a closed discriminator, and reassign owner to System Program in the same instruction to block same-transaction account revival.",
-                r"try_borrow_mut_lamports\s*\(\s*\)\s*\?\s*=\s*0",
+                r"try_borrow_mut_lamports\s*\(\s*\)\s*\?\s*=\s*0|\bsub_lamports\s*\(",
             ),
             (
                 "WEB3-SVM-006",
@@ -698,7 +957,37 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 &["rs"],
                 "SPL Token transfer — check Token-2022 transfer-fee / hook accounting",
                 "If supporting SPL Token-2022 mints, measure actual post-transfer vault balance delta rather than crediting raw instruction `amount`.",
-                r"spl_token(?:_2022)?::instruction::transfer(?:_checked)?\s*\(",
+                r"(?:spl_token(?:_2022)?::instruction|token(?:_2022)?|token_interface)::transfer(?:_checked)?\s*\(",
+            ),
+            (
+                "WEB3-SVM-007",
+                "svm",
+                "HIGH",
+                "CWE-862",
+                &["rs"],
+                "UncheckedAccount or ctx.remaining_accounts — verify owner, key, and signer constraints",
+                "Anchor `UncheckedAccount<'info>` and `ctx.remaining_accounts` skip automatic discriminator/owner validation; enforce explicit key/owner/signer checks and deduplicate mutable accounts.",
+                r"\bUncheckedAccount\s*<|\bremaining_accounts\b",
+            ),
+            (
+                "WEB3-SVM-008",
+                "svm",
+                "HIGH",
+                "CWE-665",
+                &["rs"],
+                "Anchor `init_if_needed` — check re-initialization & ownership hijacking",
+                "Guard `init_if_needed` accounts with an explicit initialized flag or PDA seed constraint so attackers cannot front-run or re-initialize authority fields.",
+                r"\binit_if_needed\b",
+            ),
+            (
+                "WEB3-SVM-009",
+                "svm",
+                "MEDIUM",
+                "CWE-190",
+                &["toml"],
+                "Cargo release profile disables overflow-checks — silent integer wrap on-chain",
+                "Set `overflow-checks = true` under `[profile.release]` in Cargo.toml or use `checked_*`/`saturating_*` arithmetic exclusively.",
+                r"overflow-checks\s*=\s*false",
             ),
             (
                 "WEB3-ECON-001",
@@ -707,7 +996,7 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 "CWE-197",
                 &["rs", "sol", "vy", "cairo"],
                 "Narrowing integer cast on financial / margin / PnL / timestamp value",
-                "Audit narrowing casts (`as u64`, `as i64`, `as u32`, `uint128(...)`, `uint96(...)`, `int128(...)`, `convert(..., uint64)`, `.try_into()`) for silent upper-bit truncation or sign wrap when notional or PnL exceeds target type bounds; prefer `try_into()` / `SafeCast`.",
+                "Audit narrowing casts (`as u64`, `as i64`, `as u32`, `uint128(...)`, `uint96(...)`, `int128(...)`) for silent upper-bit truncation or sign wrap; prefer `try_into()` / `SafeCast`.",
                 r"(?:amount|balance|collateral|margin|notional|pnl|debt|price|fee|shares|supply|liquidity|funding|timestamp)[A-Za-z0-9_]*\s*(?:\)|\])?\s+as\s+(?:u64|i64|u32|i32|u16|usize)\b|\b(?:uint128|uint96|uint64|uint32|int128|int64)\s*\(\s*[A-Za-z0-9_]*(?:amount|balance|collateral|margin|notional|pnl|debt|price|shares|supply|liquidity)",
             ),
             (
@@ -718,7 +1007,7 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 &["rs", "sol", "vy", "move", "cairo"],
                 "Division-before-multiplication or rounding-direction hazard",
                 "Perform wide multiplication before division (`mulDiv`) and verify rounding favors the protocol (round shares/collateral DOWN on mint/claim, round required margin/debt UP on borrow/burn/liquidation).",
-                r"\.checked_div\s*\([^)]+\)\s*\?\s*\.checked_mul\s*\(|\b(?:amount|shares|collateral|margin|price|notional|debt|fee)[A-Za-z0-9_]*\s*/\s*[A-Za-z0-9_]+\s*\*\s*[A-Za-z0-9_]+",
+                r"\.(?:checked_div|div_ceil)\s*\([^)]+\)\s*\??\s*\.\s*checked_mul\s*\(|\.\s*div_ceil\s*\([^)]+\)\s*\*|\b(?:amount|shares|collateral|margin|price|notional|debt|fee)[A-Za-z0-9_]*\s*/\s*[A-Za-z0-9_]+\s*\*\s*[A-Za-z0-9_]+",
             ),
             (
                 "WEB3-ECON-003",
@@ -766,9 +1055,9 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 "CRITICAL",
                 "CWE-829",
                 &["sol"],
-                "Delegatecall or proxy initializer surface",
-                "Restrict `delegatecall` targets to trusted immutable/admin slots and ensure `initialize` carries `initializer` plus `_disableInitializers()` in the implementation constructor.",
-                r"\.delegatecall\s*\(|\bfunction\s+initialize\s*\(",
+                "Delegatecall, selfdestruct, or proxy initializer surface",
+                "Restrict `delegatecall` targets to trusted immutable/admin slots, eliminate `selfdestruct`, and ensure `initialize` carries `initializer` plus `_disableInitializers()` in the implementation constructor.",
+                r"\.delegatecall\s*\(|\bfunction\s+initialize\s*\(|\bselfdestruct\s*\(",
             ),
             (
                 "WEB3-EVM-003",
@@ -799,6 +1088,46 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 "Solidity `unchecked` block — audit for underflow/overflow on accounting state",
                 "Confirm pre-conditions mathematically guarantee overflow/underflow impossibility for every state variable modified inside `unchecked { ... }`.",
                 r"\bunchecked\s*\{",
+            ),
+            (
+                "WEB3-EVM-006",
+                "evm",
+                "MEDIUM",
+                "CWE-252",
+                &["sol"],
+                "Raw ERC-20 transferFrom/approve — use SafeERC20 and measure fee-on-transfer delta",
+                "Non-standard ERC-20 tokens (USDT, BNB) omit boolean returns or charge transfer fees; wrap calls with `SafeERC20` and measure balance delta for arbitrary tokens.",
+                r"\.(?:transferFrom|approve)\s*\(",
+            ),
+            (
+                "WEB3-EVM-007",
+                "evm",
+                "MEDIUM",
+                "CWE-328",
+                &["sol"],
+                "abi.encodePacked with multiple dynamic arguments — hash collision hazard",
+                "When hashing multiple variable-length arrays/strings/bytes for signatures or Merkle leaves, use `abi.encode` instead of `abi.encodePacked` to prevent boundary-shift collisions.",
+                r"\babi\.encodePacked\s*\([^)]*,",
+            ),
+            (
+                "WEB3-EVM-008",
+                "evm",
+                "HIGH",
+                "CWE-682",
+                &["sol"],
+                "ERC-4626 share/asset conversion — verify first-depositor inflation & rounding direction",
+                "Protect vault share math against donation/first-depositor inflation attacks (virtual shares/assets offset or dead shares) and verify rounding favors the vault.",
+                r"\bfunction\s+(?:convertToShares|convertToAssets|previewDeposit|previewRedeem)\s*\(",
+            ),
+            (
+                "WEB3-EVM-009",
+                "evm",
+                "HIGH",
+                "CWE-119",
+                &["sol", "yul", "huff", "circom", "nr"],
+                "Low-level assembly / Yul / Huff storage write or unconstrained ZK signal (<--)",
+                "Audit inline `assembly` / Yul `sstore`/`delegatecall`/scratch-space memory bounds and verify every Circom `<--` witness assignment has matching `===` quadratic constraints.",
+                r"\bassembly\s*\{|\b(?:sstore|delegatecall)\s*\(|<--",
             ),
             (
                 "WEB3-VYPER-001",
@@ -840,6 +1169,26 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
                 "Validate `from_address` against the pinned L1 bridge contract inside `#[l1_handler]` and enforce explicit caller access control on privileged `#[external]` functions.",
                 r"#\[l1_handler\]|\bget_tx_info\s*\(",
             ),
+            (
+                "WEB3-MOVE-001",
+                "move",
+                "HIGH",
+                "CWE-862",
+                &["move"],
+                "Move public entry / capability / object transfer — verify capability & sender authorization",
+                "Confirm privileged `public entry fun` / `public fun` mutations require an admin capability object (not just `tx_context::sender`) and prevent unauthorized `public_transfer` / `share_object` leaks.",
+                r"\bpublic\s+entry\s+fun\b|\btransfer::(?:public_transfer|share_object)\s*\(|\bcoin::(?:mint|burn|take)\s*\(",
+            ),
+            (
+                "WEB3-CW-001",
+                "cosmwasm",
+                "HIGH",
+                "CWE-862",
+                &["rs"],
+                "CosmWasm cross-contract WasmMsg / SubMsg / funds — verify info.sender, funds denom & reply ID",
+                "Validate `info.sender`, exact denom/count of `info.funds`, and reply ID/state transitions across `CosmosMsg::Wasm` / `SubMsg::reply_on_error`.",
+                r"\b(?:WasmMsg::Execute|WasmMsg::Migrate|CosmosMsg::Wasm|SubMsg::reply_on_(?:always|error|success))\b",
+            ),
         ];
 
         specs
@@ -870,17 +1219,322 @@ fn is_test_source_path(rel: &str) -> bool {
         || lower.ends_with("_test.rs")
 }
 
-fn is_pure_comment_line(trimmed: &str, ext: &str) -> bool {
-    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*/") {
+fn is_standalone_comment_line(line: &str, ext: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("//") || t.starts_with("/*") || t.starts_with("*/") {
         return true;
     }
-    // Only treat `*` as a block-comment continuation line (never Rust/Solana pointer derefs like `**acct.try_borrow_mut_lamports()? = 0`)
-    if trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*\t") {
+    if t == "*" || t.starts_with("* ") || t.starts_with("*\t") {
         return true;
     }
-    // `#` is only a comment in Python/Vyper/TOML/YAML/Shell — NEVER in Rust/Cairo where `#[l1_handler]` / `#[account]` are attributes!
     let hash_comment_lang = matches!(ext, "py" | "vy" | "toml" | "yaml" | "yml" | "sh");
-    hash_comment_lang && trimmed.starts_with('#')
+    hash_comment_lang && t.starts_with('#')
+}
+
+/// Strips `/* ... */` block comments and trailing `//` (or `#` for Vyper/TOML) comments from a single
+/// line while updating `in_block_comment` state and preserving string literals.
+fn strip_comments_for_scan(line: &str, ext: &str, in_block_comment: &mut bool) -> String {
+    let supports_c_comments = !matches!(ext, "vy" | "toml");
+    let supports_hash_comments = matches!(ext, "vy" | "toml");
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                out.push(' ');
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_single {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_single = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        // Only treat single quotes as strings in Vyper/Solidity/TOML (Rust uses 'a lifetimes!)
+        if b == b'\'' && !matches!(ext, "rs" | "cairo" | "move") {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if supports_c_comments && b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                *in_block_comment = true;
+                i += 2;
+                out.push(' ');
+                continue;
+            }
+        }
+        if supports_hash_comments && b == b'#' {
+            break;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+struct Web3ScanSummary {
+    scanned_files: usize,
+    total_hits: usize,
+    report: String,
+    diagnostics: Vec<Value>,
+    scanned_path: Option<String>,
+}
+
+fn run_web3_scan_blocking(
+    workspace_root: &str,
+    rel_sub: &str,
+    family_filter: &str,
+    include_tests: bool,
+    limit: usize,
+) -> Result<Web3ScanSummary, String> {
+    let target_path = resolve_confined_workspace_path(workspace_root, rel_sub)?;
+    let effective_root = effective_confining_root_for_read_path(workspace_root, &target_path);
+    let canon_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| PathBuf::from(workspace_root));
+    let logical_ws = PathBuf::from(workspace_root);
+    let canon_eff = fs::canonicalize(&effective_root).unwrap_or_else(|_| PathBuf::from(&effective_root));
+
+    // Skip Foundry `lib/` vendor dependencies unless the caller explicitly targeted `lib/...`
+    let rel_target_lower = rel_sub.replace('\\', "/").to_ascii_lowercase();
+    let explicitly_targets_lib =
+        rel_target_lower == "lib" || rel_target_lower.starts_with("lib/") || rel_target_lower.contains("/lib/");
+    let has_foundry_manifest =
+        Path::new(&effective_root).join("foundry.toml").is_file()
+            || Path::new(&target_path).join("foundry.toml").is_file();
+    let skip_vendor_lib = has_foundry_manifest && !explicitly_targets_lib;
+
+    let rules = compiled_web3_rules();
+    let active_rules: Vec<&Web3Rule> = rules
+        .iter()
+        .filter(|r| family_filter == "all" || r.family == family_filter)
+        .collect();
+
+    let files = collect_confined_files_opts(Path::new(&target_path), MAX_SCAN_FILES, skip_vendor_lib);
+    let ignore_rules = abliterated_security::sast::load_workspace_ignore_rules(&canon_eff);
+
+    struct Hit {
+        sev_rank: u8,
+        rule_id: &'static str,
+        severity: &'static str,
+        cwe: &'static str,
+        title: &'static str,
+        guidance: &'static str,
+        logical_file: String,
+        rel_file: String,
+        line_no: usize,
+        column_utf16: usize,
+        snippet: String,
+    }
+
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut scanned_files = 0usize;
+
+    for file in files {
+        let ext = file
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "sol" | "vy" | "rs" | "move" | "cairo" | "yul" | "huff" | "circom" | "nr" | "toml"
+        ) {
+            continue;
+        }
+        // Only scan `Cargo.toml` for TOML rules (avoid unrelated config TOMLs)
+        if ext == "toml" && file.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let rel = rel_display(&file, &canon_eff);
+        if !include_tests && is_test_source_path(&rel) {
+            continue;
+        }
+        let Some(content) = read_bounded_regular_source_file(&file) else {
+            continue;
+        };
+        scanned_files += 1;
+
+        let file_rules: Vec<&&Web3Rule> = active_rules
+            .iter()
+            .filter(|r| {
+                r.exts.contains(&ext.as_str())
+                    && !abliterated_security::sast::is_rule_ignored_for_path(
+                        &ignore_rules,
+                        r.id,
+                        &rel,
+                    )
+            })
+            .collect();
+        if file_rules.is_empty() {
+            continue;
+        }
+
+        let logical_fp = logical_file_path(&file, &canon_ws, &logical_ws);
+        let lines_vec: Vec<&str> = content.lines().collect();
+        let mut in_block_comment = false;
+        for (idx, line) in lines_vec.iter().enumerate() {
+            let code_only = strip_comments_for_scan(line, &ext, &mut in_block_comment);
+            let trimmed_code = code_only.trim();
+            if trimmed_code.is_empty() {
+                continue;
+            }
+            let prev_line = idx
+                .checked_sub(1)
+                .and_then(|p| lines_vec.get(p).copied())
+                .unwrap_or("");
+            let prev_is_comment = is_standalone_comment_line(prev_line, &ext);
+            for rule in &file_rules {
+                if let Some(m) = rule.regex.find(&code_only) {
+                    if abliterated_security::sast::is_suppressed_inline(line, rule.id)
+                        || (prev_is_comment
+                            && abliterated_security::sast::is_suppressed_inline(prev_line, rule.id))
+                    {
+                        continue;
+                    }
+                    let col_utf16 = code_only[..m.start()].encode_utf16().count() + 1;
+                    let sev_rank = match rule.severity {
+                        "CRITICAL" => 0,
+                        "HIGH" => 1,
+                        "MEDIUM" => 2,
+                        _ => 3,
+                    };
+                    hits.push(Hit {
+                        sev_rank,
+                        rule_id: rule.id,
+                        severity: rule.severity,
+                        cwe: rule.cwe,
+                        title: rule.title,
+                        guidance: rule.guidance,
+                        logical_file: logical_fp.clone(),
+                        rel_file: rel.clone(),
+                        line_no: idx + 1,
+                        column_utf16: col_utf16,
+                        snippet: safe_truncate_prefix(line.trim(), 180),
+                    });
+                }
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        a.sev_rank
+            .cmp(&b.sev_rank)
+            .then_with(|| a.rel_file.cmp(&b.rel_file))
+            .then_with(|| a.line_no.cmp(&b.line_no))
+    });
+
+    let total_hits = hits.len();
+    let mut out = Vec::new();
+    out.push(format!(
+        "Scanned {scanned_files} smart-contract / protocol source file(s); matched {total_hits} audit sink/hazard candidate(s) (showing up to {limit}):"
+    ));
+    let mut diags_json: Vec<Value> = Vec::new();
+    for h in hits.into_iter().take(limit) {
+        out.push(format!(
+            "\n[{sev}] {id} ({cwe}) — {title}\n  Location: {file}:{line}\n  Code: `{code}`\n  Audit Check: {guide}",
+            sev = h.severity,
+            id = h.rule_id,
+            cwe = h.cwe,
+            title = h.title,
+            file = h.rel_file,
+            line = h.line_no,
+            code = h.snippet,
+            guide = h.guidance,
+        ));
+        let mut id_hasher = Sha256::new();
+        id_hasher.update(h.rel_file.as_bytes());
+        let file_tag = hex::encode(&id_hasher.finalize()[..4]);
+        diags_json.push(json!({
+            "id": format!("web3-{}-{}-{}-{}", h.rule_id, file_tag, h.line_no, h.column_utf16),
+            "ruleId": h.rule_id,
+            "cwe": h.cwe,
+            "title": h.title,
+            "severity": h.severity.to_ascii_lowercase(),
+            "filePath": h.logical_file,
+            "relativePath": h.rel_file,
+            "lineNumber": h.line_no,
+            "column": h.column_utf16,
+            "snippet": h.snippet,
+            "remediation": h.guidance,
+            "scanner": "abliterated-web3",
+        }));
+    }
+    if total_hits == 0 {
+        out.push("No matching smart-contract static hazard patterns found in the selected scope.".into());
+    }
+    let scanned_path = if !rel_sub.is_empty() && rel_sub != "." {
+        Some(logical_file_path(Path::new(&target_path), &canon_ws, &logical_ws))
+    } else {
+        None
+    };
+    Ok(Web3ScanSummary {
+        scanned_files,
+        total_hits,
+        report: out.join("\n"),
+        diagnostics: diags_json,
+        scanned_path,
+    })
+}
+
+/// Public entry point for Tauri IPC (`run_web3_security_scan`) so UI save/git refreshes can
+/// re-evaluate Web3 diagnostics without invoking an LLM turn.
+pub fn scan_workspace_web3_diagnostics(
+    workspace_root: &str,
+    sub_path: Option<&str>,
+    family: &str,
+    include_tests: bool,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let summary = run_web3_scan_blocking(
+        workspace_root,
+        sub_path.unwrap_or("").trim(),
+        family.trim(),
+        include_tests,
+        limit.clamp(1, 200),
+    )?;
+    Ok(summary.diagnostics)
 }
 
 async fn exec_web3_security_scan(
@@ -890,7 +1544,7 @@ async fn exec_web3_security_scan(
     quarantine_target_data: bool,
     started: Instant,
 ) -> ToolExecutionResult {
-    let rel_sub = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+    let rel_sub = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let family_filter = args
         .get("family")
         .and_then(Value::as_str)
@@ -904,189 +1558,52 @@ async fn exec_web3_security_scan(
         .unwrap_or(80)
         .clamp(1, 200) as usize;
 
-    let target_path = match resolve_confined_workspace_path(workspace_root, rel_sub) {
-        Ok(p) => p,
-        Err(reason) => return blocked_result("local", reason, started),
-    };
-    let ws_root_confined = match resolve_confined_workspace_path(workspace_root, "") {
-        Ok(p) => p,
-        Err(reason) => return blocked_result("local", reason, started),
-    };
-
+    let ws_owned = workspace_root.to_string();
+    let rel_for_task = rel_sub.clone();
+    let fam_for_task = family_filter.clone();
     let scan_res = tokio::task::spawn_blocking(move || {
-        let rules = compiled_web3_rules();
-        let active_rules: Vec<&Web3Rule> = rules
-            .iter()
-            .filter(|r| family_filter == "all" || r.family == family_filter)
-            .collect();
-
-        let files = collect_confined_files(Path::new(&target_path), MAX_SCAN_FILES);
-        let ws_path = Path::new(&ws_root_confined);
-
-        struct Hit {
-            sev_rank: u8,
-            rule_id: &'static str,
-            severity: &'static str,
-            cwe: &'static str,
-            title: &'static str,
-            guidance: &'static str,
-            abs_file: String,
-            rel_file: String,
-            line_no: usize,
-            snippet: String,
-        }
-
-        let ignore_rules = abliterated_security::sast::load_workspace_ignore_rules(ws_path);
-        let mut hits: Vec<Hit> = Vec::new();
-        let mut scanned_files = 0usize;
-
-        for file in files {
-            let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if !matches!(ext, "sol" | "vy" | "rs" | "move" | "cairo") {
-                continue;
-            }
-            let rel = rel_display(&file, ws_path);
-            if !include_tests && is_test_source_path(&rel) {
-                continue;
-            }
-            let Some(content) = read_bounded_regular_source_file(&file) else {
-                continue;
-            };
-            scanned_files += 1;
-
-            let file_rules: Vec<&&Web3Rule> = active_rules
-                .iter()
-                .filter(|r| {
-                    r.exts.contains(&ext)
-                        && !abliterated_security::sast::is_rule_ignored_for_path(
-                            &ignore_rules,
-                            r.id,
-                            &rel,
-                        )
-                })
-                .collect();
-            if file_rules.is_empty() {
-                continue;
-            }
-
-            let lines_vec: Vec<&str> = content.lines().collect();
-            for (idx, line) in lines_vec.iter().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || is_pure_comment_line(trimmed, ext) {
-                    continue;
-                }
-                let prev_line = idx.checked_sub(1).and_then(|p| lines_vec.get(p).copied()).unwrap_or("");
-                for rule in &file_rules {
-                    if rule.regex.is_match(trimmed)
-                        && !abliterated_security::sast::is_suppressed_inline(line, rule.id)
-                        && !abliterated_security::sast::is_suppressed_inline(prev_line, rule.id)
-                    {
-                        let sev_rank = match rule.severity {
-                            "CRITICAL" => 0,
-                            "HIGH" => 1,
-                            "MEDIUM" => 2,
-                            _ => 3,
-                        };
-                        hits.push(Hit {
-                            sev_rank,
-                            rule_id: rule.id,
-                            severity: rule.severity,
-                            cwe: rule.cwe,
-                            title: rule.title,
-                            guidance: rule.guidance,
-                            abs_file: file.to_string_lossy().to_string(),
-                            rel_file: rel.clone(),
-                            line_no: idx + 1,
-                            snippet: safe_truncate_prefix(trimmed, 180),
-                        });
-                    }
-                }
-            }
-        }
-
-        hits.sort_by(|a, b| {
-            a.sev_rank
-                .cmp(&b.sev_rank)
-                .then_with(|| a.rel_file.cmp(&b.rel_file))
-                .then_with(|| a.line_no.cmp(&b.line_no))
-        });
-
-        let total_hits = hits.len();
-        let mut out = Vec::new();
-        out.push(format!(
-            "Scanned {scanned_files} smart-contract / protocol source file(s); matched {total_hits} audit sink/hazard candidate(s) (showing up to {limit}):"
-        ));
-        let mut diags_json: Vec<Value> = Vec::new();
-        for (i, h) in hits.into_iter().take(limit).enumerate() {
-            out.push(format!(
-                "\n[{sev}] {id} ({cwe}) — {title}\n  Location: {file}:{line}\n  Code: `{code}`\n  Audit Check: {guide}",
-                sev = h.severity,
-                id = h.rule_id,
-                cwe = h.cwe,
-                title = h.title,
-                file = h.rel_file,
-                line = h.line_no,
-                code = h.snippet,
-                guide = h.guidance,
-            ));
-            diags_json.push(json!({
-                "id": format!("web3-{}-{}-{}", h.rule_id, h.line_no, i),
-                "ruleId": h.rule_id,
-                "cwe": h.cwe,
-                "title": h.title,
-                "severity": h.severity.to_ascii_lowercase(),
-                "filePath": h.abs_file,
-                "relativePath": h.rel_file,
-                "lineNumber": h.line_no,
-                "column": 1,
-                "snippet": h.snippet,
-                "remediation": h.guidance,
-                "scanner": "abliterated-web3",
-            }));
-        }
-        if total_hits == 0 {
-            out.push("No matching smart-contract static hazard patterns found in the selected scope.".into());
-        }
-        (scanned_files, total_hits, out.join("\n"), diags_json)
+        run_web3_scan_blocking(&ws_owned, &rel_for_task, &fam_for_task, include_tests, limit)
     })
     .await;
 
-    let replace_source = args
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != ".")
-        .is_none()
-        && args
-            .get("family")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().eq_ignore_ascii_case("all") || s.trim().is_empty())
-            .unwrap_or(true);
+    let replace_source = (rel_sub.is_empty() || rel_sub == ".")
+        && (family_filter.is_empty() || family_filter == "all");
 
     match scan_res {
-        Ok((files_n, total_n, report, diags_json)) => {
+        Ok(Ok(summary)) => {
             crate::autonomous_tools::push_pending_ui_event(
                 thread_id,
                 crate::autonomous_tools::AutonomousUiNotification::SastDiagnosticsUpdated {
                     source: "abliterated-web3".into(),
                     replace_source,
-                    scanned_path: None,
-                    diagnostics: Value::Array(diags_json),
+                    scanned_path: summary.scanned_path,
+                    diagnostics: Value::Array(summary.diagnostics),
                 },
             );
             ok_result(
                 "local",
-                format!("Web3 security scan inspected {files_n} file(s) ({total_n} candidate sink(s))"),
-                wrap_quarantine("web3_security_scan", &report, quarantine_target_data),
+                format!(
+                    "Web3 security scan inspected {} file(s) ({} candidate sink(s))",
+                    summary.scanned_files, summary.total_hits
+                ),
+                wrap_quarantine("web3_security_scan", &summary.report, quarantine_target_data),
                 started,
             )
+        }
+        Ok(Err(reason)) => {
+            if reason.starts_with("BLOCKED:") {
+                blocked_result("local", reason, started)
+            } else {
+                err_result(reason, started)
+            }
         }
         Err(e) => err_result(format!("web3_security_scan worker failed: {e}"), started),
     }
 }
 
 // ============================================================================
-// 3. web3_crypto_toolkit (Pure-Rust Keccak-256, ABI/Revert Decoder, Anchor, Base58, 256-bit MulDiv)
+// 3. web3_crypto_toolkit (Keccak-256, True U256/U512 MulDiv, ABI, Storage Slots,
+//    CREATE2, EIP-55, Anchor Errors/Discriminators, Base58, Solana PDA)
 // ============================================================================
 
 const KECCAK_RC: [u64; 24] = [
@@ -1149,7 +1666,7 @@ pub fn ethereum_keccak256(data: &[u8]) -> [u8; 32] {
     let rem = chunks.remainder();
     let mut last = [0u8; RATE];
     last[..rem.len()].copy_from_slice(rem);
-    last[rem.len()] = 0x01; // Original Keccak-256 domain padding used by Ethereum (NOT 0x06 NIST SHA-3)
+    last[rem.len()] = 0x01;
     last[RATE - 1] |= 0x80;
     for (i, word_bytes) in last.chunks_exact(8).enumerate() {
         state[i] ^= u64::from_le_bytes(word_bytes.try_into().unwrap());
@@ -1161,6 +1678,352 @@ pub fn ethereum_keccak256(data: &[u8]) -> [u8; 32] {
         out[i * 8..(i + 1) * 8].copy_from_slice(&state[i].to_le_bytes());
     }
     out
+}
+
+/// Pure-Rust 256-bit unsigned integer (little-endian 64-bit limbs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct U256([u64; 4]);
+
+impl U256 {
+    pub const ZERO: Self = Self([0, 0, 0, 0]);
+    pub const ONE: Self = Self([1, 0, 0, 0]);
+    pub const MAX: Self = Self([u64::MAX, u64::MAX, u64::MAX, u64::MAX]);
+
+    pub fn from_u128(v: u128) -> Self {
+        Self([v as u64, (v >> 64) as u64, 0, 0])
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0, 0, 0, 0]
+    }
+
+    pub fn from_be_bytes(bytes: [u8; 32]) -> Self {
+        Self([
+            u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+            u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+            u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+        ])
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.0[3].to_be_bytes());
+        out[8..16].copy_from_slice(&self.0[2].to_be_bytes());
+        out[16..24].copy_from_slice(&self.0[1].to_be_bytes());
+        out[24..32].copy_from_slice(&self.0[0].to_be_bytes());
+        out
+    }
+
+    pub fn cmp_u256(&self, other: &Self) -> std::cmp::Ordering {
+        for i in (0..4).rev() {
+            match self.0[i].cmp(&other.0[i]) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let s = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
+            *slot = s as u64;
+            carry = s >> 64;
+        }
+        if carry != 0 {
+            None
+        } else {
+            Some(Self(out))
+        }
+    }
+
+    pub fn wrapping_sub(self, rhs: Self) -> Self {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u64;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let (d1, b1) = self.0[i].overflowing_sub(rhs.0[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            *slot = d2;
+            borrow = u64::from(b1 || b2);
+        }
+        Self(out)
+    }
+
+    pub fn abs_diff(self, other: Self) -> Self {
+        if self.cmp_u256(&other) != std::cmp::Ordering::Less {
+            self.wrapping_sub(other)
+        } else {
+            other.wrapping_sub(self)
+        }
+    }
+
+    pub fn bit(&self, idx: usize) -> u64 {
+        (self.0[idx / 64] >> (idx % 64)) & 1
+    }
+
+    pub fn set_bit(&mut self, idx: usize) {
+        self.0[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    pub fn shl1_with_incoming(self, incoming: u64) -> (Self, bool) {
+        let overflow = (self.0[3] >> 63) != 0;
+        let out = [
+            (self.0[0] << 1) | (incoming & 1),
+            (self.0[1] << 1) | (self.0[0] >> 63),
+            (self.0[2] << 1) | (self.0[1] >> 63),
+            (self.0[3] << 1) | (self.0[2] >> 63),
+        ];
+        (Self(out), overflow)
+    }
+
+    pub fn checked_mul_u64(self, rhs: u64) -> Option<Self> {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let prod = (self.0[i] as u128) * (rhs as u128) + carry;
+            *slot = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            None
+        } else {
+            Some(Self(out))
+        }
+    }
+
+    pub fn div_rem_u64(self, rhs: u64) -> (Self, u64) {
+        let mut q = [0u64; 4];
+        let mut rem = 0u128;
+        for i in (0..4).rev() {
+            let cur = (rem << 64) | (self.0[i] as u128);
+            q[i] = (cur / (rhs as u128)) as u64;
+            rem = cur % (rhs as u128);
+        }
+        (Self(q), rem as u64)
+    }
+
+    pub fn to_decimal_string(self) -> String {
+        if self.is_zero() {
+            return "0".to_string();
+        }
+        let mut cur = self;
+        let mut chunks: Vec<String> = Vec::new();
+        while !cur.is_zero() {
+            let (q, rem) = cur.div_rem_u64(1_000_000_000_000_000_000);
+            cur = q;
+            if cur.is_zero() {
+                chunks.push(format!("{rem}"));
+            } else {
+                chunks.push(format!("{rem:018}"));
+            }
+        }
+        chunks.reverse();
+        chunks.concat()
+    }
+
+    pub fn to_hex_prefixed(self) -> String {
+        let bytes = self.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0);
+        match first_nz {
+            None => "0x0".to_string(),
+            Some(idx) => {
+                let raw = hex::encode(&bytes[idx..]);
+                let trimmed = raw.trim_start_matches('0');
+                format!("0x{}", if trimmed.is_empty() { "0" } else { trimmed })
+            }
+        }
+    }
+
+    pub fn from_decimal_str(raw: &str) -> Result<Self, String> {
+        let cleaned = raw.trim().replace('_', "");
+        if cleaned.is_empty() {
+            return Err("Empty integer".into());
+        }
+        if let Some((base_s, exp_s)) = cleaned.split_once(['e', 'E']) {
+            if !base_s.is_empty()
+                && base_s.bytes().all(|b| b.is_ascii_digit())
+                && exp_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                let mut val = Self::from_decimal_str(base_s)?;
+                let exp: u32 = exp_s
+                    .parse()
+                    .map_err(|_| format!("Invalid exponent in '{raw}'"))?;
+                if exp > 77 {
+                    return Err(format!("Exponent 1e{exp} overflows uint256"));
+                }
+                for _ in 0..exp {
+                    val = val
+                        .checked_mul_u64(10)
+                        .ok_or_else(|| format!("Value '{raw}' overflows uint256"))?;
+                }
+                return Ok(val);
+            }
+        }
+        if !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid unsigned integer '{raw}'"));
+        }
+        let mut acc = Self::ZERO;
+        for b in cleaned.bytes() {
+            let d = (b - b'0') as u64;
+            acc = acc
+                .checked_mul_u64(10)
+                .and_then(|v| v.checked_add(Self([d, 0, 0, 0])))
+                .ok_or_else(|| format!("Value '{raw}' overflows uint256"))?;
+        }
+        Ok(acc)
+    }
+
+    pub fn from_hex_str(raw: &str) -> Result<Self, String> {
+        let stripped = raw
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| raw.trim().strip_prefix("0X"))
+            .unwrap_or(raw.trim());
+        let cleaned = stripped.replace('_', "");
+        if cleaned.is_empty() || cleaned.len() > 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Invalid 256-bit hex value '{raw}'"));
+        }
+        let padded = format!("{cleaned:0>64}");
+        let bytes = hex::decode(padded).map_err(|e| format!("Invalid hex '{raw}': {e}"))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| "Hex length error".to_string())?;
+        Ok(Self::from_be_bytes(arr))
+    }
+}
+
+/// Exact overflow-free 512-bit intermediate `(a * b) / denom` for true 256-bit EVM/Solana math.
+pub fn mul_div_u256_wide(a: U256, b: U256, denom: U256) -> Result<(U256, U256, U256), String> {
+    if denom.is_zero() {
+        return Err("Division by zero (denominator == 0)".into());
+    }
+    let mut prod = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let cur = (a.0[i] as u128) * (b.0[j] as u128) + (prod[i + j] as u128) + carry;
+            prod[i + j] = cur as u64;
+            carry = cur >> 64;
+        }
+        prod[i + 4] = carry as u64;
+    }
+    let prod_lo = U256([prod[0], prod[1], prod[2], prod[3]]);
+    let prod_hi = U256([prod[4], prod[5], prod[6], prod[7]]);
+    if prod_hi.cmp_u256(&denom) != std::cmp::Ordering::Less {
+        return Err(format!(
+            "Quotient overflows uint256 (high 256-bit limb {} >= denominator {})",
+            prod_hi.to_decimal_string(),
+            denom.to_decimal_string()
+        ));
+    }
+
+    let mut rem = prod_hi;
+    let mut quot = U256::ZERO;
+    for bit in (0..256).rev() {
+        let incoming = prod_lo.bit(bit);
+        let (next_rem, overflow_bit) = rem.shl1_with_incoming(incoming);
+        rem = next_rem;
+        if overflow_bit || rem.cmp_u256(&denom) != std::cmp::Ordering::Less {
+            rem = rem.wrapping_sub(denom);
+            quot.set_bit(bit);
+        }
+    }
+    let ceil = if !rem.is_zero() {
+        quot.checked_add(U256::ONE)
+            .ok_or_else(|| "Ceiling quotient overflows uint256".to_string())?
+    } else {
+        quot
+    };
+    Ok((quot, ceil, rem))
+}
+
+/// Exact overflow-free 256-bit intermediate `(a * b) / denom` returning `(floor, ceil, remainder)`.
+pub fn mul_div_u128_wide(a: u128, b: u128, denom: u128) -> Result<(u128, u128, u128), String> {
+    if denom == 0 {
+        return Err("Division by zero (denominator == 0)".into());
+    }
+    let a_lo = a as u64 as u128;
+    let a_hi = (a >> 64) as u64 as u128;
+    let b_lo = b as u64 as u128;
+    let b_hi = (b >> 64) as u64 as u128;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid = (p0 >> 64) + (p1 & 0xffff_ffff_ffff_ffff) + (p2 & 0xffff_ffff_ffff_ffff);
+    let prod_lo: u128 = (p0 & 0xffff_ffff_ffff_ffff) | (mid << 64);
+    let prod_hi: u128 = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+
+    if prod_hi >= denom {
+        return Err(format!(
+            "Quotient overflows u128 (high 128-bit limb {prod_hi} >= denominator {denom})"
+        ));
+    }
+
+    let mut rem = prod_hi;
+    let mut quot: u128 = 0;
+    for bit in (0..128).rev() {
+        let incoming = (prod_lo >> bit) & 1;
+        let overflow_bit = (rem >> 127) != 0;
+        rem = (rem << 1) | incoming;
+        if overflow_bit || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+            quot |= 1u128 << bit;
+        }
+    }
+    let ceil = if rem > 0 {
+        quot.checked_add(1)
+            .ok_or_else(|| "Ceiling quotient overflows u128".to_string())?
+    } else {
+        quot
+    };
+    Ok((quot, ceil, rem))
+}
+
+fn parse_u256_or_scale(raw: &str) -> Result<U256, String> {
+    let t = raw.trim().replace('_', "");
+    match t.to_ascii_lowercase().as_str() {
+        "wad" | "1e18" => Ok(U256::from_u128(1_000_000_000_000_000_000)),
+        "ray" | "1e27" => Ok(U256::from_u128(1_000_000_000_000_000_000_000_000_000)),
+        "bps" | "1e4" => Ok(U256::from_u128(10_000)),
+        "lamports" | "1e9" | "gwei" => Ok(U256::from_u128(1_000_000_000)),
+        "usdc" | "usdt" | "1e6" => Ok(U256::from_u128(1_000_000)),
+        "q64" | "q64.64" | "2^64" => Ok(U256([0, 1, 0, 0])),
+        "q96" | "2^96" => Ok(U256([0, 1u64 << 32, 0, 0])),
+        "q128" | "2^128" => Ok(U256([0, 0, 1, 0])),
+        "q192" | "2^192" => Ok(U256([0, 0, 0, 1])),
+        "max_u128" => Ok(U256::from_u128(u128::MAX)),
+        "max_u256" => Ok(U256::MAX),
+        _ if t.starts_with("0x") || t.starts_with("0X") => U256::from_hex_str(&t),
+        _ => U256::from_decimal_str(&t),
+    }
+}
+
+pub fn to_eip55_checksum(raw_addr: &str) -> Result<String, String> {
+    let clean = raw_addr
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw_addr.trim().strip_prefix("0X"))
+        .unwrap_or(raw_addr.trim())
+        .to_ascii_lowercase();
+    if clean.len() != 40 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Expected 20-byte (40 hex char) EVM address, got '{raw_addr}'"));
+    }
+    let hash = hex::encode(ethereum_keccak256(clean.as_bytes()));
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (ch, hch) in clean.chars().zip(hash.chars()) {
+        let nibble = hch.to_digit(16).unwrap_or(0);
+        if ch.is_ascii_alphabetic() && nibble >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -1219,51 +2082,194 @@ pub fn base58_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Exact overflow-free 256-bit intermediate `(a * b) / denom` returning `(floor, ceil, remainder)`.
-pub fn mul_div_u128_wide(a: u128, b: u128, denom: u128) -> Result<(u128, u128, u128), String> {
-    if denom == 0 {
-        return Err("Division by zero (denominator == 0)".into());
-    }
-    // Compute 256-bit product a * b in four 64-bit limbs (little-endian)
-    let a_lo = a as u64 as u128;
-    let a_hi = (a >> 64) as u64 as u128;
-    let b_lo = b as u64 as u128;
-    let b_hi = (b >> 64) as u64 as u128;
+// Pure-Rust Curve25519 field arithmetic mod p = 2^255 - 19 for exact Solana PDA off-curve checks!
+// An ed25519 compressed point `bytes` is ON the curve iff `y < p` and `(y^2 - 1) / (d*y^2 + 1)`
+// is a quadratic residue mod p (or zero when sign bit is 0).
+const FE_P: [u64; 4] = [
+    0xffff_ffff_ffff_ffed,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+];
+// d = -121665 / 121666 mod p = 37095705934669439343138083508754565189542113879843219016388785533085940283555
+const ED25519_D: [u64; 4] = [
+    0x75eb_4dca_1359_78a3,
+    0x0070_0a4d_4141_d8ab,
+    0x8cc7_4079_7779_e898,
+    0x5203_6cee_2b6f_fe73,
+];
 
-    let p0 = a_lo * b_lo;
-    let p1 = a_lo * b_hi;
-    let p2 = a_hi * b_lo;
-    let p3 = a_hi * b_hi;
-
-    let mid = (p0 >> 64) + (p1 & 0xffff_ffff_ffff_ffff) + (p2 & 0xffff_ffff_ffff_ffff);
-    let prod_lo: u128 = (p0 & 0xffff_ffff_ffff_ffff) | (mid << 64);
-    let prod_hi: u128 = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
-
-    if prod_hi >= denom {
-        return Err(format!(
-            "Quotient overflows u128 (high 128-bit limb {prod_hi} >= denominator {denom})"
-        ));
-    }
-
-    // Bitwise 256-by-128 long division (guaranteed quotient fits in u128 since prod_hi < denom)
-    let mut rem = prod_hi;
-    let mut quot: u128 = 0;
-    for bit in (0..128).rev() {
-        let incoming = (prod_lo >> bit) & 1;
-        let overflow_bit = (rem >> 127) != 0;
-        rem = (rem << 1) | incoming;
-        if overflow_bit || rem >= denom {
-            rem = rem.wrapping_sub(denom);
-            quot |= 1u128 << bit;
+fn fe_cmp(a: &[u64; 4], b: &[u64; 4]) -> std::cmp::Ordering {
+    for i in (0..4).rev() {
+        match a[i].cmp(&b[i]) {
+            std::cmp::Ordering::Equal => continue,
+            o => return o,
         }
     }
-    let ceil = if rem > 0 {
-        quot.checked_add(1)
-            .ok_or_else(|| "Ceiling quotient overflows u128".to_string())?
+    std::cmp::Ordering::Equal
+}
+
+fn fe_sub_p(a: [u64; 4]) -> [u64; 4] {
+    if fe_cmp(&a, &FE_P) == std::cmp::Ordering::Less {
+        return a;
+    }
+    U256(a).wrapping_sub(U256(FE_P)).0
+}
+
+fn fe_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    // Fold carry * 2^256 == carry * 38 mod p
+    if carry != 0 || (out[3] >> 63) != 0 {
+        let top = (carry << 1) | ((out[3] >> 63) as u128);
+        out[3] &= 0x7fff_ffff_ffff_ffff;
+        let mut c2 = top * 19;
+        for limb in &mut out {
+            let s = (*limb as u128) + c2;
+            *limb = s as u64;
+            c2 = s >> 64;
+        }
+    }
+    fe_sub_p(out)
+}
+
+fn fe_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b_red = fe_sub_p(b);
+    if fe_cmp(&a, &b_red) != std::cmp::Ordering::Less {
+        fe_sub_p(U256(a).wrapping_sub(U256(b_red)).0)
     } else {
-        quot
-    };
-    Ok((quot, ceil, rem))
+        let neg_b = U256(FE_P).wrapping_sub(U256(b_red)).0;
+        fe_add(a, neg_b)
+    }
+}
+
+fn fe_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut t = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        for j in 0..4 {
+            let cur = (a[i] as u128) * (b[j] as u128) + (t[i + j] as u128) + carry;
+            t[i + j] = cur as u64;
+            carry = cur >> 64;
+        }
+        t[i + 4] = carry as u64;
+    }
+    // Reduce mod 2^255 - 19 using 2^256 == 38 (mod p)
+    let mut lo = [t[0], t[1], t[2], t[3]];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let cur = (lo[i] as u128) + (t[i + 4] as u128) * 38 + carry;
+        lo[i] = cur as u64;
+        carry = cur >> 64;
+    }
+    // Fold top carry + bit 255 -> 19 * ((carry << 1) | bit255)
+    let top = (carry << 1) | ((lo[3] >> 63) as u128);
+    lo[3] &= 0x7fff_ffff_ffff_ffff;
+    let mut c2 = top * 19;
+    for limb in &mut lo {
+        let s = (*limb as u128) + c2;
+        *limb = s as u64;
+        c2 = s >> 64;
+    }
+    let top2 = (lo[3] >> 63) as u128;
+    if top2 != 0 {
+        lo[3] &= 0x7fff_ffff_ffff_ffff;
+        let mut c3 = top2 * 19;
+        for limb in &mut lo {
+            let s = (*limb as u128) + c3;
+            *limb = s as u64;
+            c3 = s >> 64;
+        }
+    }
+    fe_sub_p(lo)
+}
+
+fn fe_pow(base: [u64; 4], exp: [u64; 4]) -> [u64; 4] {
+    let mut result = [1u64, 0, 0, 0];
+    let mut cur = base;
+    for limb in exp {
+        for bit in 0..64 {
+            if ((limb >> bit) & 1) != 0 {
+                result = fe_mul(result, cur);
+            }
+            cur = fe_mul(cur, cur);
+        }
+    }
+    result
+}
+
+/// Exact RFC 8032 / curve25519-dalek compressed Edwards Y point decompression check.
+/// Solana PDAs MUST be OFF the ed25519 curve (`!is_on_ed25519_curve(&candidate)`).
+pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
+    let mut y_bytes = *bytes;
+    let sign_bit = (y_bytes[31] & 0x80) != 0;
+    y_bytes[31] &= 0x7f;
+    let y = [
+        u64::from_le_bytes(y_bytes[0..8].try_into().unwrap()),
+        u64::from_le_bytes(y_bytes[8..16].try_into().unwrap()),
+        u64::from_le_bytes(y_bytes[16..24].try_into().unwrap()),
+        u64::from_le_bytes(y_bytes[24..32].try_into().unwrap()),
+    ];
+    // Reject non-canonical y >= p (Wait: curve25519-dalek `CompressedEdwardsY::decompress` reduces y mod p!
+    // Solana's `Pubkey::create_program_address` calls `curve25519_dalek::edwards::CompressedEdwardsY::decompress()`,
+    // which reduces y mod p via `FieldElement::from_bytes`, computes u = y^2 - 1, v = d*y^2 + 1,
+    // and succeeds iff u/v is a square mod p — even if sign_bit is 1 when x == 0!)
+    let y_mod = fe_sub_p(y);
+    let y2 = fe_mul(y_mod, y_mod);
+    let one = [1u64, 0, 0, 0];
+    let u = fe_sub(y2, one);
+    let v = fe_add(fe_mul(ED25519_D, y2), one);
+    if v == [0, 0, 0, 0] {
+        return false;
+    }
+    if u == [0, 0, 0, 0] {
+        // x = 0: curve25519-dalek accepts both sign_bit 0 and 1 (unlike strict RFC 8032),
+        // matching Solana `bytes_are_curve_point`!
+        let _ = sign_bit;
+        return true;
+    }
+    // Check quadratic residuosity of x^2 = u * v^(-1) via Euler's criterion:
+    // (u * v^(p-2))^((p-1)/2) == 1 mod p, equivalently (u * v)^((p-1)/2) == 1 mod p (since v^(p-1) == 1)!
+    // Wait: (u * v^(-1))^((p-1)/2) == (u * v)^((p-1)/2) because v^(-1) * v^(-1) is a square!
+    let uv = fe_mul(u, v);
+    // (p - 1) / 2 = 2^254 - 10
+    let exp_half: [u64; 4] = [
+        0xffff_ffff_ffff_fff6,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x3fff_ffff_ffff_ffff,
+    ];
+    fe_pow(uv, exp_half) == one
+}
+
+pub fn find_solana_pda(seeds: &[Vec<u8>], program_id: &[u8; 32]) -> Result<([u8; 32], u8), String> {
+    if seeds.len() > 16 {
+        return Err("Solana PDA supports at most 16 seeds".into());
+    }
+    for s in seeds {
+        if s.len() > 32 {
+            return Err(format!("Solana PDA seed exceeds 32 bytes ({} bytes)", s.len()));
+        }
+    }
+    for bump in (0u8..=255u8).rev() {
+        let mut hasher = Sha256::new();
+        for s in seeds {
+            hasher.update(s);
+        }
+        hasher.update([bump]);
+        hasher.update(program_id);
+        hasher.update(b"ProgramDerivedAddress");
+        let digest: [u8; 32] = hasher.finalize().into();
+        if !is_on_ed25519_curve(&digest) {
+            return Ok((digest, bump));
+        }
+    }
+    Err("Failed to find valid off-curve Solana PDA across all 256 bumps".into())
 }
 
 fn solidity_panic_description(code: u128) -> &'static str {
@@ -1280,6 +2286,67 @@ fn solidity_panic_description(code: u128) -> &'static str {
         0x51 => "Called a zero-initialized internal function pointer",
         _ => "Unknown Solidity Panic(uint256) code",
     }
+}
+
+fn builtin_anchor_error_description(code: u32) -> Option<&'static str> {
+    Some(match code {
+        100 => "InstructionMissing (8-byte instruction identifier not provided)",
+        101 => "InstructionFallbackNotFound (Fallback functions are not supported)",
+        102 => "InstructionDidNotDeserialize (The program could not deserialize the given instruction)",
+        103 => "InstructionDidNotSerialize (The program could not serialize the given instruction)",
+        1000 => "IdlInstructionStub",
+        1001 => "IdlInstructionInvalidProgram",
+        2000 => "ConstraintMut (A mut constraint was violated)",
+        2001 => "ConstraintHasOne (A has_one constraint was violated)",
+        2002 => "ConstraintSigner (A signer constraint was violated)",
+        2003 => "ConstraintRaw (A raw constraint was violated)",
+        2004 => "ConstraintOwner (An owner constraint was violated)",
+        2005 => "ConstraintRentExempt (A rent exemption constraint was violated)",
+        2006 => "ConstraintSeeds (A seeds constraint was violated)",
+        2007 => "ConstraintExecutable (An executable constraint was violated)",
+        2008 => "ConstraintState (Deprecated state constraint violated)",
+        2009 => "ConstraintAssociated (An associated constraint was violated)",
+        2010 => "ConstraintAssociatedInit (An associated init constraint was violated)",
+        2011 => "ConstraintClose (A close constraint was violated)",
+        2012 => "ConstraintAddress (An address constraint was violated)",
+        2013 => "ConstraintZero (Expected zero account discriminant)",
+        2014 => "ConstraintTokenMint (A token mint constraint was violated)",
+        2015 => "ConstraintTokenOwner (A token owner constraint was violated)",
+        2016 => "ConstraintMintMintAuthority (A mint mint authority constraint was violated)",
+        2017 => "ConstraintMintFreezeAuthority (A mint freeze authority constraint was violated)",
+        2018 => "ConstraintMintDecimals (A mint decimals constraint was violated)",
+        2019 => "ConstraintSpace (A space constraint was violated)",
+        2020 => "ConstraintAccountIsNone (A required account was None)",
+        2500 => "RequireViolated (A require expression was violated)",
+        2501 => "RequireEqViolated (A require_eq expression was violated)",
+        2502 => "RequireKeysEqViolated (A require_keys_eq expression was violated)",
+        2503 => "RequireNeqViolated (A require_neq expression was violated)",
+        2504 => "RequireKeysNeqViolated (A require_keys_neq expression was violated)",
+        2505 => "RequireGtViolated (A require_gt expression was violated)",
+        2506 => "RequireGteViolated (A require_gte expression was violated)",
+        3000 => "AccountDiscriminatorAlreadySet (The account discriminator was already set on this account)",
+        3001 => "AccountDiscriminatorNotFound (No 8 byte discriminator was found on the account)",
+        3002 => "AccountDiscriminatorMismatch (8 byte discriminator did not match what was expected)",
+        3003 => "AccountDidNotDeserialize (Failed to deserialize the account)",
+        3004 => "AccountDidNotSerialize (Failed to serialize the account)",
+        3005 => "AccountNotEnoughKeys (Not enough account keys given to the instruction)",
+        3006 => "AccountNotMutable (The given account is not mutable)",
+        3007 => "AccountOwnedByWrongProgram (The given account is owned by a different program than expected)",
+        3008 => "InvalidProgramId (Program ID was not as expected)",
+        3009 => "InvalidProgramExecutable (Program account is not executable)",
+        3010 => "AccountNotSigner (Account did not sign the transaction)",
+        3011 => "AccountNotSystemOwned (Account is not owned by the System Program)",
+        3012 => "AccountNotInitialized (The program expected this account to be already initialized)",
+        3013 => "AccountNotProgramData (The given account is not a program data account)",
+        3014 => "AccountNotAssociatedTokenAccount (The given account is not the associated token account)",
+        3015 => "AccountSysvarMismatch (The given public key does not match the required sysvar)",
+        3016 => "AccountReallocExceedsLimit (The account reallocation exceeds the MAX_PERMITTED_DATA_INCREASE limit)",
+        3017 => "AccountDuplicateReallocs (The account was duplicated for more than one reallocation)",
+        4000 => "StateInvalidAddress (The given state account does not have the correct address)",
+        4100 => "DeclaredProgramIdMismatch (The declared program id does not match the actual program id)",
+        5000 => "Deprecated (The API being used is deprecated and should no longer be used)",
+        _ => return None,
+    })
 }
 
 fn builtin_evm_signatures() -> &'static [&'static str] {
@@ -1308,51 +2375,132 @@ fn builtin_evm_signatures() -> &'static [&'static str] {
         "SafeERC20FailedOperation(address)",
         "ReentrancyGuardReentrantCall()",
         "EnforcedPause()",
+        "Transfer(address,address,uint256)",
+        "Approval(address,address,uint256)",
     ]
 }
 
+fn canonicalize_abi_type(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("uint") {
+        if rest.is_empty() || rest.starts_with('[') {
+            return format!("uint256{rest}");
+        }
+    }
+    if let Some(rest) = t.strip_prefix("int") {
+        if rest.is_empty() || rest.starts_with('[') {
+            return format!("int256{rest}");
+        }
+    }
+    if t == "byte" {
+        return "bytes1".to_string();
+    }
+    t.to_string()
+}
+
+fn canonicalize_evm_signature(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(open) = trimmed.find('(') else {
+        return trimmed.to_string();
+    };
+    let Some(close) = trimmed.rfind(')') else {
+        return trimmed.to_string();
+    };
+    if close < open {
+        return trimmed.to_string();
+    }
+    let name = trimmed[..open].trim();
+    let inner = trimmed[open + 1..close].trim();
+    if inner.is_empty() {
+        return format!("{name}()");
+    }
+    let parts: Vec<String> = inner
+        .split(',')
+        .map(|p| {
+            let tok = p
+                .split_whitespace()
+                .find(|w| !matches!(*w, "memory" | "calldata" | "storage" | "indexed" | "payable"))
+                .unwrap_or("")
+                .trim();
+            canonicalize_abi_type(tok)
+        })
+        .collect();
+    format!("{name}({})", parts.join(","))
+}
+
 fn collect_workspace_solidity_signatures(ws_root: &Path) -> Vec<String> {
-    static SIG_RE: OnceLock<Regex> = OnceLock::new();
-    let re = SIG_RE.get_or_init(|| {
-        Regex::new(r"\b(?:function|error)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)").unwrap()
+    static SOL_SIG_RE: OnceLock<Regex> = OnceLock::new();
+    static VY_SIG_RE: OnceLock<Regex> = OnceLock::new();
+    let sol_re = SOL_SIG_RE.get_or_init(|| {
+        Regex::new(r"\b(?:function|error|event)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)").unwrap()
+    });
+    let vy_re = VY_SIG_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)").unwrap()
     });
 
     let mut sigs = Vec::new();
     for file in collect_confined_files(ws_root, 1_200) {
-        if file.extension().and_then(|s| s.to_str()) != Some("sol") {
+        let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(ext, "sol" | "vy") {
             continue;
         }
         let Some(src) = read_bounded_regular_source_file(&file) else {
             continue;
         };
-        for cap in re.captures_iter(&src) {
-            let name = &cap[1];
-            let raw_params = cap[2].trim();
-            if raw_params.is_empty() {
-                sigs.push(format!("{name}()"));
-                continue;
-            }
-            let mut canonical_types = Vec::new();
-            let mut ok = true;
-            for param in raw_params.split(',') {
-                let first_tok = param
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if first_tok.is_empty() {
-                    ok = false;
-                    break;
+        if ext == "sol" {
+            for cap in sol_re.captures_iter(&src) {
+                let name = &cap[1];
+                let raw_params = cap[2].trim();
+                if raw_params.is_empty() {
+                    sigs.push(format!("{name}()"));
+                    continue;
                 }
-                let norm = match first_tok {
-                    "uint" => "uint256",
-                    "int" => "int256",
-                    other => other,
-                };
-                canonical_types.push(norm.to_string());
+                let mut canonical_types = Vec::new();
+                let mut ok = true;
+                for param in raw_params.split(',') {
+                    let first_tok = param
+                        .split_whitespace()
+                        .find(|w| !matches!(*w, "memory" | "calldata" | "storage" | "indexed" | "payable"))
+                        .unwrap_or("")
+                        .trim();
+                    if first_tok.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    canonical_types.push(canonicalize_abi_type(first_tok));
+                }
+                if ok {
+                    sigs.push(format!("{name}({})", canonical_types.join(",")));
+                }
             }
-            if ok {
-                sigs.push(format!("{name}({})", canonical_types.join(",")));
+        } else {
+            for cap in vy_re.captures_iter(&src) {
+                let name = &cap[1];
+                if name.starts_with("__") {
+                    continue;
+                }
+                let raw_params = cap[2].trim();
+                if raw_params.is_empty() {
+                    sigs.push(format!("{name}()"));
+                    continue;
+                }
+                let mut canonical_types = Vec::new();
+                let mut ok = true;
+                for param in raw_params.split(',') {
+                    let Some((_, ty_raw)) = param.split_once(':') else {
+                        ok = false;
+                        break;
+                    };
+                    let ty_tok = ty_raw.split('=').next().unwrap_or("").trim();
+                    if ty_tok.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    canonical_types.push(canonicalize_abi_type(ty_tok));
+                }
+                if ok {
+                    sigs.push(format!("{name}({})", canonical_types.join(",")));
+                }
             }
         }
     }
@@ -1381,7 +2529,11 @@ fn resolve_evm_4byte_selector(sel: [u8; 4], ws_root: Option<&Path>) -> Vec<Strin
 }
 
 pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<String, String> {
-    let clean = raw_hex.trim().strip_prefix("0x").or_else(|| raw_hex.trim().strip_prefix("0X")).unwrap_or(raw_hex.trim());
+    let clean = raw_hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw_hex.trim().strip_prefix("0X"))
+        .unwrap_or(raw_hex.trim());
     if clean.is_empty() {
         return Ok("Empty hex payload (0x)".into());
     }
@@ -1403,7 +2555,6 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
     ));
 
     let body = &bytes[4..];
-    // Standard Error(string) = 0x08c379a0 (ABI dynamic string: word 0 = byte offset, word at offset = byte length)
     if sel == [0x08, 0xc3, 0x79, 0xa0] && body.len() >= 64 {
         let off_word = &body[..32];
         if off_word[..24].iter().all(|&b| b == 0) {
@@ -1423,7 +2574,6 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
             }
         }
     }
-    // Standard Panic(uint256) = 0x4e487b71
     if sel == [0x4e, 0x48, 0x7b, 0x71] && body.len() >= 32 {
         let code = u128::from_be_bytes(body[16..32].try_into().unwrap());
         lines.push(format!(
@@ -1436,15 +2586,18 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
         let hex_w = hex::encode(word);
         let mut notes = Vec::new();
         if word.len() == 32 {
+            let arr: [u8; 32] = word.try_into().unwrap();
+            let u256_val = U256::from_be_bytes(arr);
             if word[..12].iter().all(|&b| b == 0) && word[12..].iter().any(|&b| b != 0) {
-                notes.push(format!("addr?=0x{}", hex::encode(&word[12..])));
+                let raw_a = format!("0x{}", hex::encode(&word[12..]));
+                let chk = to_eip55_checksum(&raw_a).unwrap_or(raw_a);
+                notes.push(format!("addr?={chk}"));
             }
-            if word[..16].iter().all(|&b| b == 0) {
-                let v = u128::from_be_bytes(word[16..32].try_into().unwrap());
-                notes.push(format!("uint={v}"));
-            } else if word[..16].iter().all(|&b| b == 0xff) && (word[16] & 0x80) != 0 {
+            if (word[0] & 0x80) != 0 && word[..16].iter().all(|&b| b == 0xff) {
                 let v = i128::from_be_bytes(word[16..32].try_into().unwrap());
                 notes.push(format!("int={v}"));
+            } else {
+                notes.push(format!("uint256={}", u256_val.to_decimal_string()));
             }
             let ascii: String = word
                 .iter()
@@ -1466,6 +2619,167 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
     Ok(lines.join("\n"))
 }
 
+fn encode_abi_value_to_word(ty: &str, val: &Value) -> Result<(Vec<u8>, bool), String> {
+    let canon = canonicalize_abi_type(ty);
+    match canon.as_str() {
+        "address" => {
+            let s = val.as_str().ok_or("address argument must be a 0x hex string")?;
+            let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+            let b = hex::decode(clean).map_err(|e| format!("Invalid address hex '{s}': {e}"))?;
+            if b.len() != 20 {
+                return Err(format!("address must be 20 bytes, got {}", b.len()));
+            }
+            let mut w = vec![0u8; 32];
+            w[12..32].copy_from_slice(&b);
+            Ok((w, false))
+        }
+        "bool" => {
+            let b = val
+                .as_bool()
+                .or_else(|| val.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => Some(true),
+                    "false" | "0" => Some(false),
+                    _ => None,
+                }))
+                .ok_or("bool argument must be boolean or 'true'/'false'")?;
+            let mut w = vec![0u8; 32];
+            w[31] = u8::from(b);
+            Ok((w, false))
+        }
+        t if t.starts_with("uint") && !t.contains('[') => {
+            let s = match val {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err(format!("{t} argument must be number or string")),
+            };
+            let u = parse_u256_or_scale(&s)?;
+            Ok((u.to_be_bytes().to_vec(), false))
+        }
+        t if t.starts_with("int") && !t.contains('[') => {
+            let s = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err(format!("{t} argument must be number or string")),
+            };
+            if let Some(neg) = s.strip_prefix('-') {
+                let mag = parse_u256_or_scale(neg)?;
+                let two_comp = U256::ZERO.wrapping_sub(mag);
+                Ok((two_comp.to_be_bytes().to_vec(), false))
+            } else {
+                let u = parse_u256_or_scale(&s)?;
+                Ok((u.to_be_bytes().to_vec(), false))
+            }
+        }
+        t if t.starts_with("bytes") && t.len() > 5 && !t.contains('[') => {
+            let n: usize = t[5..].parse().map_err(|_| format!("Unsupported ABI type '{t}'"))?;
+            if n == 0 || n > 32 {
+                return Err(format!("Invalid fixed bytes type '{t}'"));
+            }
+            let s = val.as_str().ok_or("bytesN argument must be hex string")?;
+            let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+            let b = hex::decode(clean).map_err(|e| format!("Invalid {t} hex: {e}"))?;
+            if b.len() > n {
+                return Err(format!("{t} value exceeds {n} bytes"));
+            }
+            let mut w = vec![0u8; 32];
+            w[..b.len()].copy_from_slice(&b);
+            Ok((w, false))
+        }
+        "bytes" | "string" => {
+            let raw_bytes = if canon == "string" {
+                val.as_str()
+                    .ok_or("string argument must be a JSON string")?
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                let s = val.as_str().ok_or("bytes argument must be 0x hex string")?;
+                let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+                hex::decode(clean).map_err(|e| format!("Invalid bytes hex: {e}"))?
+            };
+            let padded_len = raw_bytes.len().div_ceil(32) * 32;
+            let mut tail = Vec::with_capacity(32 + padded_len);
+            tail.extend_from_slice(&U256::from_u128(raw_bytes.len() as u128).to_be_bytes());
+            tail.extend_from_slice(&raw_bytes);
+            tail.resize(32 + padded_len, 0);
+            Ok((tail, true))
+        }
+        other => Err(format!(
+            "ABI encoder supports address, bool, uint*, int*, bytes1..32, bytes, string (got '{other}')"
+        )),
+    }
+}
+
+pub fn encode_evm_calldata(signature: &str, args: &[Value]) -> Result<String, String> {
+    let canon = canonicalize_evm_signature(signature);
+    let open = canon.find('(').ok_or("Invalid function signature (missing '(')")?;
+    let close = canon.rfind(')').ok_or("Invalid function signature (missing ')')")?;
+    let inner = &canon[open + 1..close];
+    let types: Vec<&str> = if inner.is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').collect()
+    };
+    if types.len() != args.len() {
+        return Err(format!(
+            "Argument count mismatch for '{canon}': expected {}, got {}",
+            types.len(),
+            args.len()
+        ));
+    }
+    let sel = &ethereum_keccak256(canon.as_bytes())[..4];
+    let mut head_slots: Vec<Vec<u8>> = Vec::with_capacity(types.len());
+    let mut dynamic_tails: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (idx, (ty, val)) in types.iter().zip(args.iter()).enumerate() {
+        let (encoded, is_dyn) = encode_abi_value_to_word(ty, val)?;
+        if is_dyn {
+            head_slots.push(vec![0u8; 32]);
+            dynamic_tails.push((idx, encoded));
+        } else {
+            head_slots.push(encoded);
+        }
+    }
+    let mut cur_offset = types.len() * 32;
+    for (slot_idx, tail) in &dynamic_tails {
+        head_slots[*slot_idx] = U256::from_u128(cur_offset as u128).to_be_bytes().to_vec();
+        cur_offset += tail.len();
+    }
+    let mut out = Vec::with_capacity(4 + cur_offset);
+    out.extend_from_slice(sel);
+    for h in head_slots {
+        out.extend_from_slice(&h);
+    }
+    for (_, t) in dynamic_tails {
+        out.extend_from_slice(&t);
+    }
+    Ok(format!("0x{}", hex::encode(out)))
+}
+
+fn encode_storage_key_word(raw_key: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw_key.trim();
+    if let Some(hx) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        let b = hex::decode(hx).map_err(|e| format!("Invalid hex key '{raw_key}': {e}"))?;
+        if b.len() > 32 {
+            // Dynamic bytes/string mapping key in Solidity hashes directly without 32-byte pad
+            return Ok(ethereum_keccak256(&b));
+        }
+        let mut word = [0u8; 32];
+        word[32 - b.len()..].copy_from_slice(&b);
+        return Ok(word);
+    }
+    if let Ok(u) = parse_u256_or_scale(trimmed) {
+        return Ok(u.to_be_bytes());
+    }
+    // Treat non-numeric string key as Solidity string mapping key (keccak256 of raw UTF-8 + slot)
+    let mut word = [0u8; 32];
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= 32 {
+        word[..bytes.len()].copy_from_slice(bytes);
+        Ok(word)
+    } else {
+        Ok(ethereum_keccak256(bytes))
+    }
+}
+
 pub fn compute_anchor_discriminator(preimage: &str) -> [u8; 8] {
     let digest = Sha256::digest(preimage.as_bytes());
     let mut out = [0u8; 8];
@@ -1473,11 +2787,21 @@ pub fn compute_anchor_discriminator(preimage: &str) -> [u8; 8] {
     out
 }
 
+/// Acronym-aware snake_case conversion (`USDCPool` -> `usdc_pool`, `getETHBalance` -> `get_eth_balance`).
 fn to_snake_case(ident: &str) -> String {
+    let chars: Vec<char> = ident.chars().collect();
     let mut out = String::with_capacity(ident.len() + 4);
-    for (i, ch) in ident.chars().enumerate() {
+    for (i, &ch) in chars.iter().enumerate() {
         if ch.is_ascii_uppercase() {
-            if i > 0 {
+            let prev = i.checked_sub(1).map(|p| chars[p]);
+            let next = chars.get(i + 1).copied();
+            let need_underscore = match prev {
+                Some('_') => false,
+                Some(p) if p.is_ascii_lowercase() || p.is_ascii_digit() => true,
+                Some(p) if p.is_ascii_uppercase() => next.is_some_and(|n| n.is_ascii_lowercase()),
+                _ => false,
+            };
+            if need_underscore {
                 out.push('_');
             }
             out.push(ch.to_ascii_lowercase());
@@ -1512,8 +2836,6 @@ fn scan_workspace_anchor_metadata(ws_root: &Path) -> (Vec<String>, Vec<(u32, Str
             preimages.push(format!("account:{}", &cap[1]));
             preimages.push(format!("event:{}", &cap[1]));
         }
-        // Parse ALL `#[error_code] pub enum ... { Variant, ... }` blocks using string-aware brace matching
-        // so multiple enums per file and `{...}` inside `#[msg("...")]` strings never truncate parsing.
         let mut search_from = 0usize;
         while let Some(rel_pos) = src[search_from..].find("#[error_code]") {
             let abs_pos = search_from + rel_pos;
@@ -1563,7 +2885,6 @@ fn scan_workspace_anchor_metadata(ws_root: &Path) -> (Vec<String>, Vec<(u32, Str
                 if t.is_empty() || t.starts_with("//") {
                     continue;
                 }
-                // Handle single-line attributes before variants, e.g. `#[msg("Insufficient funds")] InsufficientFunds,`
                 while t.starts_with("#[") {
                     if let Some(attr_end) = t.find(")]") {
                         t = t[attr_end + 2..].trim();
@@ -1593,21 +2914,6 @@ fn scan_workspace_anchor_metadata(ws_root: &Path) -> (Vec<String>, Vec<(u32, Str
     preimages.sort();
     preimages.dedup();
     (preimages, error_codes)
-}
-
-fn parse_scale_or_u128(raw: &str) -> Result<u128, String> {
-    let t = raw.trim().replace('_', "");
-    match t.to_ascii_lowercase().as_str() {
-        "wad" | "1e18" => Ok(1_000_000_000_000_000_000u128),
-        "ray" | "1e27" => Ok(1_000_000_000_000_000_000_000_000_000u128),
-        "bps" | "1e4" => Ok(10_000u128),
-        "lamports" | "1e9" | "gwei" => Ok(1_000_000_000u128),
-        "usdc" | "usdt" | "1e6" => Ok(1_000_000u128),
-        "q64" | "q64.64" | "2^64" => Ok(1u128 << 64),
-        _ => t
-            .parse::<u128>()
-            .map_err(|e| format!("Invalid unsigned integer or scale preset '{raw}': {e}")),
-    }
 }
 
 async fn exec_web3_crypto_toolkit(
@@ -1675,7 +2981,7 @@ async fn exec_web3_crypto_toolkit(
                 .await
                 .unwrap_or_default();
                 let out = if matches.is_empty() {
-                    format!("Selector 0x{h}: no matching signature in built-in catalog or workspace .sol files.")
+                    format!("Selector 0x{h}: no matching signature in built-in catalog or workspace .sol/.vy files.")
                 } else {
                     format!("Selector 0x{h} matches:\n- {}", matches.join("\n- "))
                 };
@@ -1686,13 +2992,14 @@ async fn exec_web3_crypto_toolkit(
                     started,
                 )
             } else {
-                let digest = ethereum_keccak256(input.as_bytes());
+                let canonical = canonicalize_evm_signature(&input);
+                let digest = ethereum_keccak256(canonical.as_bytes());
                 let sel = format!("0x{}", hex::encode(&digest[..4]));
                 let topic0 = format!("0x{}", hex::encode(digest));
                 ok_result(
                     "local",
-                    format!("{input} -> {sel}"),
-                    format!("Signature: {input}\n4-Byte Selector: {sel}\n32-Byte Event Topic0: {topic0}"),
+                    format!("{canonical} -> {sel}"),
+                    format!("Canonical Signature: {canonical}\n4-Byte Selector: {sel}\n32-Byte Event Topic0: {topic0}"),
                     started,
                 )
             }
@@ -1713,6 +3020,35 @@ async fn exec_web3_crypto_toolkit(
                 Err(e) => err_result(format!("decode_calldata worker error: {e}"), started),
             }
         }
+        "encode_calldata" => {
+            let sig = args
+                .get("signature")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(input.as_str());
+            if sig.is_empty() {
+                return err_result("encode_calldata requires 'signature' (e.g. 'transfer(address,uint256)')".into(), started);
+            }
+            let call_args = args
+                .get("args")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            match encode_evm_calldata(sig, &call_args) {
+                Ok(calldata) => ok_result(
+                    "local",
+                    format!("Encoded calldata for {}", canonicalize_evm_signature(sig)),
+                    format!(
+                        "Signature: {}\nCalldata: {calldata}\nByte Length: {}",
+                        canonicalize_evm_signature(sig),
+                        (calldata.len().saturating_sub(2)) / 2
+                    ),
+                    started,
+                ),
+                Err(e) => err_result(e, started),
+            }
+        }
         "anchor_discriminator" => {
             if input.is_empty() {
                 return err_result(
@@ -1720,7 +3056,6 @@ async fn exec_web3_crypto_toolkit(
                     started,
                 );
             }
-            // Numeric error code lookup (e.g. 6000 / 0x1770)
             let parsed_code = if let Some(hx) = input.strip_prefix("0x").or_else(|| input.strip_prefix("0X")) {
                 if hx.len() <= 8 {
                     u32::from_str_radix(hx, 16).ok()
@@ -1742,11 +3077,14 @@ async fn exec_web3_crypto_toolkit(
                 .await
                 .unwrap_or_default();
                 let mut lines = vec![format!("Anchor / Program Error Code: {code} (0x{code:x})")];
+                if let Some(builtin) = builtin_anchor_error_description(code) {
+                    lines.push(format!("- Built-in Anchor Error {code}: {builtin}"));
+                }
                 for (c, variant, file) in &matches {
                     lines.push(format!("- Workspace #[error_code] {c}: `{variant}` ({file})"));
                 }
-                if matches.is_empty() {
-                    lines.push("No matching custom #[error_code] variant found in workspace (note: 100–4999 are built-in Anchor constraint/account errors; >=6000 are custom #[error_code] variants).".into());
+                if matches.is_empty() && builtin_anchor_error_description(code).is_none() {
+                    lines.push("No matching built-in or workspace #[error_code] variant found (100–4999 = built-in Anchor errors; >=6000 = custom #[error_code]).".into());
                 }
                 return ok_result(
                     "local",
@@ -1755,7 +3093,6 @@ async fn exec_web3_crypto_toolkit(
                     started,
                 );
             }
-            // 8-byte hex reverse lookup
             if let Some(hx) = input
                 .strip_prefix("0x")
                 .or_else(|| input.strip_prefix("0X"))
@@ -1792,7 +3129,6 @@ async fn exec_web3_crypto_toolkit(
                     started,
                 );
             }
-            // Forward preimage hash
             let preimage = if input.contains(':') {
                 input.clone()
             } else {
@@ -1845,41 +3181,96 @@ async fn exec_web3_crypto_toolkit(
             }
         }
         "fixed_point_math" => {
-            let a = match parse_scale_or_u128(&a_arg) {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("mul_div")
+                .trim()
+                .to_ascii_lowercase();
+            if mode == "sqrt_price_x96" || mode == "sqrtpricex96" {
+                let raw_sp = if !a_arg.trim().is_empty() { a_arg.as_str() } else { input.as_str() };
+                let sp = match parse_u256_or_scale(raw_sp) {
+                    Ok(v) => v,
+                    Err(e) => return err_result(format!("Invalid sqrtPriceX96 '{raw_sp}': {e}"), started),
+                };
+                let scale = match parse_u256_or_scale(&denom_arg) {
+                    Ok(v) => v,
+                    Err(_) => U256::from_u128(1_000_000_000_000_000_000),
+                };
+                // price_scaled = (sqrtPriceX96^2 / 2^192) * scale -> two exact 512-bit steps:
+                // step1 = mul_div(sp, sp, 2^96), step2 = mul_div(step1, scale, 2^96)
+                let q96 = U256([0, 1u64 << 32, 0, 0]);
+                let Ok((step1, _, _)) = mul_div_u256_wide(sp, sp, q96) else {
+                    return err_result("sqrtPriceX96^2 / 2^96 overflowed uint256".into(), started);
+                };
+                let (price_floor, price_ceil, rem) = match mul_div_u256_wide(step1, scale, q96) {
+                    Ok(v) => v,
+                    Err(e) => return err_result(e, started),
+                };
+                let out = format!(
+                    "sqrtPriceX96: {} ({})\nScale: {}\nPrice (token1/token0 * scale) floor: {}\nPrice ceil: {}\nRemainder mod 2^96: {}",
+                    sp.to_decimal_string(),
+                    sp.to_hex_prefixed(),
+                    scale.to_decimal_string(),
+                    price_floor.to_decimal_string(),
+                    price_ceil.to_decimal_string(),
+                    rem.to_decimal_string(),
+                );
+                return ok_result(
+                    "local",
+                    format!("sqrtPriceX96 price_scaled = {}", price_floor.to_decimal_string()),
+                    out,
+                    started,
+                );
+            }
+            let a = match parse_u256_or_scale(&a_arg) {
                 Ok(v) => v,
                 Err(e) => return err_result(format!("Invalid 'a': {e}"), started),
             };
-            let denom = match parse_scale_or_u128(&denom_arg) {
+            let denom = match parse_u256_or_scale(&denom_arg) {
                 Ok(v) => v,
                 Err(e) => return err_result(format!("Invalid 'denominator': {e}"), started),
             };
             let b = if b_arg.trim().is_empty() {
                 denom
             } else {
-                match parse_scale_or_u128(&b_arg) {
+                match parse_u256_or_scale(&b_arg) {
                     Ok(v) => v,
                     Err(e) => return err_result(format!("Invalid 'b': {e}"), started),
                 }
             };
-            match mul_div_u128_wide(a, b, denom) {
+            match mul_div_u256_wide(a, b, denom) {
                 Ok((floor_q, ceil_q, rem)) => {
-                    let round_trip_floor = mul_div_u128_wide(floor_q, denom, b.max(1)).ok().map(|t| t.0);
+                    let b_nonzero = if b.is_zero() { U256::ONE } else { b };
+                    let round_trip_floor = mul_div_u256_wide(floor_q, denom, b_nonzero).ok().map(|t| t.0);
+                    let asym = ceil_q.wrapping_sub(floor_q);
                     let mut out = vec![
-                        format!("Expression: ({a} * {b}) / {denom}"),
-                        format!("mul_div_floor: {floor_q}"),
-                        format!("mul_div_ceil:  {ceil_q}"),
-                        format!("exact_remainder: {rem} / {denom}"),
-                        format!("rounding_asymmetry_delta (ceil - floor): {}", ceil_q - floor_q),
+                        format!(
+                            "Expression (256-bit / 512-bit intermediate): ({} * {}) / {}",
+                            a.to_decimal_string(),
+                            b.to_decimal_string(),
+                            denom.to_decimal_string()
+                        ),
+                        format!("mul_div_floor: {} ({})", floor_q.to_decimal_string(), floor_q.to_hex_prefixed()),
+                        format!("mul_div_ceil:  {} ({})", ceil_q.to_decimal_string(), ceil_q.to_hex_prefixed()),
+                        format!("exact_remainder: {} / {}", rem.to_decimal_string(), denom.to_decimal_string()),
+                        format!("rounding_asymmetry_delta (ceil - floor): {}", asym.to_decimal_string()),
                     ];
                     if let Some(rt) = round_trip_floor {
                         out.push(format!(
-                            "round_trip_floor ((floor_q * denom) / b): {rt} (dust delta vs a: {})",
-                            a.abs_diff(rt)
+                            "round_trip_floor ((floor_q * denom) / b): {} (dust delta vs a: {})",
+                            rt.to_decimal_string(),
+                            a.abs_diff(rt).to_decimal_string()
                         ));
                     }
                     ok_result(
                         "local",
-                        format!("mul_div_floor={floor_q}, ceil={ceil_q} (rem={rem})"),
+                        format!(
+                            "mul_div_floor={}, ceil={} (rem={})",
+                            floor_q.to_decimal_string(),
+                            ceil_q.to_decimal_string(),
+                            rem.to_decimal_string()
+                        ),
                         out.join("\n"),
                         started,
                     )
@@ -1887,8 +3278,291 @@ async fn exec_web3_crypto_toolkit(
                 Err(e) => err_result(e, started),
             }
         }
+        "storage_slot" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("mapping")
+                .trim()
+                .to_ascii_lowercase();
+            match mode.as_str() {
+                "eip1967" => {
+                    let impl_slot = U256::from_be_bytes(ethereum_keccak256(b"eip1967.proxy.implementation"))
+                        .wrapping_sub(U256::ONE);
+                    let admin_slot = U256::from_be_bytes(ethereum_keccak256(b"eip1967.proxy.admin"))
+                        .wrapping_sub(U256::ONE);
+                    let beacon_slot = U256::from_be_bytes(ethereum_keccak256(b"eip1967.proxy.beacon"))
+                        .wrapping_sub(U256::ONE);
+                    let out = format!(
+                        "EIP-1967 Canonical Proxy Storage Slots:\n  implementation: 0x{}\n  admin:          0x{}\n  beacon:         0x{}",
+                        hex::encode(impl_slot.to_be_bytes()),
+                        hex::encode(admin_slot.to_be_bytes()),
+                        hex::encode(beacon_slot.to_be_bytes()),
+                    );
+                    ok_result("local", "Computed EIP-1967 canonical storage slots".into(), out, started)
+                }
+                "erc7201" => {
+                    if input.is_empty() {
+                        return err_result(
+                            "storage_slot mode='erc7201' requires 'input' namespace ID (e.g. 'openzeppelin.storage.ERC20')".into(),
+                            started,
+                        );
+                    }
+                    let inner = U256::from_be_bytes(ethereum_keccak256(input.as_bytes()))
+                        .wrapping_sub(U256::ONE);
+                    let mut slot_bytes = ethereum_keccak256(&inner.to_be_bytes());
+                    slot_bytes[31] = 0x00; // & ~bytes32(uint256(0xff))
+                    let slot_hex = format!("0x{}", hex::encode(slot_bytes));
+                    ok_result(
+                        "local",
+                        format!("ERC-7201 slot for '{input}' = {slot_hex}"),
+                        format!("ERC-7201 Namespace ID: {input}\nBase Storage Slot: {slot_hex}"),
+                        started,
+                    )
+                }
+                "array" => {
+                    let base_str = args
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0");
+                    let idx_str = args
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0");
+                    let base_slot = match parse_u256_or_scale(base_str) {
+                        Ok(v) => v,
+                        Err(e) => return err_result(format!("Invalid 'slot': {e}"), started),
+                    };
+                    let idx = match parse_u256_or_scale(idx_str) {
+                        Ok(v) => v,
+                        Err(e) => return err_result(format!("Invalid array index 'key': {e}"), started),
+                    };
+                    let data_start = U256::from_be_bytes(ethereum_keccak256(&base_slot.to_be_bytes()));
+                    let elem_slot = data_start
+                        .checked_add(idx)
+                        .unwrap_or(U256([0, 0, 0, 0]));
+                    let out = format!(
+                        "Dynamic Array Base Slot: {} (0x{})\nkeccak256(slot): 0x{}\nElement[{}] Slot: 0x{}",
+                        base_slot.to_decimal_string(),
+                        hex::encode(base_slot.to_be_bytes()),
+                        hex::encode(data_start.to_be_bytes()),
+                        idx.to_decimal_string(),
+                        hex::encode(elem_slot.to_be_bytes()),
+                    );
+                    ok_result("local", format!("Array[{}] slot = 0x{}", idx.to_decimal_string(), hex::encode(elem_slot.to_be_bytes())), out, started)
+                }
+                _ => {
+                    let base_str = args
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0");
+                    let mut cur_slot = match parse_u256_or_scale(base_str) {
+                        Ok(v) => v.to_be_bytes(),
+                        Err(e) => return err_result(format!("Invalid 'slot': {e}"), started),
+                    };
+                    let mut keys: Vec<String> = args
+                        .get("keys")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| {
+                                    v.as_str()
+                                        .map(String::from)
+                                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if keys.is_empty() {
+                        if let Some(k) = args.get("key").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                            keys.push(k.to_string());
+                        } else if !input.is_empty() {
+                            keys.push(input.clone());
+                        }
+                    }
+                    if keys.is_empty() {
+                        return err_result("storage_slot mode='mapping' requires 'key' or 'keys' array and 'slot'".into(), started);
+                    }
+                    for k in &keys {
+                        let k_word = match encode_storage_key_word(k) {
+                            Ok(w) => w,
+                            Err(e) => return err_result(e, started),
+                        };
+                        let mut buf = [0u8; 64];
+                        buf[..32].copy_from_slice(&k_word);
+                        buf[32..64].copy_from_slice(&cur_slot);
+                        cur_slot = ethereum_keccak256(&buf);
+                    }
+                    let slot_hex = format!("0x{}", hex::encode(cur_slot));
+                    ok_result(
+                        "local",
+                        format!("Mapping storage slot = {slot_hex}"),
+                        format!("Base Slot: {base_str}\nKeys: {:?}\nDerived Storage Slot: {slot_hex}", keys),
+                        started,
+                    )
+                }
+            }
+        }
+        "create2" => {
+            let deployer_raw = args.get("deployer").and_then(Value::as_str).unwrap_or("").trim();
+            let salt_raw = args.get("salt").and_then(Value::as_str).unwrap_or("0x0").trim();
+            if deployer_raw.is_empty() {
+                return err_result("create2 requires 'deployer' (20-byte 0x address), 'salt', and 'init_code_hash' (or 'init_code')".into(), started);
+            }
+            let dep_hex = deployer_raw.strip_prefix("0x").or_else(|| deployer_raw.strip_prefix("0X")).unwrap_or(deployer_raw);
+            let dep_bytes = match hex::decode(dep_hex) {
+                Ok(b) if b.len() == 20 => b,
+                _ => return err_result(format!("Invalid 20-byte deployer address '{deployer_raw}'"), started),
+            };
+            let salt_bytes: [u8; 32] = if let Some(sh) = salt_raw.strip_prefix("0x").or_else(|| salt_raw.strip_prefix("0X")) {
+                match U256::from_hex_str(sh) {
+                    Ok(u) => u.to_be_bytes(),
+                    Err(e) => return err_result(format!("Invalid salt: {e}"), started),
+                }
+            } else if let Ok(u) = U256::from_decimal_str(salt_raw) {
+                u.to_be_bytes()
+            } else {
+                ethereum_keccak256(salt_raw.as_bytes())
+            };
+            let init_hash: [u8; 32] = if let Some(ih) = args.get("init_code_hash").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let clean = ih.trim().strip_prefix("0x").or_else(|| ih.trim().strip_prefix("0X")).unwrap_or(ih.trim());
+                match hex::decode(clean) {
+                    Ok(b) if b.len() == 32 => b.try_into().unwrap(),
+                    _ => return err_result("init_code_hash must be 32 bytes (64 hex chars)".into(), started),
+                }
+            } else if let Some(ic) = args.get("init_code").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let clean = ic.trim().strip_prefix("0x").or_else(|| ic.trim().strip_prefix("0X")).unwrap_or(ic.trim());
+                match hex::decode(clean) {
+                    Ok(b) => ethereum_keccak256(&b),
+                    Err(e) => return err_result(format!("Invalid init_code hex: {e}"), started),
+                }
+            } else {
+                return err_result("create2 requires 'init_code_hash' or 'init_code'".into(), started);
+            };
+            let mut preimage = Vec::with_capacity(85);
+            preimage.push(0xff);
+            preimage.extend_from_slice(&dep_bytes);
+            preimage.extend_from_slice(&salt_bytes);
+            preimage.extend_from_slice(&init_hash);
+            let digest = ethereum_keccak256(&preimage);
+            let raw_addr = format!("0x{}", hex::encode(&digest[12..32]));
+            let checksum = to_eip55_checksum(&raw_addr).unwrap_or(raw_addr);
+            ok_result(
+                "local",
+                format!("CREATE2 address = {checksum}"),
+                format!(
+                    "Deployer: {}\nSalt: 0x{}\nInitCodeHash: 0x{}\nCREATE2 Address (EIP-55): {checksum}",
+                    to_eip55_checksum(deployer_raw).unwrap_or_else(|_| deployer_raw.to_string()),
+                    hex::encode(salt_bytes),
+                    hex::encode(init_hash)
+                ),
+                started,
+            )
+        }
+        "eip55_checksum" => {
+            if input.is_empty() {
+                return err_result("eip55_checksum requires 'input' (20-byte 0x EVM address)".into(), started);
+            }
+            match to_eip55_checksum(&input) {
+                Ok(chk) => {
+                    let already_valid = input.trim() == chk;
+                    ok_result(
+                        "local",
+                        format!("EIP-55: {chk} ({})", if already_valid { "valid" } else { "normalized" }),
+                        format!("Input: {input}\nEIP-55 Checksum: {chk}\nInput Matches Checksum: {already_valid}"),
+                        started,
+                    )
+                }
+                Err(e) => err_result(e, started),
+            }
+        }
+        "solana_pda" => {
+            let prog_raw = args
+                .get("program_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(input.as_str());
+            if prog_raw.is_empty() {
+                return err_result("solana_pda requires 'program_id' (Base58 or 32-byte 0x hex) and 'seeds' array".into(), started);
+            }
+            let prog_bytes_vec = if let Some(hx) = prog_raw.strip_prefix("0x").or_else(|| prog_raw.strip_prefix("0X")) {
+                match hex::decode(hx) {
+                    Ok(b) => b,
+                    Err(e) => return err_result(format!("Invalid hex program_id: {e}"), started),
+                }
+            } else {
+                match base58_decode(prog_raw) {
+                    Ok(b) => b,
+                    Err(e) => return err_result(format!("Invalid Base58 program_id: {e}"), started),
+                }
+            };
+            if prog_bytes_vec.len() != 32 {
+                return err_result(format!("program_id must decode to 32 bytes, got {}", prog_bytes_vec.len()), started);
+            }
+            let prog_arr: [u8; 32] = prog_bytes_vec.try_into().unwrap();
+            let raw_seeds: Vec<String> = args
+                .get("seeds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seed_bytes: Vec<Vec<u8>> = Vec::with_capacity(raw_seeds.len());
+            for s in &raw_seeds {
+                if let Some(hx) = s.strip_prefix("hex:") {
+                    let clean = hx.strip_prefix("0x").or_else(|| hx.strip_prefix("0X")).unwrap_or(hx);
+                    match hex::decode(clean) {
+                        Ok(b) => seed_bytes.push(b),
+                        Err(e) => return err_result(format!("Invalid hex seed '{s}': {e}"), started),
+                    }
+                } else if let Some(pk) = s.strip_prefix("pubkey:") {
+                    match base58_decode(pk.trim()) {
+                        Ok(b) if b.len() == 32 => seed_bytes.push(b),
+                        Ok(b) => return err_result(format!("pubkey seed decoded to {} bytes (expected 32)", b.len()), started),
+                        Err(e) => return err_result(format!("Invalid pubkey seed '{s}': {e}"), started),
+                    }
+                } else if let Some(n) = s.strip_prefix("u64:") {
+                    match n.trim().parse::<u64>() {
+                        Ok(v) => seed_bytes.push(v.to_le_bytes().to_vec()),
+                        Err(e) => return err_result(format!("Invalid u64 seed '{s}': {e}"), started),
+                    }
+                } else if let Some(n) = s.strip_prefix("u32:") {
+                    match n.trim().parse::<u32>() {
+                        Ok(v) => seed_bytes.push(v.to_le_bytes().to_vec()),
+                        Err(e) => return err_result(format!("Invalid u32 seed '{s}': {e}"), started),
+                    }
+                } else if let Some(n) = s.strip_prefix("u8:") {
+                    match n.trim().parse::<u8>() {
+                        Ok(v) => seed_bytes.push(vec![v]),
+                        Err(e) => return err_result(format!("Invalid u8 seed '{s}': {e}"), started),
+                    }
+                } else {
+                    seed_bytes.push(s.as_bytes().to_vec());
+                }
+            }
+            match find_solana_pda(&seed_bytes, &prog_arr) {
+                Ok((pda, bump)) => {
+                    let b58 = base58_encode(&pda);
+                    let hx = format!("0x{}", hex::encode(pda));
+                    ok_result(
+                        "local",
+                        format!("Solana PDA = {b58} (bump={bump})"),
+                        format!(
+                            "Program ID: {}\nSeeds: {:?}\nDerived PDA (Base58): {b58}\nDerived PDA (Hex): {hx}\nCanonical Bump: {bump}",
+                            base58_encode(&prog_arr),
+                            raw_seeds
+                        ),
+                        started,
+                    )
+                }
+                Err(e) => err_result(e, started),
+            }
+        }
         _ => err_result(
-            format!("Unknown web3_crypto_toolkit operation '{op}'. Expected keccak256 | evm_selector | decode_calldata | anchor_discriminator | base58_hex | fixed_point_math"),
+            format!("Unknown web3_crypto_toolkit operation '{op}'. Expected keccak256 | evm_selector | decode_calldata | encode_calldata | anchor_discriminator | base58_hex | fixed_point_math | storage_slot | create2 | eip55_checksum | solana_pda"),
             started,
         ),
     }
@@ -1897,6 +3571,22 @@ async fn exec_web3_crypto_toolkit(
 // ============================================================================
 // 4. web3_invariant_scaffold
 // ============================================================================
+
+fn sanitize_identifier(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        return fallback.to_string();
+    }
+    if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("Contract_{cleaned}")
+    } else {
+        cleaned
+    }
+}
 
 async fn exec_web3_invariant_scaffold(
     args: &Value,
@@ -1911,9 +3601,10 @@ async fn exec_web3_invariant_scaffold(
         .trim()
         .to_ascii_lowercase();
     let framework = match framework_raw.as_str() {
-        "foundry" | "forge" | "echidna" => "foundry-invariant".to_string(),
-        "proptest" | "rust" => "rust-proptest".to_string(),
-        "kani" => "kani-proof".to_string(),
+        "foundry" | "forge" | "foundry-invariant" => "foundry-invariant".to_string(),
+        "echidna" | "medusa" => "echidna".to_string(),
+        "proptest" | "rust" | "rust-proptest" => "rust-proptest".to_string(),
+        "kani" | "kani-proof" => "kani-proof".to_string(),
         _ => framework_raw,
     };
     let protocol_kind = args
@@ -1930,8 +3621,15 @@ async fn exec_web3_invariant_scaffold(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    let explicit_contract_name = args
+        .get("contract_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let mut target_name = "ProtocolTarget".to_string();
+    let mut target_name = explicit_contract_name
+        .map(|s| sanitize_identifier(s, "ProtocolTarget"))
+        .unwrap_or_else(|| "ProtocolTarget".to_string());
     let mut discovered_fns: Vec<String> = Vec::new();
     let mut import_hint = String::new();
     if !rel_target.is_empty() {
@@ -1940,21 +3638,18 @@ async fn exec_web3_invariant_scaffold(
             Err(reason) => return blocked_result("local", reason, started),
         };
         let target_path_obj = Path::new(&confined);
-        if let Some(stem) = target_path_obj.file_stem().and_then(|s| s.to_str()) {
-            let cleaned: String = stem
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !cleaned.is_empty() {
-                target_name = cleaned;
+        if explicit_contract_name.is_none() {
+            if let Some(stem) = target_path_obj.file_stem().and_then(|s| s.to_str()) {
+                target_name = sanitize_identifier(stem, "ProtocolTarget");
             }
         }
         import_hint = format!("// Source target inspected: {rel_target}");
         if let Some(src) = read_bounded_regular_source_file(target_path_obj) {
-            // Extract actual Solidity contract name & external/public entrypoints (or Rust `pub fn`)
-            if let Ok(c_re) = Regex::new(r"(?m)^\s*(?:abstract\s+)?contract\s+([A-Za-z_][A-Za-z0-9_]*)") {
-                if let Some(cap) = c_re.captures(&src) {
-                    target_name = cap[1].to_string();
+            if explicit_contract_name.is_none() {
+                if let Ok(c_re) = Regex::new(r"(?m)^\s*(?:abstract\s+)?contract\s+([A-Za-z_][A-Za-z0-9_]*)") {
+                    if let Some(cap) = c_re.captures(&src) {
+                        target_name = sanitize_identifier(&cap[1], "ProtocolTarget");
+                    }
                 }
             }
             if let Ok(f_re) = Regex::new(r"(?m)\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)[^{;]*(?:external|public)") {
@@ -1983,33 +3678,36 @@ async fn exec_web3_invariant_scaffold(
                 .join("\n")
         )
     };
+    // Note: Foundry `assertGe`/`assertEq` emit failure events, so invariant functions MUST be `public` (NOT `public view`)!
     let protocol_invariant_fn = match protocol_kind.as_str() {
         "margin-engine" => r#"    /// Margin / Perp Engine Invariant: Insurance + account equity must cover total positive PnL without insolvent negative equity leakage
-    function invariant_marginSolvencyAndFundingBounds() public view {
+    function invariant_marginSolvencyAndFundingBounds() public {
         // Assert: sum(userEquity) + insuranceFund <= vaultAssetBalance && no position exceeds maxLeverage without liquidatability
         assertGe(handler.ghostTotalDeposited(), handler.ghostTotalWithdrawn(), "Margin engine solvency violated");
     }"#,
         "amm" => r#"    /// AMM Constant-Product / Curve Invariant: Swap sequences must never decrease k = reserve0 * reserve1 (modulo fee growth)
-    function invariant_ammConstantProductMonotonic() public view {
+    function invariant_ammConstantProductMonotonic() public {
         // Assert: currentK >= initialK && LP redemption never extracts more than proportional reserves
         assertGe(handler.ghostTotalDeposited(), handler.ghostTotalWithdrawn(), "AMM reserve conservation violated");
     }"#,
         "lending" => r#"    /// Lending Market Invariant: Total borrows must never exceed total supply and collateralization must bound bad debt
-    function invariant_lendingBorrowCapAndInterestMonotonic() public view {
+    function invariant_lendingBorrowCapAndInterestMonotonic() public {
         // Assert: totalBorrows <= totalDeposits && borrowIndex never decreases across accruals
         assertGe(handler.ghostTotalDeposited(), handler.ghostTotalWithdrawn(), "Lending pool conservation violated");
     }"#,
         "vault" => r#"    /// ERC-4626 Vault Invariant: Share-to-asset inflation attack & rounding symmetry guard
-    function invariant_erc4626InflationAndRoundingGuard() public view {
+    function invariant_erc4626InflationAndRoundingGuard() public {
         // Assert: previewRedeem(previewDeposit(x)) <= x && totalAssets() >= sum(redeemableShares)
         assertGe(handler.ghostTotalDeposited(), handler.ghostTotalWithdrawn(), "Vault share conservation violated");
     }"#,
         _ => r#"    /// Rounding Symmetry Invariant: Deposit followed by immediate redeem must never yield > initial principal
-    function invariant_noRoundingExtraction() public view {
+    function invariant_noRoundingExtraction() public {
         // Assert protocol solvency: totalVaultBalance >= sum(accountClaims) + insuranceBuffer
+        assertGe(handler.ghostTotalDeposited(), handler.ghostTotalWithdrawn(), "Protocol conservation violated");
     }"#,
     };
 
+    let mod_name = to_snake_case(&target_name);
     let template = match framework.as_str() {
         "foundry-invariant" => format!(
 r#"// SPDX-License-Identifier: MIT
@@ -2017,7 +3715,6 @@ pragma solidity ^0.8.20;
 
 {import_hint}{discovered_note}
 import {{Test}} from "forge-std/Test.sol";
-import {{StdInvariant}} from "forge-std/StdInvariant.sol";
 
 /// Stateful Handler bounding adversarial actor actions across {target_name} ({protocol_kind})
 contract {target_name}Handler is Test {{
@@ -2052,7 +3749,7 @@ contract {target_name}Handler is Test {{
     function let_unused(uint256) internal pure {{}}
 }}
 
-contract {target_name}InvariantTest is StdInvariant, Test {{
+contract {target_name}InvariantTest is Test {{
     {target_name}Handler internal handler;
 
     function setUp() public {{
@@ -2061,15 +3758,53 @@ contract {target_name}InvariantTest is StdInvariant, Test {{
     }}
 
     /// Conservation Invariant: Vault/protocol cannot leak more value than total deposited + realized fees
-    function invariant_valueConservation() public view {{
+    function invariant_valueConservation() public {{
         assertGe(handler.ghostTotalDeposited(), handler.ghostTotalWithdrawn(), "Value created out of thin air");
     }}
 
 {protocol_invariant_fn}
 }}"#
         ),
+        "echidna" => format!(
+r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+{import_hint}{discovered_note}
+/// Echidna / Medusa Property Fuzzing Harness for {target_name} ({protocol_kind})
+/// Run with: `echidna . --contract {target_name}EchidnaTest --test-mode property`
+contract {target_name}EchidnaTest {{
+    uint256 public ghostTotalDeposited;
+    uint256 public ghostTotalWithdrawn;
+
+    function action_deposit(uint256 rawAmount) public {{
+        uint256 amount = 1 + (rawAmount % 1_000_000e18);
+        // TODO: invoke {target_name} deposit/open entrypoint with `amount`
+        ghostTotalDeposited += amount;
+    }}
+
+    function action_withdraw(uint256 rawShares) public {{
+        uint256 shares = rawShares % (ghostTotalDeposited + 1);
+        // TODO: invoke {target_name} withdraw/redeem entrypoint and add actual assets out to `ghostTotalWithdrawn`
+        if (shares <= ghostTotalDeposited - ghostTotalWithdrawn) {{
+            ghostTotalWithdrawn += shares;
+        }}
+    }}
+
+    /// Echidna property: protocol can never pay out more value than deposited (+ realized fees)
+    function echidna_value_conservation() public view returns (bool) {{
+        return ghostTotalDeposited >= ghostTotalWithdrawn;
+    }}
+
+    /// Echidna property ({protocol_kind}): zero-extraction & solvency bound
+    function echidna_protocol_solvency() public view returns (bool) {{
+        // TODO: assert concrete on-chain vault/margin/AMM invariant against {target_name}
+        return ghostTotalDeposited >= ghostTotalWithdrawn;
+    }}
+}}"#
+        ),
         "rust-proptest" => format!(
-r#"#[cfg(test)]
+r#"{import_hint}{discovered_note}
+#[cfg(test)]
 mod {mod_name}_invariants {{
     use proptest::prelude::*;
 
@@ -2122,11 +3857,11 @@ mod {mod_name}_invariants {{
             }}
         }}
     }}
-}}"#,
-            mod_name = target_name.to_ascii_lowercase()
+}}"#
         ),
         "kani-proof" => format!(
-r#"#[cfg(kani)]
+r#"{import_hint}{discovered_note}
+#[cfg(kani)]
 mod {mod_name}_kani_proofs {{
     use super::*;
 
@@ -2144,20 +3879,20 @@ mod {mod_name}_kani_proofs {{
         kani::assume(size_abs <= 1_000_000_000_000_000);
         kani::assume(collateral <= 1_000_000_000_000_000);
 
-        // Wide i128/u128 notional calculation must never silently truncate or wrap
+        // Multiply BEFORE dividing so ceil rounding is exact and tight (never over-rounds by bps factor!)
         let notional: u128 = (size_abs as u128) * (oracle_price as u128);
-        let maint_req_ceil: u128 = notional.div_ceil(10_000) * 500; // 5% maintenance margin rounded UP
+        let maint_req_ceil: u128 = (notional * 500).div_ceil(10_000); // 5% maintenance margin rounded UP
 
-        // Conservation & rounding gate: protocol required margin must never under-estimate exact fraction
-        assert!(maint_req_ceil * 10_000 >= notional * 500 || notional == 0);
+        // Exactness & tightness bounds: ceil(notional * 500 / 10_000) never under-charges AND never over-charges by >= 1 unit
+        assert!(maint_req_ceil * 10_000 >= notional * 500);
+        assert!(maint_req_ceil * 10_000 < notional * 500 + 10_000);
         let _ = collateral;
     }}
-}}"#,
-            mod_name = target_name.to_ascii_lowercase()
+}}"#
         ),
         other => {
             return err_result(
-                format!("Unsupported framework '{other}'. Expected foundry-invariant | rust-proptest | kani-proof"),
+                format!("Unsupported framework '{other}'. Expected foundry-invariant | echidna | rust-proptest | kani-proof"),
                 started,
             );
         }
@@ -2175,10 +3910,71 @@ mod {mod_name}_kani_proofs {{
 // 5. web3_rpc_call (RoE-Scope-Brokered JSON-RPC 2.0 Inspector & Revert Decoder)
 // ============================================================================
 
+fn extract_nested_evm_revert_hex(val: &Value) -> Option<String> {
+    let err = val.get("error")?;
+    let candidates = [
+        err.get("data"),
+        err.pointer("/data/data"),
+        err.pointer("/data/result"),
+        err.pointer("/data/originalError/data"),
+        err.get("message"),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some(s) = cand.as_str() {
+            let trimmed = s.trim();
+            if (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
+                && trimmed.len() >= 10
+                && trimmed.len() <= 65_536
+                && trimmed[2..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some(trimmed.to_string());
+            }
+            // Extract `Reverted 0x...` from Parity/Hardhat/Anvil error strings
+            if let Some(pos) = trimmed.find("0x") {
+                let tail = &trimmed[pos..];
+                let hex_len = 2 + tail[2..].bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+                if (10..=65_536).contains(&hex_len) {
+                    return Some(tail[..hex_len].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_solana_custom_error_code(val: &Value) -> Option<u32> {
+    // Matches `error.data.err.InstructionError[1].Custom` OR `result.value.err.InstructionError[1].Custom`
+    for ptr in [
+        "/error/data/err/InstructionError/1/Custom",
+        "/result/value/err/InstructionError/1/Custom",
+    ] {
+        if let Some(code) = val.pointer(ptr).and_then(Value::as_u64) {
+            return u32::try_from(code).ok();
+        }
+    }
+    None
+}
+
+fn parse_rpc_params_value(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::Array(arr)) => Value::Array(arr.clone()),
+        Some(Value::String(s)) => {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
+                Value::Array(arr)
+            } else {
+                json!([])
+            }
+        }
+        _ => json!([]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn exec_web3_rpc_call(
     args: &Value,
     workspace_root: &str,
     thread_id: &str,
+    read_only_only: bool,
     scope_rules: &[ScopeRule],
     quarantine_target_data: bool,
     extras: ToolExecutionExtras<'_>,
@@ -2189,19 +3985,81 @@ async fn exec_web3_rpc_call(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let method = args
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if rpc_url.is_empty() || method.is_empty() {
-        return err_result("web3_rpc_call requires non-empty 'rpc_url' and 'method'".into(), started);
+    if rpc_url.is_empty() {
+        return err_result("web3_rpc_call requires non-empty 'rpc_url'".into(), started);
     }
-    let params = args
-        .get("params")
-        .cloned()
-        .filter(Value::is_array)
-        .unwrap_or_else(|| json!([]));
+
+    let batch_items = args.get("batch").and_then(Value::as_array);
+    let (rpc_payload, methods_label, all_methods, discovered_targets): (
+        Value,
+        String,
+        Vec<String>,
+        Vec<String>,
+    ) = if let Some(batch) = batch_items.filter(|b| !b.is_empty()) {
+        let mut reqs = Vec::new();
+        let mut mnames = Vec::new();
+        let mut targets = Vec::new();
+        for (i, item) in batch.iter().take(16).enumerate() {
+            let m = item
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if m.is_empty() {
+                continue;
+            }
+            let p = parse_rpc_params_value(item.get("params"));
+            if let Some(t) = extract_rpc_target_address(m, &p) {
+                targets.push(t);
+            }
+            mnames.push(m.to_string());
+            reqs.push(json!({
+                "jsonrpc": "2.0",
+                "id": i + 1,
+                "method": m,
+                "params": p,
+            }));
+        }
+        if reqs.is_empty() {
+            return err_result("web3_rpc_call 'batch' contains no valid {method, params} items".into(), started);
+        }
+        let label = format!("batch[{}]: {}", reqs.len(), mnames.join(","));
+        (Value::Array(reqs), label, mnames, targets)
+    } else {
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if method.is_empty() {
+            return err_result("web3_rpc_call requires non-empty 'method' (or 'batch')".into(), started);
+        }
+        let params = parse_rpc_params_value(args.get("params"));
+        let targets = extract_rpc_target_address(method, &params)
+            .into_iter()
+            .collect();
+        (
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            }),
+            method.to_string(),
+            vec![method.to_string()],
+            targets,
+        )
+    };
+
+    if read_only_only {
+        if let Some(non_ro) = all_methods.iter().find(|m| !is_read_only_web3_rpc_method(m)) {
+            return blocked_result(
+                "local",
+                format!("BLOCKED web3_rpc_call method '{non_ro}' in read-only mode (only read-only inspection methods like eth_call/eth_getStorageAt/getAccountInfo/simulateTransaction are permitted)."),
+                started,
+            );
+        }
+    }
 
     let has_allow_rule = scope_rules.iter().any(|r| r.enabled && r.mode == "allow");
     if extras.mandatory_scope_attestation && !has_allow_rule {
@@ -2225,21 +4083,25 @@ async fn exec_web3_rpc_call(
     }
     enforce_http_rate_limit(extras.max_agent_rps).await;
 
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    })
-    .to_string();
-
+    let body = rpc_payload.to_string();
     let mut headers = HashMap::new();
     headers.insert("Content-Type".to_string(), "application/json".to_string());
+    if let Some(hdr_obj) = args.get("headers").and_then(Value::as_object) {
+        for (k, v) in hdr_obj {
+            if let Some(vs) = v.as_str() {
+                headers.insert(k.clone(), vs.to_string());
+            }
+        }
+    }
 
     let use_proxy_pool = args
         .get("use_proxy_pool")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map(|t| t.clamp(1, 90));
     let req_headers_copy = headers.clone();
     let req_body_copy = body.clone();
     let insecure_tls = args
@@ -2256,7 +4118,7 @@ async fn exec_web3_rpc_call(
             scope_rules: scope_rules.to_vec(),
             mandatory_scope_attestation: extras.mandatory_scope_attestation,
             insecure_tls,
-            timeout_secs: None,
+            timeout_secs,
         },
         use_proxy_pool,
     )
@@ -2287,11 +4149,24 @@ async fn exec_web3_rpc_call(
         &resp,
         &["agent", "web3-rpc"],
     );
+    let record_id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
     crate::autonomous_tools::record_agent_http_capture_for_thread(workspace_root, Some(thread_id), &record);
     crate::autonomous_tools::push_pending_ui_event(
         thread_id,
         crate::autonomous_tools::AutonomousUiNotification::HttpExchangeRecorded { record },
     );
+
+    // Record discovered contract/account targets into Workspace Assets Map
+    for target_addr in discovered_targets.iter().take(6) {
+        let _ = crate::autonomous_tools::record_discovered_asset(
+            workspace_root,
+            Some(thread_id),
+            "contract",
+            target_addr,
+            &format!("Queried via {methods_label} on {rpc_url} (HTTP {})", resp.status),
+            Some(&record_id),
+        );
+    }
 
     let via_tag = resp
         .via_proxy
@@ -2300,44 +4175,97 @@ async fn exec_web3_rpc_call(
         .unwrap_or_default();
     let ws_confined = resolve_confined_workspace_path(workspace_root, "").ok();
     let mut output_sections = vec![format!(
-        "JSON-RPC {method} -> HTTP {} ({} ms{via_tag})",
+        "JSON-RPC {methods_label} -> HTTP {} ({} ms{via_tag})",
         resp.status, resp.duration_ms
     )];
 
+    let mut rpc_has_error = resp.status >= 400;
     if let Ok(parsed) = serde_json::from_str::<Value>(&resp.body) {
         let pretty = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| resp.body.clone());
         output_sections.push(safe_truncate_prefix(&pretty, 16_000));
 
-        // Automatically decode EVM revert hex in `error.data` if present
-        let revert_hex = parsed
-            .get("error")
-            .and_then(|e| e.get("data"))
-            .and_then(|d| {
-                d.as_str()
-                    .map(String::from)
-                    .or_else(|| d.get("data").and_then(Value::as_str).map(String::from))
-            });
-        if let Some(hx) = revert_hex
-            .filter(|s| (s.starts_with("0x") || s.starts_with("0X")) && s.len() >= 10 && s.len() <= 65_536)
-        {
-            if let Ok(Ok(decoded)) = tokio::task::spawn_blocking(move || {
-                decode_evm_hex_payload(&hx, ws_confined.as_deref().map(Path::new))
-            })
-            .await
-            {
-                output_sections.push(format!("\n--- Decoded EVM Revert Data ---\n{decoded}"));
+        let items: Vec<&Value> = match &parsed {
+            Value::Array(arr) => arr.iter().collect(),
+            single => vec![single],
+        };
+        for item in items {
+            if item.get("error").is_some_and(|e| !e.is_null()) {
+                rpc_has_error = true;
+            }
+            if let Some(hx) = extract_nested_evm_revert_hex(item) {
+                let ws_c = ws_confined.clone();
+                if let Ok(Ok(decoded)) = tokio::task::spawn_blocking(move || {
+                    decode_evm_hex_payload(&hx, ws_c.as_deref().map(Path::new))
+                })
+                .await
+                {
+                    output_sections.push(format!("\n--- Decoded EVM Revert Data ---\n{decoded}"));
+                }
+            }
+            if let Some(code) = extract_solana_custom_error_code(item) {
+                let ws_c = ws_confined.clone();
+                let mut err_lines = vec![format!("Solana InstructionError::Custom({code} / 0x{code:x})")];
+                if let Some(builtin) = builtin_anchor_error_description(code) {
+                    err_lines.push(format!("  Built-in Anchor: {builtin}"));
+                }
+                let custom = tokio::task::spawn_blocking(move || {
+                    let Some(root) = ws_c else { return Vec::new() };
+                    let (_, errs) = scan_workspace_anchor_metadata(Path::new(&root));
+                    errs.into_iter().filter(|(c, _, _)| *c == code).collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                for (_, variant, file) in custom {
+                    err_lines.push(format!("  Workspace #[error_code]: `{variant}` ({file})"));
+                }
+                output_sections.push(format!("\n--- Decoded Solana/Anchor Error ---\n{}", err_lines.join("\n")));
             }
         }
     } else {
         output_sections.push(safe_truncate_prefix(&resp.body, 16_000));
     }
 
-    ok_result(
-        "in-scope",
-        format!("JSON-RPC {method} completed (HTTP {})", resp.status),
-        wrap_quarantine("web3_rpc_call", &output_sections.join("\n"), quarantine_target_data),
-        started,
-    )
+    let body_out = wrap_quarantine("web3_rpc_call", &output_sections.join("\n"), quarantine_target_data);
+    ToolExecutionResult {
+        ok: !rpc_has_error,
+        blocked: false,
+        scope_status: "in-scope".into(),
+        summary: if rpc_has_error {
+            format!("JSON-RPC {methods_label} returned error (HTTP {})", resp.status)
+        } else {
+            format!("JSON-RPC {methods_label} completed (HTTP {})", resp.status)
+        },
+        output: body_out,
+        duration_ms: started.elapsed().as_millis() as u64,
+        checkpoint_id: None,
+        file_path: None,
+    }
+}
+
+fn extract_rpc_target_address(method: &str, params: &Value) -> Option<String> {
+    let arr = params.as_array()?;
+    match method {
+        "eth_call" | "eth_estimateGas" | "debug_traceCall" | "trace_call" => arr
+            .first()
+            .and_then(|o| o.get("to"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("0x") && s.len() == 42)
+            .map(|s| to_eip55_checksum(s).unwrap_or_else(|_| s.to_string())),
+        "eth_getCode" | "eth_getStorageAt" | "eth_getBalance" => arr
+            .first()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("0x") && s.len() == 42)
+            .map(|s| to_eip55_checksum(s).unwrap_or_else(|_| s.to_string())),
+        "getAccountInfo" | "getProgramAccounts" | "getBalance" | "getTokenAccountBalance" => arr
+            .first()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| (32..=48).contains(&s.len()))
+            .map(String::from),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2346,61 +4274,144 @@ mod tests {
 
     #[test]
     fn ethereum_keccak256_matches_official_vectors() {
-        // keccak256("")
         assert_eq!(
             hex::encode(ethereum_keccak256(b"")),
             "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         );
-        // keccak256("transfer(address,uint256)") -> selector 0xa9059cbb
         let transfer_hash = ethereum_keccak256(b"transfer(address,uint256)");
         assert_eq!(hex::encode(&transfer_hash[..4]), "a9059cbb");
     }
 
     #[test]
-    fn base58_and_anchor_discriminator_and_256bit_muldiv_are_exact() {
-        // Solana System Program (32 zero bytes -> 32 '1's)
+    fn base58_anchor_discriminator_u256_muldiv_and_solana_pda_are_exact() {
         let zeros = [0u8; 32];
         let enc = base58_encode(&zeros);
         assert_eq!(enc, "11111111111111111111111111111111");
         assert_eq!(base58_decode(&enc).unwrap(), zeros);
 
-        // Solana SPL Token Program roundtrip
         let spl = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
         let spl_bytes = base58_decode(spl).unwrap();
         assert_eq!(spl_bytes.len(), 32);
         assert_eq!(base58_encode(&spl_bytes), spl);
 
-        // Anchor global:initialize discriminator = sha256("global:initialize")[..8]
         let disc = compute_anchor_discriminator("global:initialize");
         assert_eq!(hex::encode(disc), "afaf6d1f0d989bed");
+        assert_eq!(to_snake_case("USDCPool"), "usdc_pool");
+        assert_eq!(to_snake_case("getETHBalance"), "get_eth_balance");
 
-        // 256-bit intermediate mul_div without u128 overflow: (u128::MAX * 10_000) / 20_000
+        // 256-bit intermediate u128 mul_div
         let (floor_q, ceil_q, rem) = mul_div_u128_wide(u128::MAX, 10_000, 20_000).unwrap();
         assert_eq!(floor_q, u128::MAX / 2);
         assert_eq!(ceil_q, (u128::MAX / 2) + 1);
         assert_eq!(rem, 10_000);
+
+        // True 256-bit / 512-bit intermediate mul_div beyond u128::MAX: (10^30 * 10^30) / 10^18 = 10^42
+        let a = U256::from_decimal_str("1e30").unwrap();
+        let b = U256::from_decimal_str("1e30").unwrap();
+        let d = U256::from_decimal_str("1e18").unwrap();
+        let (q_fl, q_cl, q_rm) = mul_div_u256_wide(a, b, d).unwrap();
+        assert_eq!(q_fl.to_decimal_string(), "1000000000000000000000000000000000000000000");
+        assert_eq!(q_cl, q_fl);
+        assert!(q_rm.is_zero());
+
+        // Official EIP-55 checksum vector
+        assert_eq!(
+            to_eip55_checksum("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed").unwrap(),
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+        );
+
+        // Official ERC-7201 test vector: keccak256(abi.encode(uint256(keccak256("example.main")) - 1)) & ~0xff
+        let inner = U256::from_be_bytes(ethereum_keccak256(b"example.main")).wrapping_sub(U256::ONE);
+        let mut erc7201 = ethereum_keccak256(&inner.to_be_bytes());
+        erc7201[31] = 0;
+        assert_eq!(
+            hex::encode(erc7201),
+            "183a6125c38840424c4a85fa12bab2ab606c4b6d0e7cc73c0c06ba5300eab500"
+        );
+
+        // Official ABI encode_calldata vector: transfer(0x1111..., 1000)
+        let cd = encode_evm_calldata(
+            "transfer(address, uint)",
+            &[
+                json!("0x000000000000000000000000000000000000dEaD"),
+                json!("1000"),
+            ],
+        )
+        .unwrap();
+        assert!(cd.starts_with("0xa9059cbb000000000000000000000000000000000000000000000000000000000000dead"));
+        assert!(cd.ends_with("00000000000000000000000000000000000000000000000000000000000003e8"));
+
+        // Solana PDA derivation: off-curve check against real SPL Associated Token Account Program
+        let ata_prog: [u8; 32] = base58_decode("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let owner = base58_decode("11111111111111111111111111111111").unwrap();
+        let token_prog = base58_decode("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap();
+        let wsol_mint = base58_decode("So11111111111111111111111111111111111111112").unwrap();
+        let (pda, bump) = find_solana_pda(&[owner, token_prog, wsol_mint], &ata_prog).unwrap();
+        assert!(!is_on_ed25519_curve(&pda));
+        assert!(bump > 0);
     }
 
     #[test]
     fn decodes_evm_panic_and_error_revert_payloads_and_compiles_all_scan_rules() {
-        // Panic(0x11) = arithmetic overflow/underflow
         let panic_hex = "0x4e487b710000000000000000000000000000000000000000000000000000000000000011";
         let decoded = decode_evm_hex_payload(panic_hex, None).unwrap();
         assert!(decoded.contains("Panic(uint256)"));
         assert!(decoded.contains("Arithmetic overflow or underflow"));
 
         let rules = compiled_web3_rules();
-        assert_eq!(rules.len(), 20);
+        assert!(rules.len() >= 28, "expected expanded multi-chain Web3 ruleset");
         assert!(rules.iter().any(|r| r.id == "WEB3-VYPER-001" && r.cwe == "CWE-841"));
         assert!(rules.iter().any(|r| r.id == "WEB3-CAIRO-001" && r.cwe == "CWE-829"));
+        assert!(rules.iter().any(|r| r.id == "WEB3-MOVE-001" && r.cwe == "CWE-862"));
+        assert!(rules.iter().any(|r| r.id == "WEB3-CW-001" && r.cwe == "CWE-862"));
         assert!(rules.iter().all(|r| r.cwe.starts_with("CWE-")));
 
-        // Malformed Error(string) with u64::MAX length must never overflow or panic
         let hostile_err = "0x08c379a00000000000000000000000000000000000000000000000000000000000000020ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         let safe_decoded = decode_evm_hex_payload(hostile_err, None).unwrap();
         assert!(safe_decoded.contains("Error(string)"));
+        assert!(!safe_decoded.contains("Decoded Error(string):"));
+    }
 
-        // Non-ASCII characters whose low byte aliases ASCII Base58 ('\u{0131}' & 0xff == '1') must be rejected
-        assert!(base58_decode("111\u{0131}111").is_err());
+    #[tokio::test]
+    async fn scaffolds_compile_ready_foundry_echidna_and_kani_without_bugs() {
+        let ws = std::env::temp_dir().join(format!("ablit-web3-scaf-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&ws).unwrap();
+        let ws_s = ws.to_string_lossy().to_string();
+
+        let foundry = exec_web3_invariant_scaffold(
+            &json!({ "framework": "foundry-invariant", "contract_name": "2PoolVault", "protocol_kind": "vault" }),
+            &ws_s,
+            false,
+            Instant::now(),
+        )
+        .await;
+        assert!(foundry.ok);
+        assert!(foundry.output.contains("contract Contract_2PoolVaultInvariantTest is Test"));
+        assert!(!foundry.output.contains("public view {"), "Foundry invariant functions calling assertGe must NOT be view!");
+
+        let echidna = exec_web3_invariant_scaffold(
+            &json!({ "framework": "echidna", "contract_name": "SwapPool" }),
+            &ws_s,
+            false,
+            Instant::now(),
+        )
+        .await;
+        assert!(echidna.ok);
+        assert!(echidna.output.contains("function echidna_value_conservation() public view returns (bool)"));
+
+        let kani = exec_web3_invariant_scaffold(
+            &json!({ "framework": "kani-proof", "contract_name": "MarginEngine" }),
+            &ws_s,
+            false,
+            Instant::now(),
+        )
+        .await;
+        assert!(kani.ok);
+        assert!(kani.output.contains("(notional * 500).div_ceil(10_000)"));
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

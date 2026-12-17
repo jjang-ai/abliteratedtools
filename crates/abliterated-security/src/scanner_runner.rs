@@ -81,10 +81,6 @@ async fn read_pipe_into_shared<R: AsyncRead + Unpin>(
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannerRunRequest {
@@ -93,7 +89,7 @@ pub struct ScannerRunRequest {
     pub target: Option<String>,
     pub scope_rules: Vec<ScopeRule>,
     pub scrub_env: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mandatory_scope_attestation: bool,
     #[serde(default)]
     pub config: Option<String>,

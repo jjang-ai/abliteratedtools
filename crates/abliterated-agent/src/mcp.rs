@@ -188,6 +188,7 @@ struct PooledMcpSession {
     next_id: i64,
     last_used: Instant,
     fingerprint: String,
+    poisoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PooledMcpSession {
@@ -347,6 +348,7 @@ impl PooledMcpSession {
             next_id: 2,
             last_used: Instant::now(),
             fingerprint: config_fingerprint(cfg),
+            poisoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         match init_timed {
             Ok(Ok(())) => Ok(sess),
@@ -1119,17 +1121,39 @@ impl McpRegistry {
         let mut resp_opt: Option<Value> = None;
         if let Some(handle) = existing_handle {
             // Cancellation-safe guard: if `tokio::select!` cancels `call_tool_in_dir` mid-request,
-            // evict ONLY this Arc from `self.pool` so subsequent callers never read desynced frames.
+            // mark `poisoned = true`, terminate the child process group immediately, AND evict ONLY
+            // this Arc from `self.pool` so sibling lanes waiting on `handle.lock()` never read
+            // desynchronized JSON-RPC frames from the stale stdio pipe!
             struct CancelPoisonGuard<'a> {
                 pool: &'a Mutex<SessionPoolMap>,
                 key: (String, PathBuf),
                 handle: Arc<tokio::sync::Mutex<PooledMcpSession>>,
+                poisoned: Arc<std::sync::atomic::AtomicBool>,
+                child_pid: Option<u32>,
                 armed: bool,
             }
             impl Drop for CancelPoisonGuard<'_> {
                 fn drop(&mut self) {
                     if !self.armed {
                         return;
+                    }
+                    self.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(pid) = self.child_pid {
+                        abliterated_platform::unregister_active_child_pgid(pid);
+                        #[cfg(unix)]
+                        if pid > 0 && pid <= i32::MAX as u32 {
+                            unsafe {
+                                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                            }
+                        }
+                        #[cfg(windows)]
+                        if pid > 0 {
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
                     }
                     let removed = if let Ok(mut pool) = self.pool.lock() {
                         if pool
@@ -1147,11 +1171,16 @@ impl McpRegistry {
                 }
             }
             let mut guard = handle.lock().await;
-            if guard.fingerprint == fp && guard.is_alive() {
+            if !guard.poisoned.load(std::sync::atomic::Ordering::Acquire)
+                && guard.fingerprint == fp
+                && guard.is_alive()
+            {
                 let mut cancel_guard = CancelPoisonGuard {
                     pool: &self.pool,
                     key: pool_key.clone(),
                     handle: Arc::clone(&handle),
+                    poisoned: Arc::clone(&guard.poisoned),
+                    child_pid: guard.child.id(),
                     armed: true,
                 };
                 let req_res = guard.request("tools/call", call_params.clone(), call_timeout).await;
@@ -1159,11 +1188,17 @@ impl McpRegistry {
                 match req_res {
                     Ok(v) => resp_opt = Some(v),
                     Err(e) if e.contains("(eof)") || e.to_ascii_lowercase().contains("broken pipe") => {
+                        guard.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                        guard.pg_guard.kill_now();
+                        let _ = guard.child.start_kill();
                         drop(guard);
                         remove_if_same(&handle);
                     }
                     Err(e) => {
-                        // Always evict poisoned/timed-out sessions so subsequent calls never read desynchronized JSON-RPC frames
+                        // Always poison, kill, and evict timed-out/errored sessions so concurrent waiting lanes respawn cleanly
+                        guard.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                        guard.pg_guard.kill_now();
+                        let _ = guard.child.start_kill();
                         drop(guard);
                         remove_if_same(&handle);
                         return Err(e);

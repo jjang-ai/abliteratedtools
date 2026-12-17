@@ -1501,15 +1501,25 @@ where
         let mut last_narrative = String::new();
         for round_idx in 0..worker_rounds {
             let (live_read_only_tools, _) = registry.effective_tools(req);
-            let defs = crate::runtime::anthropic_tool_definitions_for_workspace(
-                &live_read_only_tools,
+            let (_, _, _, _, live_sbx) = registry.effective_safety(req);
+            let allow_sandbox = crate::runtime::sandbox_enabled_for_request(req, live_sbx.as_deref());
+            let include_web3 = crate::tools::request_needs_web3(
                 &req.workspace_root,
                 &req.prompt,
+                &req.persona,
+                &req.history,
+            );
+            let mut defs = crate::runtime::anthropic_tool_definitions_for_workspace_web3(
+                &live_read_only_tools,
+                include_web3,
                 true,
                 &None,
                 None,
                 supports_cache,
             );
+            if !allow_sandbox {
+                defs.retain(|d| d.get("name").and_then(Value::as_str) != Some("sandbox_exec"));
+            }
             let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
             let known_tools: std::collections::HashSet<String> =
                 param_schemas.keys().cloned().collect();
@@ -1774,14 +1784,24 @@ where
         let mut last_narrative = String::new();
         for round_idx in 0..worker_rounds {
             let (live_read_only_tools, _) = registry.effective_tools(req);
-            let defs = crate::runtime::responses_tool_definitions_for_workspace(
-                &live_read_only_tools,
+            let (_, _, _, _, live_sbx) = registry.effective_safety(req);
+            let allow_sandbox = crate::runtime::sandbox_enabled_for_request(req, live_sbx.as_deref());
+            let include_web3 = crate::tools::request_needs_web3(
                 &req.workspace_root,
                 &req.prompt,
+                &req.persona,
+                &req.history,
+            );
+            let mut defs = crate::runtime::responses_tool_definitions_for_workspace_web3(
+                &live_read_only_tools,
+                include_web3,
                 true,
                 &None,
                 None,
             );
+            if !allow_sandbox {
+                defs.retain(|d| d.get("name").and_then(Value::as_str) != Some("sandbox_exec"));
+            }
             let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
             let known_tools: std::collections::HashSet<String> =
                 param_schemas.keys().cloned().collect();
@@ -1811,14 +1831,15 @@ where
                     );
                 }
             }
+            let store_false = req.send_store_false.unwrap_or(false) || req.zdr_enabled;
             let mut payload = json!({
                 "model": req.model_id,
                 "instructions": sys_prompt,
                 "input": input_items,
                 "max_output_tokens": worker_max_tokens,
             });
-            if crate::runtime::provider_supports_store_flag(&req.provider_id, Some(true)) {
-                payload["store"] = Value::Bool(false);
+            if crate::runtime::provider_supports_store_flag(&req.provider_id, req.send_store_false) {
+                payload["store"] = Value::Bool(!store_false);
             }
             if req.zdr_enabled && req.provider_id == "openrouter" {
                 payload["provider"] = json!({ "zdr": true, "data_collection": "deny" });
@@ -1835,10 +1856,13 @@ where
                     &req.reasoning_effort,
                 ) {
                     payload["reasoning"] = json!({ "effort": norm_effort });
-                    if req.provider_id == "openai" {
-                        payload["include"] = json!(["reasoning.encrypted_content"]);
-                    }
                 }
+            }
+            if store_false
+                && req.provider_id == "openai"
+                && (emit_responses_reasoning || is_openai_reasoning_model(&req.model_id))
+            {
+                payload["include"] = json!(["reasoning.encrypted_content"]);
             }
             if !omit_sampling {
                 if let Some(t) = safe_temp {
@@ -1972,7 +1996,11 @@ where
                     ));
                 }
                 for r_item in &reasoning_items {
-                    input_items.push(r_item.clone());
+                    if let Some(clean_r) =
+                        crate::runtime::sanitize_responses_reasoning_item_for_replay(r_item, store_false)
+                    {
+                        input_items.push(clean_r);
+                    }
                 }
                 if !norm.cleaned_text.is_empty() {
                     input_items.push(json!({ "role": "assistant", "content": norm.cleaned_text }));
@@ -2013,8 +2041,12 @@ where
             if !round_resp_text.trim().is_empty() {
                 last_narrative = round_resp_text.trim().to_string();
             }
-            for r_item in reasoning_items {
-                input_items.push(r_item);
+            for r_item in &reasoning_items {
+                if let Some(clean_r) =
+                    crate::runtime::sanitize_responses_reasoning_item_for_replay(r_item, store_false)
+                {
+                    input_items.push(clean_r);
+                }
             }
             let mut staged_fn_calls: Vec<(String, String, String)> =
                 Vec::with_capacity(fn_calls.len());
@@ -2084,12 +2116,27 @@ where
     let mut last_narrative = String::new();
     for round_idx in 0..worker_rounds {
         let (live_read_only_tools, _) = registry.effective_tools(req);
-        let defs = crate::tools::openai_tool_definitions_for_workspace(
-            &live_read_only_tools,
-            true,
+        let (_, _, _, _, live_sbx) = registry.effective_safety(req);
+        let allow_sandbox = crate::runtime::sandbox_enabled_for_request(req, live_sbx.as_deref());
+        let include_web3 = crate::tools::request_needs_web3(
             &req.workspace_root,
             &req.prompt,
+            &req.persona,
+            &req.history,
         );
+        let mut defs = crate::tools::openai_tool_definitions_for_workspace_web3(
+            &live_read_only_tools,
+            true,
+            include_web3,
+        );
+        if !allow_sandbox {
+            defs.retain(|d| {
+                d.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    != Some("sandbox_exec")
+            });
+        }
         let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&defs);
         let known_tools: std::collections::HashSet<String> =
             param_schemas.keys().cloned().collect();

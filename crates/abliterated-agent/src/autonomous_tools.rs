@@ -4646,6 +4646,14 @@ async fn exec_audit_surface_radar(
                 "template-xxe",
                 r"\b(?:render_template_string|Template\s*\(|ejs\.render|pug\.render|DocumentBuilderFactory|xml\.etree|lxml\.etree|__proto__|constructor\.prototype)\b",
             ),
+            (
+                "web3-svm",
+                r"\b(?:AccountInfo|UncheckedAccount|remaining_accounts|invoke_signed|invoke\s*\(|CpiContext|try_borrow_mut_lamports|sub_lamports|init_if_needed|create_program_address|find_program_address|solana_program|anchor_lang|pinocchio|core::mem::transmute)\b",
+            ),
+            (
+                "web3-evm-econ",
+                r"\b(?:delegatecall|selfdestruct|tx\.origin|abi\.encodePacked|latestRoundData|getReserves|flashLoan|ERC4626|totalAssets|convertToShares|safeTransferFrom|transferFrom|permit\s*\(|ecrecover|assembly\s*\{)\b",
+            ),
         ];
 
         let exclude = if include_tests {

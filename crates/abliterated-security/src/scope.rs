@@ -137,11 +137,19 @@ pub fn evaluate_scope_with_policy(
         return decision;
     }
     if let Err(err) = validate_agent_scope_pattern(&host, "allow") {
+        let friendly_reason = if err.contains("metadata") || err.contains("link-local") || err.contains("unspecified") {
+            format!(
+                "BLOCKED: target host '{}' is a cloud metadata, link-local, or unspecified address blocked by the default SSRF safety guard",
+                host
+            )
+        } else {
+            err
+        };
         return ScopeDecision {
             allowed: false,
             target: trimmed.to_string(),
             matched_rule: None,
-            reason: err,
+            reason: friendly_reason,
         };
     }
     ScopeDecision {
