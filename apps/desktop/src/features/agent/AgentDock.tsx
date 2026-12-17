@@ -554,6 +554,7 @@ export const AgentDock: React.FC<{
     lyberAccountStatus,
     signingInLyber,
     signInWithLyberAccount,
+    reopenLyberSignInAccount,
     cancelLyberSignInAccount,
     connectDetectedLocalLyberKey,
     expandedTimelineKeys,
@@ -659,6 +660,7 @@ export const AgentDock: React.FC<{
       lyberAccountStatus: s.lyberAccountStatus,
       signingInLyber: s.signingInLyber,
       signInWithLyberAccount: s.signInWithLyberAccount,
+      reopenLyberSignInAccount: s.reopenLyberSignInAccount,
       cancelLyberSignInAccount: s.cancelLyberSignInAccount,
       connectDetectedLocalLyberKey: s.connectDetectedLocalLyberKey,
       expandedTimelineKeys: s.expandedTimelineKeys,
@@ -3499,13 +3501,23 @@ export const AgentDock: React.FC<{
                 <span>{signingInLyber ? "Approve in browser…" : "Sign in with Lyber.ai"}</span>
               </button>
               {signingInLyber && (
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => void cancelLyberSignInAccount()}
-                >
-                  Cancel
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => void reopenLyberSignInAccount()}
+                    title="Already signed into Lyber.ai via Google/Email and saw 'link expired'? Re-open the active approval page."
+                  >
+                    Re-open Approval
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => void cancelLyberSignInAccount()}
+                  >
+                    Cancel
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -3557,13 +3569,23 @@ export const AgentDock: React.FC<{
                     {signingInLyber ? "Approve in browser…" : "Reconnect with Lyber.ai"}
                   </button>
                   {signingInLyber && (
-                    <button
-                      type="button"
-                      className="code-action-btn"
-                      onClick={() => void cancelLyberSignInAccount()}
-                    >
-                      Cancel
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        onClick={() => void reopenLyberSignInAccount()}
+                        title="Already signed into Lyber.ai via Google/Email and saw 'link expired'? Re-open the active approval page."
+                      >
+                        Re-open Approval
+                      </button>
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        onClick={() => void cancelLyberSignInAccount()}
+                      >
+                        Cancel
+                      </button>
+                    </>
                   )}
                 </>
               ) : (

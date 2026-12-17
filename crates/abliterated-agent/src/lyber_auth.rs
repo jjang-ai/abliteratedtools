@@ -99,11 +99,14 @@ pub fn generate_lyber_pairing_nonce_b64url() -> Result<String, String> {
 }
 
 fn is_valid_lyber_model_slug(model: &str) -> bool {
-    !model.is_empty()
-        && model.len() <= 160
-        && model.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/' | b':')
-        })
+    // Must match Lyber's live `/dashboard/hermes/` validator (`/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/`).
+    let bytes = model.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 100
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// Builds the official Lyber system-browser loopback pairing URL so all Lyber sign-in methods
@@ -225,7 +228,10 @@ async fn handle_lyber_pairing_conn(
     mut cancel_rx: watch::Receiver<bool>,
     token_tx: mpsc::Sender<(String, String)>,
 ) {
-    const MAX_REQ_BYTES: usize = 8192;
+    // Allow up to 32 KiB for request headers (browsers share RFC 6265 cookies across ports on
+    // 127.0.0.1, so local dev cookies can exceed 8 KiB on GET /<nonce>/), while keeping POST body
+    // strictly capped at 4 KiB.
+    const MAX_REQ_BYTES: usize = 32_768;
     const MAX_BODY_BYTES: usize = 4096;
 
     // Read bounded HTTP/1.1 request (hard cap 8 KiB, 5s timeout, cancel-interruptible)
@@ -544,6 +550,44 @@ pub(crate) async fn serve_lyber_pairing_once(
     }
 }
 
+fn select_hermes_catalog_model(json: &Value) -> Option<String> {
+    let arr = json.get("data").and_then(Value::as_array)?;
+    let mut non_qualified_fallback: Option<String> = None;
+    for item in arr {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let ly = item.get("lyber");
+        let ready = ly
+            .and_then(|l| l.get("ready"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_alias = ly
+            .and_then(|l| l.get("selection_alias"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supports_tools = item
+            .get("supported_parameters")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|p| p.as_str() == Some("tools")));
+        if !ready || is_alias || !supports_tools || !is_valid_lyber_model_slug(id) {
+            continue;
+        }
+        // `/dashboard/hermes/` requires `lyber.qualified_clients` to include `"hermes"` when present.
+        match ly.and_then(|l| l.get("qualified_clients")).and_then(Value::as_array) {
+            Some(clients) => {
+                if clients.iter().any(|c| c.as_str() == Some("hermes")) {
+                    return Some(id.to_string());
+                }
+            }
+            None => {
+                if non_qualified_fallback.is_none() {
+                    non_qualified_fallback = Some(id.to_string());
+                }
+            }
+        }
+    }
+    non_qualified_fallback
+}
+
 async fn pick_ready_lyber_catalog_model() -> String {
     let fallback = "cyberseek-1214".to_string();
     let Ok(client) = build_lyber_http_client(4) else {
@@ -563,25 +607,7 @@ async fn pick_ready_lyber_catalog_model() -> String {
     let Ok(json) = resp.json::<Value>().await else {
         return fallback;
     };
-    if let Some(arr) = json.get("data").and_then(Value::as_array) {
-        for item in arr {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-            let ly = item.get("lyber");
-            let ready = ly.and_then(|l| l.get("ready")).and_then(Value::as_bool).unwrap_or(false);
-            let is_alias = ly
-                .and_then(|l| l.get("selection_alias"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let supports_tools = item
-                .get("supported_parameters")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().any(|p| p.as_str() == Some("tools")));
-            if ready && !is_alias && supports_tools && is_valid_lyber_model_slug(id) {
-                return id.to_string();
-            }
-        }
-    }
-    fallback
+    select_hermes_catalog_model(&json).unwrap_or(fallback)
 }
 
 /// Runs the native System-Browser-to-Localhost Lyber.ai sign-in flow:
@@ -1911,5 +1937,67 @@ mod tests {
         let paired = srv2.await.unwrap().unwrap();
         assert_eq!(paired, Some((valid_key, "cyberseek-1214".to_string())));
         drop(tx2);
+    }
+
+    #[tokio::test]
+    async fn guard_49_hermes_slug_qualification_and_large_loopback_cookies() {
+        // 1. Model slug matches Lyber's exact `/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/` validator
+        assert!(is_valid_lyber_model_slug("cyberseek-1214"));
+        assert!(is_valid_lyber_model_slug("deepseek-v4.1-flash-1214-abliterated"));
+        assert!(!is_valid_lyber_model_slug("lyber/auto"));
+        assert!(!is_valid_lyber_model_slug("model:tag"));
+        assert!(!is_valid_lyber_model_slug(".leading-dot"));
+        assert!(!is_valid_lyber_model_slug(&"a".repeat(101)));
+
+        // 2. Catalog selector skips ready models with `qualified_clients: []` (e.g. ergo-abliterated)
+        let catalog = json!({
+            "data": [
+                {
+                    "id": "ergo-abliterated",
+                    "supported_parameters": ["tools"],
+                    "lyber": { "ready": true, "qualified_clients": [] }
+                },
+                {
+                    "id": "hy4-flash-abliterated",
+                    "supported_parameters": ["tools"],
+                    "lyber": { "ready": false, "qualified_clients": ["hermes"] }
+                },
+                {
+                    "id": "cyberseek-1214",
+                    "supported_parameters": ["tools"],
+                    "lyber": { "ready": true, "qualified_clients": ["codex", "hermes"] }
+                }
+            ]
+        });
+        assert_eq!(
+            select_hermes_catalog_model(&catalog).as_deref(),
+            Some("cyberseek-1214")
+        );
+
+        // 3. Large 127.0.0.1 developer Cookie header (~12 KiB) on GET /<nonce>/ still returns 200 OK
+        let nonce = generate_lyber_pairing_nonce_b64url().unwrap();
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = watch::channel(false);
+        let n_clone = nonce.clone();
+        let srv = tokio::spawn(async move {
+            serve_lyber_pairing_once(listener, n_clone, expires, rx).await
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let big_cookie = format!("dev_session={}", "x".repeat(12_000));
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/{nonce}/"))
+            .header("Cookie", big_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let _ = tx.send(true);
+        let _ = srv.await;
     }
 }

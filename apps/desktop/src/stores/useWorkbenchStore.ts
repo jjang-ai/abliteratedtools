@@ -2358,6 +2358,7 @@ export interface WorkbenchState {
   signingInLyber: boolean;
   refreshLyberAccountStatus: () => Promise<LyberAccountStatus | null>;
   signInWithLyberAccount: () => Promise<boolean>;
+  reopenLyberSignInAccount: () => Promise<void>;
   cancelLyberSignInAccount: () => Promise<void>;
   disconnectLyberAccount: () => Promise<void>;
   connectDetectedLocalLyberKey: () => Promise<boolean>;
@@ -16248,6 +16249,26 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         set({ signingInLyber: false });
       }
     }
+  },
+
+  reopenLyberSignInAccount: async () => {
+    try {
+      const reopened = await ipc.reopenLyberSignIn();
+      if (reopened) {
+        get().pushToast(
+          "info",
+          "Re-opened Lyber.ai approval page in your browser — click Connect to finish."
+        );
+        get().announce("Re-opened Lyber.ai approval page in browser", "verbose");
+        return;
+      }
+    } catch (e) {
+      get().pushToast("error", `Failed re-opening Lyber.ai approval page: ${String(e)}`);
+      return;
+    }
+    // Active pairing session expired or was not running; start a fresh one cleanly.
+    await get().cancelLyberSignInAccount();
+    await get().signInWithLyberAccount();
   },
 
   cancelLyberSignInAccount: async () => {

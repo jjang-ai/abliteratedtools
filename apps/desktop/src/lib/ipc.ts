@@ -1356,6 +1356,11 @@ export const ipc = {
     return tauriInvoke("cancel_lyber_sign_in");
   },
 
+  async reopenLyberSignIn(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return tauriInvoke("reopen_lyber_sign_in");
+  },
+
   async listRemoteProviderModels(providerId: string, baseUrl: string): Promise<RemoteModelDescriptor[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("list_remote_provider_models", { providerId, baseUrl });

@@ -133,6 +133,13 @@ fn capture_cli_launch_workspace() {
 
 type NativeMenuCheckMap = HashMap<String, CheckMenuItem<tauri::Wry>>;
 
+pub struct LyberSignInSlot {
+    pub seq: u64,
+    pub cancel_tx: tokio::sync::watch::Sender<bool>,
+    pub pairing_url: Option<String>,
+    pub expires_at: u64,
+}
+
 pub struct AppState {
     pub pty: Arc<PtyManager>,
     pub bg_processes: Arc<BgProcessManager>,
@@ -144,7 +151,7 @@ pub struct AppState {
     pub mcp: Arc<McpRegistry>,
     pub watcher: Arc<WorkspaceWatcher>,
     pub native_menu_checks: Mutex<NativeMenuCheckMap>,
-    pub lyber_signin_cancel: Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+    pub lyber_signin_cancel: Arc<Mutex<Option<LyberSignInSlot>>>,
     pub lyber_signin_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -2271,15 +2278,15 @@ async fn list_provider_custom_headers(
     .map_err(|e| format!("List custom headers task failed: {e}"))
 }
 
-struct LyberSignInSlotGuard<'a> {
-    slot: &'a Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+struct LyberSignInSlotGuard {
+    slot: Arc<Mutex<Option<LyberSignInSlot>>>,
     seq: u64,
 }
 
-impl Drop for LyberSignInSlotGuard<'_> {
+impl Drop for LyberSignInSlotGuard {
     fn drop(&mut self) {
         let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.as_ref().is_some_and(|(id, _)| *id == self.seq) {
+        if guard.as_ref().is_some_and(|s| s.seq == self.seq) {
             *guard = None;
         }
     }
@@ -2291,11 +2298,47 @@ async fn cancel_lyber_sign_in(state: State<'_, AppState>) -> Result<bool, String
         .lyber_signin_cancel
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some((_id, tx)) = guard.take() {
-        let _ = tx.send(true);
+    if let Some(slot) = guard.take() {
+        let _ = slot.cancel_tx.send(true);
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn reopen_lyber_sign_in(state: State<'_, AppState>) -> Result<bool, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    enum ReopenAction {
+        Open(String),
+        StillStarting,
+        Restart,
+    }
+    let action = {
+        let guard = state
+            .lyber_signin_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(slot) if slot.pairing_url.is_none() => ReopenAction::StillStarting,
+            Some(slot) if slot.expires_at > now.saturating_add(15) => {
+                ReopenAction::Open(slot.pairing_url.clone().unwrap_or_default())
+            }
+            _ => ReopenAction::Restart,
+        }
+    };
+    match action {
+        ReopenAction::StillStarting => Ok(true),
+        ReopenAction::Restart => Ok(false),
+        ReopenAction::Open(url) => {
+            tokio::task::spawn_blocking(move || launch_system_url_sync(&url))
+                .await
+                .map_err(|e| format!("Re-open browser task failed: {e}"))??;
+            Ok(true)
+        }
     }
 }
 
@@ -2313,17 +2356,37 @@ async fn sign_in_with_lyber(
             .lyber_signin_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some((_prev_id, prev_tx)) = guard.replace((seq, cancel_tx)) {
-            let _ = prev_tx.send(true);
+        if let Some(prev) = guard.replace(LyberSignInSlot {
+            seq,
+            cancel_tx,
+            pairing_url: None,
+            expires_at: 0,
+        }) {
+            let _ = prev.cancel_tx.send(true);
         }
     }
+    let slot_arc = Arc::clone(&state.lyber_signin_cancel);
     let _slot_guard = LyberSignInSlotGuard {
-        slot: &state.lyber_signin_cancel,
+        slot: Arc::clone(&slot_arc),
         seq,
     };
 
     lyber_auth::run_lyber_browser_pairing(
-        |pairing_url| launch_system_url_sync(&pairing_url),
+        move |pairing_url| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut guard = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = guard.as_mut() {
+                if slot.seq == seq {
+                    slot.pairing_url = Some(pairing_url.clone());
+                    slot.expires_at = now.saturating_add(300);
+                }
+            }
+            drop(guard);
+            launch_system_url_sync(&pairing_url)
+        },
         cancel_rx,
         base_url.as_deref(),
     )
@@ -4713,7 +4776,7 @@ pub fn run() {
             mcp: Arc::new(McpRegistry::with_persistence(mcp_store_path)),
             watcher: Arc::new(WorkspaceWatcher::new()),
             native_menu_checks: Mutex::new(HashMap::new()),
-            lyber_signin_cancel: Mutex::new(None),
+            lyber_signin_cancel: Arc::new(Mutex::new(None)),
             lyber_signin_seq: std::sync::atomic::AtomicU64::new(0),
         })
         .setup(|app| {
@@ -4768,10 +4831,12 @@ pub fn run() {
                             let _ = auth_win.close();
                         }
                         let state = window.state::<AppState>();
-                        if let Ok(mut guard) = state.lyber_signin_cancel.lock() {
-                            if let Some((_id, tx)) = guard.take() {
-                                let _ = tx.send(true);
-                            }
+                        let mut guard = state
+                            .lyber_signin_cancel
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(slot) = guard.take() {
+                            let _ = slot.cancel_tx.send(true);
                         }
                         state.mcp.shutdown_all_sessions();
                     }
@@ -4930,6 +4995,7 @@ pub fn run() {
             import_lyber_local_env,
             get_lyber_account_status,
             sign_in_with_lyber,
+            reopen_lyber_sign_in,
             cancel_lyber_sign_in,
             sign_in_with_lyber_embedded,
             list_provider_key_statuses,

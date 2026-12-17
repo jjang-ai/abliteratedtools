@@ -226,6 +226,7 @@ export const SettingsPage: React.FC = () => {
     signingInLyber,
     refreshLyberAccountStatus,
     signInWithLyberAccount,
+    reopenLyberSignInAccount,
     cancelLyberSignInAccount,
     disconnectLyberAccount,
     providerKeyStatuses,
@@ -305,6 +306,7 @@ export const SettingsPage: React.FC = () => {
       signingInLyber: s.signingInLyber,
       refreshLyberAccountStatus: s.refreshLyberAccountStatus,
       signInWithLyberAccount: s.signInWithLyberAccount,
+      reopenLyberSignInAccount: s.reopenLyberSignInAccount,
       cancelLyberSignInAccount: s.cancelLyberSignInAccount,
       disconnectLyberAccount: s.disconnectLyberAccount,
       providerKeyStatuses: s.providerKeyStatuses,
@@ -3630,6 +3632,13 @@ export const SettingsPage: React.FC = () => {
                     : "Sign in with Google, Touch ID Passkey, Email, or Web3 Wallet to automatically provision and bind an encrypted Keychain API key — no copy-pasting required."}
               </div>
 
+              {signingInLyber && (
+                <div role="status" className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
+                  Waiting for browser approval. If Google or Email login landed on &ldquo;link expired&rdquo;, click{" "}
+                  <strong style={{ color: "var(--ink-primary)" }}>Re-open Approval</strong> now that you&apos;re signed in.
+                </div>
+              )}
+
               {lyberAccountStatus?.error && (
                 <div role="status" className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-medium)" }}>
                   {lyberAccountStatus.error}
@@ -3668,13 +3677,23 @@ export const SettingsPage: React.FC = () => {
                 </button>
 
                 {signingInLyber && (
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    onClick={() => void cancelLyberSignInAccount()}
-                  >
-                    <span className="pill-btn-label">Cancel Sign-In</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => void reopenLyberSignInAccount()}
+                      title="Already signed into Lyber.ai via Google/Email and saw 'link expired'? Re-open the active approval page."
+                    >
+                      <span className="pill-btn-label">Re-open Approval</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => void cancelLyberSignInAccount()}
+                    >
+                      <span className="pill-btn-label">Cancel Sign-In</span>
+                    </button>
+                  </>
                 )}
 
                 {(!lyberAccountStatus?.connected || lyberAccountStatus?.detectedLocalSource) && (
