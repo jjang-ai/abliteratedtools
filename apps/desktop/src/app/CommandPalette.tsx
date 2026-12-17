@@ -5,7 +5,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Bookmark, Clock, Command, FileCode, FileDiff, Globe, Hash, Keyboard, ListTree, Palette, Radar, Settings, SlidersHorizontal, Terminal, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
-import { ipc, type WorkspaceSymbol } from "@/lib/ipc";
+import { PROVIDER_PRESETS } from "@abliterated/contracts";
+import { ipc, type GlobalSearchHit, type WorkspaceSymbol } from "@/lib/ipc";
 import { dispatchWorkbenchMenuAction } from "@/lib/menuActions";
 import { joinPath, pathsEqualCrossPlatform, relativeToRoot } from "@/lib/pathUtils";
 import { isMacPlatform } from "@/lib/platform";
@@ -253,6 +254,8 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
   const [files, setFiles] = useState<string[]>([]);
   const [wsSymbols, setWsSymbols] = useState<WorkspaceSymbol[]>([]);
   const [wsSymbolsLoading, setWsSymbolsLoading] = useState(false);
+  const [globalHits, setGlobalHits] = useState<GlobalSearchHit[]>([]);
+  const [globalHitsLoading, setGlobalHitsLoading] = useState(false);
   const [recentCmdIds, setRecentCmdIds] = useState<string[]>(() => loadRecentCmdIds());
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -373,26 +376,78 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
   );
 
   const trimmedStart = query.trimStart();
-  const paletteMode: "line" | "symbol" | "ws-symbol" | "shortcuts" | "language" | "bookmarks" | "diff" | "command" | "all" =
+  const paletteMode:
+    | "line"
+    | "symbol"
+    | "ws-symbol"
+    | "shortcuts"
+    | "global-search"
+    | "language"
+    | "bookmarks"
+    | "diff"
+    | "command"
+    | "all" =
     trimmedStart.startsWith(":")
       ? "line"
       : trimmedStart.startsWith("@")
         ? "symbol"
         : trimmedStart.startsWith("#")
           ? "ws-symbol"
-          : trimmedStart.startsWith("?")
-            ? "shortcuts"
-            : trimmedStart.toLowerCase().startsWith("lang:")
-              ? "language"
-              : trimmedStart.toLowerCase().startsWith("bm:")
-                ? "bookmarks"
-                : trimmedStart.toLowerCase().startsWith("diff:")
-                  ? "diff"
-                  : trimmedStart.startsWith(">")
-                    ? "command"
-                    : "all";
+          : trimmedStart.toLowerCase().startsWith("find:")
+            ? "global-search"
+            : trimmedStart.startsWith("?")
+              ? "shortcuts"
+              : trimmedStart.toLowerCase().startsWith("lang:")
+                ? "language"
+                : trimmedStart.toLowerCase().startsWith("bm:")
+                  ? "bookmarks"
+                  : trimmedStart.toLowerCase().startsWith("diff:")
+                    ? "diff"
+                    : trimmedStart.startsWith(">")
+                      ? "command"
+                      : "all";
 
   const wsSymQuery = paletteMode === "ws-symbol" ? trimmedStart.slice(1).trim() : "";
+  const globalFtsQuery =
+    paletteMode === "global-search"
+      ? trimmedStart.slice(5).trim()
+      : paletteMode === "shortcuts"
+        ? trimmedStart.slice(1).trim()
+        : "";
+
+  useEffect(() => {
+    if (
+      !commandPaletteOpen ||
+      (paletteMode !== "global-search" && paletteMode !== "shortcuts") ||
+      globalFtsQuery.length < 2
+    ) {
+      setGlobalHits([]);
+      setGlobalHitsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setGlobalHitsLoading(true);
+    const timer = setTimeout(() => {
+      ipc
+        .searchGlobalIndex(globalFtsQuery, { limit: 30 })
+        .then((hits) => {
+          if (!cancelled) {
+            setGlobalHits(hits);
+            setGlobalHitsLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setGlobalHits([]);
+            setGlobalHitsLoading(false);
+          }
+        });
+    }, 100);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [commandPaletteOpen, paletteMode, globalFtsQuery]);
 
   useEffect(() => {
     if (!commandPaletteOpen || paletteMode !== "ws-symbol" || !workspaceRoot) {
@@ -791,12 +846,112 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           },
         },
       ];
+      const mapGlobalHitToItem = (hit: GlobalSearchHit, idx: number): PaletteItem => ({
+        id: `fts:${hit.entityKind}:${hit.entityId}:${idx}`,
+        group: `Global Index (${hit.entityKind})`,
+        label: hit.title || hit.entityId,
+        detail: `${hit.snippet || hit.workspaceRoot}`,
+        run: () => {
+          const stNow = useWorkbenchStore.getState();
+          const jumpInWorkspace = () => {
+            const cur = useWorkbenchStore.getState();
+            if (hit.entityKind === "finding") {
+              const f = cur.findings.find((x) => x.id === hit.entityId);
+              if (f) {
+                cur.openSpecialTab("finding", `finding:${f.id}`, f.title, {
+                  findingId: f.id,
+                  subtitle: `${f.severity.toUpperCase()} · ${f.status}`,
+                });
+                return;
+              }
+            } else if (hit.entityKind === "thread") {
+              const th = cur.threads.find((x) => x.id === hit.entityId);
+              if (th) {
+                cur.focusAgentStage({ threadId: th.id });
+                return;
+              }
+            } else if (hit.entityKind === "swarm") {
+              cur.openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                subtitle: "Multi-Lane Harness & DAG",
+              });
+              return;
+            } else if (hit.entityKind === "scope") {
+              cur.openSettingsAtSection("safety");
+              return;
+            }
+            cur.focusAgentStage();
+          };
+          if (
+            hit.workspaceRoot &&
+            (!stNow.workspaceRoot ||
+              !pathsEqualCrossPlatform(stNow.workspaceRoot, hit.workspaceRoot))
+          ) {
+            void stNow.openWorkspace(hit.workspaceRoot).then((ok) => {
+              if (ok) jumpInWorkspace();
+            });
+          } else {
+            jumpInWorkspace();
+          }
+        },
+      });
       if (!sq) return allShortcuts;
-      return allShortcuts
+      const matchedShortcuts = allShortcuts
         .map((item) => ({ item, score: fuzzyScore(sq, `${item.label} ${item.detail}`) }))
         .filter((x): x is { item: PaletteItem; score: number } => x.score !== null)
         .sort((a, b) => b.score - a.score)
         .map((x) => x.item);
+      const ftsItems = globalHits.map(mapGlobalHitToItem);
+      return [...matchedShortcuts, ...ftsItems];
+    }
+    if (paletteMode === "global-search") {
+      return globalHits.map((hit, idx) => ({
+        id: `fts-mode:${hit.entityKind}:${hit.entityId}:${idx}`,
+        group: `Global Index (${hit.entityKind})`,
+        label: hit.title || hit.entityId,
+        detail: `${hit.snippet || hit.workspaceRoot}`,
+        run: () => {
+          const stNow = useWorkbenchStore.getState();
+          const jumpInWorkspace = () => {
+            const cur = useWorkbenchStore.getState();
+            if (hit.entityKind === "finding") {
+              const f = cur.findings.find((x) => x.id === hit.entityId);
+              if (f) {
+                cur.openSpecialTab("finding", `finding:${f.id}`, f.title, {
+                  findingId: f.id,
+                  subtitle: `${f.severity.toUpperCase()} · ${f.status}`,
+                });
+                return;
+              }
+            } else if (hit.entityKind === "thread") {
+              const th = cur.threads.find((x) => x.id === hit.entityId);
+              if (th) {
+                cur.focusAgentStage({ threadId: th.id });
+                return;
+              }
+            } else if (hit.entityKind === "swarm") {
+              cur.openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                subtitle: "Multi-Lane Harness & DAG",
+              });
+              return;
+            } else if (hit.entityKind === "scope") {
+              cur.openSettingsAtSection("safety");
+              return;
+            }
+            cur.focusAgentStage();
+          };
+          if (
+            hit.workspaceRoot &&
+            (!stNow.workspaceRoot ||
+              !pathsEqualCrossPlatform(stNow.workspaceRoot, hit.workspaceRoot))
+          ) {
+            void stNow.openWorkspace(hit.workspaceRoot).then((ok) => {
+              if (ok) jumpInWorkspace();
+            });
+          } else {
+            jumpInWorkspace();
+          }
+        },
+      }));
     }
     if (paletteMode === "language") {
       if (!activeEditorTab) return [];
@@ -1820,16 +1975,91 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           void syncProviderModels(activeThreadProvider, { notify: true });
         },
       },
-      {
-        id: "cmd:provider-lyber",
+      ...PROVIDER_PRESETS.map((preset) => ({
+        id: `cmd:provider-${preset.id}`,
         group: "Agent",
-        label: "Agent: Switch Provider to Lyber.ai (Default)",
-        detail: "Live Auto-Discovery",
+        label: `Agent: Switch Provider to ${preset.name}${preset.id === "lyber" ? " (Default)" : ""}`,
+        detail: `${preset.wireFormat} · ${activeThreadProvider === preset.id ? "Active" : "Live Auto-Discovery"}`,
         run: () => {
-          updateActiveAgentConfig({ provider: "lyber" });
+          const discovered = (remoteModelsByProvider[preset.id] ?? []).filter((m) => m.ready);
+          const preferred = discovered[0];
+          updateActiveAgentConfig({
+            provider: preset.id,
+            wireFormat: preferred?.recommendedWireFormat ?? preset.wireFormat,
+            modelId: preferred?.id ?? "",
+            customModelOverride: "",
+          });
           useWorkbenchStore.getState().focusAgentStage();
+          announce(`Switched active provider to ${preset.name}`);
+        },
+      })),
+      {
+        id: "cmd:ops-sweep-temp",
+        group: "Operations",
+        label: "Ops: Sweep Temp Artifacts (Browser Profiles & Old Shots)",
+        detail: "Disk Hygiene",
+        run: () => {
+          void ipc
+            .sweepTempArtifacts(workspaceRoot || undefined)
+            .then((res) => {
+              const kb = Math.round(res.reclaimedBytes / 1024);
+              pushToast(
+                res.removedItems > 0 ? "success" : "info",
+                res.removedItems > 0
+                  ? `Swept ${res.removedItems} temp artifact(s), reclaimed ${kb.toLocaleString()} KiB`
+                  : "No stale temp artifacts found"
+              );
+            })
+            .catch((e) => pushToast("error", `Sweep failed: ${String(e)}`));
         },
       },
+      {
+        id: "cmd:ops-db-health",
+        group: "Operations",
+        label: "Database: Check SQLite Health & Integrity",
+        detail: "Diagnostics",
+        run: () => {
+          void useWorkbenchStore
+            .getState()
+            .refreshDbHealth()
+            .then((h) => {
+              pushToast(
+                h.ok ? "success" : "error",
+                h.ok ? "SQLite database healthy (WAL & schema verified)" : `SQLite issue: ${h.error ?? "degraded"}`
+              );
+            });
+        },
+      },
+      ...(() => {
+        const stNow = useWorkbenchStore.getState();
+        const activeTid = stNow.activeThreadId;
+        const turnChk = activeTid ? stNow.turnCheckpointsByThread[activeTid] : undefined;
+        const out: PaletteItem[] = [];
+        if (turnChk) {
+          out.push({
+            id: "cmd:resume-interrupted-turn",
+            group: "Agent",
+            label: `Agent: Resume Interrupted Turn (Round ${turnChk.roundIdx})`,
+            detail: turnChk.reason || "Saved turn checkpoint",
+            run: () => {
+              void stNow.resumeTurnFromCheckpoint(activeTid);
+            },
+          });
+        }
+        const lastReverted = stNow.checkpoints.find((c) => c.threadId === activeTid && c.reverted);
+        if (lastReverted) {
+          out.push({
+            id: "cmd:redo-last-checkpoint",
+            group: "Agent",
+            label: `Checkpoint: Redo Last Reverted Edit (${lastReverted.filePath.split(/[\\/]/).pop() ?? lastReverted.filePath})`,
+            detail: lastReverted.toolName,
+            run: () => {
+              void stNow.reapplyCheckpointById(lastReverted.id);
+            },
+          });
+        }
+        return out;
+      })(),
       ...(() => {
         const prov = activeThreadProvider;
         const discovered = (remoteModelsByProvider[prov] ?? []).filter((m) => m.ready);
@@ -2490,6 +2720,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
     activeEditorTab,
     activeSymbols,
     wsSymbols,
+    globalHits,
     recentWorkspaceFiles,
     recentFileItems,
     fileItems,
@@ -2739,8 +2970,16 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
                     : wsSymbolsLoading
                       ? "Indexing workspace symbols…"
                       : "No matching symbols in workspace."
-                  : paletteMode === "shortcuts"
-                    ? "No matching keyboard shortcuts."
+                  : paletteMode === "global-search"
+                    ? globalFtsQuery.length < 2
+                      ? "Type at least 2 characters after find: to search findings, threads, scopes & swarms across workspaces."
+                      : globalHitsLoading
+                        ? "Searching SQLite FTS5 global index…"
+                        : "No cross-workspace matches found."
+                    : paletteMode === "shortcuts"
+                      ? globalHitsLoading
+                        ? "Searching shortcuts & global index…"
+                        : "No matching keyboard shortcuts or global index entries."
                     : paletteMode === "language"
                       ? activeEditorTab
                         ? "No matching language modes."
@@ -2912,6 +3151,16 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               onClick={() => setPrefixMode(":")}
             >
               : Go to Line
+            </button>
+            <button
+              type="button"
+              aria-pressed={paletteMode === "global-search"}
+              title="Search findings, threads, scopes & swarms across all workspaces (find:)"
+              onMouseDown={(e) => e.preventDefault()}
+              className={`code-action-btn ${paletteMode === "global-search" ? "gold" : ""}`}
+              onClick={() => setPrefixMode("find:")}
+            >
+              find: Global
             </button>
             <button
               type="button"

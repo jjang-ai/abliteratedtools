@@ -334,16 +334,20 @@ function renderToolCategoryIcon(cat: ToolCategory, running: boolean): React.Reac
 }
 
 // Cross-mode session memory so switching IDE ⇄ Pure Harness (or hiding/showing AgentDock)
-// preserves per-thread unsent drafts, scroll reading positions on saved chats, and expanded cards.
+// preserves per-thread unsent drafts, scroll reading positions, active edits, and thread search.
 const DOCK_SESSION_MEMORY: {
   workspaceRoot: string;
   draftsByThread: Record<string, string>;
   scrollByThread: Record<string, { ratio: number; scrollTop?: number; nearBottom: boolean }>;
+  editingByThread: Record<string, { msgId: string; draft: string }>;
+  searchByThread: Record<string, { open: boolean; query: string }>;
   todoPlanOpen: boolean;
 } = {
   workspaceRoot: "",
   draftsByThread: {},
   scrollByThread: {},
+  editingByThread: {},
+  searchByThread: {},
   todoPlanOpen: false,
 };
 
@@ -436,10 +440,10 @@ export const AgentDock: React.FC<{
     runStartedAtByThread,
     mcpServers,
     refreshMcpServers,
-    proxyRunning,
-    proxyIntercepting,
-    interceptQueue,
-    toggleProxyIntercepting,
+    providerKeyStatuses,
+    turnCheckpointsByThread,
+    resumeTurnFromCheckpoint,
+    dismissTurnCheckpoint,
     setShellMode,
     setBottomOpen,
     queuedPromptsByThread,
@@ -537,10 +541,10 @@ export const AgentDock: React.FC<{
       runStartedAtByThread: s.runStartedAtByThread,
       mcpServers: s.mcpServers,
       refreshMcpServers: s.refreshMcpServers,
-      proxyRunning: s.proxyRunning,
-      proxyIntercepting: s.proxyIntercepting,
-      interceptQueue: s.interceptQueue,
-      toggleProxyIntercepting: s.toggleProxyIntercepting,
+      providerKeyStatuses: s.providerKeyStatuses,
+      turnCheckpointsByThread: s.turnCheckpointsByThread,
+      resumeTurnFromCheckpoint: s.resumeTurnFromCheckpoint,
+      dismissTurnCheckpoint: s.dismissTurnCheckpoint,
       setShellMode: s.setShellMode,
       setBottomOpen: s.setBottomOpen,
       queuedPromptsByThread: s.queuedPromptsByThread,
@@ -695,11 +699,21 @@ export const AgentDock: React.FC<{
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seedFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
-  const [editingMsgDraft, setEditingMsgDraft] = useState("");
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(
+    () => (activeThreadForInit ? DOCK_SESSION_MEMORY.editingByThread[activeThreadForInit.id]?.msgId ?? null : null)
+  );
+  const [editingMsgDraft, setEditingMsgDraft] = useState(
+    () => (activeThreadForInit ? DOCK_SESSION_MEMORY.editingByThread[activeThreadForInit.id]?.draft ?? "" : "")
+  );
   const editMsgBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
-  const [threadSearchQuery, setThreadSearchQuery] = useState("");
+  const [threadSearchOpen, setThreadSearchOpen] = useState(
+    () => (activeThreadForInit ? Boolean(DOCK_SESSION_MEMORY.searchByThread[activeThreadForInit.id]?.open) : false)
+  );
+  const [threadSearchQuery, setThreadSearchQuery] = useState(
+    () => (activeThreadForInit ? DOCK_SESSION_MEMORY.searchByThread[activeThreadForInit.id]?.query ?? "" : "")
+  );
+  const approvingFullAutoIdsRef = useRef<Set<string>>(new Set());
+  const [approvingFullAutoIds, setApprovingFullAutoIds] = useState<Record<string, boolean>>({});
   const [threadMatchIdx, setThreadMatchIdx] = useState(0);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [exportingThread, setExportingThread] = useState<null | "md" | "json">(null);
@@ -1128,20 +1142,32 @@ export const AgentDock: React.FC<{
       DOCK_SESSION_MEMORY.workspaceRoot = workspaceRoot;
       DOCK_SESSION_MEMORY.draftsByThread = {};
       DOCK_SESSION_MEMORY.scrollByThread = {};
+      DOCK_SESSION_MEMORY.editingByThread = {};
+      DOCK_SESSION_MEMORY.searchByThread = {};
       draftsByThreadRef.current = DOCK_SESSION_MEMORY.draftsByThread;
       if (hadPrevWorkspace) {
         setComposerText("");
+        setEditingMsgId(null);
+        setEditingMsgDraft("");
+        setThreadSearchOpen(false);
+        setThreadSearchQuery("");
       }
     }
   }, [workspaceRoot]);
 
-  // Persist and restore per-thread composer drafts smoothly when switching threads
+  // Persist and restore per-thread composer drafts, active edits & search across thread and mode switches
   useEffect(() => {
     const saved = DOCK_SESSION_MEMORY.draftsByThread[activeThread.id] ?? "";
     setComposerText(saved);
-    setEditingMsgId(null);
-    setEditingMsgDraft("");
-    setThreadSearchQuery("");
+    const savedEdit = DOCK_SESSION_MEMORY.editingByThread[activeThread.id];
+    const editStillExists = Boolean(
+      savedEdit && activeThread.messages.some((m) => m.id === savedEdit.msgId)
+    );
+    setEditingMsgId(editStillExists && savedEdit ? savedEdit.msgId : null);
+    setEditingMsgDraft(editStillExists && savedEdit ? savedEdit.draft : "");
+    const savedSearch = DOCK_SESSION_MEMORY.searchByThread[activeThread.id];
+    setThreadSearchOpen(Boolean(savedSearch?.open));
+    setThreadSearchQuery(savedSearch?.query ?? "");
     setThreadMatchIdx(0);
     setTurnOutlineOpen(false);
     setCtxBreakdownOpen(false);
@@ -1159,6 +1185,57 @@ export const AgentDock: React.FC<{
     revertChkBtnRefs.current = {};
     turnChangesToggleBtnRefs.current = {};
   }, [activeThread.id, workspaceRoot]);
+
+  useEffect(() => {
+    if (!activeThread?.id) return;
+    if (editingMsgId) {
+      DOCK_SESSION_MEMORY.editingByThread[activeThread.id] = {
+        msgId: editingMsgId,
+        draft: editingMsgDraft,
+      };
+    } else {
+      delete DOCK_SESSION_MEMORY.editingByThread[activeThread.id];
+    }
+  }, [activeThread.id, editingMsgId, editingMsgDraft]);
+
+  useEffect(() => {
+    if (!activeThread?.id) return;
+    if (threadSearchOpen || threadSearchQuery) {
+      DOCK_SESSION_MEMORY.searchByThread[activeThread.id] = {
+        open: threadSearchOpen,
+        query: threadSearchQuery,
+      };
+    } else {
+      delete DOCK_SESSION_MEMORY.searchByThread[activeThread.id];
+    }
+  }, [activeThread.id, threadSearchOpen, threadSearchQuery]);
+
+  const handleApproveAndFullAutoSafe = async (approvalId: string | undefined, targetThreadId: string) => {
+    const guardKey = approvalId || `thread:${targetThreadId}`;
+    if (approvingFullAutoIdsRef.current.has(guardKey)) return;
+    approvingFullAutoIdsRef.current.add(guardKey);
+    setApprovingFullAutoIds((prev) => ({ ...prev, [guardKey]: true }));
+    try {
+      if (approvalId) {
+        await approveAndEnableFullAuto(approvalId, targetThreadId);
+      } else {
+        updateThreadAgentConfig(targetThreadId, {
+          policy: "full-auto-lab",
+          maxToolRounds: 0,
+        });
+      }
+      if (targetThreadId === activeThread.id) setMaxRoundsDraft("0");
+    } finally {
+      approvingFullAutoIdsRef.current.delete(guardKey);
+      if (mountedRef.current) {
+        setApprovingFullAutoIds((prev) => {
+          const next = { ...prev };
+          delete next[guardKey];
+          return next;
+        });
+      }
+    }
+  };
 
   const anyAgentRunning = Object.keys(activeRunIdsByThread).length > 0;
   const anyRevertBusy = revertingCheckpoints || revertingTurnMsgId !== null;
@@ -1326,6 +1403,12 @@ export const AgentDock: React.FC<{
     }
     for (const k of Object.keys(DOCK_SESSION_MEMORY.scrollByThread)) {
       if (!liveIds.has(k)) delete DOCK_SESSION_MEMORY.scrollByThread[k];
+    }
+    for (const k of Object.keys(DOCK_SESSION_MEMORY.editingByThread)) {
+      if (!liveIds.has(k)) delete DOCK_SESSION_MEMORY.editingByThread[k];
+    }
+    for (const k of Object.keys(DOCK_SESSION_MEMORY.searchByThread)) {
+      if (!liveIds.has(k)) delete DOCK_SESSION_MEMORY.searchByThread[k];
     }
   }, [threads]);
 
@@ -3331,25 +3414,25 @@ export const AgentDock: React.FC<{
               <button
                 type="button"
                 className="code-action-btn gold"
+                disabled={Boolean(approvingFullAutoIds[pausedTc?.approvalId || `thread:${targetPaused.id}`])}
                 title="Approve pending tool & switch to Full Auto (Always Allow)"
                 onClick={() => {
-                  if (pausedTc?.approvalId) {
-                    void approveAndEnableFullAuto(pausedTc.approvalId, targetPaused.id);
-                  } else {
-                    updateThreadAgentConfig(targetPaused.id, {
-                      policy: "full-auto-lab",
-                      maxToolRounds: 0,
-                    });
-                  }
-                  if (isSelf) setMaxRoundsDraft("0");
-                  pushToast("success", `Approved & switched "${targetPaused.title}" to Full Auto`);
+                  const key = pausedTc?.approvalId || `thread:${targetPaused.id}`;
+                  if (approvingFullAutoIdsRef.current.has(key)) return;
+                  void handleApproveAndFullAutoSafe(pausedTc?.approvalId, targetPaused.id).then(() => {
+                    if (mountedRef.current) {
+                      pushToast("success", `Approved & switched "${targetPaused.title}" to Full Auto`);
+                    }
+                  });
                   restoreFocusRaf(() => composerRef.current, undefined, {
                     onlyIfDropped: true,
                     preventScroll: true,
                   });
                 }}
               >
-                Allow &amp; Full Auto
+                {approvingFullAutoIds[pausedTc?.approvalId || `thread:${targetPaused.id}`]
+                  ? "Approving…"
+                  : "Allow & Full Auto"}
               </button>
             </div>
           </div>
@@ -4423,7 +4506,7 @@ export const AgentDock: React.FC<{
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" && !isImeComposing(e)) {
                     e.currentTarget.blur();
                   }
                 }}
@@ -4480,7 +4563,7 @@ export const AgentDock: React.FC<{
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Enter" && !isImeComposing(e)) e.currentTarget.blur();
                 }}
               />
             </label>
@@ -4528,7 +4611,7 @@ export const AgentDock: React.FC<{
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Enter" && !isImeComposing(e)) e.currentTarget.blur();
                 }}
               />
             </label>
@@ -4580,7 +4663,7 @@ export const AgentDock: React.FC<{
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" && !isImeComposing(e)) {
                     e.currentTarget.blur();
                   }
                 }}
@@ -5609,7 +5692,7 @@ export const AgentDock: React.FC<{
                               )}
                               {tc.status === "error" && (
                                 <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-critical)", fontWeight: 600 }}>
-                                  Failed
+                                  ERR
                                 </span>
                               )}
                               {tc.status === "success" && typeof tc.durationMs === "number" && tc.durationMs > 0 && (
@@ -5850,18 +5933,22 @@ export const AgentDock: React.FC<{
                               <button
                                 type="button"
                                 className="pill-btn sev-ok"
+                                disabled={Boolean(approvingFullAutoIds[tc.approvalId!])}
                                 aria-label={`Approve ${tc.toolName} and switch thread to Full Auto always allow`}
                                 title="Approve this tool AND switch this thread to Full Auto (Always Allow · Zero Permission Prompts)"
                                 onClick={() => {
-                                  setMaxRoundsDraft("0");
-                                  void approveAndEnableFullAuto(tc.approvalId!, activeThread.id);
-                                  pushToast("success", "Approved & switched to Full Auto (Always Allow)");
-                                  announce("Approved tool and switched thread to Full Auto");
+                                  if (approvingFullAutoIdsRef.current.has(tc.approvalId!)) return;
+                                  void handleApproveAndFullAutoSafe(tc.approvalId!, activeThread.id).then(() => {
+                                    if (mountedRef.current) {
+                                      pushToast("success", "Approved & switched to Full Auto (Always Allow)");
+                                      announce("Approved tool and switched thread to Full Auto");
+                                    }
+                                  });
                                   restoreFocusRaf(() => composerRef.current);
                                 }}
                               >
                                 <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                                <span>Allow &amp; Full Auto</span>
+                                <span>{approvingFullAutoIds[tc.approvalId!] ? "Approving…" : "Allow & Full Auto"}</span>
                               </button>
                               <button
                                 type="button"
@@ -6903,6 +6990,58 @@ export const AgentDock: React.FC<{
                     </section>
                   );
                 })()}
+                {isLastAssistant &&
+                  !activeRunId &&
+                  !compactingThreadId &&
+                  msg.content.includes("**Error:**") && (
+                    <div
+                      role="alert"
+                      style={{
+                        marginTop: 6,
+                        padding: "6px 8px",
+                        borderRadius: 5,
+                        background: "color-mix(in srgb, var(--sev-critical) 10%, var(--bg-canvas))",
+                        border: "1px solid color-mix(in srgb, var(--sev-critical) 35%, transparent)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        flexWrap: "wrap",
+                        fontSize: "var(--fs-2xs)",
+                      }}
+                    >
+                      <span className="mono" style={{ color: "var(--sev-critical)", fontWeight: 600 }}>
+                        ERR · Turn failed
+                      </span>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="code-action-btn gold"
+                          onClick={() => {
+                            regenerateLastTurn();
+                            restoreFocusRaf(() => composerRef.current);
+                          }}
+                        >
+                          <RefreshCw size={9} aria-hidden="true" />
+                          <span>Retry</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          onClick={() => setCommandPaletteOpen(true, ">Agent: Switch")}
+                        >
+                          Switch Model
+                        </button>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          onClick={() => openSettingsAtSection("providers")}
+                        >
+                          Providers
+                        </button>
+                      </div>
+                    </div>
+                  )}
               </div>
             );
           })
@@ -7987,63 +8126,50 @@ export const AgentDock: React.FC<{
           </div>
         )}
 
-        {/* Slim Contextual MITM Intercept Held-Requests Strip (shown only when requests are actively held) */}
-        {proxyRunning && proxyIntercepting && interceptQueue.length > 0 && (
-          <div
-            role="status"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              flexWrap: "wrap",
-              padding: "4px 8px",
-              borderRadius: 4,
-              background: "color-mix(in srgb, var(--sev-high) 12%, var(--bg-canvas))",
-              border: "1px solid color-mix(in srgb, var(--sev-high) 38%, transparent)",
-              fontSize: "var(--fs-2xs)",
-              color: "var(--sev-high)",
-            }}
-          >
-            <span className="mono" style={{ fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" }}>
-              {`Proxy Intercept: ${interceptQueue.length} request${interceptQueue.length === 1 ? "" : "s"} HELD (120s timeout)`}
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
-              <button
-                type="button"
-                className="code-action-btn"
-                onClick={() => {
-                  if (shellMode === "harness") {
-                    openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
-                      subtitle: "Proxy, Intercept & HTTP Replay",
-                    });
-                  } else {
-                    setBottomOpen(true);
-                    setActiveBottomTab("proxy-stream");
-                  }
-                }}
-              >
-                Queue
-              </button>
-              <button
-                type="button"
-                className="code-action-btn"
-                onClick={() => {
-                  toggleProxyIntercepting();
-                  announce("Proxy intercept disarmed", "verbose");
-                  restoreFocusRaf(() => composerRef.current, undefined, {
-                    onlyIfDropped: true,
-                    preventScroll: true,
-                  });
-                }}
-              >
-                Disarm
-              </button>
-            </span>
-          </div>
-        )}
+        {/* Interrupted-Turn Resume Banner (persisted across crash/restart in SQLite turn_checkpoints) */}
+        {!activeRunId && !compactingThreadId && turnCheckpointsByThread[activeThread.id] && (() => {
+          const chk = turnCheckpointsByThread[activeThread.id]!;
+          return (
+            <div
+              role="status"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                flexWrap: "wrap",
+                padding: "5px 8px",
+                borderRadius: 4,
+                background: "color-mix(in srgb, var(--accent-gold) 12%, var(--bg-canvas))",
+                border: "1px solid var(--accent-gold-edge)",
+                fontSize: "var(--fs-2xs)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <span className="mono" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                Interrupted turn checkpoint (Round {chk.roundIdx}{chk.reason ? ` · ${chk.reason}` : ""})
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  onClick={() => void resumeTurnFromCheckpoint(activeThread.id)}
+                >
+                  Resume
+                </button>
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  onClick={() => void dismissTurnCheckpoint(activeThread.id)}
+                >
+                  Dismiss
+                </button>
+              </span>
+            </div>
+          );
+        })()}
 
-        {/* Contextual Provider Sync / Missing Model / Empty Ollama Banner (hidden when healthy) */}
+        {/* Contextual Provider Unconfigured / Sync Error / Missing Model Banner (for ALL providers, hidden when healthy) */}
         {(() => {
           const syncErr = providerSyncErrorsByProvider[cfg.provider];
           const discoveredAll = remoteModelsByProvider[cfg.provider] ?? [];
@@ -8051,18 +8177,23 @@ export const AgentDock: React.FC<{
           const matchedMeta = configuredId
             ? discoveredAll.find((m) => m.id === configuredId)
             : undefined;
+          const isKeyless = cfg.provider === "ollama" || cfg.provider === "lmstudio" || cfg.provider === "custom";
+          const hasKey = Boolean(providerKeyStatuses[cfg.provider]?.hasKey);
+          const missingApiKey = !isKeyless && !hasKey && discoveredAll.length === 0;
           const modelPausedOrMissing =
             !isSyncingProvider &&
             !syncErr &&
+            !missingApiKey &&
             discoveredAll.length > 0 &&
             configuredId.length > 0 &&
             (!matchedMeta || !matchedMeta.ready);
-          const ollamaEmpty =
-            cfg.provider === "ollama" &&
+          const localNoModels =
+            isKeyless &&
             !isSyncingProvider &&
             !syncErr &&
-            liveModels.length === 0;
-          if (!syncErr && !modelPausedOrMissing && !ollamaEmpty) return null;
+            liveModels.length === 0 &&
+            configuredId.length === 0;
+          if (!syncErr && !missingApiKey && !modelPausedOrMissing && !localNoModels) return null;
           return (
             <div
               role="status"
@@ -8091,13 +8222,15 @@ export const AgentDock: React.FC<{
                 }}
                 title={syncErr ?? undefined}
               >
-                {syncErr
-                  ? `Model sync failed for ${providerPreset.name}: ${syncErr}`
-                  : modelPausedOrMissing
-                    ? matchedMeta && !matchedMeta.ready
-                      ? `Selected model "${configuredId}" is currently paused/offline on ${providerPreset.name}.`
-                      : `Selected model "${configuredId}" was not found in ${providerPreset.name}'s live catalog.`
-                    : "No local Ollama models detected. Start Ollama or pull a model, then refresh."}
+                {missingApiKey
+                  ? `No API key configured for ${providerPreset.name}. Add a key in Providers or switch to another configured provider.`
+                  : syncErr
+                    ? `Model sync failed for ${providerPreset.name}: ${syncErr}`
+                    : modelPausedOrMissing
+                      ? matchedMeta && !matchedMeta.ready
+                        ? `Selected model "${configuredId}" is currently paused/offline on ${providerPreset.name}.`
+                        : `Selected model "${configuredId}" was not found in ${providerPreset.name}'s live catalog.`
+                      : `No live models detected on ${providerPreset.name}. Start the local server or verify its Base URL, then refresh.`}
               </span>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                 {modelPausedOrMissing && liveModels.length > 0 && (
@@ -8112,16 +8245,18 @@ export const AgentDock: React.FC<{
                     Use {liveModels[0].id}
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="code-action-btn"
-                  disabled={isSyncingProvider}
-                  onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
-                >
-                  <RefreshCw size={9} aria-hidden="true" />
-                  <span>{isSyncingProvider ? "Syncing…" : "Refresh"}</span>
-                </button>
-                {syncErr && (
+                {!missingApiKey && (
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    disabled={isSyncingProvider}
+                    onClick={() => void syncProviderModels(cfg.provider, { notify: true })}
+                  >
+                    <RefreshCw size={9} aria-hidden="true" />
+                    <span>{isSyncingProvider ? "Syncing…" : "Refresh"}</span>
+                  </button>
+                )}
+                {(syncErr || missingApiKey || localNoModels) && (
                   <button
                     type="button"
                     className="code-action-btn gold"
@@ -8750,7 +8885,12 @@ export const AgentDock: React.FC<{
             e.preventDefault();
             e.stopPropagation();
             for (const f of droppedFiles.slice(0, 4)) {
-              if (f.type.startsWith("image/") && f.size <= 4 * 1024 * 1024) {
+              const isRasterVisionImage =
+                f.type === "image/png" ||
+                f.type === "image/jpeg" ||
+                f.type === "image/webp" ||
+                f.type === "image/gif";
+              if (isRasterVisionImage && f.size <= 4 * 1024 * 1024) {
                 const reader = new FileReader();
                 reader.onload = () => {
                   if (!mountedRef.current || typeof reader.result !== "string") return;
@@ -8815,7 +8955,13 @@ export const AgentDock: React.FC<{
           value={composerText}
           onPaste={(e) => {
             const items = Array.from(e.clipboardData?.items ?? []);
-            const imgItem = items.find((it) => it.type.startsWith("image/"));
+            const imgItem = items.find(
+              (it) =>
+                it.type === "image/png" ||
+                it.type === "image/jpeg" ||
+                it.type === "image/webp" ||
+                it.type === "image/gif"
+            );
             if (!imgItem) return;
             const file = imgItem.getAsFile();
             if (!file) return;

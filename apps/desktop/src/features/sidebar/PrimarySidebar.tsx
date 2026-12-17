@@ -7213,6 +7213,9 @@ const HttpSidebarView: React.FC = () => {
   const restoreSidebarFocusSafe = useSafeSidebarFocusRestore();
   const {
     workspaceRoot,
+    shellMode,
+    leftOpen,
+    activeView,
     httpRecords,
     compareBaseHttpId,
     proxyRunning,
@@ -7233,6 +7236,9 @@ const HttpSidebarView: React.FC = () => {
   } = useWorkbenchStore(
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
+      shellMode: s.shellMode,
+      leftOpen: s.leftOpen,
+      activeView: s.activeView,
       httpRecords: s.httpRecords,
       compareBaseHttpId: s.compareBaseHttpId,
       proxyRunning: s.proxyRunning,
@@ -7274,6 +7280,7 @@ const HttpSidebarView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (shellMode !== "ide" || !leftOpen || activeView !== "http") return;
     const q = httpql.trim();
     if (!q) {
       setMatchedIds(null);
@@ -7296,12 +7303,12 @@ const HttpSidebarView: React.FC = () => {
             setHttpqlError(String(err ?? "Invalid HTTPQL syntax").replace(/^Error:\s*/i, ""));
           }
         });
-    }, 100);
+    }, 160);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [httpRecords, httpql]);
+  }, [shellMode, leftOpen, activeView, httpRecords, httpql]);
 
   const filtered = matchedIds ? httpRecords.filter((r) => matchedIds.has(r.id)) : httpRecords;
 
@@ -7545,7 +7552,7 @@ const HttpSidebarView: React.FC = () => {
                     title={`Attach ${rec.method} ${rec.url} to Agent Dock`}
                     onClick={() => {
                       attachContextChip(buildHttpContextChip(rec));
-                      useWorkbenchStore.getState().setRightOpen(true);
+                      useWorkbenchStore.getState().focusAgentStage();
                       pushToast("info", `Attached @${rec.id.toUpperCase()} (full request/response) to Agent Dock`);
                       announce(`Attached ${rec.method} ${rec.path} to Agent Dock`);
                     }}
@@ -7588,7 +7595,7 @@ const HttpSidebarView: React.FC = () => {
                   onSelect: () => {
                     const r = httpCtx.rec;
                     attachContextChip(buildHttpContextChip(r));
-                    useWorkbenchStore.getState().setRightOpen(true);
+                    useWorkbenchStore.getState().focusAgentStage();
                     pushToast("info", `Attached @${r.id.toUpperCase()} (full request/response) to Agent Dock`);
                     announce(`Attached ${r.method} ${r.path} to Agent Dock`);
                   },
@@ -7688,13 +7695,24 @@ const ScannersView: React.FC = () => {
     attachContextChip,
     sendUserMessage,
     seedComposerDraft,
-    setRightOpen,
-    openFileAtLine,
+    focusAgentStage,
+    openWorkspaceFileRef,
+    setRepeaterDraft,
+    openSpecialTab,
     openOrCreateWorkspacePolicyFile,
     refreshSandboxBrowserStatus,
+    scannerRunning,
+    lastScannerResult,
+    runScannerProfileInStore,
+    clearScannerOutput,
+    sastScanRunning,
+    auditRadarRunning,
+    auditRadarReviewsVersion,
+    runAuditRadarScanInStore,
+    lyberWorkflowRunning,
+    runLyberSecurityReviewInStore,
     auditRadarBatches: radarBatches,
     auditRadarHasScanned: radarHasScanned,
-    setAuditRadarState,
     pushToast,
     announce,
   } = useWorkbenchStore(
@@ -7718,18 +7736,32 @@ const ScannersView: React.FC = () => {
       attachContextChip: s.attachContextChip,
       sendUserMessage: s.sendUserMessage,
       seedComposerDraft: s.seedComposerDraft,
-      setRightOpen: s.setRightOpen,
-      openFileAtLine: s.openFileAtLine,
+      focusAgentStage: s.focusAgentStage,
+      openWorkspaceFileRef: s.openWorkspaceFileRef,
+      setRepeaterDraft: s.setRepeaterDraft,
+      openSpecialTab: s.openSpecialTab,
       openOrCreateWorkspacePolicyFile: s.openOrCreateWorkspacePolicyFile,
       refreshSandboxBrowserStatus: s.refreshSandboxBrowserStatus,
+      scannerRunning: s.scannerRunning,
+      lastScannerResult: s.lastScannerResult,
+      runScannerProfileInStore: s.runScannerProfileInStore,
+      clearScannerOutput: s.clearScannerOutput,
+      sastScanRunning: s.sastScanRunning,
+      auditRadarRunning: s.auditRadarRunning,
+      auditRadarReviewsVersion: s.auditRadarReviewsVersion,
+      runAuditRadarScanInStore: s.runAuditRadarScanInStore,
+      lyberWorkflowRunning: s.lyberWorkflowRunning,
+      runLyberSecurityReviewInStore: s.runLyberSecurityReviewInStore,
       auditRadarBatches: s.auditRadarBatches,
       auditRadarHasScanned: s.auditRadarHasScanned,
-      setAuditRadarState: s.setAuditRadarState,
       pushToast: s.pushToast,
       announce: s.announce,
     }))
   );
-  const [scanningSast, setScanningSast] = useState(false);
+  const scanningSast = sastScanRunning;
+  const runningCli = scannerRunning;
+  const runningLyberWf = lyberWorkflowRunning;
+  const scanningRadar = auditRadarRunning;
   const [probingTools, setProbingTools] = useState(false);
   const [scannerProfile, setScannerProfile] = useState<
     | "semgrep"
@@ -7756,9 +7788,6 @@ const ScannersView: React.FC = () => {
     setScannerTarget("");
     setScannerBlockedHost(null);
   }, [workspaceRoot]);
-  const [runningCli, setRunningCli] = useState(false);
-  const [runningLyberWf, setRunningLyberWf] = useState(false);
-  const [scanningRadar, setScanningRadar] = useState(false);
   const [radarIncludeTests, setRadarIncludeTests] = useState(false);
   const [radarCategoryFilter, setRadarCategoryFilter] = useState<"all" | AuditRadarCategoryId>("all");
   const [radarReviewFilter, setRadarReviewFilter] = useState<"all" | AuditReviewState>("all");
@@ -7803,7 +7832,6 @@ const ScannersView: React.FC = () => {
   useEffect(() => {
     radarScanEpochRef.current += 1;
     scanningRadarRef.current = false;
-    setScanningRadar(false);
     setRadarCtx(null);
     setRadarCategoryFilter("all");
     setRadarReviewFilter("all");
@@ -7812,6 +7840,12 @@ const ScannersView: React.FC = () => {
     radarJumpBtnRefs.current = {};
     setRadarReviews(workspaceRoot ? loadWorkspaceAuditReviews(workspaceRoot) : Object.create(null));
   }, [workspaceRoot]);
+
+  useEffect(() => {
+    if (workspaceRoot) {
+      setRadarReviews(loadWorkspaceAuditReviews(workspaceRoot));
+    }
+  }, [workspaceRoot, auditRadarReviewsVersion]);
 
   const auditRadarItems = React.useMemo(
     () => buildAuditRadarItems(radarBatches, workspaceRoot, radarReviews, canonicalWorkspaceRoot),
@@ -7851,20 +7885,11 @@ const ScannersView: React.FC = () => {
 
   const handleScanAuditRadar = async () => {
     const startRoot = workspaceRoot;
-    if (!startRoot || scanningRadarRef.current) return;
+    if (!startRoot || scanningRadarRef.current || auditRadarRunning) return;
     const myEpoch = ++radarScanEpochRef.current;
     scanningRadarRef.current = true;
-    setScanningRadar(true);
-    const excludeGlob = radarIncludeTests
-      ? "**/target/**, **/dist/**, **/node_modules/**, **/*.lock, **/*.md"
-      : AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB;
     try {
-      const results = await Promise.all(
-        AUDIT_RADAR_CATEGORIES.map(async (cat) => ({
-          categoryId: cat.id,
-          matches: await ipc.searchWorkspace(startRoot, cat.pattern, true, false, undefined, excludeGlob),
-        }))
-      );
+      const results = await runAuditRadarScanInStore({ includeTests: radarIncludeTests });
       if (
         !scannersMountedRef.current ||
         radarScanEpochRef.current !== myEpoch ||
@@ -7873,7 +7898,6 @@ const ScannersView: React.FC = () => {
         return;
       }
       radarJumpBtnRefs.current = {};
-      setAuditRadarState(results, true);
       setRadarVisibleLimit(50);
       const latestReviews = loadWorkspaceAuditReviews(startRoot);
       setRadarReviews(latestReviews);
@@ -7886,19 +7910,10 @@ const ScannersView: React.FC = () => {
       const msg = `Audit Radar mapped ${built.length} entrypoint${built.length === 1 ? "" : "s"} & sensitive sink${built.length === 1 ? "" : "s"}`;
       pushToast(built.length > 0 ? "info" : "success", msg);
       announce(msg);
-    } catch (e) {
-      if (
-        scannersMountedRef.current &&
-        radarScanEpochRef.current === myEpoch &&
-        useWorkbenchStore.getState().workspaceRoot === startRoot
-      ) {
-        pushToast("error", `Audit Radar scan failed: ${String(e)}`);
-      }
     } finally {
       if (radarScanEpochRef.current === myEpoch) {
         scanningRadarRef.current = false;
         if (scannersMountedRef.current) {
-          setScanningRadar(false);
           rescueSelfDisabledBtnFocus(() => radarScanBtnRef.current);
         }
       }
@@ -7948,9 +7963,8 @@ const ScannersView: React.FC = () => {
 
   const handleRunLocalSast = async () => {
     const startRoot = workspaceRoot;
-    if (!startRoot || scanningSastRef.current) return;
+    if (!startRoot || scanningSastRef.current || sastScanRunning) return;
     scanningSastRef.current = true;
-    setScanningSast(true);
     try {
       await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
       if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
@@ -7966,7 +7980,6 @@ const ScannersView: React.FC = () => {
     } finally {
       scanningSastRef.current = false;
       if (scannersMountedRef.current) {
-        setScanningSast(false);
         rescueSelfDisabledBtnFocus(() => sastSweepBtnRef.current);
       }
     }
@@ -7975,9 +7988,8 @@ const ScannersView: React.FC = () => {
   const handleRunStructuredCli = async () => {
     const curState = useWorkbenchStore.getState();
     const startRoot = curState.workspaceRoot;
-    if (!startRoot || runningCliRef.current) return;
+    if (!startRoot || runningCliRef.current || curState.scannerRunning) return;
     runningCliRef.current = true;
-    setRunningCli(true);
     setScannerBlockedHost(null);
     const useHttpProxy =
       curState.proxyRunning &&
@@ -7992,7 +8004,7 @@ const ScannersView: React.FC = () => {
         : `http://${proxyBind}`
       : null;
     try {
-      const res = await ipc.runScannerProfile({
+      const res = await runScannerProfileInStore({
         toolId: scannerProfile,
         workspaceRoot: startRoot,
         target: isNetworkScannerProfile ? scannerTarget : null,
@@ -8002,7 +8014,7 @@ const ScannersView: React.FC = () => {
         maxRate: Math.max(1, Math.min(120, Math.round(curState.settings.maxAgentRps || 15))),
         proxyUrl,
       });
-      if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+      if (!res || !scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       if (res.blockedByScope) {
         let host = scannerTarget.trim();
         try {
@@ -8012,12 +8024,9 @@ const ScannersView: React.FC = () => {
           // keep trimmed host
         }
         setScannerBlockedHost(host || null);
-        pushToast("error", res.error ?? "Blocked by RoE Scope Broker");
       } else {
         setScannerBlockedHost(null);
         if (res.rows.length > 0) {
-          addScannerRows(res.rows);
-          // Populate Dual-Graph Assets Map with newly discovered endpoints/hosts/contracts (bounded & deduped)
           const stAfter = useWorkbenchStore.getState();
           const existingLabels = new Set(
             stAfter.intentNodes.map((n) => `${n.role}:${n.label.toLowerCase()}`)
@@ -8051,32 +8060,13 @@ const ScannersView: React.FC = () => {
             addedAssets += 1;
           }
           setActiveBottomTab("tool-runs");
-        }
-        if (res.partial) {
-          const partialMsg = `${scannerProfile} timed out — kept ${res.rows.length} partial row${res.rows.length === 1 ? "" : "s"}`;
-          pushToast("warning", partialMsg);
-          announce(partialMsg);
-        } else if (res.error) {
-          if (res.rows.length > 0) {
-            pushToast("warning", `${scannerProfile} kept ${res.rows.length} row(s) with error: ${res.error}`);
-          } else {
-            pushToast("error", res.error);
-          }
-        } else {
+        } else if (!res.error) {
           setActiveBottomTab("tool-runs");
-          const cliMsg = `${scannerProfile}: ${res.rows.length} row${res.rows.length === 1 ? "" : "s"} in ${res.durationMs}ms`;
-          pushToast("success", cliMsg);
-          announce(cliMsg);
         }
-      }
-    } catch (e) {
-      if (scannersMountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
-        pushToast("error", `Scanner execution failed: ${String(e)}`);
       }
     } finally {
       runningCliRef.current = false;
       if (scannersMountedRef.current) {
-        setRunningCli(false);
         rescueSelfDisabledBtnFocus(() => runCliBtnRef.current);
       }
     }
@@ -8084,42 +8074,13 @@ const ScannersView: React.FC = () => {
 
   const handleLyberSecurityWorkflow = async () => {
     const startRoot = workspaceRoot;
-    if (!startRoot || runningLyberWfRef.current) return;
+    if (!startRoot || runningLyberWfRef.current || lyberWorkflowRunning) return;
     runningLyberWfRef.current = true;
-    setRunningLyberWf(true);
     try {
-      const storeState = useWorkbenchStore.getState();
-      const activeThread = storeState.threads.find((t) => t.id === storeState.activeThreadId);
-      const customOverride =
-        activeThread?.config.provider === "lyber" ? activeThread.config.customModelOverride.trim() : "";
-      let lyberModels = (remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
-      if (lyberModels.length === 0) {
-        lyberModels = (await syncProviderModels("lyber")).filter((m) => m.ready);
-      }
-      const activeThreadModelId =
-        activeThread?.config.provider === "lyber" ? activeThread.config.modelId.trim() : "";
-      const modelId =
-        customOverride ||
-        (activeThreadModelId && lyberModels.some((m) => m.id === activeThreadModelId)
-          ? activeThreadModelId
-          : (lyberModels[0]?.id ?? ""));
-      if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      if (!modelId) {
-        pushToast("error", "No live Lyber.ai model discovered yet — sync Lyber models in Settings first");
-        return;
-      }
-      const diff = await ipc.getGitDiff(startRoot, ".");
-      if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      const res = await ipc.runLyberSecurityWorkflow(
-        resolveProviderBaseUrl(providerBaseUrls, "lyber"),
-        modelId,
-        diff || `Workspace: ${startRoot}`,
-        startRoot
-      );
-      if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+      const res = await runLyberSecurityReviewInStore(startRoot);
+      if (!res || !scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       pushToast("success", "Lyber /v1/workflows/security-review completed");
-      setRightOpen(true);
-      // Attach untrusted remote workflow receipt as a quarantined context chip rather than raw prompt interpolation
+      focusAgentStage();
       const serializedReceipt = JSON.stringify(res, null, 2).slice(0, 6000);
       attachContextChip({
         id: `lyber-sec-review-${Date.now()}`,
@@ -8140,14 +8101,9 @@ const ScannersView: React.FC = () => {
       } else {
         sendUserMessage(summaryPrompt);
       }
-    } catch (e) {
-      if (scannersMountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
-        pushToast("error", `Lyber workflow: ${String(e)}`);
-      }
     } finally {
       runningLyberWfRef.current = false;
       if (scannersMountedRef.current) {
-        setRunningLyberWf(false);
         rescueSelfDisabledBtnFocus(() => lyberWfBtnRef.current);
       }
     }
@@ -8632,7 +8588,7 @@ const ScannersView: React.FC = () => {
                                 id: "open",
                                 label: `Open ${item.displayRelativePath}:${item.lineNumber}`,
                                 icon: <FileCode size={12} />,
-                                onSelect: () => void openFileAtLine(item.confinedPath, item.lineNumber, item.column),
+                                onSelect: () => void openWorkspaceFileRef(item.confinedPath, item.lineNumber, item.column),
                               },
                               {
                                 id: "trace",
@@ -8640,7 +8596,7 @@ const ScannersView: React.FC = () => {
                                 icon: <Sparkles size={12} />,
                                 onSelect: () => {
                                   const { chip, tracePrompt } = buildAuditRadarTracePayload(item);
-                                  setRightOpen(true);
+                                  focusAgentStage();
                                   attachContextChip(chip);
                                   seedComposerDraft(tracePrompt);
                                   pushToast("info", `Staged @AUDIT trace for ${item.displayRelativePath}:${item.lineNumber}`);
@@ -8734,7 +8690,7 @@ const ScannersView: React.FC = () => {
                           aria-label={`Jump to ${item.shortLabel} in ${item.displayRelativePath} at line ${item.lineNumber}`}
                           title={`${item.displayRelativePath}:${item.lineNumber} — ${item.auditGuidance}`}
                           onClick={() => {
-                            void openFileAtLine(item.confinedPath, item.lineNumber, item.column).then((ok) => {
+                            void openWorkspaceFileRef(item.confinedPath, item.lineNumber, item.column).then((ok) => {
                               if (ok) {
                                 announce(
                                   `Opened ${item.displayRelativePath} line ${item.lineNumber}`,
@@ -8822,7 +8778,7 @@ const ScannersView: React.FC = () => {
                             onClick={() => {
                               const { chip, tracePrompt } = buildAuditRadarTracePayload(item);
                               attachContextChip(chip);
-                              setRightOpen(true);
+                              focusAgentStage();
                               seedComposerDraft(tracePrompt);
                               pushToast("info", `Attached ${chip.label} and drafted trace prompt`);
                               announce(`Attached ${item.displayFileName} line ${item.lineNumber} to Agent composer`, "verbose");
@@ -8882,42 +8838,94 @@ const ScannersView: React.FC = () => {
             gap: 6,
           }}
         >
-          <div className="eyebrow">Structured CLI Scanner Profile</div>
-          <Dropdown
-            compact
-            ariaLabel="Structured CLI scanner profile"
-            value={scannerProfile}
-            onChange={(v) => setScannerProfile(v as typeof scannerProfile)}
-            options={[
-              { value: "semgrep", label: "Semgrep (--json · SAST)" },
-              { value: "gitleaks", label: "Gitleaks (secrets · local repo)" },
-              { value: "trivy", label: "Trivy (SCA & IaC · local repo)" },
-              { value: "slither", label: "Slither (Solidity / EVM)" },
-              { value: "aderyn", label: "Aderyn (Solidity AST)" },
-              { value: "forge", label: "Forge Test (Foundry fuzz/inv)" },
-              { value: "nmap", label: "Nmap (ports · RoE-gated)" },
-              { value: "nuclei", label: "Nuclei (-jsonl · RoE-gated)" },
-              { value: "httpx", label: "httpx (HTTP probe · RoE-gated)" },
-              { value: "subfinder", label: "Subfinder (subdomains · RoE)" },
-              { value: "katana", label: "Katana (web crawl · RoE-gated)" },
-            ]}
-          />
-          {isNetworkScannerProfile && (
-            <input
-              type="text"
-              className="field-input"
-              aria-label="Scanner network target"
-              placeholder="Target host or URL (checked against Scope Rules)"
-              value={scannerTarget}
-              onChange={(e) => setScannerTarget(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !isImeComposing(e) && !runningCli) {
-                  e.preventDefault();
-                  void handleRunStructuredCli();
-                }
-              }}
-            />
-          )}
+          {(() => {
+            const toolStatusMap = new Map(
+              detectedTools.map((dt) => [dt.id.toLowerCase(), dt])
+            );
+            const selectedToolMeta = toolStatusMap.get(scannerProfile);
+            const badgeFor = (id: string, base: string) => {
+              const dt = toolStatusMap.get(id);
+              if (!dt) return base;
+              return `${dt.installed ? "✓ " : "○ "}${base}`;
+            };
+            const targetUrlCandidate = scannerTarget.trim()
+              ? /^https?:\/\//i.test(scannerTarget.trim())
+                ? scannerTarget.trim()
+                : `https://${scannerTarget.trim()}`
+              : "";
+            return (
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <div className="eyebrow">Structured CLI Scanner Profile</div>
+                  {selectedToolMeta && (
+                    <span
+                      className="mono"
+                      title={selectedToolMeta.resolvedPath ?? "Not detected on $PATH"}
+                      style={{
+                        fontSize: "var(--fs-2xs)",
+                        color: selectedToolMeta.installed ? "var(--sev-ok)" : "var(--sev-medium)",
+                      }}
+                    >
+                      {selectedToolMeta.installed ? "Installed" : "Not on $PATH"}
+                    </span>
+                  )}
+                </div>
+                <Dropdown
+                  compact
+                  ariaLabel="Structured CLI scanner profile"
+                  value={scannerProfile}
+                  onChange={(v) => setScannerProfile(v as typeof scannerProfile)}
+                  options={[
+                    { value: "semgrep", label: badgeFor("semgrep", "Semgrep (--json · SAST)") },
+                    { value: "gitleaks", label: badgeFor("gitleaks", "Gitleaks (secrets · local repo)") },
+                    { value: "trivy", label: badgeFor("trivy", "Trivy (SCA & IaC · local repo)") },
+                    { value: "slither", label: badgeFor("slither", "Slither (Solidity / EVM)") },
+                    { value: "aderyn", label: badgeFor("aderyn", "Aderyn (Solidity AST)") },
+                    { value: "forge", label: badgeFor("forge", "Forge Test (Foundry fuzz/inv)") },
+                    { value: "nmap", label: badgeFor("nmap", "Nmap (ports · RoE-gated)") },
+                    { value: "nuclei", label: badgeFor("nuclei", "Nuclei (-jsonl · RoE-gated)") },
+                    { value: "httpx", label: badgeFor("httpx", "httpx (HTTP probe · RoE-gated)") },
+                    { value: "subfinder", label: badgeFor("subfinder", "Subfinder (subdomains · RoE)") },
+                    { value: "katana", label: badgeFor("katana", "Katana (web crawl · RoE-gated)") },
+                  ]}
+                />
+                {isNetworkScannerProfile && (
+                  <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                    <input
+                      type="text"
+                      className="field-input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      aria-label="Scanner network target"
+                      placeholder="Target host or URL (checked against Scope Rules)"
+                      value={scannerTarget}
+                      onChange={(e) => setScannerTarget(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !isImeComposing(e) && !runningCli) {
+                          e.preventDefault();
+                          void handleRunStructuredCli();
+                        }
+                      }}
+                    />
+                    {targetUrlCandidate && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        title={`Open ${targetUrlCandidate} in HTTP Repeater`}
+                        onClick={() => {
+                          setRepeaterDraft({ method: "GET", url: targetUrlCandidate });
+                          openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                            subtitle: scannerTarget.trim(),
+                          });
+                        }}
+                      >
+                        → Repeater
+                      </button>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()}
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
               ref={runCliBtnRef}
@@ -8954,7 +8962,37 @@ const ScannersView: React.FC = () => {
                 <span>Stop</span>
               </button>
             )}
+            {!runningCli && lastScannerResult && (
+              <button
+                type="button"
+                className="pill-btn"
+                title="Clear last CLI scanner output summary"
+                onClick={() => clearScannerOutput()}
+              >
+                Clear Output
+              </button>
+            )}
           </div>
+          {lastScannerResult && (
+            <div
+              role="status"
+              className="mono"
+              style={{
+                padding: "5px 7px",
+                borderRadius: 4,
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-hairline)",
+                fontSize: "var(--fs-2xs)",
+                color: lastScannerResult.error ? "var(--sev-high)" : "var(--ink-secondary)",
+                overflowWrap: "anywhere",
+              }}
+            >
+              Last run ({lastScannerResult.toolId}): {lastScannerResult.rows.length} row
+              {lastScannerResult.rows.length === 1 ? "" : "s"} · {lastScannerResult.durationMs}ms
+              {lastScannerResult.partial ? " (partial)" : ""}
+              {lastScannerResult.error ? ` · ${lastScannerResult.error}` : ""}
+            </div>
+          )}
           {scannerBlockedHost && (
             <button
               type="button"

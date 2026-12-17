@@ -274,7 +274,11 @@ export const TelemetryHubView: React.FC = () => {
   const maxModelTokens = Math.max(1, ...sortedModels.map((m) => m.totalTokens));
 
   const severityCounts = useMemo(
-    () => countBySeverity([...findings, ...sastDiagnostics]),
+    () =>
+      countBySeverity([
+        ...findings.filter((f) => f.status !== "patched"),
+        ...sastDiagnostics,
+      ]),
     [findings, sastDiagnostics]
   );
 
@@ -488,6 +492,11 @@ export const TelemetryHubView: React.FC = () => {
 
   const handlePostureCheckClick = (check: PostureCheckItem) => {
     if (check.id === "sast-delta") {
+      if (shellMode === "harness") {
+        focusHarnessInspectorTab("changes");
+        announce("Opened SAST & Web3 diagnostics in Harness Inspector");
+        return;
+      }
       const targetSev =
         postureReport.counts.sastNewCritical > 0
           ? "critical"
@@ -501,6 +510,15 @@ export const TelemetryHubView: React.FC = () => {
       return;
     }
     if (check.id === "findings" || check.id === "scope") {
+      if (shellMode === "harness") {
+        focusHarnessInspectorTab("swarm");
+        announce(
+          check.id === "findings"
+            ? "Opened Findings Ledger in Harness Inspector"
+            : "Opened RoE Scope Broker in Harness Inspector"
+        );
+        return;
+      }
       setActiveView("engagement");
       setLeftOpen(true);
       announce(

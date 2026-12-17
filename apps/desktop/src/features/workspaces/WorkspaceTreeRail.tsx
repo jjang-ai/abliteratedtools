@@ -2391,11 +2391,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
               title={scopeFindingsLabel}
               aria-label={scopeFindingsLabel}
               onClick={() => {
-                if (findings.length > 0) {
-                  focusHarnessInspectorTab("swarm");
-                } else {
-                  openSettingsAtSection("safety");
-                }
+                focusHarnessInspectorTab("swarm");
               }}
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>

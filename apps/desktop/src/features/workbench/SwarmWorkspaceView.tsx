@@ -242,6 +242,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     resumePausedSwarmLanes,
     stopThreadRun,
     stopSwarm,
+    retrySwarmPlanning,
     steerActiveAgentRun,
     synthesizeSwarm,
     selectSwarmSession,
@@ -256,6 +257,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     setExecutionPolicyEverywhere,
     mergeIntoActiveThread,
     broadcastToSwarmLanes,
+    deleteBlackboardEntry,
     clearBlackboard,
     openCheckpointDiff,
     openDiffTab,
@@ -293,6 +295,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       resumePausedSwarmLanes: s.resumePausedSwarmLanes,
       stopThreadRun: s.stopThreadRun,
       stopSwarm: s.stopSwarm,
+      retrySwarmPlanning: s.retrySwarmPlanning,
       steerActiveAgentRun: s.steerActiveAgentRun,
       synthesizeSwarm: s.synthesizeSwarm,
       selectSwarmSession: s.selectSwarmSession,
@@ -307,6 +310,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       setExecutionPolicyEverywhere: s.setExecutionPolicyEverywhere,
       mergeIntoActiveThread: s.mergeIntoActiveThread,
       broadcastToSwarmLanes: s.broadcastToSwarmLanes,
+      deleteBlackboardEntry: s.deleteBlackboardEntry,
       clearBlackboard: s.clearBlackboard,
       openCheckpointDiff: s.openCheckpointDiff,
       openDiffTab: s.openDiffTab,
@@ -331,6 +335,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     () => Object.values(activeRunIdsByThread).some(Boolean),
     [activeRunIdsByThread]
   );
+  const [confirmStopSwarm, setConfirmStopSwarm] = useState(false);
+  const [confirmClearBb, setConfirmClearBb] = useState(false);
   const [laneCtxMenu, setLaneCtxMenu] = useState<{
     x: number;
     y: number;
@@ -2483,17 +2489,37 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 <span>{stats.coordinatorRunning ? "Synthesizing…" : "Synthesize"}</span>
               </button>
               {isAnyLaneActive && (
-                <button
-                  type="button"
-                  className="pill-btn danger"
-                  onClick={() => {
-                    stopSwarm(activeSession.id);
-                    restoreFocusRaf(() => addLaneBtnRef.current, () => lanesTabRef.current);
-                  }}
-                >
-                  <Square size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>Stop All</span>
-                </button>
+                confirmStopSwarm ? (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      onClick={() => {
+                        setConfirmStopSwarm(false);
+                        stopSwarm(activeSession.id);
+                        restoreFocusRaf(() => addLaneBtnRef.current, () => lanesTabRef.current);
+                      }}
+                    >
+                      Confirm Stop All
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => setConfirmStopSwarm(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    onClick={() => setConfirmStopSwarm(true)}
+                  >
+                    <Square size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>Stop All</span>
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -2629,6 +2655,44 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                   <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", marginTop: 2, overflowWrap: "anywhere" }}>
                     Objective: {activeSession.objective}
                   </div>
+                </div>
+              </div>
+            ) : activeSession.lanes.length === 0 ? (
+              <div
+                role="status"
+                style={{
+                  padding: 18,
+                  borderRadius: 6,
+                  background: "var(--bg-surface)",
+                  border: "1px solid color-mix(in srgb, var(--sev-high) 40%, var(--border-hairline))",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: "var(--fs-sm)", color: "var(--ink-primary)" }}>
+                  Swarm planning did not produce lanes ({activeSession.status.toUpperCase()})
+                </div>
+                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflowWrap: "anywhere" }}>
+                  Objective: {activeSession.objective}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="pill-btn gold"
+                    onClick={() => void retrySwarmPlanning(activeSession.id)}
+                  >
+                    <RefreshCw size={11} aria-hidden="true" />
+                    <span>Retry Planning</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => setAddingLane(true)}
+                  >
+                    <Plus size={11} aria-hidden="true" />
+                    <span>Add Lane Manually</span>
+                  </button>
                 </div>
               </div>
             ) : (
@@ -3402,24 +3466,47 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       Broadcast
                     </button>
                     {blackboardEntries.length > 0 && (
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        aria-label="Clear shared workspace blackboard"
-                        onClick={() => {
-                          void clearBlackboard();
-                          if (focusRafRef.current !== null) cancelAnimationFrame(focusRafRef.current);
-                          focusRafRef.current = requestAnimationFrame(() => {
-                            focusRafRef.current = null;
-                            if (!mountedRef.current) return;
-                            (blackboardToggleBtnRef.current ?? broadcastInputRef.current)?.focus({ preventScroll: true });
-                          });
-                        }}
-                        style={{ fontSize: "var(--fs-2xs)" }}
-                        title="Clear shared workspace blackboard"
-                      >
-                        Clear
-                      </button>
+                      confirmClearBb ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="pill-btn danger"
+                            aria-label="Confirm clearing shared workspace blackboard"
+                            onClick={() => {
+                              setConfirmClearBb(false);
+                              void clearBlackboard();
+                              if (focusRafRef.current !== null) cancelAnimationFrame(focusRafRef.current);
+                              focusRafRef.current = requestAnimationFrame(() => {
+                                focusRafRef.current = null;
+                                if (!mountedRef.current) return;
+                                (blackboardToggleBtnRef.current ?? broadcastInputRef.current)?.focus({ preventScroll: true });
+                              });
+                            }}
+                            style={{ fontSize: "var(--fs-2xs)" }}
+                          >
+                            Confirm Clear
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={() => setConfirmClearBb(false)}
+                            style={{ fontSize: "var(--fs-2xs)" }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          aria-label="Clear shared workspace blackboard"
+                          onClick={() => setConfirmClearBb(true)}
+                          style={{ fontSize: "var(--fs-2xs)" }}
+                          title="Clear shared workspace blackboard"
+                        >
+                          Clear
+                        </button>
+                      )
                     )}
                   </div>
                 </div>
@@ -3513,6 +3600,16 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 }
                               >
                                 → Thread
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label={`Delete blackboard entry ${entry.title}`}
+                                title="Delete blackboard entry"
+                                onClick={() => void deleteBlackboardEntry(entry.id)}
+                                style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))" }}
+                              >
+                                <Trash2 size={10} aria-hidden="true" />
                               </button>
                             </div>
                           </div>

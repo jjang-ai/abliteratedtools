@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { getFocusedVisibleEditorTab, useWorkbenchStore } from "@/stores/useWorkbenchStore";
-import { ipc } from "@/lib/ipc";
+import { ipc, type LiveRuntimeTelemetry } from "@/lib/ipc";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
 import { shouldShowUpdateIndicator } from "@/lib/updatePolicy";
 import { formatChordForDisplay, resolveChord } from "@/lib/keybindings";
@@ -39,12 +39,15 @@ export const StatusBar: React.FC = () => {
     runningThreadCount,
     standaloneRunningCount,
     nextRunningThreadId,
+    probeFocusThreadId,
     firstCompactingThreadId,
     activeSwarmCount,
     compactingCount,
     pendingApprovalCount,
     activeRuntimeProbes,
     runningBgCount,
+    inFlightToolJobs,
+    workspaceRoot,
     proxyRunning,
     activeProxyAddr,
     proxyIntercepting,
@@ -104,6 +107,23 @@ export const StatusBar: React.FC = () => {
       }
       const nextRunningTid =
         standaloneRunningIds.find((tid) => tid !== s.activeThreadId) ?? standaloneRunningIds[0] ?? null;
+      // Runtime Probe pills must prefer the active thread when it is running so clicks never jump into an unrelated Swarm lane
+      const allRunningIds = Object.entries(s.activeRunIdsByThread)
+        .filter(([, rid]) => Boolean(rid))
+        .map(([tid]) => tid);
+      const probeFocusTid =
+        (s.activeThreadId && s.activeRunIdsByThread[s.activeThreadId] ? s.activeThreadId : null) ??
+        standaloneRunningIds[0] ??
+        allRunningIds[0] ??
+        null;
+      const inFlightJobs =
+        (s.scannerRunning ? 1 : 0) +
+        (s.sastScanRunning ? 1 : 0) +
+        (s.web3ScanRunning ? 1 : 0) +
+        (s.auditRadarRunning ? 1 : 0) +
+        (s.lyberWorkflowRunning ? 1 : 0) +
+        (s.repeaterSending ? 1 : 0) +
+        (s.fuzzRunning ? 1 : 0);
       const compactingIds = Object.keys(s.compactingThreads);
       const firstCompactingTid =
         compactingIds.find((tid) => tid !== s.activeThreadId) ?? compactingIds[0] ?? null;
@@ -115,12 +135,15 @@ export const StatusBar: React.FC = () => {
         runningThreadCount: runningCount,
         standaloneRunningCount: standaloneRunning,
         nextRunningThreadId: nextRunningTid,
+        probeFocusThreadId: probeFocusTid,
         firstCompactingThreadId: firstCompactingTid,
         activeSwarmCount: liveSwarms,
         compactingCount: compactingIds.length,
         pendingApprovalCount: s.pendingApprovalCount,
         activeRuntimeProbes: s.agentActivity.activeRuntimeProbes,
         runningBgCount: s.bgProcesses.filter((p) => p.status === "running").length,
+        inFlightToolJobs: inFlightJobs,
+        workspaceRoot: s.workspaceRoot,
         proxyRunning: s.proxyRunning,
         activeProxyAddr: s.activeProxyAddr,
         proxyIntercepting: s.proxyIntercepting,
@@ -165,12 +188,65 @@ export const StatusBar: React.FC = () => {
   const updateBtnRef = useRef<HTMLButtonElement>(null);
   const updateCloseBtnRef = useRef<HTMLButtonElement>(null);
   const updatePopoverRef = useRef<HTMLDivElement>(null);
+  const liveOpsBtnRef = useRef<HTMLButtonElement>(null);
+  const liveOpsPopoverRef = useRef<HTMLDivElement>(null);
   const saveAllBtnRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true);
   const focusRafRef = useRef<number | null>(null);
   const [savingAll, setSavingAll] = useState(false);
   const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
+  const [liveOpsOpen, setLiveOpsOpen] = useState(false);
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveRuntimeTelemetry | null>(null);
+  const [liveTelemetryLoading, setLiveTelemetryLoading] = useState(false);
+  const [sweepingTemp, setSweepingTemp] = useState(false);
   const [statusCtx, setStatusCtx] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+
+  const refreshLiveTelemetry = async () => {
+    setLiveTelemetryLoading(true);
+    try {
+      const snap = await ipc.getLiveRuntimeTelemetry(workspaceRoot || undefined);
+      if (mountedRef.current) setLiveTelemetry(snap);
+    } finally {
+      if (mountedRef.current) setLiveTelemetryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!liveOpsOpen) return;
+    void refreshLiveTelemetry();
+    const timer = setInterval(() => {
+      void refreshLiveTelemetry();
+    }, 3000);
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !liveOpsPopoverRef.current?.contains(target) &&
+        !liveOpsBtnRef.current?.contains(target)
+      ) {
+        setLiveOpsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (document.querySelector('.modal-backdrop, [role="menu"], [data-dropdown-portal="true"]')) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setLiveOpsOpen(false);
+        restoreFocusSafe(() => liveOpsBtnRef.current ?? gitBranchBtnRef.current);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [liveOpsOpen, workspaceRoot]);
 
   const showUpdatePill = shouldShowUpdateIndicator(
     appUpdateInfo,
@@ -575,7 +651,7 @@ export const StatusBar: React.FC = () => {
               onClick={() => {
                 useWorkbenchStore
                   .getState()
-                  .focusAgentStage(nextRunningThreadId ? { threadId: nextRunningThreadId } : undefined);
+                  .focusAgentStage(probeFocusThreadId ? { threadId: probeFocusThreadId } : undefined);
               }}
               aria-label={`Active runtime tool probes: ${probeParts.join(", ")}. Click to view active stream`}
               title={`Active runtime tool probes: ${probeParts.join(", ")} — click to view active stream`}
@@ -751,6 +827,32 @@ export const StatusBar: React.FC = () => {
           </button>
         )}
 
+        {(() => {
+          const totalLiveOps =
+            runningThreadCount +
+            activeSwarmCount +
+            inFlightToolJobs +
+            runningBgCount +
+            (proxyRunning ? 1 : 0);
+          return (
+            <button
+              ref={liveOpsBtnRef}
+              type="button"
+              className="status-item"
+              aria-haspopup="dialog"
+              aria-expanded={liveOpsOpen}
+              aria-controls={liveOpsOpen ? "status-live-ops-popover" : undefined}
+              onClick={() => setLiveOpsOpen((v) => !v)}
+              aria-label={`Live runtime operations (${totalLiveOps} active). Open Live Ops telemetry`}
+              title={`Live Ops: runs, swarms, scanners, fuzz, MCP, browsers, proxy & temp artifacts (${totalLiveOps} active)`}
+              style={{ color: totalLiveOps > 0 ? "var(--accent-gold)" : "var(--ink-secondary)" }}
+            >
+              <Activity size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span className="mono">{totalLiveOps > 0 ? `Ops:${totalLiveOps}` : "Ops"}</span>
+            </button>
+          );
+        })()}
+
         {showUpdatePill && appUpdateInfo?.latestVersion && (
           <button
             ref={updateBtnRef}
@@ -770,6 +872,171 @@ export const StatusBar: React.FC = () => {
           </button>
         )}
       </div>
+
+      {liveOpsOpen && (
+        <div
+          ref={liveOpsPopoverRef}
+          id="status-live-ops-popover"
+          role="dialog"
+          aria-label="Live runtime operations telemetry"
+          style={{
+            position: "fixed",
+            right: 10,
+            bottom: "calc(22px * var(--ui-zoom, 1) + 8px)",
+            zIndex: 500,
+            width: "min(calc(320px * var(--ui-zoom, 1)), calc(100vw - 20px))",
+            maxHeight: "calc(100vh - (22px * var(--ui-zoom, 1) + 24px))",
+            overflowY: "auto",
+            padding: "11px 12px",
+            borderRadius: 8,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-strong)",
+            boxShadow: "var(--shadow-popover)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Activity size={13} aria-hidden="true" color="var(--accent-gold)" />
+              <span style={{ fontSize: "var(--fs-xs)", fontWeight: 600, color: "var(--ink-primary)" }}>
+                Live Ops &amp; Runtime Health
+              </span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Close Live Ops popover"
+              onClick={() => {
+                setLiveOpsOpen(false);
+                restoreFocusSafe(() => liveOpsBtnRef.current ?? gitBranchBtnRef.current);
+              }}
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
+          {(() => {
+            const stNow = useWorkbenchStore.getState();
+            const tempBytes =
+              (liveTelemetry?.tempCdpBytes ?? 0) + (liveTelemetry?.browserShotsBytes ?? 0);
+            const fmtBytes = (b: number) =>
+              b >= 1024 * 1024
+                ? `${(b / (1024 * 1024)).toFixed(1)} MiB`
+                : b >= 1024
+                  ? `${Math.round(b / 1024)} KiB`
+                  : `${b} B`;
+            const rows: Array<{ label: string; value: string; hot?: boolean }> = [
+              { label: "Agent Runs / Swarms", value: `${runningThreadCount} runs · ${activeSwarmCount} swarms`, hot: runningThreadCount > 0 || activeSwarmCount > 0 },
+              {
+                label: "Scanners & SAST / Web3",
+                value: [
+                  stNow.scannerRunning ? "Scanner" : null,
+                  stNow.sastScanRunning ? "SAST" : null,
+                  stNow.web3ScanRunning ? "Web3" : null,
+                  stNow.auditRadarRunning ? "Radar" : null,
+                  stNow.lyberWorkflowRunning ? "Lyber" : null,
+                ]
+                  .filter(Boolean)
+                  .join(", ") || "Idle",
+                hot: stNow.scannerRunning || stNow.sastScanRunning || stNow.web3ScanRunning || stNow.auditRadarRunning || stNow.lyberWorkflowRunning,
+              },
+              {
+                label: "HTTP Repeater / Fuzz",
+                value: stNow.fuzzRunning ? "§FUZZ§ running" : stNow.repeaterSending ? "Sending" : "Idle",
+                hot: stNow.fuzzRunning || stNow.repeaterSending,
+              },
+              {
+                label: "MITM Proxy / Intercepts",
+                value: proxyRunning
+                  ? `${activeProxyAddr ?? `:${settings.proxyPort}`} · ${interceptQueueCount} held`
+                  : "Stopped",
+                hot: proxyRunning || interceptQueueCount > 0,
+              },
+              {
+                label: "BG Processes / PTYs",
+                value: `${liveTelemetry?.runningBgCount ?? runningBgCount} bg · ${liveTelemetry?.activePtyCount ?? 0} PTY`,
+                hot: (liveTelemetry?.runningBgCount ?? runningBgCount) > 0,
+              },
+              {
+                label: "MCP Servers / Browsers",
+                value: `${liveTelemetry?.mcpServerCount ?? 0} MCP · ${activeRuntimeProbes.browser} CDP active`,
+                hot: (liveTelemetry?.mcpServerCount ?? 0) > 0 || activeRuntimeProbes.browser > 0,
+              },
+              {
+                label: "Temp Artifacts (CDP + Shots)",
+                value: `${fmtBytes(tempBytes)} (${liveTelemetry?.tempCdpDirCount ?? 0} dirs)`,
+                hot: tempBytes > 50 * 1024 * 1024,
+              },
+            ];
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {rows.map((row) => (
+                  <div
+                    key={row.label}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "4px 6px",
+                      borderRadius: 4,
+                      background: "var(--bg-canvas)",
+                      fontSize: "var(--fs-2xs)",
+                    }}
+                  >
+                    <span style={{ color: "var(--ink-secondary)" }}>{row.label}</span>
+                    <span
+                      className="mono"
+                      style={{ color: row.hot ? "var(--accent-gold)" : "var(--ink-muted)", fontWeight: row.hot ? 600 : 400 }}
+                    >
+                      {row.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--border-hairline)" }}>
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={liveTelemetryLoading}
+              onClick={() => void refreshLiveTelemetry()}
+            >
+              {liveTelemetryLoading ? "Refreshing…" : "Refresh"}
+            </button>
+            <button
+              type="button"
+              className="pill-btn gold-outline"
+              disabled={sweepingTemp}
+              onClick={async () => {
+                if (sweepingTemp) return;
+                setSweepingTemp(true);
+                try {
+                  const res = await ipc.sweepTempArtifacts(workspaceRoot || undefined);
+                  if (mountedRef.current) {
+                    const kb = Math.round(res.reclaimedBytes / 1024);
+                    pushToast(
+                      res.removedItems > 0 ? "success" : "info",
+                      res.removedItems > 0
+                        ? `Swept ${res.removedItems} temp item(s), reclaimed ${kb.toLocaleString()} KiB`
+                        : "No stale temp browser profiles or oversized screenshots to sweep"
+                    );
+                    void refreshLiveTelemetry();
+                  }
+                } catch (e) {
+                  if (mountedRef.current) pushToast("error", `Sweep failed: ${String(e)}`);
+                } finally {
+                  if (mountedRef.current) setSweepingTemp(false);
+                }
+              }}
+            >
+              {sweepingTemp ? "Sweeping…" : "Sweep Temp"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {updatePopoverOpen && showUpdatePill && appUpdateInfo?.latestVersion && (
         <div

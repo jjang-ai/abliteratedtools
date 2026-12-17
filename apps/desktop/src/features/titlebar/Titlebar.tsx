@@ -116,6 +116,7 @@ export const Titlebar: React.FC = () => {
   const [recentLoading, setRecentLoading] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [switchingWs, setSwitchingWs] = useState(false);
+  const [confirmStopSwarm, setConfirmStopSwarm] = useState(false);
   const mountedRef = useRef(true);
   const focusRafRef = useRef<number | null>(null);
   const pickingFolderRef = useRef(false);
@@ -124,6 +125,18 @@ export const Titlebar: React.FC = () => {
   const workspaceTriggerRef = useRef<HTMLButtonElement>(null);
   const workspaceCloseBtnRef = useRef<HTMLButtonElement>(null);
   const rightPaneToggleBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (activeSwarmCount === 0 && confirmStopSwarm) {
+      setConfirmStopSwarm(false);
+    }
+  }, [activeSwarmCount, confirmStopSwarm]);
+
+  useEffect(() => {
+    if (!confirmStopSwarm) return;
+    const t = setTimeout(() => setConfirmStopSwarm(false), 4500);
+    return () => clearTimeout(t);
+  }, [confirmStopSwarm]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -343,7 +356,7 @@ export const Titlebar: React.FC = () => {
             <path d="M4.2 14.8L19.8 8.4L19.1 9.8L4.9 15.6L4.2 14.8Z" fill="var(--accent-gold)" />
             <circle cx="12" cy="11.9" r="1.2" fill="var(--bg-void)" stroke="var(--accent-gold)" strokeWidth="0.9" />
           </svg>
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>abliterated.tools</span>
+          <span className="brand-mark-text" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>abliterated.tools</span>
         </div>
 
         <div ref={workspaceMenuRef} style={{ position: "relative", minWidth: 0, flexShrink: 1 }}>
@@ -560,7 +573,7 @@ export const Titlebar: React.FC = () => {
             {t("titlebar.searchPlaceholder")}
           </span>
         </span>
-        <kbd className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", flexShrink: 0 }}>
+        <kbd className="cmd-trigger-kbd mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", flexShrink: 0 }}>
           {cmdKey}
         </kbd>
       </button>
@@ -623,21 +636,45 @@ export const Titlebar: React.FC = () => {
             </button>
           )}
 
-        {/* Contextual 1-Click Stop Swarm Pill — always visible in both Harness & IDE whenever any swarm is active */}
+        {/* Contextual 2-Step Stop Swarm Pill — always visible in both Harness & IDE whenever any swarm is active */}
         {activeSwarmCount > 0 && (
-          <button
-            type="button"
-            className="pill-btn danger"
-            onClick={() => {
-              stopAllActiveSwarms();
-              restoreFocusSafe(() => rightPaneToggleBtnRef.current, { onlyIfDropped: true });
-            }}
-            aria-label={`Stop ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
-            title={`Stop all active swarm lanes immediately (${activeSwarmCount} active)`}
-          >
-            <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span>{t("agent.stopSwarm")}</span>
-          </button>
+          confirmStopSwarm ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+              <button
+                type="button"
+                className="pill-btn danger"
+                onClick={() => {
+                  setConfirmStopSwarm(false);
+                  stopAllActiveSwarms();
+                  restoreFocusSafe(() => rightPaneToggleBtnRef.current, { onlyIfDropped: true });
+                }}
+                aria-label={`Confirm stopping ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
+              >
+                <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>Confirm Stop ({activeSwarmCount})</span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Cancel stop swarm"
+                title="Cancel"
+                onClick={() => setConfirmStopSwarm(false)}
+              >
+                <X size={10} aria-hidden="true" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="pill-btn danger"
+              onClick={() => setConfirmStopSwarm(true)}
+              aria-label={`Stop ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
+              title={`Click twice to stop all active swarm lanes (${activeSwarmCount} active)`}
+            >
+              <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>{t("agent.stopSwarm")}</span>
+            </button>
+          )
         )}
 
         {/* Contextual Tool Approval Pill — hidden completely when 0 pending */}

@@ -20,18 +20,30 @@ import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
 import { ipc } from "@/lib/ipc";
 import { isImeComposing } from "@/lib/ime";
-import { pathBasename, pathsEqualCrossPlatform } from "@/lib/pathUtils";
-import { resolvePathWithinWorkspace, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import {
+  pathBasename,
+  pathsEqualCrossPlatform,
+  resolvePathWithinWorkspaceOrMounts,
+} from "@/lib/pathUtils";
+import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 
 function isProcessInWorkspace(
   procCwd: string,
   workspaceRoot: string,
-  canonicalWorkspaceRoot?: string | null
+  canonicalWorkspaceRoot?: string | null,
+  mountedFolders?: readonly { path: string }[] | null
 ): boolean {
   if (!workspaceRoot || !procCwd) return true;
   if (pathsEqualCrossPlatform(procCwd, workspaceRoot)) return true;
   if (canonicalWorkspaceRoot && pathsEqualCrossPlatform(procCwd, canonicalWorkspaceRoot)) return true;
-  return resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, procCwd) !== null;
+  return (
+    resolvePathWithinWorkspaceOrMounts(
+      workspaceRoot,
+      canonicalWorkspaceRoot,
+      mountedFolders,
+      procCwd
+    ) !== null
+  );
 }
 
 function formatUptime(ms: number): string {
@@ -48,6 +60,7 @@ export const ProcessesTabView: React.FC = () => {
   const {
     workspaceRoot,
     canonicalWorkspaceRoot,
+    mountedFolders,
     shellMode,
     bottomOpen,
     activeBottomTab,
@@ -69,6 +82,7 @@ export const ProcessesTabView: React.FC = () => {
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
       shellMode: s.shellMode,
       bottomOpen: s.bottomOpen,
       activeBottomTab: s.activeBottomTab,
@@ -247,7 +261,7 @@ export const ProcessesTabView: React.FC = () => {
   const handleRestart = useCallback(
     async (proc: BgProcessInfo) => {
       if (restartingId === proc.id) return;
-      if (!isProcessInWorkspace(proc.cwd, workspaceRoot, canonicalWorkspaceRoot)) {
+      if (!isProcessInWorkspace(proc.cwd, workspaceRoot, canonicalWorkspaceRoot, mountedFolders)) {
         pushToast(
           "info",
           `Cannot restart external-workspace process (${pathBasename(proc.cwd) || proc.cwd}) — switch to that workspace first.`
@@ -300,7 +314,7 @@ export const ProcessesTabView: React.FC = () => {
       label: proc.status === "running" ? "Restart Background Process" : "Re-Run Command",
       icon: <RotateCcw size={12} />,
       disabled:
-        !isProcessInWorkspace(proc.cwd, workspaceRoot, canonicalWorkspaceRoot) ||
+        !isProcessInWorkspace(proc.cwd, workspaceRoot, canonicalWorkspaceRoot, mountedFolders) ||
         restartingId === proc.id,
       onSelect: () => void handleRestart(proc),
     },
@@ -512,7 +526,8 @@ export const ProcessesTabView: React.FC = () => {
                 const inCurrentWorkspace = isProcessInWorkspace(
                   proc.cwd,
                   workspaceRoot,
-                  canonicalWorkspaceRoot
+                  canonicalWorkspaceRoot,
+                  mountedFolders
                 );
                 return (
                   <div

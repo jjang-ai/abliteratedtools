@@ -134,6 +134,7 @@ import {
   formatAsCurl,
   formatAsHttpie,
   formatAsJsFetch,
+  formatAsPowerShellCurl,
   formatAsPythonRequests,
   parseHeadersText,
 } from "@/lib/httpExport";
@@ -487,11 +488,26 @@ const RepeaterAndDecoderView: React.FC = () => {
     clearPendingDecoderSeed,
     addScopeRule,
     createFinding,
+    promoteAndOpenFinding,
     updateFinding,
     openSpecialTab,
     attachContextChip,
     openSettingsAtSection,
     addAuditLog,
+    repeaterSending,
+    sendActiveRepeaterRequest,
+    fuzzRunning,
+    fuzzPayloadsText,
+    fuzzResults,
+    fuzzStatusMsg,
+    setFuzzPayloadsText,
+    runFuzzBatchInStore,
+    cancelFuzzBatchInStore,
+    clearFuzzResults,
+    decoderInput,
+    decoderOutput,
+    decoderOp,
+    setDecoderState,
     pushToast,
     announce,
   } = useWorkbenchStore(
@@ -523,11 +539,26 @@ const RepeaterAndDecoderView: React.FC = () => {
       clearPendingDecoderSeed: s.clearPendingDecoderSeed,
       addScopeRule: s.addScopeRule,
       createFinding: s.createFinding,
+      promoteAndOpenFinding: s.promoteAndOpenFinding,
       updateFinding: s.updateFinding,
       openSpecialTab: s.openSpecialTab,
       attachContextChip: s.attachContextChip,
       openSettingsAtSection: s.openSettingsAtSection,
       addAuditLog: s.addAuditLog,
+      repeaterSending: s.repeaterSending,
+      sendActiveRepeaterRequest: s.sendActiveRepeaterRequest,
+      fuzzRunning: s.fuzzRunning,
+      fuzzPayloadsText: s.fuzzPayloadsText,
+      fuzzResults: s.fuzzResults,
+      fuzzStatusMsg: s.fuzzStatusMsg,
+      setFuzzPayloadsText: s.setFuzzPayloadsText,
+      runFuzzBatchInStore: s.runFuzzBatchInStore,
+      cancelFuzzBatchInStore: s.cancelFuzzBatchInStore,
+      clearFuzzResults: s.clearFuzzResults,
+      decoderInput: s.decoderInput,
+      decoderOutput: s.decoderOutput,
+      decoderOp: s.decoderOp,
+      setDecoderState: s.setDecoderState,
       pushToast: s.pushToast,
       announce: s.announce,
     }))
@@ -538,23 +569,27 @@ const RepeaterAndDecoderView: React.FC = () => {
   const parsedHeaders = parseHeadersText(repeaterDraft.headersText);
   const detectedJwt = extractBearerJwt(parsedHeaders);
 
-  const handleCopyExport = (kind: "curl" | "python" | "fetch" | "httpie") => {
+  const handleCopyExport = (kind: "curl" | "powershell" | "python" | "fetch" | "httpie") => {
     const text =
       kind === "curl"
         ? formatAsCurl(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
-        : kind === "python"
-          ? formatAsPythonRequests(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
-          : kind === "httpie"
-            ? formatAsHttpie(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
-            : formatAsJsFetch(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body);
+        : kind === "powershell"
+          ? formatAsPowerShellCurl(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
+          : kind === "python"
+            ? formatAsPythonRequests(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
+            : kind === "httpie"
+              ? formatAsHttpie(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body)
+              : formatAsJsFetch(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body);
     const label =
       kind === "curl"
         ? "cURL"
-        : kind === "python"
-          ? "Python requests"
-          : kind === "httpie"
-            ? "HTTPie"
-            : "JS fetch";
+        : kind === "powershell"
+          ? "PowerShell curl.exe"
+          : kind === "python"
+            ? "Python requests"
+            : kind === "httpie"
+              ? "HTTPie"
+              : "JS fetch";
     void copyTextToClipboard(text).then((ok) => {
       if (mountedRef.current) {
         const msg = ok ? `Copied request as ${label}` : "Clipboard write failed";
@@ -579,16 +614,25 @@ const RepeaterAndDecoderView: React.FC = () => {
   const [enforceScope, setEnforceScope] = useState(true);
   const [allowInsecureTls, setAllowInsecureTls] = useState(Boolean(settings.proxyAllowInsecureTls));
   const [followRedirects, setFollowRedirects] = useState(false);
+  const [preserveRawPath, setPreserveRawPath] = useState(false);
+  const [http1Only, setHttp1Only] = useState(false);
   const mandatoryScopeLocked = Boolean(settings.mandatoryScopeAttestation);
   const effectiveEnforceScope = mandatoryScopeLocked ? true : enforceScope;
-  const [sending, setSending] = useState(false);
-  const [batchRunning, setBatchRunning] = useState(false);
+  const sending = repeaterSending || fuzzRunning;
+  const batchRunning = fuzzRunning;
   const [decoderOpen, setDecoderOpen] = useState(false);
   const [repCtx, setRepCtx] = useState<{ x: number; y: number; tabId: string } | null>(null);
-  const [batchOpen, setBatchOpen] = useState(false);
+  const [fuzzCtx, setFuzzCtx] = useState<{ x: number; y: number; row: FuzzResultRow } | null>(null);
+  const [batchOpen, setBatchOpen] = useState(() => fuzzResults.length > 0 || fuzzRunning);
   const [prettyResponse, setPrettyResponse] = useState(false);
-  const [payloadsText, setPayloadsText] = useState("");
-  const [batchRows, setBatchRows] = useState<FuzzResultRow[]>([]);
+  const payloadsText = fuzzPayloadsText;
+  const setPayloadsText = setFuzzPayloadsText;
+  const batchRows = fuzzResults;
+  const [fuzzSortBy, setFuzzSortBy] = useState<"index" | "payload" | "status" | "length" | "durationMs">("index");
+  const [fuzzSortDesc, setFuzzSortDesc] = useState(false);
+  const [selectedFuzzIdx, setSelectedFuzzIdx] = useState<number | null>(null);
+  const [selectedInterceptId, setSelectedInterceptId] = useState<string | null>(null);
+  const [confirmDropAllIntercepts, setConfirmDropAllIntercepts] = useState(false);
   const repeaterTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const sendBtnRef = useRef<HTMLButtonElement>(null);
   const batchRunBtnRef = useRef<HTMLButtonElement>(null);
@@ -602,8 +646,17 @@ const RepeaterAndDecoderView: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    setBatchRows([]);
-  }, [workspaceRoot]);
+    setSelectedFuzzIdx(null);
+  }, [workspaceRoot, batchRows.length]);
+
+  useEffect(() => {
+    if (interceptQueue.length === 0) {
+      setSelectedInterceptId(null);
+      setConfirmDropAllIntercepts(false);
+    } else if (selectedInterceptId && !interceptQueue.some((i) => i.id === selectedInterceptId)) {
+      setSelectedInterceptId(interceptQueue[0]?.id ?? null);
+    }
+  }, [interceptQueue, selectedInterceptId]);
 
   useEffect(() => {
     setAllowInsecureTls(Boolean(settings.proxyAllowInsecureTls));
@@ -611,52 +664,98 @@ const RepeaterAndDecoderView: React.FC = () => {
 
   const response = activeRep?.response ?? null;
 
+  const sortedBatchRows = useMemo(() => {
+    const indexed = batchRows.map((row, idx) => ({ row, idx }));
+    if (fuzzSortBy === "index") return indexed;
+    indexed.sort((a, b) => {
+      let cmp = 0;
+      if (fuzzSortBy === "payload") cmp = a.row.payload.localeCompare(b.row.payload);
+      else if (fuzzSortBy === "status") cmp = (a.row.status || 0) - (b.row.status || 0);
+      else if (fuzzSortBy === "length") cmp = (a.row.length || 0) - (b.row.length || 0);
+      else if (fuzzSortBy === "durationMs") cmp = (a.row.durationMs || 0) - (b.row.durationMs || 0);
+      return fuzzSortDesc ? -cmp : cmp;
+    });
+    return indexed;
+  }, [batchRows, fuzzSortBy, fuzzSortDesc]);
+
+  const toggleFuzzSort = (col: "payload" | "status" | "length" | "durationMs") => {
+    if (fuzzSortBy === col) {
+      setFuzzSortDesc((d) => !d);
+    } else {
+      setFuzzSortBy(col);
+      setFuzzSortDesc(col === "length" || col === "durationMs");
+    }
+  };
+
+  const openFuzzRowInRepeater = (row: FuzzResultRow) => {
+    addRepeaterTab();
+    setRepeaterDraft({
+      method: repeaterDraft.method,
+      url: row.fullUrl || row.url || repeaterDraft.url.replaceAll("§FUZZ§", row.payload),
+      headersText: row.reqHeaders
+        ? Object.entries(row.reqHeaders)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join("\n")
+        : repeaterDraft.headersText.replaceAll("§FUZZ§", row.payload),
+      body: row.reqBody ?? repeaterDraft.body.replaceAll("§FUZZ§", row.payload),
+    });
+    pushToast("info", `Opened §FUZZ§ payload "${row.payload.slice(0, 32)}" in new Repeater tab`);
+  };
+
+  const sendFuzzRowToAgent = (row: FuzzResultRow) => {
+    const hdrText = row.resHeaders
+      ? Object.entries(row.resHeaders)
+          .slice(0, 16)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("\n")
+      : "";
+    attachContextChip({
+      id: `fuzz:${Date.now()}:${row.payload.slice(0, 16)}`,
+      kind: "http",
+      label: `@FUZZ ${row.payload.slice(0, 18)}`,
+      detail: `${row.status || "ERR"} · ${row.length}B · ${row.durationMs}ms`,
+      payload: [
+        `Fuzz Payload: ${row.payload}`,
+        `URL: ${row.fullUrl || row.url}`,
+        `Status: ${row.blockedByScope ? "BLOCKED" : row.status || "ERR"} (${row.length}B in ${row.durationMs}ms)`,
+        hdrText ? `Response Headers:\n${hdrText}` : "",
+        row.error ? `Error: ${row.error}` : row.responsePreview ? `Response Preview:\n${row.responsePreview}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+    useWorkbenchStore.getState().focusAgentStage();
+    pushToast("info", `Attached §FUZZ§ result "${row.payload.slice(0, 24)}" to Agent`);
+  };
+
+  const promoteFuzzRowToFinding = (row: FuzzResultRow) => {
+    promoteAndOpenFinding({
+      title: `HTTP Fuzz Anomaly: ${repeaterDraft.method} ${row.payload.slice(0, 48)} (${row.status || "ERR"})`,
+      severity: row.status >= 500 ? "high" : "medium",
+      target: row.fullUrl || row.url || repeaterDraft.url,
+      description: `Payload "${row.payload}" returned HTTP ${row.status || "ERR"} (${row.length}B in ${row.durationMs}ms) during §FUZZ§ batch testing.`,
+      poc: [
+        `Request: ${repeaterDraft.method} ${row.fullUrl || row.url}`,
+        row.reqBody ? `Body:\n${row.reqBody.slice(0, 1500)}` : "",
+        `Response (${row.status}):\n${row.responsePreview ?? row.error ?? ""}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+  };
+
   const handleRunBatch = async () => {
-    if (sendingRef.current) return;
-    const payloads = payloadsText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (payloads.length === 0) return;
+    if (sendingRef.current || fuzzRunning) return;
+    if (!payloadsText.trim()) return;
     sendingRef.current = true;
-    setSending(true);
-    setBatchRunning(true);
-    const curState = useWorkbenchStore.getState();
-    const startRoot = curState.workspaceRoot;
-    const reqMethod = repeaterDraft.method;
-    const reqUrlTemplate = repeaterDraft.url;
-    const reqBodyTemplate = repeaterDraft.body || null;
-    const reqEnforceScope = effectiveEnforceScope;
-    const reqMandatoryScope = mandatoryScopeLocked;
-    const reqScopeRules = curState.scopeRules;
     try {
-      const headers = parseHeadersText(repeaterDraft.headersText);
-      const rows = await ipc.runHttpBatch(
-        {
-          method: reqMethod,
-          urlTemplate: reqUrlTemplate,
-          headers,
-          bodyTemplate: reqBodyTemplate,
-          payloads,
-          enforceScope: reqEnforceScope,
-          scopeRules: reqScopeRules,
-          insecureTls: allowInsecureTls,
-        },
-        reqMandatoryScope,
-        Math.max(1, Math.min(120, Math.round(curState.settings.maxAgentRps || 15)))
-      );
-      if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
-        setBatchRows(rows);
-      }
-    } catch (err) {
-      if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
-        pushToast("error", `Batch run failed: ${String(err)}`);
-      }
+      await runFuzzBatchInStore({
+        enforceScope: effectiveEnforceScope,
+        insecureTls: allowInsecureTls,
+      });
     } finally {
       sendingRef.current = false;
       if (mountedRef.current) {
-        setSending(false);
-        setBatchRunning(false);
         restoreFocusSafe(
           () => batchRunBtnRef.current,
           () => sendBtnRef.current,
@@ -666,89 +765,37 @@ const RepeaterAndDecoderView: React.FC = () => {
     }
   };
 
-  const [decoderOp, setDecoderOp] = useState("jwt_decode");
-  const [decoderIn, setDecoderIn] = useState("");
-  const [decoderOut, setDecoderOut] = useState("");
+  const decoderIn = decoderInput;
+  const decoderOut = decoderOutput;
+  const setDecoderOp = (op: string) => setDecoderState({ decoderOp: op });
+  const setDecoderIn = (val: string) => setDecoderState({ decoderInput: val });
+  const setDecoderOut = (val: string) => setDecoderState({ decoderOutput: val });
 
   useEffect(() => {
     if (!pendingDecoderSeed) return;
-    if (pendingDecoderSeed.op) setDecoderOp(pendingDecoderSeed.op);
-    setDecoderIn(pendingDecoderSeed.text);
+    setDecoderState({
+      ...(pendingDecoderSeed.op ? { decoderOp: pendingDecoderSeed.op } : {}),
+      decoderInput: pendingDecoderSeed.text,
+    });
     setDecoderOpen(true);
     clearPendingDecoderSeed();
-  }, [pendingDecoderSeed, clearPendingDecoderSeed]);
+  }, [pendingDecoderSeed, clearPendingDecoderSeed, setDecoderState]);
 
   const handleSend = async () => {
-    if (sendingRef.current) return;
+    if (sendingRef.current || repeaterSending) return;
     sendingRef.current = true;
-    setSending(true);
-    const curState = useWorkbenchStore.getState();
-    const startRoot = curState.workspaceRoot;
     const targetTabId = activeRepeaterTabId;
-    const reqMethod = repeaterDraft.method;
-    const reqUrl = repeaterDraft.url;
-    const reqBody = repeaterDraft.body;
-    const reqEnforceScope = effectiveEnforceScope;
-    const reqMandatoryScope = mandatoryScopeLocked;
-    const reqScopeRules = curState.scopeRules;
     try {
-      const headers = parseHeadersText(repeaterDraft.headersText);
-      const res = await ipc.sendHttpRepeater(
-        {
-          method: reqMethod,
-          url: reqUrl,
-          headers,
-          body: reqBody,
-          enforceScope: reqEnforceScope,
-          scopeRules: reqScopeRules,
-          insecureTls: allowInsecureTls,
-        },
-        reqMandatoryScope,
-        followRedirects
-      );
-      if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      setRepeaterTabResponse(targetTabId, res);
-      if (!res.blockedByScope) {
-        try {
-          const parsedU = new URL(reqUrl.trim());
-          useWorkbenchStore.getState().addCapturedHttpRecord({
-            id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            method: reqMethod,
-            url: reqUrl.trim(),
-            host: parsedU.host,
-            path: `${parsedU.pathname}${parsedU.search}`,
-            status: res.status || 0,
-            length: res.sizeBytes || 0,
-            durationMs: res.durationMs || 0,
-            tags: ["repeater", ...(res.status >= 500 ? ["5XX"] : res.status >= 400 ? [String(res.status)] : [])],
-            timestamp: new Date().toTimeString().slice(0, 8),
-            workspaceRoot: startRoot || null,
-            reqHeaders: headers,
-            reqBody,
-            resHeaders: res.headers ?? {},
-            resBody: res.body ?? "",
-          });
-        } catch {
-          // ignore malformed URL capture
-        }
-      }
-      if (useWorkbenchStore.getState().proxyPoolSnapshot.strategy !== "off") {
-        void useWorkbenchStore.getState().refreshProxyPool();
-      }
-      addAuditLog({
-        kind: "http",
-        verdict: res.blockedByScope ? "blocked" : res.ok ? "allowed" : "info",
-        summary: `Repeater ${reqMethod} ${reqUrl} -> ${res.blockedByScope ? "BLOCKED" : res.status || "ERR"}`,
-        detail: res.scopeReason,
+      await sendActiveRepeaterRequest({
+        enforceScope: effectiveEnforceScope,
+        insecureTls: allowInsecureTls,
+        followRedirects,
+        preserveRawPath,
+        http1Only,
       });
-    } catch (err) {
-      if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
-        pushToast("error", `HTTP request failed: ${String(err)}`);
-      }
     } finally {
       sendingRef.current = false;
       if (mountedRef.current) {
-        setSending(false);
         restoreFocusSafe(
           () => sendBtnRef.current,
           () => repeaterTabRefs.current[targetTabId],
@@ -990,7 +1037,9 @@ const RepeaterAndDecoderView: React.FC = () => {
           </button>
         </div>
         {interceptQueue.length > 0 && (() => {
-          const front = interceptQueue[0];
+          const front =
+            (selectedInterceptId ? interceptQueue.find((q) => q.id === selectedInterceptId) : null) ??
+            interceptQueue[0];
           return (
             <div
               role="status"
@@ -1006,12 +1055,32 @@ const RepeaterAndDecoderView: React.FC = () => {
                 maxWidth: "100%",
               }}
             >
+              {interceptQueue.length > 1 && (
+                <span style={{ display: "inline-flex", gap: 3, alignItems: "center" }}>
+                  {interceptQueue.slice(0, 6).map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`code-action-btn mono ${item.id === front.id ? "gold" : ""}`}
+                      title={`${item.method} ${item.url}`}
+                      onClick={() => setSelectedInterceptId(item.id)}
+                    >
+                      #{idx + 1}
+                    </button>
+                  ))}
+                  {interceptQueue.length > 6 && (
+                    <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                      +{interceptQueue.length - 6}
+                    </span>
+                  )}
+                </span>
+              )}
               <span
                 className="mono"
                 style={{
                   color: "var(--sev-high)",
                   fontWeight: 600,
-                  maxWidth: "calc(220px * var(--ui-zoom, 1))",
+                  maxWidth: "calc(210px * var(--ui-zoom, 1))",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
@@ -1042,6 +1111,41 @@ const RepeaterAndDecoderView: React.FC = () => {
               >
                 Drop
               </button>
+              {interceptQueue.length > 1 && (
+                confirmDropAllIntercepts ? (
+                  <span style={{ display: "inline-flex", gap: 3, alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="code-action-btn bordered danger"
+                      onClick={() => {
+                        setConfirmDropAllIntercepts(false);
+                        const snap = [...interceptQueue];
+                        for (const item of snap) {
+                          resolveInterceptedRequest(item.id, { action: "drop" });
+                        }
+                        announce(`Dropped all ${snap.length} held requests`);
+                      }}
+                    >
+                      Confirm Drop ({interceptQueue.length})
+                    </button>
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() => setConfirmDropAllIntercepts(false)}
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="code-action-btn bordered danger"
+                    onClick={() => setConfirmDropAllIntercepts(true)}
+                  >
+                    Drop All
+                  </button>
+                )
+              )}
               <button
                 type="button"
                 className="code-action-btn bordered"
@@ -1058,6 +1162,18 @@ const RepeaterAndDecoderView: React.FC = () => {
                 }}
               >
                 Copy to Draft
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                onClick={() => {
+                  setShellMode("ide");
+                  setBottomOpen(true);
+                  setActiveBottomTab("proxy-stream");
+                }}
+                title="Open full IDE Proxy Stream drawer for bulk intercept editing"
+              >
+                IDE Queue
               </button>
             </div>
           );
@@ -1104,52 +1220,6 @@ const RepeaterAndDecoderView: React.FC = () => {
           placeholder="https://example.internal/api/..."
         />
 
-        {proxyRunning && proxyIntercepting && (
-          <div
-            role="status"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "2px 8px",
-              borderRadius: 4,
-              background: "color-mix(in srgb, var(--sev-high) 14%, var(--bg-elevated))",
-              border: "1px solid color-mix(in srgb, var(--sev-high) 42%, transparent)",
-              fontSize: "var(--fs-2xs)",
-              color: "var(--sev-high)",
-              flexShrink: 0,
-            }}
-            title="Local HTTP Proxy Intercept Queue is armed — proxied requests will pause until forwarded or dropped"
-          >
-            <span className="mono" style={{ fontWeight: 600 }}>
-              {interceptQueue.length > 0 ? `INTERCEPT HELD (${interceptQueue.length})` : "INTERCEPT ARMED"}
-            </span>
-            <button
-              type="button"
-              className="code-action-btn"
-              onClick={() => {
-                setShellMode("ide");
-                setBottomOpen(true);
-                setActiveBottomTab("proxy-stream");
-              }}
-              title="Open full IDE Proxy Stream drawer for bulk intercept editing"
-            >
-              IDE Queue
-            </button>
-            <button
-              type="button"
-              className="code-action-btn"
-              onClick={() => {
-                toggleProxyIntercepting();
-                announce("Proxy intercept disarmed", "verbose");
-                restoreFocusSafe(() => sendBtnRef.current, undefined, { onlyIfDropped: true });
-              }}
-            >
-              Disarm
-            </button>
-          </div>
-        )}
-
         <div
           style={{ flexShrink: 0 }}
           title={
@@ -1191,6 +1261,30 @@ const RepeaterAndDecoderView: React.FC = () => {
           />
         </div>
 
+        <div
+          style={{ flexShrink: 0 }}
+          title="Preserve literal dot-segments (/../, /%2e%2e/), custom Host, and raw HTTP/1.1 wire framing"
+        >
+          <ToggleSwitch
+            checked={preserveRawPath}
+            onChange={setPreserveRawPath}
+            label="Raw Path"
+            accent="gold"
+          />
+        </div>
+
+        <div
+          style={{ flexShrink: 0 }}
+          title="Force HTTP/1.1 wire protocol (disable HTTP/2 ALPN)"
+        >
+          <ToggleSwitch
+            checked={http1Only}
+            onChange={setHttp1Only}
+            label="HTTP/1.1"
+            accent="gold"
+          />
+        </div>
+
         <button ref={sendBtnRef} type="button" className="pill-btn gold" onClick={handleSend} disabled={sending}>
           <Play size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
           <span>{sending ? "Sending…" : "Send"}</span>
@@ -1212,14 +1306,21 @@ const RepeaterAndDecoderView: React.FC = () => {
           width="calc(82px * var(--ui-zoom, 1))"
           value=""
           placeholder="Copy…"
-          ariaLabel="Copy request as code snippet (cURL, Python, HTTPie, or JS fetch)"
+          ariaLabel="Copy request as code snippet (cURL, PowerShell curl.exe, Python, HTTPie, or JS fetch)"
           onChange={(kind) => {
-            if (kind === "curl" || kind === "python" || kind === "httpie" || kind === "fetch") {
+            if (
+              kind === "curl" ||
+              kind === "powershell" ||
+              kind === "python" ||
+              kind === "httpie" ||
+              kind === "fetch"
+            ) {
               handleCopyExport(kind);
             }
           }}
           options={[
             { value: "curl", label: "Copy cURL" },
+            { value: "powershell", label: "Copy PowerShell curl.exe" },
             { value: "httpie", label: "Copy HTTPie" },
             { value: "python", label: "Copy Python" },
             { value: "fetch", label: "Copy JS fetch" },
@@ -1341,7 +1442,7 @@ const RepeaterAndDecoderView: React.FC = () => {
                   type="button"
                   className="pill-btn danger"
                   onClick={() => {
-                    void ipc.cancelHttpBatch();
+                    void cancelFuzzBatchInStore();
                     pushToast("info", "Stopping HTTP batch run…");
                   }}
                 >
@@ -1349,27 +1450,61 @@ const RepeaterAndDecoderView: React.FC = () => {
                   <span>Stop Batch</span>
                 </button>
               )}
+              {!batchRunning && batchRows.length > 0 && (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => {
+                    clearFuzzResults();
+                    setSelectedFuzzIdx(null);
+                  }}
+                >
+                  <span>Clear ({batchRows.length})</span>
+                </button>
+              )}
             </div>
+            {fuzzStatusMsg && (
+              <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                {fuzzStatusMsg}
+              </div>
+            )}
           </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
           <div
             role="region"
             tabIndex={0}
             aria-label="Batch fuzz results"
             className="ide-table-wrap"
-            style={{ maxHeight: "calc(155px * var(--ui-zoom, 1))", overflowY: "auto", minWidth: 0 }}
+            style={{ maxHeight: "calc(165px * var(--ui-zoom, 1))", overflowY: "auto", minWidth: 0 }}
           >
             <table className="ide-table mono" style={{ fontSize: "var(--fs-xs)" }}>
               <thead>
                 <tr>
-                  <th scope="col">PAYLOAD</th>
-                  <th scope="col">STATUS</th>
-                  <th scope="col">BYTES</th>
-                  <th scope="col">MS</th>
+                  <th scope="col">
+                    <button type="button" className="code-action-btn" onClick={() => toggleFuzzSort("payload")}>
+                      PAYLOAD{fuzzSortBy === "payload" ? (fuzzSortDesc ? " ↓" : " ↑") : ""}
+                    </button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" className="code-action-btn" onClick={() => toggleFuzzSort("status")}>
+                      STATUS{fuzzSortBy === "status" ? (fuzzSortDesc ? " ↓" : " ↑") : ""}
+                    </button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" className="code-action-btn" onClick={() => toggleFuzzSort("length")}>
+                      BYTES{fuzzSortBy === "length" ? (fuzzSortDesc ? " ↓" : " ↑") : ""}
+                    </button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" className="code-action-btn" onClick={() => toggleFuzzSort("durationMs")}>
+                      MS{fuzzSortBy === "durationMs" ? (fuzzSortDesc ? " ↓" : " ↑") : ""}
+                    </button>
+                  </th>
                   <th scope="col">PREVIEW / NOTE</th>
                 </tr>
               </thead>
               <tbody>
-                {batchRows.length === 0 ? (
+                {sortedBatchRows.length === 0 ? (
                   <tr>
                     <td
                       colSpan={5}
@@ -1384,28 +1519,113 @@ const RepeaterAndDecoderView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  batchRows.map((row, i) => (
-                    <tr key={i}>
-                      <td className="ide-table-cell-clip" title={row.payload} style={{ color: "var(--accent-gold)" }}>
-                        {row.payload}
-                      </td>
-                      <td style={{ color: row.blockedByScope ? "var(--sev-critical)" : row.status >= 400 ? "var(--sev-high)" : "var(--sev-ok)" }}>
-                        {row.blockedByScope ? "BLOCKED" : row.status || "ERR"}
-                      </td>
-                      <td>{row.length}</td>
-                      <td style={{ color: "var(--ink-muted)" }}>{row.durationMs}ms</td>
-                      <td
-                        className="ide-table-cell-clip"
-                        title={row.error ?? row.responsePreview ?? row.url}
-                        style={{ color: "var(--ink-secondary)" }}
+                  sortedBatchRows.map(({ row, idx }) => {
+                    const isSel = selectedFuzzIdx === idx;
+                    return (
+                      <tr
+                        key={idx}
+                        onClick={() => setSelectedFuzzIdx((cur) => (cur === idx ? null : idx))}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSelectedFuzzIdx(idx);
+                          setFuzzCtx({ x: e.clientX, y: e.clientY, row });
+                        }}
+                        style={{
+                          cursor: "pointer",
+                          background: isSel ? "color-mix(in srgb, var(--accent-gold) 12%, transparent)" : undefined,
+                        }}
                       >
-                        {row.error ?? row.responsePreview ?? row.url}
-                      </td>
-                    </tr>
-                  ))
+                        <td className="ide-table-cell-clip" title={row.payload} style={{ color: "var(--accent-gold)" }}>
+                          {row.payload}
+                        </td>
+                        <td style={{ color: row.blockedByScope ? "var(--sev-critical)" : row.status >= 400 ? "var(--sev-high)" : "var(--sev-ok)" }}>
+                          {row.blockedByScope ? "BLOCKED" : row.status || "ERR"}
+                        </td>
+                        <td>{row.length}</td>
+                        <td style={{ color: "var(--ink-muted)" }}>{row.durationMs}ms</td>
+                        <td
+                          className="ide-table-cell-clip"
+                          title={row.error ?? row.responsePreview ?? row.url}
+                          style={{ color: "var(--ink-secondary)" }}
+                        >
+                          {row.error ?? row.responsePreview ?? row.url}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
+          </div>
+          {selectedFuzzIdx !== null && batchRows[selectedFuzzIdx] && (() => {
+            const selRow = batchRows[selectedFuzzIdx]!;
+            return (
+              <div
+                style={{
+                  padding: "6px 8px",
+                  borderRadius: 4,
+                  background: "var(--bg-canvas)",
+                  border: "1px solid var(--accent-gold-edge)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 5,
+                  fontSize: "var(--fs-2xs)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <span className="mono" style={{ color: "var(--accent-gold)", fontWeight: 600 }}>
+                    {selRow.payload} · {selRow.blockedByScope ? "BLOCKED" : `HTTP ${selRow.status || "ERR"}`} · {selRow.length}B · {selRow.durationMs}ms
+                  </span>
+                  <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+                    <button type="button" className="code-action-btn gold" onClick={() => openFuzzRowInRepeater(selRow)}>
+                      Open in Repeater
+                    </button>
+                    <button type="button" className="code-action-btn" onClick={() => sendFuzzRowToAgent(selRow)}>
+                      → Agent
+                    </button>
+                    <button type="button" className="code-action-btn" onClick={() => promoteFuzzRowToFinding(selRow)}>
+                      Promote Finding
+                    </button>
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() =>
+                        void copyTextToClipboard(selRow.payload).then((ok) =>
+                          pushToast(ok ? "info" : "error", ok ? "Copied payload" : "Copy failed")
+                        )
+                      }
+                    >
+                      Copy Payload
+                    </button>
+                  </div>
+                </div>
+                <pre
+                  className="mono selectable"
+                  style={{
+                    margin: 0,
+                    maxHeight: "calc(110px * var(--ui-zoom, 1))",
+                    overflow: "auto",
+                    whiteSpace: "pre-wrap",
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  {[
+                    selRow.fullUrl ? `URL: ${selRow.fullUrl}` : "",
+                    selRow.resHeaders
+                      ? Object.entries(selRow.resHeaders)
+                          .slice(0, 12)
+                          .map(([k, v]) => `${k}: ${v}`)
+                          .join("\n")
+                      : "",
+                    selRow.error ? `Error: ${selRow.error}` : selRow.responsePreview ?? "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n")}
+                </pre>
+              </div>
+            );
+          })()}
           </div>
         </div>
       )}
@@ -1731,6 +1951,12 @@ const RepeaterAndDecoderView: React.FC = () => {
                   onSelect: () => handleCopyExport("curl"),
                 },
                 {
+                  id: "ps-curl",
+                  label: "Copy as PowerShell curl.exe",
+                  icon: <Copy size={12} />,
+                  onSelect: () => handleCopyExport("powershell"),
+                },
+                {
                   id: "py",
                   label: "Copy as Python requests",
                   icon: <Copy size={12} />,
@@ -1750,6 +1976,46 @@ const RepeaterAndDecoderView: React.FC = () => {
                   danger: true,
                   disabled: repeaterTabs.length <= 1,
                   onSelect: () => closeRepeaterTab(repCtx.tabId),
+                },
+              ]
+            : []
+        }
+      />
+      <ContextMenu
+        open={Boolean(fuzzCtx)}
+        x={fuzzCtx?.x ?? 0}
+        y={fuzzCtx?.y ?? 0}
+        onClose={() => setFuzzCtx(null)}
+        ariaLabel="Fuzz result actions"
+        items={
+          fuzzCtx
+            ? [
+                {
+                  id: "fuzz-open-rep",
+                  label: "Open in New Repeater Tab",
+                  icon: <ExternalLink size={12} />,
+                  onSelect: () => openFuzzRowInRepeater(fuzzCtx.row),
+                },
+                {
+                  id: "fuzz-agent",
+                  label: "Send Result to Agent",
+                  icon: <Paperclip size={12} />,
+                  onSelect: () => sendFuzzRowToAgent(fuzzCtx.row),
+                },
+                {
+                  id: "fuzz-finding",
+                  label: "Promote to Security Finding",
+                  icon: <ShieldAlert size={12} />,
+                  onSelect: () => promoteFuzzRowToFinding(fuzzCtx.row),
+                },
+                {
+                  id: "fuzz-copy",
+                  label: "Copy Payload",
+                  icon: <Copy size={12} />,
+                  onSelect: () =>
+                    void copyTextToClipboard(fuzzCtx.row.payload).then((ok) =>
+                      pushToast(ok ? "info" : "error", ok ? "Copied payload" : "Copy failed")
+                    ),
                 },
               ]
             : []
@@ -1835,6 +2101,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [editingInspector, setEditingInspector] = useState(false);
   const [confirmDeleteNode, setConfirmDeleteNode] = useState(false);
+  const [dagNodeCtx, setDagNodeCtx] = useState<{ x: number; y: number; node: IntentNode } | null>(null);
   const [inspectorHeight, setInspectorHeight] = useState(120);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const [draggingInspector, setDraggingInspector] = useState(false);
@@ -2722,6 +2989,12 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                     setInspectorCollapsed(false);
                     setEditingInspector(true);
                   }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelectedId(node.id);
+                    setDagNodeCtx({ x: e.clientX, y: e.clientY, node });
+                  }}
                   onKeyDown={(e) => {
                     if (e.shiftKey) {
                       const step = 20;
@@ -3352,6 +3625,127 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
           </div>
         </>
       )}
+      <ContextMenu
+        open={Boolean(dagNodeCtx)}
+        x={dagNodeCtx?.x ?? 0}
+        y={dagNodeCtx?.y ?? 0}
+        onClose={() => setDagNodeCtx(null)}
+        ariaLabel="Intent DAG node actions"
+        items={
+          dagNodeCtx
+            ? (() => {
+                const n = dagNodeCtx.node;
+                const urlMatch = `${n.label} ${n.detail ?? ""}`.match(/https?:\/\/[^\s"'<>]+/i);
+                const hostLike =
+                  n.role === "asset" && (n.assetKind === "endpoint" || n.assetKind === "host")
+                    ? urlMatch?.[0] ?? (n.label.includes(".") || n.label.startsWith("/") ? n.label : null)
+                    : urlMatch?.[0] ?? null;
+                const targetUrl = hostLike
+                  ? /^https?:\/\//i.test(hostLike)
+                    ? hostLike
+                    : `https://${hostLike.replace(/^\/+/, "")}`
+                  : null;
+                return [
+                  ...(targetUrl
+                    ? [
+                        {
+                          id: "dag-open-rep",
+                          label: "Open Asset in Repeater",
+                          icon: <ExternalLink size={12} />,
+                          onSelect: () => {
+                            const st = useWorkbenchStore.getState();
+                            st.setRepeaterDraft({ method: "GET", url: targetUrl });
+                            st.openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                              subtitle: n.label,
+                            });
+                            pushToast("info", `Loaded ${targetUrl} into HTTP Repeater`);
+                          },
+                        },
+                        {
+                          id: "dag-scan-asset",
+                          label: "Scan Asset with Agent",
+                          icon: <ShieldAlert size={12} />,
+                          onSelect: () => {
+                            const st = useWorkbenchStore.getState();
+                            st.attachContextChip({
+                              id: `dag-asset:${n.id}`,
+                              kind: "target",
+                              label: `@asset:${n.label.slice(0, 28)}`,
+                              detail: targetUrl,
+                              payload: `Target Asset: ${n.label}\nURL: ${targetUrl}\n${n.detail ?? ""}`,
+                            });
+                            st.seedComposerDraft(
+                              `Assess target asset ${targetUrl} (${n.label}) for authorization, injection, and configuration flaws. Record confirmed findings via engagement_upsert_finding.`
+                            );
+                            st.focusAgentStage();
+                          },
+                        },
+                      ]
+                    : []),
+                  {
+                    id: "dag-send-agent",
+                    label: "Send Node Context to Agent",
+                    icon: <Paperclip size={12} />,
+                    onSelect: () => {
+                      const st = useWorkbenchStore.getState();
+                      st.attachContextChip({
+                        id: `dag:${n.id}`,
+                        kind: "target",
+                        label: `@dag:${n.label.slice(0, 24)}`,
+                        detail: `${n.role} · ${n.status}`,
+                        payload: `[DAG ${n.role.toUpperCase()} / ${n.status.toUpperCase()}] ${n.label}\n${n.detail ?? ""}`,
+                      });
+                      st.focusAgentStage();
+                    },
+                  },
+                  {
+                    id: "dag-promote",
+                    label: "Promote to Security Finding",
+                    icon: <AlertTriangle size={12} />,
+                    onSelect: () => {
+                      useWorkbenchStore.getState().promoteAndOpenFinding({
+                        title: n.label,
+                        severity: "medium",
+                        target: targetUrl ?? undefined,
+                        description: n.detail || `Promoted from Dual-Graph node (${n.role} · ${n.status}).`,
+                      });
+                    },
+                  },
+                  {
+                    id: "dag-copy",
+                    label: "Copy Label",
+                    icon: <Copy size={12} />,
+                    onSelect: () =>
+                      void copyTextToClipboard(n.label).then((ok) =>
+                        pushToast(ok ? "info" : "error", ok ? "Copied node label" : "Copy failed")
+                      ),
+                  },
+                  { id: "dag-div", divider: true },
+                  {
+                    id: "dag-refute",
+                    label: n.status === "refuted" ? "Reopen Hypothesis (Active)" : "Mark Refuted / Dead-End",
+                    icon: <X size={12} />,
+                    onSelect: () =>
+                      updateIntentNode(n.id, {
+                        status: n.status === "refuted" ? "active" : "refuted",
+                      }),
+                  },
+                  {
+                    id: "dag-delete",
+                    label: "Delete Node…",
+                    icon: <Trash2 size={12} />,
+                    danger: true,
+                    onSelect: () => {
+                      setSelectedId(n.id);
+                      setInspectorCollapsed(false);
+                      setConfirmDeleteNode(true);
+                    },
+                  },
+                ];
+              })()
+            : []
+        }
+      />
     </div>
   );
 };
@@ -3361,12 +3755,21 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
   const restoreFocusSafe = useSafeFocusRestore();
   const {
     findings,
+    httpRecords,
+    findingAgentUpdatedAt,
     workspaceRoot,
     canonicalWorkspaceRoot,
     mountedFolders,
     openWorkspaceFileRef,
     openFileAtLine,
     attachContextChip,
+    loadIntoRepeater,
+    setRepeaterDraft,
+    openSpecialTab,
+    requestTerminalPaste,
+    setShellMode,
+    setBottomOpen,
+    setActiveBottomTab,
     createFinding,
     updateFinding,
     deleteFinding,
@@ -3375,12 +3778,21 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
   } = useWorkbenchStore(
     useShallow((s) => ({
       findings: s.findings,
+      httpRecords: s.httpRecords,
+      findingAgentUpdatedAt: s.findingAgentUpdatedAt,
       workspaceRoot: s.workspaceRoot,
       canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
       mountedFolders: s.mountedFolders,
       openWorkspaceFileRef: s.openWorkspaceFileRef,
       openFileAtLine: s.openFileAtLine,
       attachContextChip: s.attachContextChip,
+      loadIntoRepeater: s.loadIntoRepeater,
+      setRepeaterDraft: s.setRepeaterDraft,
+      openSpecialTab: s.openSpecialTab,
+      requestTerminalPaste: s.requestTerminalPaste,
+      setShellMode: s.setShellMode,
+      setBottomOpen: s.setBottomOpen,
+      setActiveBottomTab: s.setActiveBottomTab,
       createFinding: s.createFinding,
       updateFinding: s.updateFinding,
       deleteFinding: s.deleteFinding,
@@ -3389,6 +3801,12 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
     }))
   );
   const finding = findings.find((f) => f.id === findingId) ?? findings[0];
+  const agentUpdatedTs = finding ? findingAgentUpdatedAt[finding.id] ?? 0 : 0;
+  const [ackAgentUpdatedTs, setAckAgentUpdatedTs] = useState<number>(agentUpdatedTs);
+  useEffect(() => {
+    setAckAgentUpdatedTs(finding ? useWorkbenchStore.getState().findingAgentUpdatedAt[finding.id] ?? 0 : 0);
+  }, [finding?.id]);
+  const hasUnackedAgentUpdate = Boolean(finding && agentUpdatedTs > ackAgentUpdatedTs);
   const [cvssOpen, setCvssOpen] = useState(false);
   const [cvssMetrics, setCvssMetrics] = useState<Cvss31Metrics>(() =>
     (finding?.cvssVector ? parseCvss31Vector(finding.cvssVector) : null) ?? DEFAULT_CVSS31_METRICS
@@ -3504,6 +3922,41 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
   return (
     <div className="selectable" style={{ flex: 1, overflowY: "auto", padding: "12px clamp(10px, 3%, 20px)" }}>
       <div style={{ maxWidth: 840, display: "flex", flexDirection: "column", gap: 11 }}>
+      {hasUnackedAgentUpdate && (
+        <div
+          role="status"
+          style={{
+            padding: "6px 9px",
+            borderRadius: 5,
+            background: "color-mix(in srgb, var(--accent-gold) 12%, var(--bg-elevated))",
+            border: "1px solid var(--accent-gold-edge)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            fontSize: "var(--fs-xs)",
+          }}
+        >
+          <span style={{ color: "var(--ink-primary)" }}>
+            An active agent updated <strong>{finding.id.toUpperCase()}</strong> in the background. Fields below reflect the latest saved state.
+          </span>
+          <button
+            type="button"
+            className="code-action-btn gold"
+            onClick={() => {
+              isEditingTraceRef.current = false;
+              isEditingEvidenceHttpIdsRef.current = false;
+              setTraceDraft(finding.sourceSinkTrace.join("\n"));
+              setEvidenceHttpIdsDraft((finding.evidenceHttpIds ?? []).join(", "));
+              setCvssDraft(String(finding.cvss));
+              setAckAgentUpdatedTs(agentUpdatedTs);
+            }}
+          >
+            Acknowledge &amp; Sync Drafts
+          </button>
+        </div>
+      )}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
           <span className={`sev-badge sev-${finding.severity}`}>
@@ -3613,6 +4066,58 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
             <Paperclip size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>Draft Patch in Agent</span>
           </button>
+          <button
+            type="button"
+            className="pill-btn"
+            title={`Re-verify finding ${finding.id.toUpperCase()} dynamically or statically with active Agent`}
+            onClick={() => {
+              const st = useWorkbenchStore.getState();
+              st.attachContextChip(buildFindingContextChip(finding));
+              st.seedComposerDraft(
+                `Re-verify finding ${finding.id.toUpperCase()} (${finding.title}) end-to-end. Confirm whether it is still reproducible or patched, and update its verificationStatus & evidence via engagement_upsert_finding.`
+              );
+              st.focusAgentStage();
+              pushToast("info", `Staged re-verification prompt for @${finding.id.toUpperCase()}`);
+            }}
+          >
+            <RefreshCw size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>Re-verify with Agent</span>
+          </button>
+          {(finding.target ?? "").trim() && (
+            <button
+              type="button"
+              className="pill-btn"
+              title={`Open ${finding.target} in HTTP Repeater`}
+              onClick={() => {
+                const raw = (finding.target ?? "").trim();
+                const targetUrl = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+                setRepeaterDraft({ method: "GET", url: targetUrl });
+                openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                  subtitle: finding.id.toUpperCase(),
+                });
+              }}
+            >
+              <ExternalLink size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>Open Target in Repeater</span>
+            </button>
+          )}
+          {(finding.pocCommand ?? "").trim() && (
+            <button
+              type="button"
+              className="pill-btn"
+              title="Paste this finding's reproduction command into the Integrated Terminal"
+              onClick={() => {
+                requestTerminalPaste((finding.pocCommand ?? "").trim());
+                setShellMode("ide");
+                setBottomOpen(true);
+                setActiveBottomTab("terminal");
+                pushToast("info", `Pasted PoC command for ${finding.id.toUpperCase()} into Terminal`);
+              }}
+            >
+              <Play size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>Run PoC in Terminal</span>
+            </button>
+          )}
           <button
             ref={deleteFindingBtnRef}
             type="button"
@@ -3881,7 +4386,7 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !isImeComposing(e)) {
                 e.currentTarget.blur();
               }
             }}
@@ -3973,6 +4478,34 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
             }}
             placeholder="rep-..., prx-..."
           />
+          {finding.evidenceHttpIds && finding.evidenceHttpIds.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 3 }}>
+              {finding.evidenceHttpIds.map((eid) => {
+                const matched = httpRecords.find((r) => r.id === eid);
+                return (
+                  <button
+                    key={eid}
+                    type="button"
+                    className={`code-action-btn mono ${matched ? "gold" : ""}`}
+                    title={
+                      matched
+                        ? `Open captured HTTP exchange ${matched.method} ${matched.url} (${matched.status}) in Repeater`
+                        : `Evidence HTTP ID ${eid} (not in current HTTP buffer)`
+                    }
+                    onClick={() => {
+                      if (matched) {
+                        loadIntoRepeater(matched);
+                      } else {
+                        pushToast("info", `HTTP exchange "${eid}" is not in the active capture buffer`);
+                      }
+                    }}
+                  >
+                    {matched ? `${eid} (${matched.method} ${matched.status})` : eid}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </label>
       </div>
 
@@ -4437,6 +4970,8 @@ export const CenterWorkbench: React.FC = () => {
     opts[clamped]?.scrollIntoView({ block: "nearest" });
   }, [symbolPeekOpen, symbolPeekSelectedIdx, filteredSymbolPeekItems.length]);
   const [newFileDraft, setNewFileDraft] = useState("");
+  const [creatingNewFile, setCreatingNewFile] = useState(false);
+  const creatingNewFileRef = useRef(false);
   const newFileBtnRef = useRef<HTMLButtonElement>(null);
   const newFileInputRef = useRef<HTMLInputElement>(null);
   const [fileHistoryOpen, setFileHistoryOpen] = useState(false);
@@ -7940,23 +8475,30 @@ export const CenterWorkbench: React.FC = () => {
             onKeyDown={(e) => {
               if (e.key === "Enter" && !isImeComposing(e)) {
                 e.preventDefault();
-                if (newFileDraft.trim()) {
-                  void createNewWorkspaceFile(newFileDraft).then((created) => {
-                    if (created && workbenchMountedRef.current) {
-                      setNewFileDraft("");
-                      restoreFocusSafe(
-                        () => {
-                          if (editorRef.current?.focus) {
-                            editorRef.current.focus();
-                            return true;
-                          }
-                          return newFileBtnRef.current;
-                        },
-                        () => newFileBtnRef.current,
-                        { guardRef: workbenchMountedRef }
-                      );
-                    }
-                  });
+                if (newFileDraft.trim() && !creatingNewFileRef.current) {
+                  creatingNewFileRef.current = true;
+                  setCreatingNewFile(true);
+                  void createNewWorkspaceFile(newFileDraft)
+                    .then((created) => {
+                      if (created && workbenchMountedRef.current) {
+                        setNewFileDraft("");
+                        restoreFocusSafe(
+                          () => {
+                            if (editorRef.current?.focus) {
+                              editorRef.current.focus();
+                              return true;
+                            }
+                            return newFileBtnRef.current;
+                          },
+                          () => newFileBtnRef.current,
+                          { guardRef: workbenchMountedRef }
+                        );
+                      }
+                    })
+                    .finally(() => {
+                      creatingNewFileRef.current = false;
+                      if (workbenchMountedRef.current) setCreatingNewFile(false);
+                    });
                 }
               }
             }}
@@ -7965,27 +8507,35 @@ export const CenterWorkbench: React.FC = () => {
           <button
             type="button"
             className="pill-btn gold"
-            disabled={!newFileDraft.trim()}
+            disabled={!newFileDraft.trim() || creatingNewFile}
             onClick={() => {
-              void createNewWorkspaceFile(newFileDraft).then((created) => {
-                if (created && workbenchMountedRef.current) {
-                  setNewFileDraft("");
-                  restoreFocusSafe(
-                    () => {
-                      if (editorRef.current?.focus) {
-                        editorRef.current.focus();
-                        return true;
-                      }
-                      return newFileBtnRef.current;
-                    },
-                    () => newFileBtnRef.current,
-                    { guardRef: workbenchMountedRef }
-                  );
-                }
-              });
+              if (!newFileDraft.trim() || creatingNewFileRef.current) return;
+              creatingNewFileRef.current = true;
+              setCreatingNewFile(true);
+              void createNewWorkspaceFile(newFileDraft)
+                .then((created) => {
+                  if (created && workbenchMountedRef.current) {
+                    setNewFileDraft("");
+                    restoreFocusSafe(
+                      () => {
+                        if (editorRef.current?.focus) {
+                          editorRef.current.focus();
+                          return true;
+                        }
+                        return newFileBtnRef.current;
+                      },
+                      () => newFileBtnRef.current,
+                      { guardRef: workbenchMountedRef }
+                    );
+                  }
+                })
+                .finally(() => {
+                  creatingNewFileRef.current = false;
+                  if (workbenchMountedRef.current) setCreatingNewFile(false);
+                });
             }}
           >
-            Create &amp; Open
+            {creatingNewFile ? "Creating…" : "Create & Open"}
           </button>
           <button
             type="button"

@@ -113,7 +113,9 @@ export const PureHarnessWorkspace: React.FC = () => {
     requestScrollToToolCall,
     mergeIntoActiveThread,
     postBlackboardNote,
+    deleteBlackboardEntry,
     clearBlackboard,
+    openWorkspace,
     leftOpen,
     rightOpen,
     harnessPeekOpen,
@@ -143,11 +145,14 @@ export const PureHarnessWorkspace: React.FC = () => {
     pruneExitedBgProcesses,
     refreshBgProcesses,
     revertCheckpointById,
+    reapplyCheckpointById,
     unmountExternalFolder,
     addScopeRule,
     toggleScopeRule,
     removeScopeRule,
     createFinding,
+    promoteAndOpenFinding,
+    deleteFinding,
     setSastDiagnostics,
     refreshWorkspaceSastDiagnostics,
     attachContextChip,
@@ -192,7 +197,9 @@ export const PureHarnessWorkspace: React.FC = () => {
       requestScrollToToolCall: s.requestScrollToToolCall,
       mergeIntoActiveThread: s.mergeIntoActiveThread,
       postBlackboardNote: s.postBlackboardNote,
+      deleteBlackboardEntry: s.deleteBlackboardEntry,
       clearBlackboard: s.clearBlackboard,
+      openWorkspace: s.openWorkspace,
       leftOpen: s.leftOpen,
       rightOpen: s.rightOpen,
       harnessPeekOpen: s.harnessPeekOpen,
@@ -222,11 +229,14 @@ export const PureHarnessWorkspace: React.FC = () => {
       pruneExitedBgProcesses: s.pruneExitedBgProcesses,
       refreshBgProcesses: s.refreshBgProcesses,
       revertCheckpointById: s.revertCheckpointById,
+      reapplyCheckpointById: s.reapplyCheckpointById,
       unmountExternalFolder: s.unmountExternalFolder,
       addScopeRule: s.addScopeRule,
       toggleScopeRule: s.toggleScopeRule,
       removeScopeRule: s.removeScopeRule,
       createFinding: s.createFinding,
+      promoteAndOpenFinding: s.promoteAndOpenFinding,
+      deleteFinding: s.deleteFinding,
       setSastDiagnostics: s.setSastDiagnostics,
       refreshWorkspaceSastDiagnostics: s.refreshWorkspaceSastDiagnostics,
       attachContextChip: s.attachContextChip,
@@ -258,6 +268,14 @@ export const PureHarnessWorkspace: React.FC = () => {
   const [editingMemKey, setEditingMemKey] = useState<string | null>(null);
   const [editingMemDraft, setEditingMemDraft] = useState("");
   const [confirmDeleteMemKey, setConfirmDeleteMemKey] = useState<string | null>(null);
+  const [confirmStopSwarmId, setConfirmStopSwarmId] = useState<string | null>(null);
+  const [confirmDeleteScopeRuleId, setConfirmDeleteScopeRuleId] = useState<string | null>(null);
+  const [approvingFullAutoIds, setApprovingFullAutoIds] = useState<Record<string, boolean>>({});
+  const approvingFullAutoRef = useRef<Set<string>>(new Set());
+  const [showAllSast, setShowAllSast] = useState(false);
+  const [showAllSwarms, setShowAllSwarms] = useState(false);
+  const [showAllBlackboard, setShowAllBlackboard] = useState(false);
+  const [showAllFindings, setShowAllFindings] = useState(false);
   const [deletingMemKey, setDeletingMemKey] = useState<string | null>(null);
   const [confirmClearBlackboard, setConfirmClearBlackboard] = useState(false);
   const [expandedBlackboardIds, setExpandedBlackboardIds] = useState<Record<string, boolean>>({});
@@ -972,7 +990,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                       <span>Approval needed</span>
                     </button>
                   )}
-                  {!pendingApprovalThread && activeThreadId && Boolean(activeRunIdsByThread[activeThreadId]) && (
+                  {activeThreadId && Boolean(activeRunIdsByThread[activeThreadId]) && (
                     <button
                       type="button"
                       className="pill-btn"
@@ -1596,15 +1614,34 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     <button
                                       type="button"
                                       className="pill-btn sev-ok"
+                                      disabled={Boolean(approvingFullAutoIds[tc.approvalId!])}
                                       title="Approve this tool AND switch mission to Full Auto (Always Allow)"
                                       onClick={() => {
-                                        void approveAndEnableFullAuto(tc.approvalId!, activeThread.id);
-                                        pushToast("success", "Approved & switched mission to Full Auto");
+                                        const aid = tc.approvalId!;
+                                        if (approvingFullAutoRef.current.has(aid)) return;
+                                        approvingFullAutoRef.current.add(aid);
+                                        setApprovingFullAutoIds((prev) => ({ ...prev, [aid]: true }));
+                                        void approveAndEnableFullAuto(aid, activeThread.id)
+                                          .then(() => {
+                                            if (mountedRef.current) {
+                                              pushToast("success", "Approved & switched mission to Full Auto");
+                                            }
+                                          })
+                                          .finally(() => {
+                                            approvingFullAutoRef.current.delete(aid);
+                                            if (mountedRef.current) {
+                                              setApprovingFullAutoIds((prev) => {
+                                                const copy = { ...prev };
+                                                delete copy[aid];
+                                                return copy;
+                                              });
+                                            }
+                                          });
                                         restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
                                       }}
                                     >
                                       <Check size={10} aria-hidden="true" />
-                                      <span>Allow &amp; Full Auto</span>
+                                      <span>{approvingFullAutoIds[tc.approvalId!] ? "Approving…" : "Allow & Full Auto"}</span>
                                     </button>
                                     <button
                                       type="button"
@@ -2046,28 +2083,12 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 { id: "div-mem", divider: true },
                                 {
                                   id: "del-mem",
-                                  label: "Delete Memory",
+                                  label: "Delete Memory…",
                                   icon: <Trash2 size={12} />,
                                   danger: true,
                                   disabled: Boolean(deletingMemKey),
-                                  onSelect: async () => {
-                                    if (deletingMemKey) return;
-                                    const neighborKey =
-                                      workspaceMemories[memIdx + 1]?.key ??
-                                      workspaceMemories[memIdx - 1]?.key ??
-                                      null;
-                                    setDeletingMemKey(m.key);
-                                    try {
-                                      await deleteWorkspaceMemory(m.key);
-                                      if (!mountedRef.current) return;
-                                      announce(`Deleted workspace memory ${m.key}`);
-                                      restoreHarnessFocus(() =>
-                                        (neighborKey ? memEditBtnRefs.current[neighborKey] : null) ??
-                                        addMemoryBtnRef.current
-                                      );
-                                    } finally {
-                                      if (mountedRef.current) setDeletingMemKey(null);
-                                    }
+                                  onSelect: () => {
+                                    setConfirmDeleteMemKey(m.key);
                                   },
                                 },
                               ],
@@ -2344,7 +2365,24 @@ export const PureHarnessWorkspace: React.FC = () => {
                                           onSelect: () => setConfirmRevertChkId(chk.id),
                                         } as ContextMenuItem,
                                       ]
-                                    : []),
+                                    : [
+                                        { id: "div-chk-redo", divider: true } as ContextMenuItem,
+                                        {
+                                          id: "redo-chk",
+                                          label: "Redo / Reapply Checkpoint",
+                                          icon: <RefreshCw size={12} />,
+                                          disabled: revertingChkId !== null || anyThreadRunning,
+                                          onSelect: async () => {
+                                            if (revertingChkId !== null || anyThreadRunning) return;
+                                            setRevertingChkId(chk.id);
+                                            try {
+                                              await reapplyCheckpointById(chk.id);
+                                            } finally {
+                                              if (mountedRef.current) setRevertingChkId(null);
+                                            }
+                                          },
+                                        } as ContextMenuItem,
+                                      ]),
                                 ],
                               });
                             }}
@@ -2384,9 +2422,31 @@ export const PureHarnessWorkspace: React.FC = () => {
                             </button>
                             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                               {chk.reverted && (
-                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
-                                  REVERTED
-                                </span>
+                                <button
+                                  type="button"
+                                  className="code-action-btn gold"
+                                  disabled={revertingChkId !== null || anyThreadRunning}
+                                  aria-label={`Redo / reapply checkpoint for ${rel}`}
+                                  title={
+                                    anyThreadRunning
+                                      ? "Wait for active agent turns to finish before reapplying"
+                                      : `Redo / reapply checkpoint edit to ${rel}`
+                                  }
+                                  onClick={async () => {
+                                    if (revertingChkId !== null || anyThreadRunning) return;
+                                    setRevertingChkId(chk.id);
+                                    try {
+                                      await reapplyCheckpointById(chk.id);
+                                    } finally {
+                                      if (mountedRef.current) {
+                                        setRevertingChkId(null);
+                                        restoreHarnessFocus(() => tabBtnRefs.current.changes);
+                                      }
+                                    }
+                                  }}
+                                >
+                                  {revertingChkId === chk.id ? "…" : "Redo"}
+                                </button>
                               )}
                               <button
                                 type="button"
@@ -2780,12 +2840,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 {proc.label}
                               </span>
                               {!inCurrentWs && (
-                                <span
-                                  className="meta-chip"
-                                  title={`Running in external workspace: ${proc.cwd}`}
+                                <button
+                                  type="button"
+                                  className="code-action-btn"
+                                  title={`Running in external workspace: ${proc.cwd} — click to switch workspace`}
+                                  onClick={() => void openWorkspace(proc.cwd)}
                                 >
                                   EXT:{pathBasename(proc.cwd) || "other"}
-                                </span>
+                                </button>
                               )}
                             </div>
                             <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
@@ -3040,12 +3102,73 @@ export const PureHarnessWorkspace: React.FC = () => {
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      {sastDiagnostics.slice(0, 6).map((d) => (
+                      {(showAllSast ? sastDiagnostics : sastDiagnostics.slice(0, 6)).map((d) => (
                         <button
                           key={d.id}
                           type="button"
                           className="ide-card-btn"
                           onClick={() => void openWorkspaceFileRef(d.filePath, d.lineNumber)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setInspectorCtx({
+                              x: e.clientX,
+                              y: e.clientY,
+                              label: `Diagnostic ${d.ruleId} actions`,
+                              items: [
+                                {
+                                  id: "open-sast-file",
+                                  label: `Open ${pathBasename(d.filePath)}:${d.lineNumber}`,
+                                  icon: <FileCode size={12} />,
+                                  onSelect: () => void openWorkspaceFileRef(d.filePath, d.lineNumber),
+                                },
+                                {
+                                  id: "promote-sast",
+                                  label: "Promote to Findings Ledger",
+                                  icon: <ShieldAlert size={12} />,
+                                  onSelect: () => {
+                                    promoteAndOpenFinding({
+                                      title: `${d.ruleId}: ${d.title}`,
+                                      severity: d.severity,
+                                      description: d.snippet || d.title,
+                                      remediation: d.remediation || "",
+                                      filePath: d.filePath,
+                                      lineNumber: d.lineNumber,
+                                      cwe: d.cwe,
+                                    });
+                                  },
+                                },
+                                {
+                                  id: "send-sast-agent",
+                                  label: "Send to Active Agent",
+                                  icon: <ArrowUpRight size={12} />,
+                                  onSelect: () => {
+                                    attachContextChip({
+                                      id: `sast:${d.id}`,
+                                      kind: "finding",
+                                      label: `@sast:${d.ruleId}`,
+                                      detail: `${pathBasename(d.filePath)}:${d.lineNumber}`,
+                                      payload: `[SAST ${d.severity.toUpperCase()} ${d.ruleId}] ${d.title}\nFile: ${d.filePath}:${d.lineNumber}\n${d.snippet}\n${d.remediation}`,
+                                    });
+                                    focusAgentStage();
+                                  },
+                                },
+                                {
+                                  id: "copy-sast",
+                                  label: "Copy Diagnostic",
+                                  icon: <Copy size={12} />,
+                                  onSelect: () =>
+                                    void copyTextToClipboard(
+                                      `[${d.severity.toUpperCase()} ${d.ruleId}] ${d.title} (${d.filePath}:${d.lineNumber})\n${d.snippet}`
+                                    ).then((ok) => {
+                                      if (mountedRef.current) {
+                                        pushToast(ok ? "info" : "error", ok ? "Copied diagnostic" : "Copy failed");
+                                      }
+                                    }),
+                                },
+                              ],
+                            });
+                          }}
                           title={`${d.ruleId}: ${d.title}`}
                           style={{
                             padding: "5px 6px",
@@ -3067,9 +3190,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                         </button>
                       ))}
                       {sastDiagnostics.length > 6 && (
-                        <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", textAlign: "right" }}>
-                          +{sastDiagnostics.length - 6} more diagnostics
-                        </div>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          style={{ alignSelf: "flex-end" }}
+                          onClick={() => setShowAllSast((v) => !v)}
+                        >
+                          {showAllSast ? "Show fewer" : `Show all (${sastDiagnostics.length})`}
+                        </button>
                       )}
                     </div>
                   )}
@@ -3144,7 +3272,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                       Launch a multi-lane swarm to fan out parallel read-only or autonomous workers across modules and synthesize findings.
                     </div>
                   ) : (
-                    swarmSessions.slice(0, 6).map((sw) => {
+                    <>
+                    {(showAllSwarms ? swarmSessions : swarmSessions.slice(0, 6)).map((sw) => {
                       const isSwarmLive =
                         sw.status === "running" || sw.status === "planning" || sw.status === "synthesizing";
                       const isConfirmingDel = confirmDeleteSwarmId === sw.id;
@@ -3185,9 +3314,10 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 ? [
                                     {
                                       id: "stop-sw",
-                                      label: "Stop Running Lanes",
+                                      label: "Stop Running Lanes…",
                                       icon: <Square size={12} />,
-                                      onSelect: () => stopSwarm(sw.id),
+                                      danger: true,
+                                      onSelect: () => setConfirmStopSwarmId(sw.id),
                                     },
                                   ]
                                 : []),
@@ -3242,16 +3372,39 @@ export const PureHarnessWorkspace: React.FC = () => {
                               {sw.status.toUpperCase()}
                             </span>
                             {isSwarmLive && (
-                              <button
-                                type="button"
-                                className="code-action-btn"
-                                aria-label={`Stop swarm ${sw.title}`}
-                                title="Stop running swarm lanes"
-                                onClick={() => stopSwarm(sw.id)}
-                              >
-                                <Square size={8} aria-hidden="true" />
-                                Stop
-                              </button>
+                              confirmStopSwarmId === sw.id ? (
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn danger"
+                                    aria-label={`Confirm stop swarm ${sw.title}`}
+                                    onClick={() => {
+                                      setConfirmStopSwarmId(null);
+                                      stopSwarm(sw.id);
+                                    }}
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn"
+                                    onClick={() => setConfirmStopSwarmId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="code-action-btn"
+                                  aria-label={`Stop swarm ${sw.title}`}
+                                  title="Stop running swarm lanes"
+                                  onClick={() => setConfirmStopSwarmId(sw.id)}
+                                >
+                                  <Square size={8} aria-hidden="true" />
+                                  Stop
+                                </button>
+                              )
                             )}
                             <button
                               ref={(el) => {
@@ -3408,7 +3561,18 @@ export const PureHarnessWorkspace: React.FC = () => {
                         </div>
                       </div>
                       );
-                    })
+                    })}
+                    {swarmSessions.length > 6 && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        style={{ alignSelf: "flex-end" }}
+                        onClick={() => setShowAllSwarms((v) => !v)}
+                      >
+                        {showAllSwarms ? "Show fewer" : `Show all (${swarmSessions.length})`}
+                      </button>
+                    )}
+                    </>
                   )}
                 </div>
 
@@ -3569,7 +3733,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                       Discoveries &amp; handoffs from spawned sub-agents and parallel Swarm lanes appear here live for cross-lane sharing.
                     </div>
                   ) : (
-                    [...blackboardEntries].reverse().slice(0, 10).map((entry) => {
+                    <>
+                    {(showAllBlackboard ? [...blackboardEntries].reverse() : [...blackboardEntries].reverse().slice(0, 10)).map((entry) => {
                       const bbOpen = Boolean(expandedBlackboardIds[entry.id]);
                       const bbBodyId = `harness-bb-body-${entry.id}`;
                       const authorThreadExists = Boolean(
@@ -3640,6 +3805,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     },
                                   ]
                                 : []),
+                              { id: "div-bb-del", divider: true },
+                              {
+                                id: "del-bb-entry",
+                                label: "Delete Blackboard Entry",
+                                icon: <Trash2 size={12} />,
+                                danger: true,
+                                onSelect: () => void deleteBlackboardEntry(entry.id),
+                              },
                             ],
                           });
                         }}
@@ -3704,6 +3877,16 @@ export const PureHarnessWorkspace: React.FC = () => {
                             >
                               Merge
                             </button>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`Delete blackboard entry ${entry.title}`}
+                              title="Delete entry"
+                              onClick={() => void deleteBlackboardEntry(entry.id)}
+                              style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))" }}
+                            >
+                              <Trash2 size={9} aria-hidden="true" />
+                            </button>
                           </div>
                         </div>
                         {(authorThreadExists || targetThreadExists) && (
@@ -3761,7 +3944,18 @@ export const PureHarnessWorkspace: React.FC = () => {
                         )}
                       </div>
                       );
-                    })
+                    })}
+                    {blackboardEntries.length > 10 && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        style={{ alignSelf: "flex-end" }}
+                        onClick={() => setShowAllBlackboard((v) => !v)}
+                      >
+                        {showAllBlackboard ? "Show fewer" : `Show all (${blackboardEntries.length})`}
+                      </button>
+                    )}
+                    </>
                   )}
                 </div>
 
@@ -3869,14 +4063,37 @@ export const PureHarnessWorkspace: React.FC = () => {
                             </span>
                             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.pattern}</span>
                           </button>
-                          <button
-                            type="button"
-                            className="code-action-btn"
-                            aria-label={`Remove scope rule ${r.pattern}`}
-                            onClick={() => removeScopeRule(r.id)}
-                          >
-                            <X size={9} aria-hidden="true" />
-                          </button>
+                          {confirmDeleteScopeRuleId === r.id ? (
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="code-action-btn danger"
+                                aria-label={`Confirm remove scope rule ${r.pattern}`}
+                                onClick={() => {
+                                  setConfirmDeleteScopeRuleId(null);
+                                  removeScopeRule(r.id);
+                                }}
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                className="code-action-btn"
+                                onClick={() => setConfirmDeleteScopeRuleId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="code-action-btn"
+                              aria-label={`Remove scope rule ${r.pattern}`}
+                              onClick={() => setConfirmDeleteScopeRuleId(r.id)}
+                            >
+                              <X size={9} aria-hidden="true" />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -3921,7 +4138,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                       Verified vulnerabilities recorded via <code className="inline-code">engagement_upsert_finding</code> stream here live.
                     </div>
                   ) : (
-                    findings.slice(0, 20).map((f) => (
+                    <>
+                    {(showAllFindings ? findings : findings.slice(0, 20)).map((f) => (
                       <div
                         key={f.id}
                         onContextMenu={(e) => {
@@ -3953,6 +4171,21 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   ]
                                 : []),
                               {
+                                id: "send-f-agent",
+                                label: "Send to Active Agent",
+                                icon: <ArrowUpRight size={12} />,
+                                onSelect: () => {
+                                  attachContextChip({
+                                    id: `finding:${f.id}`,
+                                    kind: "finding",
+                                    label: `@finding:${f.id}`,
+                                    detail: f.title,
+                                    payload: `[${f.severity.toUpperCase()} · CVSS ${f.cvss.toFixed(1)}] ${f.title}\n${f.description}${f.filePath ? `\nFile: ${f.filePath}${f.lineNumber ? `:${f.lineNumber}` : ""}` : ""}`,
+                                  });
+                                  focusAgentStage();
+                                },
+                              },
+                              {
                                 id: "copy-f",
                                 label: "Copy Finding Summary",
                                 icon: <Copy size={12} />,
@@ -3964,6 +4197,17 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       pushToast(ok ? "info" : "error", ok ? "Copied finding summary" : "Copy failed");
                                     }
                                   }),
+                              },
+                              { id: "div-f-del", divider: true },
+                              {
+                                id: "del-f",
+                                label: "Delete Finding",
+                                icon: <Trash2 size={12} />,
+                                danger: true,
+                                onSelect: () => {
+                                  deleteFinding(f.id);
+                                  announce(`Deleted finding ${f.title}`);
+                                },
                               },
                             ],
                           });
@@ -4031,7 +4275,18 @@ export const PureHarnessWorkspace: React.FC = () => {
                           {f.title}
                         </button>
                       </div>
-                    ))
+                    ))}
+                    {findings.length > 20 && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        style={{ alignSelf: "flex-end" }}
+                        onClick={() => setShowAllFindings((v) => !v)}
+                      >
+                        {showAllFindings ? "Show fewer" : `Show all (${findings.length})`}
+                      </button>
+                    )}
+                    </>
                   )}
                 </div>
               </>

@@ -1778,6 +1778,8 @@ export interface WorkbenchState {
   runLyberSecurityReviewInStore: (focus?: string) => Promise<Record<string, unknown> | null>;
   repeaterSending: boolean;
   sendActiveRepeaterRequest: (opts?: {
+    enforceScope?: boolean;
+    insecureTls?: boolean;
     followRedirects?: boolean;
     preserveRawPath?: boolean;
     http1Only?: boolean;
@@ -1789,7 +1791,7 @@ export interface WorkbenchState {
   fuzzResults: FuzzResultRow[];
   fuzzStatusMsg: string | null;
   setFuzzPayloadsText: (text: string) => void;
-  runFuzzBatchInStore: (opts?: { insecureTls?: boolean }) => Promise<FuzzResultRow[]>;
+  runFuzzBatchInStore: (opts?: { enforceScope?: boolean; insecureTls?: boolean }) => Promise<FuzzResultRow[]>;
   cancelFuzzBatchInStore: () => Promise<void>;
   clearFuzzResults: () => void;
   decoderInput: string;
@@ -14629,6 +14631,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const tabId = st.activeRepeaterTabId;
     const draft = st.repeaterDraft;
     if (!draft.url.trim()) return null;
+    const enforceScope = st.settings.mandatoryScopeAttestation ? true : (opts?.enforceScope ?? true);
+    const insecureTls = opts?.insecureTls ?? Boolean(st.proxyAllowInsecureTls);
     set({ repeaterSending: true });
     try {
       const headers = parseHeadersText(draft.headersText);
@@ -14640,9 +14644,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           orderedHeaders: opts?.orderedHeaders ?? null,
           body: draft.body,
           bodyBase64: opts?.bodyBase64 ?? null,
-          enforceScope: true,
+          enforceScope,
           scopeRules: st.scopeRules,
-          insecureTls: Boolean(st.proxyAllowInsecureTls),
+          insecureTls,
           preserveRawPath: opts?.preserveRawPath ?? false,
           http1Only: opts?.http1Only ?? false,
         },
@@ -14651,6 +14655,39 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       );
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
       get().setRepeaterTabResponse(tabId, resp);
+      if (!resp.blockedByScope) {
+        try {
+          const parsedU = new URL(draft.url.trim());
+          get().addCapturedHttpRecord({
+            id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            method: draft.method,
+            url: draft.url.trim(),
+            host: parsedU.host,
+            path: `${parsedU.pathname}${parsedU.search}`,
+            status: resp.status || 0,
+            length: resp.sizeBytes || 0,
+            durationMs: resp.durationMs || 0,
+            tags: ["repeater", ...(resp.status >= 500 ? ["5XX"] : resp.status >= 400 ? [String(resp.status)] : [])],
+            timestamp: new Date().toTimeString().slice(0, 8),
+            workspaceRoot: startRoot || null,
+            reqHeaders: headers,
+            reqBody: draft.body,
+            resHeaders: resp.headers ?? {},
+            resBody: resp.body ?? "",
+          });
+        } catch {
+          // ignore malformed URL capture
+        }
+      }
+      if (get().proxyPoolSnapshot.strategy !== "off") {
+        void get().refreshProxyPool();
+      }
+      get().addAuditLog({
+        kind: "http",
+        verdict: resp.blockedByScope ? "blocked" : resp.ok ? "allowed" : "info",
+        summary: `Repeater ${draft.method} ${draft.url.trim()} -> ${resp.blockedByScope ? "BLOCKED" : resp.status || "ERR"}`,
+        detail: resp.scopeReason,
+      });
       set({ repeaterSending: false });
       return resp;
     } catch (e) {
@@ -14678,6 +14715,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       set({ fuzzStatusMsg: "Enter a URL (with §FUZZ§ marker) and at least one payload." });
       return [];
     }
+    const enforceScope = st.settings.mandatoryScopeAttestation ? true : (opts?.enforceScope ?? true);
     set({ fuzzRunning: true, fuzzStatusMsg: `Running ${payloads.length} payloads…`, fuzzResults: [] });
     try {
       const rows = await ipc.runHttpBatch(
@@ -14687,12 +14725,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           headers: parseHeadersText(draft.headersText),
           bodyTemplate: draft.body || null,
           payloads,
-          enforceScope: true,
+          enforceScope,
           scopeRules: st.scopeRules,
           insecureTls: opts?.insecureTls ?? Boolean(st.proxyAllowInsecureTls),
         },
         st.settings.mandatoryScopeAttestation,
-        st.settings.maxAgentRps
+        Math.max(1, Math.min(120, Math.round(st.settings.maxAgentRps || 15)))
       );
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
       const blocked = rows.filter((r) => r.blockedByScope).length;

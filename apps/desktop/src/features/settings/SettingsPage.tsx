@@ -43,6 +43,7 @@ import {
   type OrchestrationMode,
   type ProviderDiagnosticResult,
   type ProviderId,
+  type RemoteModelDescriptor,
   type ProxyPoolSnapshot,
   type ProxyRotationStrategy,
   type ReasoningEffort,
@@ -241,6 +242,7 @@ export const SettingsPage: React.FC = () => {
     setExecutionPolicyEverywhere,
     removeMcpServerFromAllThreads,
     openFileTab,
+    reloadOpenTabFromDisk,
     openWorkspace,
     removeWorkspaceFromList,
     hydrateFromSqlite,
@@ -314,6 +316,7 @@ export const SettingsPage: React.FC = () => {
       setExecutionPolicyEverywhere: s.setExecutionPolicyEverywhere,
       removeMcpServerFromAllThreads: s.removeMcpServerFromAllThreads,
       openFileTab: s.openFileTab,
+      reloadOpenTabFromDisk: s.reloadOpenTabFromDisk,
       openWorkspace: s.openWorkspace,
       removeWorkspaceFromList: s.removeWorkspaceFromList,
       hydrateFromSqlite: s.hydrateFromSqlite,
@@ -374,7 +377,14 @@ export const SettingsPage: React.FC = () => {
       setContrastRows(auditLiveThemeContrast());
     });
     return () => cancelAnimationFrame(raf);
-  }, [section, settings.themeId, settings.accentIntensity, settings.highContrastBorders, contrastCheckNonce]);
+  }, [
+    section,
+    settings.themeId,
+    settings.accentIntensity,
+    settings.highContrastBorders,
+    settings.customThemeOverrides,
+    contrastCheckNonce,
+  ]);
 
   useEffect(() => {
     const el = settingsRootRef.current;
@@ -453,14 +463,19 @@ export const SettingsPage: React.FC = () => {
   const [proxyPoolDraft, setProxyPoolDraft] = useState("");
   const [proxyPoolBusy, setProxyPoolBusy] = useState(false);
   const [confirmClearProxyPool, setConfirmClearProxyPool] = useState(false);
+  const [confirmReplaceProxyPool, setConfirmReplaceProxyPool] = useState(false);
   const proxyPoolToggleBtnRef = useRef<HTMLButtonElement>(null);
   const [launchingLabBrowser, setLaunchingLabBrowser] = useState(false);
 
   // RoE Scope Broker Editor & Live Tester State (canonical home in Security & Scope)
   const [newScopePattern, setNewScopePattern] = useState("");
   const [newScopeMode, setNewScopeMode] = useState<"allow" | "deny">("allow");
+  const [pendingDeleteScopeRuleId, setPendingDeleteScopeRuleId] = useState<string | null>(null);
+  const [confirmUnmountAll, setConfirmUnmountAll] = useState(false);
   const [scopeTestTarget, setScopeTestTarget] = useState("");
+  const [scopeTestBusy, setScopeTestBusy] = useState(false);
   const [scopeTestResult, setScopeTestResult] = useState<{ allowed: boolean; reason: string } | null>(null);
+  const [pruneAllWorkspaces, setPruneAllWorkspaces] = useState(false);
   const [baseUrlDrafts, setBaseUrlDrafts] = useState<Record<string, string>>({});
   const [refreshingLyberBalance, setRefreshingLyberBalance] = useState(false);
   useEffect(() => {
@@ -762,24 +777,30 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handlePruneCheckpoints = async (keepLatest: number, onlyReverted: boolean) => {
+  const handlePruneCheckpoints = async (
+    keepLatest: number,
+    onlyReverted: boolean,
+    allWorkspaces = false
+  ) => {
     if (storageBusyRef.current || storageBusy) return;
     const startRoot = workspaceRoot;
     storageBusyRef.current = true;
     const seq = ++storageSeqRef.current;
     setStorageBusy(true);
     try {
-      const deleted = await ipc.pruneCheckpoints(keepLatest, onlyReverted);
+      const targetWs = allWorkspaces ? undefined : startRoot || undefined;
+      const deleted = await ipc.pruneCheckpoints(keepLatest, onlyReverted, targetWs);
       if (useWorkbenchStore.getState().workspaceRoot === startRoot) {
         await refreshCheckpoints();
       }
       const updated = await ipc.getStorageStats();
       if (mountedRef.current) {
         if (updated && storageSeqRef.current === seq) setStorageStats(updated);
+        const scopeLabel = targetWs ? " in active workspace" : " across all workspaces";
         const msg =
           deleted > 0
-            ? `Pruned ${deleted} checkpoint${deleted === 1 ? "" : "s"}`
-            : "No matching checkpoints to prune";
+            ? `Pruned ${deleted} checkpoint${deleted === 1 ? "" : "s"}${scopeLabel}`
+            : `No matching checkpoints to prune${scopeLabel}`;
         pushToast(deleted > 0 ? "success" : "info", msg);
         announce(msg);
       }
@@ -1105,6 +1126,7 @@ export const SettingsPage: React.FC = () => {
   const [rulesTruncated, setRulesTruncated] = useState(false);
   const [rulesSaving, setRulesSaving] = useState(false);
   const [confirmStarterTemplate, setConfirmStarterTemplate] = useState(false);
+  const [rulesExternalConflict, setRulesExternalConflict] = useState(false);
   const rulesLoadedRootRef = useRef<string | null>(null);
   const rulesDirtyRef = useRef(false);
 
@@ -1138,6 +1160,7 @@ export const SettingsPage: React.FC = () => {
       setRulesExists(payload.exists);
       setRulesTruncated(payload.truncated);
       setConfirmStarterTemplate(false);
+      setRulesExternalConflict(false);
       rulesLoadedRootRef.current = targetRoot;
     } catch (e) {
       if (
@@ -1152,7 +1175,7 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const saveWorkspaceRules = async () => {
+  const saveWorkspaceRules = async (forceOverwrite = false) => {
     const targetRoot = workspaceRoot;
     if (!targetRoot || rulesSavingRef.current || rulesSaving) return;
     if (rulesTruncated) {
@@ -1164,6 +1187,30 @@ export const SettingsPage: React.FC = () => {
     setRulesSaving(true);
     let saved = false;
     try {
+      // Check on-disk baseline before writing so edits made in Monaco or by the agent aren't silently clobbered
+      if (!forceOverwrite && rulesExists) {
+        try {
+          const latestOnDisk = await ipc.readWorkspaceRules(targetRoot);
+          if (
+            !mountedRef.current ||
+            rulesSeqRef.current !== seq ||
+            useWorkbenchStore.getState().workspaceRoot !== targetRoot
+          ) {
+            return;
+          }
+          if (latestOnDisk.exists && latestOnDisk.content !== rulesSavedContent) {
+            setRulesExternalConflict(true);
+            pushToast(
+              "warning",
+              ".abliteratedrules changed on disk since you opened Settings — choose Reload or Overwrite Disk."
+            );
+            announce("Workspace rules changed on disk; review conflict before saving");
+            return;
+          }
+        } catch {
+          // proceed if baseline check cannot read
+        }
+      }
       const payload = await ipc.writeWorkspaceRules(targetRoot, rulesDraft);
       if (
         !mountedRef.current ||
@@ -1178,6 +1225,10 @@ export const SettingsPage: React.FC = () => {
       setRulesExists(payload.exists);
       setRulesTruncated(payload.truncated);
       setConfirmStarterTemplate(false);
+      setRulesExternalConflict(false);
+      if (payload.path) {
+        void reloadOpenTabFromDisk(payload.path, true);
+      }
       pushToast("success", "Saved .abliteratedrules — injected into active agent turns");
       announce("Saved workspace rules");
     } catch (e) {
@@ -1572,6 +1623,71 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const activateProviderOnThread = (
+    providerId: ProviderId,
+    discoveredModels?: readonly RemoteModelDescriptor[],
+    autoNote?: string
+  ) => {
+    const stNow = useWorkbenchStore.getState();
+    const preset = PROVIDER_PRESETS.find((pr) => pr.id === providerId);
+    const catalog = discoveredModels ?? stNow.remoteModelsByProvider[providerId] ?? [];
+    const preferred = catalog.find((m) => m.ready) ?? catalog[0];
+    const wire = preferred?.recommendedWireFormat ?? preset?.wireFormat ?? "openai-chat";
+    const supported = preset?.supportedWireFormats;
+    const safeWire = supported && !supported.includes(wire) ? supported[0] : wire;
+    updateActiveAgentConfig({
+      provider: providerId,
+      wireFormat: safeWire,
+      modelId: preferred?.id ?? "",
+      customModelOverride: "",
+    });
+    setLabProvider(providerId);
+    if (preferred?.id) setLabModel(preferred.id);
+    setLabWireFormat(safeWire);
+    if (preferred?.defaultReasoningEffort) setLabEffort(preferred.defaultReasoningEffort);
+    const label = preset?.name ?? providerId;
+    pushToast(
+      "success",
+      autoNote ??
+        (preferred
+          ? `Active agent switched to ${label} (${preferred.id})`
+          : `Active provider switched to ${label}`)
+    );
+    announce(`Active provider set to ${label}`);
+  };
+
+  const maybeAutoSwitchUnconfiguredActiveThread = (
+    providerId: ProviderId,
+    discoveredModels: readonly RemoteModelDescriptor[]
+  ) => {
+    const stNow = useWorkbenchStore.getState();
+    const curThread = stNow.threads.find((t) => t.id === stNow.activeThreadId) ?? stNow.threads[0];
+    if (!curThread) return;
+    const curProv = curThread.config.provider;
+    const curHasKey = Boolean(
+      stNow.providerKeyStatuses[curProv]?.hasKey || keyStatuses[curProv]?.hasKey
+    );
+    const curHasModels = (stNow.remoteModelsByProvider[curProv] ?? []).some((m) => m.ready);
+    const curSelectedModel = Boolean(
+      curThread.config.modelId.trim() || curThread.config.customModelOverride.trim()
+    );
+    const curIsKeyless = curProv === "ollama" || curProv === "lmstudio" || curProv === "custom";
+    const curReady = (curHasKey || curIsKeyless) && (curHasModels || curSelectedModel);
+    if (!curReady || curProv === providerId) {
+      const preferred = discoveredModels.find((m) => m.ready) ?? discoveredModels[0];
+      if (!curReady || (!curSelectedModel && preferred)) {
+        const preset = PROVIDER_PRESETS.find((pr) => pr.id === providerId);
+        activateProviderOnThread(
+          providerId,
+          discoveredModels,
+          preferred
+            ? `Active chat auto-switched to ${preset?.name ?? providerId} (${preferred.id})`
+            : `Active chat auto-switched to ${preset?.name ?? providerId}`
+        );
+      }
+    }
+  };
+
   const handleSaveKey = async (providerId: ProviderId) => {
     flushBaseUrlDraft(providerId);
     setSavingProvider(providerId);
@@ -1597,7 +1713,12 @@ export const SettingsPage: React.FC = () => {
           void refreshLyberAccountStatus();
         }
       }
-      if (!status.hasKey && providerId !== "ollama" && providerId !== "custom") {
+      if (
+        !status.hasKey &&
+        providerId !== "ollama" &&
+        providerId !== "lmstudio" &&
+        providerId !== "custom"
+      ) {
         setRemoteModels(providerId, []);
       }
       pushToast(
@@ -1606,7 +1727,10 @@ export const SettingsPage: React.FC = () => {
       );
       announce(status.hasKey ? `Saved ${providerId} key to Keychain` : `Cleared ${providerId} key`);
       if (status.hasKey) {
-        await handleSyncCatalog(providerId, { skipFocusRestore: true });
+        const discovered = await handleSyncCatalog(providerId, { skipFocusRestore: true });
+        if (mountedRef.current) {
+          maybeAutoSwitchUnconfiguredActiveThread(providerId, discovered);
+        }
       }
     } catch (e) {
       if (mountedRef.current) {
@@ -1621,6 +1745,16 @@ export const SettingsPage: React.FC = () => {
           saved ? undefined : { onlyIfDropped: true }
         );
       }
+    }
+  };
+
+  const handleSaveUrlAndTest = async (providerId: ProviderId) => {
+    flushBaseUrlDraft(providerId);
+    const discovered = await handleSyncCatalog(providerId, {
+      restoreTarget: () => providerSyncBtnRefs.current[providerId],
+    });
+    if (mountedRef.current && discovered.length > 0) {
+      maybeAutoSwitchUnconfiguredActiveThread(providerId, discovered);
     }
   };
 
@@ -1659,13 +1793,13 @@ export const SettingsPage: React.FC = () => {
   const handleSyncCatalog = async (
     providerId: ProviderId,
     opts?: { restoreTarget?: () => HTMLElement | null | undefined; skipFocusRestore?: boolean }
-  ) => {
+  ): Promise<RemoteModelDescriptor[]> => {
     flushBaseUrlDraft(providerId);
     setSyncingCatalog(providerId);
     setCatalogMsg(null);
     try {
       const models = await syncProviderModels(providerId);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return models;
       const syncErr = useWorkbenchStore.getState().providerSyncErrorsByProvider[providerId];
       const readyCount = models.filter((m) => m.ready).length;
       setCatalogMsg(
@@ -1675,10 +1809,12 @@ export const SettingsPage: React.FC = () => {
             ? `${providerId}: ${syncErr}`
             : `No ready models returned from ${providerId} — verify Base URL and API key`
       );
+      return models;
     } catch (e) {
       if (mountedRef.current) {
         setCatalogMsg(`Catalog sync error: ${String(e)}`);
       }
+      return [];
     } finally {
       if (mountedRef.current) {
         setSyncingCatalog(null);
@@ -3604,11 +3740,14 @@ export const SettingsPage: React.FC = () => {
 
             {PROVIDER_PRESETS.map((p) => {
               const st = keyStatuses[p.id];
+              const isKeylessProvider = p.id === "ollama" || p.id === "lmstudio" || p.id === "custom";
+              const isActiveProvider = activeThreadConfig?.provider === p.id;
               const isConfigured =
                 Boolean(st?.hasKey) ||
                 p.id === "lyber" ||
+                isActiveProvider ||
                 Boolean(keyDrafts[p.id]?.trim()) ||
-                (p.id === "ollama" && (remoteModelsByProvider[p.id]?.length ?? 0) > 0) ||
+                (isKeylessProvider && (remoteModelsByProvider[p.id]?.length ?? 0) > 0) ||
                 (providerBaseUrls[p.id] && providerBaseUrls[p.id] !== p.baseUrl);
               const isExpanded = isConfigured || Boolean(expandedProviders[p.id]);
               return (
@@ -3618,7 +3757,11 @@ export const SettingsPage: React.FC = () => {
                     padding: isExpanded ? 10 : "7px 10px",
                     borderRadius: 5,
                     background: "var(--bg-surface)",
-                    border: p.id === "lyber" ? "1px solid var(--accent-gold-edge)" : "1px solid var(--border-hairline)",
+                    border: isActiveProvider
+                      ? "1px solid var(--accent-gold)"
+                      : p.id === "lyber"
+                        ? "1px solid var(--accent-gold-edge)"
+                        : "1px solid var(--border-hairline)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 6,
@@ -3639,6 +3782,20 @@ export const SettingsPage: React.FC = () => {
                         </span>
                       )}
                       {p.id === "lyber" && <span className="meta-chip">Default</span>}
+                      {isActiveProvider ? (
+                        <span className="meta-chip" style={{ borderColor: "var(--accent-gold)", color: "var(--accent-gold)" }}>
+                          Active
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          title={`Switch active agent thread to ${p.name}`}
+                          onClick={() => activateProviderOnThread(p.id)}
+                        >
+                          Set Active
+                        </button>
+                      )}
                       {!isConfigured && (
                         <button
                           type="button"
@@ -3717,22 +3874,44 @@ export const SettingsPage: React.FC = () => {
                       placeholder={
                         st?.hasKey
                           ? "Enter new key to replace…"
-                          : p.id === "ollama" || p.id === "custom"
+                          : isKeylessProvider
                             ? "Optional local/custom API key…"
                             : "Paste API key…"
                       }
                       aria-label={`${p.name} API Key`}
                     />
                     <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="pill-btn gold-outline"
-                        disabled={savingProvider === p.id || !(keyDrafts[p.id] ?? "").trim()}
-                        onClick={() => handleSaveKey(p.id)}
-                      >
-                        <KeyRound size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                        <span>{savingProvider === p.id ? "Saving…" : "Save"}</span>
-                      </button>
+                      {isKeylessProvider && !(keyDrafts[p.id] ?? "").trim() ? (
+                        <button
+                          type="button"
+                          className="pill-btn gold-outline"
+                          disabled={syncingCatalog === p.id || !!syncingProviders[p.id]}
+                          title={`Save ${p.name} Base URL and discover live models without requiring an API key`}
+                          onClick={() => void handleSaveUrlAndTest(p.id)}
+                        >
+                          <RefreshCw
+                            size={10}
+                            aria-hidden="true"
+                            className={syncingCatalog === p.id || syncingProviders[p.id] ? "spin" : undefined}
+                            style={{ flexShrink: 0 }}
+                          />
+                          <span>
+                            {syncingCatalog === p.id || syncingProviders[p.id]
+                              ? "Testing…"
+                              : "Save URL & Test Connection"}
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="pill-btn gold-outline"
+                          disabled={savingProvider === p.id || !(keyDrafts[p.id] ?? "").trim()}
+                          onClick={() => handleSaveKey(p.id)}
+                        >
+                          <KeyRound size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                          <span>{savingProvider === p.id ? "Saving…" : "Save"}</span>
+                        </button>
+                      )}
                       <button
                         ref={(el) => {
                           providerSyncBtnRefs.current[p.id] = el;
@@ -3869,6 +4048,45 @@ export const SettingsPage: React.FC = () => {
                 </div>
               );
             })}
+
+            {/* Independent TLS Setting for Custom / Local LLM Endpoints (decoupled from MITM Proxy TLS) */}
+            <div
+              style={{
+                padding: 10,
+                borderRadius: 5,
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-hairline)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ minWidth: 0, flex: "1 1 240px" }}>
+                <div style={{ fontSize: "var(--fs-sm)", fontWeight: 600, color: "var(--ink-primary)" }}>
+                  Allow Self-Signed TLS for Custom / Local LLM Endpoints
+                </div>
+                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
+                  Applies only to <code className="inline-code">custom</code>,{" "}
+                  <code className="inline-code">ollama</code>, and{" "}
+                  <code className="inline-code">lmstudio</code> inference endpoints (independent of MITM Proxy lab TLS).
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-pressed={Boolean(settings.customProviderAllowInsecureTls)}
+                aria-label={`Allow self-signed TLS for custom LLM endpoints: ${settings.customProviderAllowInsecureTls ? "On" : "Off"}`}
+                className={`pill-btn ${settings.customProviderAllowInsecureTls ? "gold-outline" : ""}`}
+                onClick={() => {
+                  const nextVal = !settings.customProviderAllowInsecureTls;
+                  updateSettings({ customProviderAllowInsecureTls: nextVal });
+                  announce(`Custom LLM self-signed TLS ${nextVal ? "enabled" : "disabled"}`);
+                }}
+              >
+                <span>Custom LLM TLS: {settings.customProviderAllowInsecureTls ? "Insecure Allowed" : "Strict (Default)"}</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -4138,7 +4356,7 @@ export const SettingsPage: React.FC = () => {
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !isImeComposing(e)) {
                         e.currentTarget.blur();
                       }
                     }}
@@ -4189,7 +4407,7 @@ export const SettingsPage: React.FC = () => {
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !isImeComposing(e)) {
                         e.currentTarget.blur();
                       }
                     }}
@@ -4342,18 +4560,61 @@ export const SettingsPage: React.FC = () => {
                   >
                     Insert Starter Template
                   </button>
-                  {rulesDirty && (
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => {
-                        void loadWorkspaceRules(workspaceRoot);
-                        restoreFocusSafe(() => rulesTextareaRef.current, () => starterTemplateBtnRef.current);
+                  {rulesExternalConflict && (
+                    <div
+                      role="alert"
+                      style={{
+                        width: "100%",
+                        padding: "7px 9px",
+                        borderRadius: 5,
+                        background: "color-mix(in srgb, var(--sev-high) 12%, var(--bg-elevated))",
+                        border: "1px solid color-mix(in srgb, var(--sev-high) 42%, transparent)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        fontSize: "var(--fs-xs)",
                       }}
                     >
-                      Reload
-                    </button>
+                      <span style={{ color: "var(--ink-primary)" }}>
+                        <code className="inline-code">.abliteratedrules</code> changed on disk externally. Reload to merge or overwrite disk?
+                      </span>
+                      <div style={{ display: "inline-flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => {
+                            setRulesExternalConflict(false);
+                            void loadWorkspaceRules(workspaceRoot);
+                          }}
+                        >
+                          Reload from Disk
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn danger"
+                          disabled={rulesSaving}
+                          onClick={() => void saveWorkspaceRules(true)}
+                        >
+                          Overwrite Disk
+                        </button>
+                      </div>
+                    </div>
                   )}
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={!workspaceRoot || rulesSaving}
+                    title="Refresh .abliteratedrules from disk"
+                    onClick={() => {
+                      void loadWorkspaceRules(workspaceRoot);
+                      restoreFocusSafe(() => rulesTextareaRef.current, () => starterTemplateBtnRef.current);
+                    }}
+                  >
+                    <RefreshCw size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>{rulesDirty ? "Reload" : "Refresh"}</span>
+                  </button>
                   {rulesExists && rulesPath && (
                     <button
                       type="button"
@@ -5130,19 +5391,41 @@ export const SettingsPage: React.FC = () => {
                       >
                         {rule.pattern}
                       </span>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label={`Remove scope rule ${rule.pattern}`}
-                        title="Remove rule"
-                        onClick={() => {
-                          removeScopeRule(rule.id);
-                          announce(`Removed scope rule ${rule.pattern}`);
-                          restoreFocusSafe(() => scopeInputRef.current, () => searchInputRef.current, { onlyIfDropped: true });
-                        }}
-                      >
-                        <Trash2 size={11} aria-hidden="true" />
-                      </button>
+                      {pendingDeleteScopeRuleId === rule.id ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            onClick={() => setPendingDeleteScopeRuleId(null)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            style={{ color: "var(--sev-critical)", borderColor: "var(--sev-critical)" }}
+                            aria-label={`Confirm remove scope rule ${rule.pattern}`}
+                            onClick={() => {
+                              removeScopeRule(rule.id);
+                              setPendingDeleteScopeRuleId(null);
+                              announce(`Removed scope rule ${rule.pattern}`);
+                              restoreFocusSafe(() => scopeInputRef.current, () => searchInputRef.current, { onlyIfDropped: true });
+                            }}
+                          >
+                            Confirm
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={`Remove scope rule ${rule.pattern}`}
+                          title="Remove rule"
+                          onClick={() => setPendingDeleteScopeRuleId(rule.id)}
+                        >
+                          <Trash2 size={11} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -5161,8 +5444,10 @@ export const SettingsPage: React.FC = () => {
                 <button
                   type="button"
                   className="pill-btn"
-                  disabled={!scopeTestTarget.trim()}
+                  disabled={!scopeTestTarget.trim() || scopeTestBusy}
                   onClick={async () => {
+                    if (!scopeTestTarget.trim() || scopeTestBusy) return;
+                    setScopeTestBusy(true);
                     try {
                       const decision = await ipc.evaluateScopeTarget(
                         scopeTestTarget.trim(),
@@ -5176,11 +5461,13 @@ export const SettingsPage: React.FC = () => {
                       if (mountedRef.current) {
                         setScopeTestResult({ allowed: false, reason: String(err) });
                       }
+                    } finally {
+                      if (mountedRef.current) setScopeTestBusy(false);
                     }
                   }}
                 >
                   <Shield size={11} aria-hidden="true" />
-                  <span>Evaluate Target</span>
+                  <span>{scopeTestBusy ? "Evaluating…" : "Evaluate Target"}</span>
                 </button>
               </div>
               {scopeTestResult && (
@@ -5221,13 +5508,38 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 </div>
                 {mountedFolders.length > 0 && (
-                  <button
-                    type="button"
-                    className="pill-btn danger"
-                    onClick={() => void unmountExternalFolder(null)}
-                  >
-                    Unmount All
-                  </button>
+                  confirmUnmountAll ? (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)" }}>
+                        Unmount all {mountedFolders.length}?
+                      </span>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() => setConfirmUnmountAll(false)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn danger"
+                        onClick={() => {
+                          setConfirmUnmountAll(false);
+                          void unmountExternalFolder(null);
+                        }}
+                      >
+                        Confirm Unmount All
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      onClick={() => setConfirmUnmountAll(true)}
+                    >
+                      Unmount All
+                    </button>
+                  )
                 )}
               </div>
               {mountedFolders.length === 0 ? (
@@ -5375,7 +5687,7 @@ export const SettingsPage: React.FC = () => {
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !isImeComposing(e)) {
                         e.currentTarget.blur();
                       }
                     }}
@@ -5544,7 +5856,7 @@ export const SettingsPage: React.FC = () => {
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" && !isImeComposing(e)) {
                       e.currentTarget.blur();
                     }
                   }}
@@ -5823,11 +6135,11 @@ export const SettingsPage: React.FC = () => {
                     const caPath = caStatus?.exists ? caStatus.certPath : "";
                     const cmd = isWin
                       ? caPath
-                        ? `$env:HTTP_PROXY="${url}"; $env:HTTPS_PROXY="${url}"; $env:SSL_CERT_FILE="${caPath}"; $env:REQUESTS_CA_BUNDLE="${caPath}"; $env:NODE_EXTRA_CA_CERTS="${caPath}"`
-                        : `$env:HTTP_PROXY="${url}"; $env:HTTPS_PROXY="${url}"`
+                        ? `$env:HTTP_PROXY='${url}'; $env:HTTPS_PROXY='${url}'; $env:SSL_CERT_FILE='${caPath.replace(/'/g, "''")}'; $env:REQUESTS_CA_BUNDLE='${caPath.replace(/'/g, "''")}'; $env:NODE_EXTRA_CA_CERTS='${caPath.replace(/'/g, "''")}'`
+                        : `$env:HTTP_PROXY='${url}'; $env:HTTPS_PROXY='${url}'`
                       : caPath
-                        ? `export HTTP_PROXY=${url} HTTPS_PROXY=${url} SSL_CERT_FILE="${caPath}" REQUESTS_CA_BUNDLE="${caPath}" NODE_EXTRA_CA_CERTS="${caPath}"`
-                        : `export HTTP_PROXY=${url} HTTPS_PROXY=${url}`;
+                        ? `export HTTP_PROXY='${url}' HTTPS_PROXY='${url}' SSL_CERT_FILE="${caPath}" REQUESTS_CA_BUNDLE="${caPath}" NODE_EXTRA_CA_CERTS="${caPath}"`
+                        : `export HTTP_PROXY='${url}' HTTPS_PROXY='${url}'`;
                     void copyTextToClipboard(cmd).then((ok) => {
                       if (mountedRef.current) {
                         const msg = ok
@@ -6124,45 +6436,104 @@ export const SettingsPage: React.FC = () => {
                       <Plus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                       <span>Append Proxies</span>
                     </button>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      disabled={proxyPoolBusy || !proxyPoolDraft.trim()}
-                      onClick={() => {
-                        if (proxyPoolBusy || !proxyPoolDraft.trim()) return;
-                        setProxyPoolBusy(true);
-                        void importProxyPoolList(proxyPoolDraft, true)
-                          .then((snap) => {
-                            if (!mountedRef.current) return;
-                            if (snap.total === 0) {
-                              pushToast(
-                                "error",
-                                "No valid proxy URLs parsed — draft preserved (use http://, https://, or socks5://)."
-                              );
-                              announce("No valid proxy URLs parsed");
-                              return;
-                            }
-                            setProxyPoolDraft("");
-                            pushToast("success", `Replaced proxy list (${snap.total} total, strategy: ${snap.strategy})`);
-                            announce(`Replaced proxy list, ${snap.total} total`);
-                          })
-                          .catch((e) => {
-                            if (mountedRef.current) pushToast("error", `Replace failed: ${String(e)}`);
-                          })
-                          .finally(() => {
-                            if (mountedRef.current) {
-                              setProxyPoolBusy(false);
-                              restoreFocusSafe(
-                                () => proxyPoolDraftRef.current,
-                                () => proxyPoolToggleBtnRef.current,
-                                { onlyIfDropped: true }
-                              );
-                            }
-                          });
-                      }}
-                    >
-                      <span>Replace Pool</span>
-                    </button>
+                    {confirmReplaceProxyPool && proxyPool.total > 0 ? (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span style={{ fontSize: "var(--fs-xs)", color: "var(--sev-high)" }}>
+                          Replace {proxyPool.total} existing prox{proxyPool.total === 1 ? "y" : "ies"}?
+                        </span>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => setConfirmReplaceProxyPool(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn danger"
+                          disabled={proxyPoolBusy || !proxyPoolDraft.trim()}
+                          onClick={() => {
+                            if (proxyPoolBusy || !proxyPoolDraft.trim()) return;
+                            setConfirmReplaceProxyPool(false);
+                            setProxyPoolBusy(true);
+                            void importProxyPoolList(proxyPoolDraft, true)
+                              .then((snap) => {
+                                if (!mountedRef.current) return;
+                                if (snap.total === 0) {
+                                  pushToast(
+                                    "error",
+                                    "No valid proxy URLs parsed — draft preserved (use http://, https://, or socks5://)."
+                                  );
+                                  announce("No valid proxy URLs parsed");
+                                  return;
+                                }
+                                setProxyPoolDraft("");
+                                pushToast("success", `Replaced proxy list (${snap.total} total, strategy: ${snap.strategy})`);
+                                announce(`Replaced proxy list, ${snap.total} total`);
+                              })
+                              .catch((e) => {
+                                if (mountedRef.current) pushToast("error", `Replace failed: ${String(e)}`);
+                              })
+                              .finally(() => {
+                                if (mountedRef.current) {
+                                  setProxyPoolBusy(false);
+                                  restoreFocusSafe(
+                                    () => proxyPoolDraftRef.current,
+                                    () => proxyPoolToggleBtnRef.current,
+                                    { onlyIfDropped: true }
+                                  );
+                                }
+                              });
+                          }}
+                        >
+                          Confirm Replace
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={proxyPoolBusy || !proxyPoolDraft.trim()}
+                        onClick={() => {
+                          if (proxyPoolBusy || !proxyPoolDraft.trim()) return;
+                          if (proxyPool.total > 0) {
+                            setConfirmReplaceProxyPool(true);
+                            return;
+                          }
+                          setProxyPoolBusy(true);
+                          void importProxyPoolList(proxyPoolDraft, true)
+                            .then((snap) => {
+                              if (!mountedRef.current) return;
+                              if (snap.total === 0) {
+                                pushToast(
+                                  "error",
+                                  "No valid proxy URLs parsed — draft preserved (use http://, https://, or socks5://)."
+                                );
+                                announce("No valid proxy URLs parsed");
+                                return;
+                              }
+                              setProxyPoolDraft("");
+                              pushToast("success", `Replaced proxy list (${snap.total} total, strategy: ${snap.strategy})`);
+                              announce(`Replaced proxy list, ${snap.total} total`);
+                            })
+                            .catch((e) => {
+                              if (mountedRef.current) pushToast("error", `Replace failed: ${String(e)}`);
+                            })
+                            .finally(() => {
+                              if (mountedRef.current) {
+                                setProxyPoolBusy(false);
+                                restoreFocusSafe(
+                                  () => proxyPoolDraftRef.current,
+                                  () => proxyPoolToggleBtnRef.current,
+                                  { onlyIfDropped: true }
+                                );
+                              }
+                            });
+                        }}
+                      >
+                        <span>Replace Pool</span>
+                      </button>
+                    )}
                   </div>
 
                   {proxyPool.entries.length > 0 && (
@@ -6905,15 +7276,29 @@ export const SettingsPage: React.FC = () => {
                 >
                   <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
                     {pendingHygieneAction === "prune-reverted" &&
-                      "Permanently prune all reverted file checkpoints from local SQLite?"}
+                      (pruneAllWorkspaces || !workspaceRoot
+                        ? "Permanently prune all reverted file checkpoints across ALL workspaces in local SQLite?"
+                        : "Permanently prune all reverted file checkpoints in the active workspace?")}
                     {pendingHygieneAction === "keep-30" &&
-                      "Permanently prune older file checkpoints, keeping only the latest 30?"}
+                      (pruneAllWorkspaces || !workspaceRoot
+                        ? "Permanently prune older file checkpoints across ALL workspaces, keeping only the latest 30?"
+                        : "Permanently prune older file checkpoints in the active workspace, keeping only the latest 30?")}
                     {pendingHygieneAction === "clear-http" &&
                       `Clear all ${httpRecords.length} captured HTTP buffer record${httpRecords.length === 1 ? "" : "s"}?`}
                     {pendingHygieneAction === "clear-audit" &&
                       `Clear all ${auditLogs.length} session audit log entr${auditLogs.length === 1 ? "y" : "ies"}?`}
                   </span>
-                  <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                  <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", flexShrink: 0, alignItems: "center" }}>
+                    {(pendingHygieneAction === "prune-reverted" || pendingHygieneAction === "keep-30") && workspaceRoot && (
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={pruneAllWorkspaces}
+                          onChange={(e) => setPruneAllWorkspaces(e.target.checked)}
+                        />
+                        <span>All Workspaces</span>
+                      </label>
+                    )}
                     <button
                       type="button"
                       autoFocus
@@ -6921,6 +7306,7 @@ export const SettingsPage: React.FC = () => {
                       onClick={() => {
                         const prev = pendingHygieneAction;
                         setPendingHygieneAction(null);
+                        setPruneAllWorkspaces(false);
                         restoreFocusSafe(() => hygieneBtnRefs.current[prev], () => storageRefreshBtnRef.current);
                       }}
                     >
@@ -6932,11 +7318,13 @@ export const SettingsPage: React.FC = () => {
                       disabled={storageBusy}
                       onClick={async () => {
                         const act = pendingHygieneAction;
+                        const allWs = pruneAllWorkspaces;
                         setPendingHygieneAction(null);
+                        setPruneAllWorkspaces(false);
                         if (act === "prune-reverted") {
-                          await handlePruneCheckpoints(0, true);
+                          await handlePruneCheckpoints(0, true, allWs);
                         } else if (act === "keep-30") {
-                          await handlePruneCheckpoints(30, false);
+                          await handlePruneCheckpoints(30, false, allWs);
                         } else if (act === "clear-http") {
                           clearHttpRecords();
                           announce("Cleared HTTP capture buffer");
@@ -7807,7 +8195,7 @@ export const SettingsPage: React.FC = () => {
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !isImeComposing(e)) {
                         e.currentTarget.blur();
                       }
                     }}
@@ -7841,7 +8229,7 @@ export const SettingsPage: React.FC = () => {
                       setLabMaxTokensDraft(String(clamped));
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !isImeComposing(e)) {
                         e.currentTarget.blur();
                       }
                     }}

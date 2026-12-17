@@ -34,6 +34,7 @@ import {
   Search,
   ShieldCheck,
   ShieldAlert,
+  Sparkles,
   Terminal,
   Trash2,
   Upload,
@@ -115,6 +116,7 @@ interface PtyMatch {
 interface PtyHandle {
   clear: () => void;
   paste: (text: string) => void;
+  getSelection: () => string;
   findMatches: (query: string) => PtyMatch[];
   highlightMatch: (match: PtyMatch) => void;
   clearSelection: () => void;
@@ -122,22 +124,26 @@ interface PtyHandle {
   getDetectedLinks: (root: string) => TerminalFileLinkSpan[];
 }
 
-const InterceptCountdown: React.FC<{ interceptId: string; receivedAtMs?: number }> = React.memo(
-  ({ interceptId, receivedAtMs }) => {
-    const computeLeft = () => {
-      const origin = typeof receivedAtMs === "number" && receivedAtMs > 0 ? receivedAtMs : Date.now();
-      return Math.max(0, 120 - Math.floor((Date.now() - origin) / 1000));
-    };
-    const [remainingSec, setRemainingSec] = useState(computeLeft);
-    useEffect(() => {
-      const origin = typeof receivedAtMs === "number" && receivedAtMs > 0 ? receivedAtMs : Date.now();
-      setRemainingSec(Math.max(0, 120 - Math.floor((Date.now() - origin) / 1000)));
-      const id = window.setInterval(() => {
-        const left = Math.max(0, 120 - Math.floor((Date.now() - origin) / 1000));
-        setRemainingSec(left);
-      }, 1000);
-      return () => window.clearInterval(id);
-    }, [interceptId, receivedAtMs]);
+const InterceptCountdown: React.FC<{
+  interceptId: string;
+  receivedAtMs?: number;
+  active?: boolean;
+}> = React.memo(({ interceptId, receivedAtMs, active = true }) => {
+  const computeLeft = () => {
+    const origin = typeof receivedAtMs === "number" && receivedAtMs > 0 ? receivedAtMs : Date.now();
+    return Math.max(0, 120 - Math.floor((Date.now() - origin) / 1000));
+  };
+  const [remainingSec, setRemainingSec] = useState(computeLeft);
+  useEffect(() => {
+    const origin = typeof receivedAtMs === "number" && receivedAtMs > 0 ? receivedAtMs : Date.now();
+    setRemainingSec(Math.max(0, 120 - Math.floor((Date.now() - origin) / 1000)));
+    if (!active) return;
+    const id = window.setInterval(() => {
+      const left = Math.max(0, 120 - Math.floor((Date.now() - origin) / 1000));
+      setRemainingSec(left);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [interceptId, receivedAtMs, active]);
     return (
       <span
         className="mono"
@@ -391,6 +397,13 @@ const SinglePtyView: React.FC<{
       },
       paste: (text: string) => {
         if (text) term.paste(text);
+      },
+      getSelection: () => {
+        try {
+          return term.getSelection() || "";
+        } catch {
+          return "";
+        }
       },
       findMatches: (query: string) => {
         const q = query.trim().toLowerCase();
@@ -868,7 +881,9 @@ export const BottomDrawer: React.FC = () => {
     setBottomOpen,
     setRightOpen,
     setSastDiagnostics,
+    sastBaselineVersion,
     bumpSastBaselineVersion,
+    clearHttpRecords,
     seedComposerDraft,
     bumpExplorerRefresh,
     clearTerminalPaste,
@@ -935,7 +950,9 @@ export const BottomDrawer: React.FC = () => {
         setBottomOpen: s.setBottomOpen,
         setRightOpen: s.setRightOpen,
         setSastDiagnostics: s.setSastDiagnostics,
+        sastBaselineVersion: s.sastBaselineVersion,
         bumpSastBaselineVersion: s.bumpSastBaselineVersion,
+        clearHttpRecords: s.clearHttpRecords,
         seedComposerDraft: s.seedComposerDraft,
         bumpExplorerRefresh: s.bumpExplorerRefresh,
         clearTerminalPaste: s.clearTerminalPaste,
@@ -969,12 +986,62 @@ export const BottomDrawer: React.FC = () => {
   } | null>(null);
   const [scanCtx, setScanCtx] = useState<{ x: number; y: number; row: ScannerFindingRow } | null>(null);
 
-  // Editable draft for the front-of-queue intercepted request
-  const activeIntercept = interceptQueue[0] ?? null;
+  // Editable draft for the selected intercepted request (supports inspecting any held item #1..N)
+  const [selectedInterceptId, setSelectedInterceptId] = useState<string | null>(null);
+  const activeIntercept =
+    (selectedInterceptId ? interceptQueue.find((q) => q.id === selectedInterceptId) : null) ??
+    interceptQueue[0] ??
+    null;
   const [intMethod, setIntMethod] = useState("");
   const [intUrl, setIntUrl] = useState("");
   const [intHeaders, setIntHeaders] = useState("");
   const [intBody, setIntBody] = useState("");
+  const [confirmDropAllIntercepts, setConfirmDropAllIntercepts] = useState(false);
+  const [confirmClearHttpHistory, setConfirmClearHttpHistory] = useState(false);
+  const [confirmKillPtyId, setConfirmKillPtyId] = useState<string | null>(null);
+  const [proxyHttpql, setProxyHttpql] = useState("");
+  const [proxyHttpqlMatches, setProxyHttpqlMatches] = useState<Set<string> | null>(null);
+  const [proxyHttpqlError, setProxyHttpqlError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (interceptQueue.length === 0) {
+      setSelectedInterceptId(null);
+      setConfirmDropAllIntercepts(false);
+    } else if (selectedInterceptId && !interceptQueue.some((q) => q.id === selectedInterceptId)) {
+      setSelectedInterceptId(interceptQueue[0]?.id ?? null);
+    }
+  }, [interceptQueue, selectedInterceptId]);
+
+  useEffect(() => {
+    if (shellMode !== "ide" || !bottomOpen || activeBottomTab !== "proxy-stream") return;
+    const q = proxyHttpql.trim();
+    if (!q) {
+      setProxyHttpqlMatches(null);
+      setProxyHttpqlError(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      ipc
+        .filterHttpql(httpRecords, q)
+        .then((ids) => {
+          if (!cancelled) {
+            setProxyHttpqlMatches(new Set(ids));
+            setProxyHttpqlError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setProxyHttpqlMatches(null);
+            setProxyHttpqlError(String(err));
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [shellMode, bottomOpen, activeBottomTab, httpRecords, proxyHttpql]);
 
   useEffect(() => {
     if (!activeIntercept) {
@@ -996,10 +1063,33 @@ export const BottomDrawer: React.FC = () => {
 
   const parseInterceptHeaders = (raw: string): Record<string, string> => parseHeadersText(raw);
 
-  const shellPrefix =
+  const fallbackShellPrefix =
     typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent)
       ? "ps"
       : "zsh";
+  const [shellPrefix, setShellPrefix] = useState(fallbackShellPrefix);
+
+  useEffect(() => {
+    let cancelled = false;
+    ipc
+      .getPlatformInfo()
+      .then((info) => {
+        if (cancelled || !info?.defaultShell) return;
+        const base = pathBasename(info.defaultShell).replace(/\.exe$/i, "") || fallbackShellPrefix;
+        setShellPrefix(base);
+        setPtyTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === "pty-1" && tab.label === `${fallbackShellPrefix} · main`
+              ? { ...tab, label: `${base} · main` }
+              : tab
+          )
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [fallbackShellPrefix]);
 
   const [terminalEverOpened, setTerminalEverOpened] = useState(
     () => shellMode === "ide" && bottomOpen && activeBottomTab === "terminal"
@@ -1076,9 +1166,13 @@ export const BottomDrawer: React.FC = () => {
   const [problemsGroupByFile, setProblemsGroupByFile] = useState(true);
   const [problemsShowCharts, setProblemsShowCharts] = useState(false);
   const [problemsNewOnly, setProblemsNewOnly] = useState(false);
+  const [problemsShowPatched, setProblemsShowPatched] = useState(false);
   const [sastBaseline, setSastBaseline] = useState<SastBaselineSnapshot | null>(() =>
     loadWorkspaceSastBaseline(workspaceRoot)
   );
+  useEffect(() => {
+    setSastBaseline(loadWorkspaceSastBaseline(workspaceRoot));
+  }, [workspaceRoot, sastBaselineVersion]);
   const [scanningSast, setScanningSast] = useState(false);
   const [importingSarif, setImportingSarif] = useState(false);
   const [comparingSarif, setComparingSarif] = useState(false);
@@ -1832,7 +1926,7 @@ export const BottomDrawer: React.FC = () => {
   };
 
   const waterfallSnapshot = React.useMemo(() => {
-    if (!bottomOpen || activeBottomTab !== "tool-runs") return null;
+    if (shellMode !== "ide" || !bottomOpen || activeBottomTab !== "tool-runs") return null;
     return buildToolExecutionWaterfall(threads, {
       threadFilter: waterfallScope === "active" ? activeThreadId : "all",
       statusFilter: waterfallStatus,
@@ -1841,6 +1935,7 @@ export const BottomDrawer: React.FC = () => {
       sort: waterfallSort,
     });
   }, [
+    shellMode,
     bottomOpen,
     activeBottomTab,
     threads,
@@ -2187,11 +2282,49 @@ export const BottomDrawer: React.FC = () => {
                 e.preventDefault();
                 const cur = ptyTabs.find((p) => p.id === activePtyId) ?? ptyTabs[0];
                 if (!cur) return;
+                const selectedTermText = ptyHandlesRef.current[cur.id]?.getSelection().trim() ?? "";
                 setDrawerExtraCtx({
                   x: e.clientX,
                   y: e.clientY,
                   label: "Terminal actions",
                   items: [
+                    ...(selectedTermText
+                      ? [
+                          {
+                            id: "copy-sel-pty",
+                            label: "Copy Selection",
+                            icon: <Copy size={12} />,
+                            onSelect: () => {
+                              void copyTextToClipboard(selectedTermText).then((ok) => {
+                                if (mountedRef.current) {
+                                  pushToast(ok ? "info" : "error", ok ? "Copied terminal selection" : "Copy failed");
+                                }
+                              });
+                            },
+                          },
+                          {
+                            id: "explain-sel-pty",
+                            label: "Explain Selection with Agent",
+                            icon: <Sparkles size={12} />,
+                            onSelect: () => {
+                              const clipped =
+                                selectedTermText.length > 4000
+                                  ? `${selectedTermText.slice(0, 4000)}\n...[truncated]`
+                                  : selectedTermText;
+                              attachContextChip({
+                                id: `term-sel:${cur.id}:${Date.now()}`,
+                                kind: "terminal",
+                                label: `@term-sel:${cur.label}`,
+                                detail: `${clipped.split("\n").length} lines selected`,
+                                payload: `Terminal selection (${cur.label}):\n\`\`\`\n${clipped}\n\`\`\``,
+                              });
+                              seedComposerDraft("Explain this terminal output and suggest the next step or fix.");
+                              useWorkbenchStore.getState().focusAgentStage();
+                            },
+                          },
+                          { id: "div-sel-pty", divider: true } as ContextMenuItem,
+                        ]
+                      : []),
                     {
                       id: "new-pty",
                       label: "New Terminal Session",
@@ -2917,11 +3050,11 @@ export const BottomDrawer: React.FC = () => {
                         },
                         {
                           id: "kill",
-                          label: "Close & Terminate Shell",
+                          label: "Close & Terminate Shell…",
                           icon: <Trash2 size={12} />,
                           danger: true,
                           disabled: ptyTabs.length <= 1,
-                          onSelect: () => removeShell(t.id),
+                          onSelect: () => setConfirmKillPtyId(t.id),
                         },
                       ],
                     });
@@ -3036,16 +3169,40 @@ export const BottomDrawer: React.FC = () => {
                         <Pencil size={9} aria-hidden="true" />
                       </button>
                       {ptyTabs.length > 1 && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Close ${t.label}`}
-                          title="Close Terminal Tab"
-                          style={{ width: "calc(16px * var(--ui-zoom, 1))", height: "calc(16px * var(--ui-zoom, 1))", flexShrink: 0 }}
-                          onClick={() => removeShell(t.id)}
-                        >
-                          <Trash2 size={10} aria-hidden="true" />
-                        </button>
+                        confirmKillPtyId === t.id ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="code-action-btn danger"
+                              aria-label={`Confirm terminate ${t.label}`}
+                              onClick={() => {
+                                setConfirmKillPtyId(null);
+                                removeShell(t.id);
+                              }}
+                            >
+                              Kill
+                            </button>
+                            <button
+                              type="button"
+                              className="code-action-btn"
+                              aria-label="Cancel terminate shell"
+                              onClick={() => setConfirmKillPtyId(null)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Close ${t.label}`}
+                            title="Close & Terminate Shell"
+                            style={{ width: "calc(16px * var(--ui-zoom, 1))", height: "calc(16px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                            onClick={() => setConfirmKillPtyId(t.id)}
+                          >
+                            <Trash2 size={10} aria-hidden="true" />
+                          </button>
+                        )
                       )}
                     </>
                   )}
@@ -3069,7 +3226,11 @@ export const BottomDrawer: React.FC = () => {
               d.remediation.toLowerCase().includes(q)
             );
           });
-          const filteredFindings = findings.filter((f) => {
+          const patchedFindingsCount = findings.filter((f) => f.status === "patched").length;
+          const visibleFindingsPool = problemsShowPatched
+            ? findings
+            : findings.filter((f) => f.status !== "patched");
+          const filteredFindings = visibleFindingsPool.filter((f) => {
             if (problemsSev !== "all" && f.severity !== problemsSev) return false;
             if (!q) return true;
             return (
@@ -3080,22 +3241,22 @@ export const BottomDrawer: React.FC = () => {
             );
           });
           const sevCounts: Record<"all" | Severity, number> = {
-            all: scopedSast.length + findings.length,
+            all: scopedSast.length + visibleFindingsPool.length,
             critical:
               scopedSast.filter((d) => d.severity === "critical").length +
-              findings.filter((f) => f.severity === "critical").length,
+              visibleFindingsPool.filter((f) => f.severity === "critical").length,
             high:
               scopedSast.filter((d) => d.severity === "high").length +
-              findings.filter((f) => f.severity === "high").length,
+              visibleFindingsPool.filter((f) => f.severity === "high").length,
             medium:
               scopedSast.filter((d) => d.severity === "medium").length +
-              findings.filter((f) => f.severity === "medium").length,
+              visibleFindingsPool.filter((f) => f.severity === "medium").length,
             low:
               scopedSast.filter((d) => d.severity === "low").length +
-              findings.filter((f) => f.severity === "low").length,
+              visibleFindingsPool.filter((f) => f.severity === "low").length,
             info:
               scopedSast.filter((d) => d.severity === "info").length +
-              findings.filter((f) => f.severity === "info").length,
+              visibleFindingsPool.filter((f) => f.severity === "info").length,
           };
 
           const sastByFile = new Map<string, typeof filteredSast>();
@@ -3146,6 +3307,17 @@ export const BottomDrawer: React.FC = () => {
                       </button>
                     ))}
                   </div>
+                  {patchedFindingsCount > 0 && (
+                    <button
+                      type="button"
+                      className={`code-action-btn ${problemsShowPatched ? "gold" : ""}`}
+                      aria-pressed={problemsShowPatched}
+                      onClick={() => setProblemsShowPatched((v) => !v)}
+                      title="Include or hide already patched engagement findings"
+                    >
+                      <span>{problemsShowPatched ? `Hide Patched (${patchedFindingsCount})` : `Show Patched (${patchedFindingsCount})`}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="code-action-btn"
@@ -4599,6 +4771,7 @@ export const BottomDrawer: React.FC = () => {
                     <InterceptCountdown
                       interceptId={activeIntercept.id}
                       receivedAtMs={activeIntercept.receivedAtMs}
+                      active={shellMode === "ide" && bottomOpen && activeBottomTab === "proxy-stream"}
                     />
                   </span>
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap", flexShrink: 0 }}>
@@ -4664,20 +4837,40 @@ export const BottomDrawer: React.FC = () => {
                         >
                           <span>Forward All ({interceptQueue.length})</span>
                         </button>
-                        <button
-                          type="button"
-                          className="pill-btn danger"
-                          onClick={() => {
-                            const snapshot = [...interceptQueue];
-                            for (const item of snapshot) {
-                              resolveInterceptedRequest(item.id, { action: "drop" });
-                            }
-                            announce(`Dropped all ${snapshot.length} held requests`);
-                            restoreFocusSafe(() => drawerTabBtnRefs.current["proxy-stream"]);
-                          }}
-                        >
-                          <span>Drop All</span>
-                        </button>
+                        {confirmDropAllIntercepts ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <button
+                              type="button"
+                              className="pill-btn danger"
+                              onClick={() => {
+                                setConfirmDropAllIntercepts(false);
+                                const snapshot = [...interceptQueue];
+                                for (const item of snapshot) {
+                                  resolveInterceptedRequest(item.id, { action: "drop" });
+                                }
+                                announce(`Dropped all ${snapshot.length} held requests`);
+                                restoreFocusSafe(() => drawerTabBtnRefs.current["proxy-stream"]);
+                              }}
+                            >
+                              <span>Confirm Drop ({interceptQueue.length})</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              onClick={() => setConfirmDropAllIntercepts(false)}
+                            >
+                              <span>Cancel</span>
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="pill-btn danger"
+                            onClick={() => setConfirmDropAllIntercepts(true)}
+                          >
+                            <span>Drop All</span>
+                          </button>
+                        )}
                       </>
                     )}
                     {proxyIntercepting && (
@@ -4694,6 +4887,30 @@ export const BottomDrawer: React.FC = () => {
                     )}
                   </div>
                 </div>
+                {interceptQueue.length > 1 && (
+                  <div
+                    role="tablist"
+                    aria-label="Held intercept queue items"
+                    style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}
+                  >
+                    {interceptQueue.map((item, idx) => {
+                      const isSel = item.id === activeIntercept.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isSel}
+                          className={`code-action-btn mono ${isSel ? "gold" : ""}`}
+                          title={`${item.method} ${item.url}`}
+                          onClick={() => setSelectedInterceptId(item.id)}
+                        >
+                          #{idx + 1} {item.method} {item.url.replace(/^https?:\/\/[^/]+/, "").slice(0, 22) || "/"}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(calc(76px * var(--ui-zoom, 1)), calc(96px * var(--ui-zoom, 1))) minmax(0, 1fr)", gap: 6 }}>
                   <input
                     type="text"
@@ -4728,6 +4945,72 @@ export const BottomDrawer: React.FC = () => {
                     onChange={(e) => setIntBody(e.target.value)}
                   />
                 </div>
+              </div>
+            )}
+
+            {httpRecords.length > 0 && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  className="field-input mono"
+                  aria-label="Filter HTTP proxy stream with HTTPQL"
+                  placeholder='HTTPQL filter (e.g. req.method == "POST" && resp.code >= 400)'
+                  value={proxyHttpql}
+                  onChange={(e) => setProxyHttpql(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && proxyHttpql) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setProxyHttpql("");
+                    }
+                  }}
+                  style={{ flex: "1 1 220px", minWidth: 0, fontSize: "var(--fs-2xs)" }}
+                />
+                {proxyHttpql && (
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    onClick={() => setProxyHttpql("")}
+                  >
+                    Clear Filter
+                  </button>
+                )}
+                {confirmClearHttpHistory ? (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="code-action-btn danger"
+                      onClick={() => {
+                        setConfirmClearHttpHistory(false);
+                        clearHttpRecords();
+                        setProxyHttpql("");
+                        announce("Cleared HTTP capture history");
+                      }}
+                    >
+                      Confirm Clear ({httpRecords.length})
+                    </button>
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() => setConfirmClearHttpHistory(false)}
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    onClick={() => setConfirmClearHttpHistory(true)}
+                  >
+                    Clear History ({httpRecords.length})
+                  </button>
+                )}
+              </div>
+            )}
+            {proxyHttpqlError && (
+              <div role="status" className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)" }}>
+                HTTPQL error: {proxyHttpqlError}
               </div>
             )}
 
@@ -4797,7 +5080,7 @@ export const BottomDrawer: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {httpRecords.map((r) => (
+                  {(proxyHttpqlMatches ? httpRecords.filter((r) => proxyHttpqlMatches.has(r.id)) : httpRecords).map((r) => (
                     <tr
                       key={r.id}
                       onContextMenu={(e) => {
