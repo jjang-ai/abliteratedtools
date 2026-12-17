@@ -6103,7 +6103,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const isActiveThread = get().activeThreadId === threadId;
     const shouldSyncDefault = opts?.syncDefault !== false;
     const cascadePolicyIds = new Set<string>([threadId]);
-    if (patch.policy !== undefined && !opts?.skipLivePolicySync) {
+    if (patch.policy !== undefined) {
       const curState = get();
       for (const did of collectDescendantThreadIds(curState.threads, threadId)) {
         cascadePolicyIds.add(did);
