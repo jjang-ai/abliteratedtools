@@ -207,7 +207,12 @@ export function exportGraphToMermaid(nodes: readonly IntentNode[]): string {
     const parentMid = idMap.get(n.parentId);
     const childMid = idMap.get(n.id);
     if (!parentMid || !childMid) continue;
-    const edge = n.status === "blocked" ? "-. blocked .->" : "-->";
+    const edge =
+      n.status === "blocked"
+        ? "-. blocked .->"
+        : n.status === "refuted"
+          ? "-. refuted .->"
+          : "-->";
     lines.push(`  ${parentMid} ${edge} ${childMid}`);
   }
   return lines.join("\n");

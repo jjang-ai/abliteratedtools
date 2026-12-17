@@ -2,6 +2,19 @@
 
 All notable releases of **abliterated.tools** are documented in this file.
 
+## [0.1.1-beta.2] — 2026-12-17
+
+### SDK-Minimal Token Tax, Workspace Mount Confinement & Auto-Language Detection
+- **67% Lower Tool-Schema Prompt Overhead:** Tightened descriptions across all agent, autonomous, browser/sandbox, and Web3 tool schemas (`~4,475` → `~1,470` tokens/turn, saving `~3,005` tokens/turn) with zero tools or parameters removed and 100% KV-cache prefix stability; restricted Host CLI inventory injection to Turn 1 only and normalized `"minimal"` → `"low"` reasoning effort for Gemini, OpenRouter, and non-`gpt-5` OpenAI reasoning models.
+- **No Workspace Root Trap + Confined External Folder Mounting (`mount_folder` / `unmount_folder`):** Safe default workspace resolution never drops operators into app install/release directories (`release/windows-x64`, `.app/Contents`, `Program Files`, `SYSTEMROOT`); added `workbench_control(action="mount_folder"|"unmount_folder")` with fail-closed canonicalize-before-denylist confinement (blocking credential dirs, credential ancestors, sensitive `$HOME` subtrees, OS system dirs, `.git`, root directories, cross-root moves, and Seatbelt/Docker `sandbox_exec` `cwd` escape) plus automatic cleanup on workspace deletion.
+- **Hardened Unconditional DNS-Rebinding & IMDS SSRF Pinning:** Removed wildcard-`ALLOW` bypass so DNS resolution, IP pinning, and cloud metadata / explicit `DENY` enforcement run unconditionally for all direct non-IP hostnames across Scope Broker, HTTP Repeater, and Local MITM Proxy; fixed stale-`seq` race in `start_local_proxy`.
+- **OS Auto-Language Detection (`AppleLanguages`):** Prioritized macOS `defaults read -g AppleLanguages` ahead of regional `AppleLocale` (and `navigator.languages` on Windows/web) across all 6 locales (`en`, `es`, `zh`, `ko`, `ja`, `ru`).
+
+### Dual-Graph Pentesting Architecture & Failure Reflection Gate
+- **Separated Assets Map & Exploration / Findings Graph:** Upgraded the persistent workspace Intent DAG with deterministic `role="asset"` discovery (`endpoint`, `auth_role` — stripping URL userinfo, query parameters, and fragments before persistence), explicit `hypothesis`, `observation`, and `"refuted"` dead-end tracking (`-. refuted .->` Mermaid export), full `SwarmGraphNode` field preservation on live events, DAG Canvas filter pills (`All | Assets | Active | Blocked | Refuted | Findings`), and compact Pure Harness `Assets · N` / `Refuted · K` indicators.
+- **Dual-Graph Swarm Planner & Zero-Overhead Failure Reflection Gate:** Fed quarantined Dual-Graph summaries into the single-agent loop and both Swarm Planners (0 tokens when empty on smoke/coding turns), structured Swarm Synthesis into Assets / Confirmed Findings / Refuted Dead-Ends / Next Intents, and added a backward-edge failure reflection nudge firing only after 2+ consecutive failed tool rounds across all 3 wire protocols (`openai-chat`, `openai-responses`, `anthropic-messages`).
+- **Pure Harness Ambient Parity & Trackpad Scroll Polish:** Scoped Pure Harness unseen badges strictly to Harness surfaces, cleared `railUnseen` / `proxy-stream` badges cleanly across Harness Peek and Inspector transitions, and tightened live-stream upward scroll escape (`> 2px`) for smooth macOS trackpad browsing.
+
 ## [0.1.1-beta.1] — 2026-12-17
 
 ### Open-Weight & DeepSeek Harness Parity (Zero Prompt Bloat)

@@ -2,7 +2,7 @@
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
 use crate::scope::{
-    evaluate_scope, has_port_scoped_deny_for_host, is_valid_rfc1035_hostname, ScopeRule,
+    evaluate_scope_with_policy, has_port_scoped_deny_for_host, is_valid_rfc1035_hostname, ScopeRule,
 };
 use crate::tools::find_binary;
 use abliterated_platform::{
@@ -71,6 +71,10 @@ async fn read_pipe_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Ve
     out
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannerRunRequest {
@@ -79,6 +83,8 @@ pub struct ScannerRunRequest {
     pub target: Option<String>,
     pub scope_rules: Vec<ScopeRule>,
     pub scrub_env: bool,
+    #[serde(default = "default_true")]
+    pub mandatory_scope_attestation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,8 +223,9 @@ pub(crate) fn resolve_nmap_port_args(
     parsed: &Url,
     host: &str,
     scope_rules: &[ScopeRule],
+    mandatory_allowlist: bool,
 ) -> Result<Vec<String>, String> {
-    let host_wide = evaluate_scope(host, scope_rules).allowed;
+    let host_wide = evaluate_scope_with_policy(host, scope_rules, mandatory_allowlist).allowed;
     let has_port_deny = has_port_scoped_deny_for_host(host, scope_rules);
     if host_wide && !has_port_deny {
         return Ok(vec!["--top-ports".into(), "50".into()]);
@@ -281,18 +288,23 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         let has_explicit_scheme = raw_target.trim().to_ascii_lowercase().starts_with("http://")
             || raw_target.trim().to_ascii_lowercase().starts_with("https://");
         let decision = if req.tool_id == "nmap" && !has_explicit_scheme {
-            let d_parsed = evaluate_scope(parsed.as_str(), &req.scope_rules);
+            let d_parsed =
+                evaluate_scope_with_policy(parsed.as_str(), &req.scope_rules, req.mandatory_scope_attestation);
             if d_parsed.allowed {
                 d_parsed
             } else {
                 let alt_scheme = if parsed.scheme() == "http" { "https" } else { "http" };
                 let mut alt = parsed.clone();
                 let _ = alt.set_scheme(alt_scheme);
-                let d_alt = evaluate_scope(alt.as_str(), &req.scope_rules);
+                let d_alt = evaluate_scope_with_policy(
+                    alt.as_str(),
+                    &req.scope_rules,
+                    req.mandatory_scope_attestation,
+                );
                 if d_alt.allowed { d_alt } else { d_parsed }
             }
         } else {
-            evaluate_scope(parsed.as_str(), &req.scope_rules)
+            evaluate_scope_with_policy(parsed.as_str(), &req.scope_rules, req.mandatory_scope_attestation)
         };
         if !decision.allowed {
             return ScannerRunResult {
@@ -353,9 +365,15 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             let host = validated_host.unwrap_or_default();
             let raw_target = req.target.as_deref().unwrap_or("");
             let parsed = validated_url.as_ref().ok_or_else(|| "Missing validated URL".to_string());
-            let port_args = match parsed
-                .and_then(|u| resolve_nmap_port_args(raw_target, u, &host, &req.scope_rules))
-            {
+            let port_args = match parsed.and_then(|u| {
+                resolve_nmap_port_args(
+                    raw_target,
+                    u,
+                    &host,
+                    &req.scope_rules,
+                    req.mandatory_scope_attestation,
+                )
+            }) {
                 Ok(a) => a,
                 Err(reason) => {
                     return ScannerRunResult {
@@ -908,12 +926,12 @@ mod tests {
         let raw_80 = "http://staging.acme-lab.local:80/";
         let (u80, h80) = validate_network_scanner_target(raw_80).unwrap();
         assert_eq!(
-            resolve_nmap_port_args(raw_80, &u80, &h80, &single_port_rules).unwrap(),
+            resolve_nmap_port_args(raw_80, &u80, &h80, &single_port_rules, true).unwrap(),
             vec!["-p".to_string(), "80".to_string()]
         );
         let raw_bare = "staging.acme-lab.local";
         let (u_bare, h_bare) = validate_network_scanner_target(raw_bare).unwrap();
-        assert!(resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &single_port_rules).is_err());
+        assert!(resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &single_port_rules, true).is_err());
 
         let deny_port_rules = vec![
             ScopeRule {
@@ -932,10 +950,10 @@ mod tests {
             },
         ];
         assert_eq!(
-            resolve_nmap_port_args(raw_80, &u80, &h80, &deny_port_rules).unwrap(),
+            resolve_nmap_port_args(raw_80, &u80, &h80, &deny_port_rules, true).unwrap(),
             vec!["-p".to_string(), "80".to_string()]
         );
-        assert!(resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &deny_port_rules).is_err());
+        assert!(resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &deny_port_rules, true).is_err());
 
         let full_host_rules = vec![ScopeRule {
             id: "a-wild".into(),
@@ -945,7 +963,7 @@ mod tests {
             note: None,
         }];
         assert_eq!(
-            resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &full_host_rules).unwrap(),
+            resolve_nmap_port_args(raw_bare, &u_bare, &h_bare, &full_host_rules, true).unwrap(),
             vec!["--top-ports".to_string(), "50".to_string()]
         );
 
@@ -983,6 +1001,7 @@ mod tests {
             target: None,
             scope_rules: Vec::new(),
             scrub_env: true,
+            mandatory_scope_attestation: true,
         })
         .await;
         assert!(!marker.exists(), "CWD decoy scanner binary must NEVER be executed");

@@ -23,7 +23,7 @@
 </div>
 
 <p align="center">
-  <img src="apps/desktop/screenshots/workbench-hero.png" alt="abliterated.tools — Full 4-Zone Workbench in Carbon Obsidian" width="100%" />
+  <img src="apps/desktop/screenshots/pure-harness-web3.png" alt="abliterated.tools — Pure Agentic Harness Mode in Matte Carbon Obsidian" width="100%" />
 </p>
 
 ---
@@ -41,11 +41,12 @@ Every LLM turn runs directly over **pure HTTP/SSE APIs** (`https://api.lyber.ai/
 ### 1. Autonomous Long-Horizon Agent Runtime, Universal Model Recovery & Pure Harness Mode
 
 <p align="center">
-  <img src="apps/desktop/screenshots/pure-harness-web3.png" alt="Pure Agentic Harness Mode — Autonomous Web3 Smart-Contract Invariant Audit, Collaborative Todo Plan & Durable Memory" width="100%" />
+  <img src="apps/desktop/screenshots/workbench-hero.png" alt="4-Zone IDE Workbench — Monaco Split Editors, PTY Terminals & Right-Side Agent Dock" width="100%" />
 </p>
 
-- **Live `IDE ⇄ Pure Harness` Switching (`⇧⌘M` / `Ctrl+Shift+M`) & Unified Workspaces Tree:** Toggle instantaneously between the full 4-zone IDE workbench and a focused 3-column **Pure Harness** console (unified multi-folder **Workspaces** tree with nested Swarms, Live Subagents, and Chats, spacious Center-Stage Agent Stream with live **Runtime Strip** + Inline Workbench Peek Sheet, and Steps / Plan / Files / Swarm inspector) while preserving live streams, unsent drafts, scroll reading positions, todo plans, and stateful PTY sessions.
-- **Durable Full Auto Defaults (`⚡ Full Auto` · `◐ Semi-Auto` · `🔒 Always Ask`) & Live Mid-Turn Steering:** Starts in Full Auto (Always Allow, `∞` turns) and durably persists your execution policy, persona, and orchestration defaults across restarts. Hot-swap tool execution policy mid-turn from the unified composer card or Settings—unblocking paused tool approvals live without restarting—or queue FIFO **Mid-Turn Steering** nudges (`Steer`) injected cleanly at the next round boundary without cancelling the active run.
+- **Zero-Friction Pure Harness Default (`⇧⌘M` ⇄ 4-Zone IDE) & Unified Workspaces Tree:** Launches directly into a clean **Pure Agentic Harness** console (unified multi-folder **Workspaces** tree with nested Swarms, Live Subagents, and Chats, floating composer card, spacious Center-Stage Agent Stream with live **Runtime Strip** + Inline Workbench Peek Sheet, and Steps / Plan / Files / Swarm inspector) with 1-click live switching to the full 4-zone IDE workbench—preserving live streams, unsent drafts, scroll reading positions, todo plans, and stateful PTY sessions. Safe default workspace resolution never traps operators inside app install/release directories, and agents can safely mount/unmount external target folders (`workbench_control(action="mount_folder"|"unmount_folder")`) with fail-closed credential & ancestor confinement.
+- **SDK-Minimal Tool Schemas (67% Lower Prompt Tax), Dual-Graph Pentesting & Failure Reflection Gate:** Compact tool definitions cut schema description token overhead by **67%** (`~3,005 tokens/turn` saved) with zero tools removed and 100% KV-cache prefix stability. Offensive engagements separate deterministic **Assets Map** nodes (`endpoint`, `auth_role`, `host`, `service`) from the **Exploration, Hypothesis & Findings Graph** (`hypothesis`, `observation`, `refuted` dead-ends), feeding a Dual-Graph-informed Swarm Planner and a zero-overhead backward-edge failure reflection gate that nudges hypothesis pivoting only after consecutive failed rounds.
+- **Durable Full Auto Defaults (`⚡ Full Auto` · `◐ Semi-Auto` · `🔒 Always Ask`), Sandbox OFF & Opt-In Swarm:** Starts in Full Auto (Always Allow, `∞` turns, Sandbox OFF, Swarm opt-in) and durably persists your execution policy, persona, and orchestration defaults across restarts. Agents can manage Rules of Engagement live (`scope_manage_rules`) while fail-closed DNS-rebinding & cloud metadata SSRF guards run unconditionally, hot-swap tool execution policy mid-turn from the unified composer card or Settings, queue FIFO **Mid-Turn Steering** nudges (`Steer`), or stop an active swarm in one click (**Stop Swarm**).
 - **Native Lyber.ai 1-Click Sign-In & Zero-Click Local Key Auto-Detection:** Sign in via Google OAuth, Touch ID Passkey, Email, or Web3 Wallet to automatically mint and bind a dedicated `abliterated.tools` Keychain credential, or auto-connect existing keys from `$LYBER_API_KEY`, `~/.codex/lyber-api-key`, `~/.config/lyber/mcp.json`, or `~/.config/lyber/api.env`.
 - **True Chronological Interleaved Reasoning, Calm Trace Rows & Ambient Live Wiring:** Reasoning blocks, tool invocations, peer exchanges, and prose stream and render strictly in arrival/execution order (`Reasoning 1 → Tools → Peer Handoff → Reasoning 2 → Final Answer`), expandable and collapsible live during streaming and after completion with real elapsed timers across **IDE Mode**, **Pure Harness Mode**, and the **Swarm Lane Inspector**. Loud per-call `SUCCESS` badges are replaced by calm single-line trace rows (`Read`, `Patched`, `Explored N checks`, `Ran`, `Audited`), while every agent tool action live-syncs its workbench view (HTTPQL, Scanners, SBOM, Findings, Proxy, Processes, Intent DAG, Blackboard) with subtle, auto-clearing ambient activity dots—never hijacking your active tab or page.
 - **Live Inspectable Multi-Model Subagents & Inter-Agent Peer Mesh:** Parent agents can delegate bounded research or verification work to the same model or any configured cross-provider / cross-model specialist (`spawn_subagent_task`) with full live visibility, expandable interleaved reasoning/tool traces, mid-turn steering (`Steer`), and approval forwarding across IDE Mode, Pure Harness, and Swarm views. Independent chats, sub-agents, and Swarm lanes discover active sibling streams (`list_streams`), pull bounded context digests (`read_stream`), and exchange live mid-turn handoffs (`send` direct or `*` broadcast) with strict workspace confinement, real multi-hop echo-loop caps (`max depth 2`), per-pair rate limits, `<peer_agent_context>` prompt-injection quarantine, and KV-cache prefix preservation.
@@ -69,7 +70,7 @@ Every LLM turn runs directly over **pure HTTP/SSE APIs** (`https://api.lyber.ai/
 
 - **Parallel Read-Only Worker Lanes:** Decompose complex code audits or architecture reviews into `2–4` concurrent read-only lanes, each tracking its own live context window meter, tool execution trace, and throughput stats.
 - **Interactive Inspection, Live Interleaved Trace & Lane Resumption:** Click into any running or completed lane to inspect its chronological interleaved reasoning, tool calls, and peer handoffs live during streaming, steer or resume that specific lane with follow-up prompts, broadcast swarm-scoped updates across active lanes, compare lanes side-by-side, and run context-bounded coordinator synthesis.
-- **Topological Intent Graph & Agent DAG Control:** Synchronized DAG canvas with cycle-safe authoring, live agent node updates (`intent_dag_upsert_node`), automatic layered layout, live node status updates, and 1-click Mermaid / JSON export.
+- **Topological Dual-Graph (Assets Map + Exploration & Findings DAG):** Synchronized DAG canvas with separate **Assets Map** (`endpoint`, `auth_role`) and **Exploration / Hypothesis / Refuted Dead-End / Findings** tracking (`All | Assets | Active | Blocked | Refuted | Findings` filters), cycle-safe authoring, live agent node updates (`intent_dag_upsert_node`), automatic layered layout, and 1-click Mermaid / JSON export.
 
 ### 3. Security Audit, HTTPQL, Telemetry & Policy Workbench
 <table>
@@ -104,7 +105,7 @@ Every LLM turn runs directly over **pure HTTP/SSE APIs** (`https://api.lyber.ai/
 - **SARIF 2.1.0, CycloneDX 1.5 SBOM & Posture Gate:** Ingest and diff external SARIF 2.1.0 runs, generate workspace CycloneDX 1.5 dependency inventories, score findings with an official FIRST.org **CVSS v3.1** calculator, and export executive Markdown, standalone HTML, or SARIF reports.
 
 ### 4. Defense-in-Depth & Operator Safety
-- **Deterministic Rust RoE Scope, Proxy & Scanner Control:** Mediates every outbound HTTP request and scoped tool call against explicit domain/CIDR allow & deny rules (`scope_list_rules`) and a sliding-window RPS ceiling before packets leave the host, with agent-accessible local MITM proxy control (`local_proxy_control`) and RoE-brokered external scanner execution (`run_scanner`) streaming findings live into the workbench.
+- **Deterministic Rust RoE Scope, Proxy & Scanner Control:** Mediates every outbound HTTP request and scoped tool call against explicit domain/CIDR allow & deny rules (`scope_manage_rules`, `scope_list_rules`, `scope_check`), unconditional DNS-rebinding / cloud-metadata SSRF pinning, and a sliding-window RPS ceiling before packets leave the host, with agent-accessible local MITM proxy control (`local_proxy_control`) and RoE-brokered external scanner execution (`run_scanner`) streaming findings live into the workbench.
 - **Zero-Secret Worker Environments:** API keys reside in the OS Keychain / `0600` local vault inside the Rust host process; PTY shells, tool runners, and MCP stdio subprocesses launch with an allowlist-scrubbed environment.
 - **Prompt-Injection Quarantine Envelopes:** External HTTP responses, scanner output, and untrusted repository snippets are isolated inside `<untrusted_target_data>` structural boundaries with closing-tag neutralization.
 - **Hardened Filesystem & Git Confinement:** Canonical symlink-no-follow workspace path confinement, `.git/` & hook/GPG/editor neutralization on Git invocations, and strict zero-CDN offline Content Security Policy.
@@ -117,7 +118,7 @@ Every LLM turn runs directly over **pure HTTP/SSE APIs** (`https://api.lyber.ai/
 
 ## Visual System, Themes & 6-Language Localization
 
-`abliterated.tools` ships with a **Carbon Dark-Grey & Crisp White Mixed Gradient** primary theme family (`Carbon Obsidian` default dark, `Carbon Polar` crisp gallery light, and `Carbon Pure OLED` `#000000`), alongside **Lyber Obsidian** and **Lyber Pure OLED** (warm obsidian & burnished gold) as secondary themes—plus a sanitized **VS Code Theme JSON Importer** and automatic OS language detection across **English (`en`)**, **Español (`es`)**, **中文 (`zh`)**, **한국어 (`ko`)**, **日本語 (`ja`)**, and **Русский (`ru`)** in **Settings → General**. Every theme is verified against automated **WCAG 2.1 AA+** contrast gates across `subtle`, `standard`, and `vivid` accent intensities and `80%–130%` UI zoom.
+`abliterated.tools` ships with a **Flat Matte Carbon** primary theme family (**Carbon Obsidian** `#09090B` seamless matte dark, **Carbon Polar** `#FFFFFF` crisp architectural light, and **Carbon Pure OLED** `#000000`), alongside **Lyber Obsidian** and **Lyber Pure OLED** (warm obsidian & burnished gold) as secondary themes—plus a sanitized **VS Code Theme JSON Importer** and automatic OS language detection (macOS `AppleLanguages` + Windows/system locale) across **English (`en`)**, **Español (`es`)**, **中文 (`zh`)**, **한국어 (`ko`)**, **日本語 (`ja`)**, and **Русский (`ru`)** in **Settings → General**. Every theme is verified against automated **WCAG 2.1 AA+** contrast gates across `subtle`, `standard`, and `vivid` accent intensities and `80%–130%` UI zoom.
 
 <table>
   <tr>
@@ -164,7 +165,7 @@ abliteratedtools/
 │   └── desktop/                 # React 19 + TypeScript + Vite workbench & Tauri v2 shell (src-tauri)
 ├── packages/
 │   ├── contracts/               # Shared TypeScript IPC contracts, schemas & provider presets
-│   └── theme/                   # Carbon (Dark-Grey/White Gradient) & Lyber theme tokens + Monaco/xterm builders
+│   └── theme/                   # Matte Carbon & Lyber theme tokens + Monaco/xterm builders
 ├── crates/
 │   ├── abliterated-agent/       # Pure-API streaming loop, live subagent delegation, Peer Bus, Swarm, Web3 & MCP
 │   ├── abliterated-security/    # RoE Scope Broker, Rust SAST, CycloneDX SBOM, TLS/WSS Proxy, HTTPQL & Repeater

@@ -4,7 +4,7 @@
 use crate::proxy_pool::{
     global_proxy_pool, is_forbidden_proxy_ip, is_loopback_url, sanitize_proxy_error, SelectedProxy,
 };
-use crate::scope::{evaluate_scope, validate_resolved_ips_against_scope, ScopeRule};
+use crate::scope::{evaluate_scope_with_policy, validate_resolved_ips_against_scope, ScopeRule};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -140,6 +140,10 @@ fn shared_repeater_client(insecure_tls: bool) -> Result<&'static reqwest::Client
     Ok(REPEATER_CLIENT.get_or_init(|| built))
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepeaterRequest {
@@ -149,6 +153,8 @@ pub struct RepeaterRequest {
     pub body: Option<String>,
     pub enforce_scope: bool,
     pub scope_rules: Vec<ScopeRule>,
+    #[serde(default = "default_true")]
+    pub mandatory_scope_attestation: bool,
     #[serde(default)]
     pub insecure_tls: bool,
     #[serde(default)]
@@ -181,6 +187,8 @@ pub struct BatchTestRequest {
     pub payloads: Vec<String>,
     pub enforce_scope: bool,
     pub scope_rules: Vec<ScopeRule>,
+    #[serde(default = "default_true")]
+    pub mandatory_scope_attestation: bool,
     #[serde(default)]
     pub insecure_tls: bool,
     #[serde(default)]
@@ -405,6 +413,7 @@ pub async fn run_repeater_batch_with_control(
                 body,
                 enforce_scope: req.enforce_scope,
                 scope_rules: req.scope_rules.clone(),
+                mandatory_scope_attestation: req.mandatory_scope_attestation,
                 insecure_tls: req.insecure_tls,
                 timeout_secs: req.timeout_secs,
             }) => Some(r),
@@ -519,7 +528,11 @@ pub async fn send_repeater_request_with_pool(
     }
 
     let scope_reason = if req.enforce_scope {
-        let decision = evaluate_scope(trimmed_url, &req.scope_rules);
+        let decision = evaluate_scope_with_policy(
+            trimmed_url,
+            &req.scope_rules,
+            req.mandatory_scope_attestation,
+        );
         if !decision.allowed {
             return err_resp(
                 true,
@@ -650,69 +663,63 @@ pub async fn send_repeater_request_with_pool(
                     if let (Some(th), Some(tp)) = (parsed_target.host_str(), parsed_target.port_or_known_default()) {
                         let clean_th = th.trim_start_matches('[').trim_end_matches(']');
                         if clean_th.parse::<IpAddr>().is_err() {
-                            let has_ip_or_cidr_deny = req
-                                .scope_rules
-                                .iter()
-                                .any(|r| r.enabled && r.mode == "deny" && !r.pattern.trim().starts_with('/'));
-                            if has_ip_or_cidr_deny {
-                                let resolved: Vec<SocketAddr> = match tokio::time::timeout(
-                                    Duration::from_secs(4),
-                                    tokio::net::lookup_host((clean_th, tp)),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(iter)) => iter.collect(),
-                                    Ok(Err(e)) => {
-                                        return err_resp(
-                                            true,
-                                            format!("DNS resolution failed while verifying RoE IP/CIDR deny rules: {e}"),
-                                            "Request failed closed: unable to verify resolved target IP against active RoE deny rules".to_string(),
-                                        );
-                                    }
-                                    Err(_) => {
-                                        return err_resp(
-                                            true,
-                                            "DNS resolution timed out while verifying RoE IP/CIDR deny rules".to_string(),
-                                            "Request failed closed: DNS lookup timed out before RoE IP/CIDR deny verification".to_string(),
-                                        );
-                                    }
-                                };
-                                if resolved.is_empty() {
+                            let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+                                Duration::from_secs(4),
+                                tokio::net::lookup_host((clean_th, tp)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(iter)) => iter.collect(),
+                                Ok(Err(e)) => {
                                     return err_resp(
                                         true,
-                                        format!("DNS returned no addresses for '{clean_th}' while verifying RoE IP/CIDR deny rules"),
-                                        "Request failed closed: empty DNS result during RoE IP/CIDR deny verification".to_string(),
+                                        format!("DNS resolution failed during RoE & SSRF verification: {e}"),
+                                        "Request failed closed: unable to verify resolved target IP against active RoE & SSRF rules".to_string(),
                                     );
                                 }
-                                let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
-                                if let Err(deny_reason) =
-                                    validate_resolved_ips_against_scope(&ips, Some(tp), &req.scope_rules)
-                                {
+                                Err(_) => {
                                     return err_resp(
                                         true,
-                                        deny_reason,
-                                        "Request blocked by active RoE Scope Broker (DNS IP check)".to_string(),
+                                        "DNS resolution timed out during RoE & SSRF verification".to_string(),
+                                        "Request failed closed: DNS lookup timed out before RoE & SSRF verification".to_string(),
                                     );
                                 }
-                                let pinned = resolved[0];
-                                match reqwest::Client::builder()
-                                    .no_proxy()
-                                    .resolve(clean_th, pinned)
-                                    .danger_accept_invalid_certs(req.insecure_tls)
-                                    .timeout(eff_timeout)
-                                    .redirect(reqwest::redirect::Policy::none())
-                                    .build()
-                                {
-                                    Ok(c) => {
-                                        pinned_direct_client = Some(c);
-                                    }
-                                    Err(e) => {
-                                        return err_resp(
-                                            true,
-                                            format!("Pinned DNS client build failed: {e}"),
-                                            "Request failed closed: could not pin verified target IP".to_string(),
-                                        );
-                                    }
+                            };
+                            if resolved.is_empty() {
+                                return err_resp(
+                                    true,
+                                    format!("DNS returned no addresses for '{clean_th}' during RoE & SSRF verification"),
+                                    "Request failed closed: empty DNS result during RoE & SSRF verification".to_string(),
+                                );
+                            }
+                            let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
+                            if let Err(deny_reason) =
+                                validate_resolved_ips_against_scope(&ips, Some(tp), &req.scope_rules)
+                            {
+                                return err_resp(
+                                    true,
+                                    deny_reason,
+                                    "Request blocked by active RoE Scope Broker (DNS IP & SSRF check)".to_string(),
+                                );
+                            }
+                            let pinned = resolved[0];
+                            match reqwest::Client::builder()
+                                .no_proxy()
+                                .resolve(clean_th, pinned)
+                                .danger_accept_invalid_certs(req.insecure_tls)
+                                .timeout(eff_timeout)
+                                .redirect(reqwest::redirect::Policy::none())
+                                .build()
+                            {
+                                Ok(c) => {
+                                    pinned_direct_client = Some(c);
+                                }
+                                Err(e) => {
+                                    return err_resp(
+                                        true,
+                                        format!("Pinned DNS client build failed: {e}"),
+                                        "Request failed closed: could not pin verified target IP".to_string(),
+                                    );
                                 }
                             }
                         }
@@ -868,6 +875,7 @@ mod tests {
             body: None,
             enforce_scope: false,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -882,6 +890,7 @@ mod tests {
             body: Some("a".repeat(MAX_REPEATER_REQ_BYTES + 1)),
             enforce_scope: false,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -897,6 +906,7 @@ mod tests {
             payloads: vec!["p".repeat(MAX_BATCH_PAYLOAD_BYTES + 1)],
             enforce_scope: true,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -913,6 +923,7 @@ mod tests {
             payloads: vec!["x".repeat(4_096)],
             enforce_scope: true,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -930,6 +941,7 @@ mod tests {
             payloads: vec!["h".repeat(4_096)],
             enforce_scope: true,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -945,6 +957,7 @@ mod tests {
             payloads: vec!["b".repeat(MAX_BATCH_PAYLOAD_BYTES)],
             enforce_scope: true,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -961,6 +974,7 @@ mod tests {
             payloads: vec!["q".repeat(512)],
             enforce_scope: true,
             scope_rules: Vec::new(),
+            mandatory_scope_attestation: true,
             insecure_tls: false,
             timeout_secs: None,
         })
@@ -982,6 +996,7 @@ mod tests {
                 payloads: vec!["one".into(), "two".into()],
                 enforce_scope: true,
                 scope_rules: Vec::new(),
+                mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
             },

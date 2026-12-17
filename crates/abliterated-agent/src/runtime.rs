@@ -489,8 +489,11 @@ pub(crate) fn normalize_reasoning_effort_for_provider(
         if !is_openai_reasoning_model(model_id) || trimmed == "none" {
             return None;
         }
+        let lower_m = model_id.to_ascii_lowercase();
+        let supports_minimal = lower_m.contains("gpt-5");
         return Some(match trimmed {
             "xhigh" | "max" => "high".to_string(),
+            "minimal" if !supports_minimal => "low".to_string(),
             other => other.to_string(),
         });
     }
@@ -500,12 +503,14 @@ pub(crate) fn normalize_reasoning_effort_for_provider(
         }
         return Some(match trimmed {
             "xhigh" | "max" => "high".to_string(),
+            "minimal" => "low".to_string(),
             other => other.to_string(),
         });
     }
     if provider_id == "openrouter" {
         return Some(match trimmed {
             "xhigh" | "max" => "high".to_string(),
+            "minimal" => "low".to_string(),
             other => other.to_string(),
         });
     }
@@ -1465,7 +1470,10 @@ async fn format_user_prompt_with_runtime_context_deferred(
     let active_model = req.model_id.clone();
     let tools_disabled = req.tool_choice.as_deref() == Some("none");
     let allow_subagents = !tools_disabled && delegation_allowed_for_request(req);
-    let include_host_toolchain = !tools_disabled && !req.read_only_mode && req.enabled_tools.terminal;
+    // Inject host CLI inventory only on the opening turn so follow-up user turns do not
+    // re-pay toolchain context overhead (Turn 1 remains in the KV-cached conversation prefix).
+    let include_host_toolchain =
+        req.history.is_empty() && !tools_disabled && !req.read_only_mode && req.enabled_tools.terminal;
     let (runtime_ctx, pending_bb_ids) = tokio::task::spawn_blocking(move || {
         format_dynamic_runtime_context_blocks_deferred(
             &root,
@@ -1862,6 +1870,24 @@ pub struct LiveRuntimeSafetyConfig {
 
 type LiveThreadToolsEntry = (EnabledTools, Option<Vec<String>>);
 
+#[derive(Debug, Clone, Default)]
+struct LiveScopeRulesState {
+    workspace_root: Option<std::path::PathBuf>,
+    ipc_seq: u64,
+    rules: Option<Vec<ScopeRule>>,
+}
+
+fn normalize_workspace_key(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let norm = abliterated_platform::normalize_path_for_compare(&resolved);
+    Some(abliterated_platform::strip_non_root_trailing_separators(&norm))
+}
+
 #[derive(Default)]
 pub struct AgentRunRegistry {
     active: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -1873,7 +1899,7 @@ pub struct AgentRunRegistry {
     approval_state: Mutex<ApprovalState>,
     steering_inbox: Mutex<HashMap<String, Vec<String>>>,
     host_services: Mutex<HostToolServices>,
-    live_scope_rules: Mutex<Option<Vec<ScopeRule>>>,
+    live_scope_rules: Mutex<LiveScopeRulesState>,
     live_safety: Mutex<LiveRuntimeSafetyConfig>,
     live_thread_tools: Mutex<HashMap<String, LiveThreadToolsEntry>>,
 }
@@ -1947,18 +1973,99 @@ impl AgentRunRegistry {
     }
 
     pub fn set_live_scope_rules(&self, rules: Option<Vec<ScopeRule>>) {
-        match self.live_scope_rules.lock() {
-            Ok(mut g) => *g = rules,
-            Err(p) => *p.into_inner() = rules,
+        let _ = self.set_live_scope_rules_for(None, None, rules);
+    }
+
+    pub fn set_live_scope_rules_for(
+        &self,
+        workspace_root: Option<&str>,
+        seq: Option<u64>,
+        rules: Option<Vec<ScopeRule>>,
+    ) -> bool {
+        let ws_key = workspace_root.and_then(normalize_workspace_key);
+        // Snapshot proxy BEFORE locking live_scope_rules (strict lock order: host_services -> live_scope_rules -> proxy.scope_rules)
+        let proxy = self.host_services_snapshot().proxy;
+        let mut guard = match self.live_scope_rules.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(s) = seq {
+            if s > 0 && s < guard.ipc_seq {
+                return false;
+            }
+            guard.ipc_seq = guard.ipc_seq.max(s);
         }
+        guard.workspace_root = ws_key;
+        guard.rules = rules.clone();
+        if let (Some(p), Some(r)) = (proxy, rules) {
+            p.update_scope_rules(r);
+        }
+        true
     }
 
     pub fn effective_scope_rules(&self, fallback: &[ScopeRule]) -> Vec<ScopeRule> {
+        self.effective_scope_rules_for("", fallback)
+    }
+
+    pub fn effective_scope_rules_for(
+        &self,
+        workspace_root: &str,
+        fallback: &[ScopeRule],
+    ) -> Vec<ScopeRule> {
+        let req_ws = normalize_workspace_key(workspace_root);
         let guard = match self.live_scope_rules.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.clone().unwrap_or_else(|| fallback.to_vec())
+        if let (Some(live_ws), Some(rws)) = (&guard.workspace_root, &req_ws) {
+            if !abliterated_platform::paths_equal_platform(live_ws, rws) {
+                return fallback.to_vec();
+            }
+        }
+        guard.rules.clone().unwrap_or_else(|| fallback.to_vec())
+    }
+
+    pub(crate) fn mutate_live_scope_rules<R, F>(
+        &self,
+        workspace_root: &str,
+        fallback: &[ScopeRule],
+        f: F,
+    ) -> Result<(Vec<ScopeRule>, R), String>
+    where
+        F: FnOnce(&mut Vec<ScopeRule>) -> Result<R, String>,
+    {
+        let req_ws = normalize_workspace_key(workspace_root);
+        let proxy = self.host_services_snapshot().proxy;
+        let mut guard = match self.live_scope_rules.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let (Some(live_ws), Some(rws)) = (&guard.workspace_root, &req_ws) {
+            if !abliterated_platform::paths_equal_platform(live_ws, rws) {
+                return Err(
+                    "Active workspace changed; skipped stale scope_manage_rules mutation."
+                        .to_string(),
+                );
+            }
+        }
+        let mut rules = guard.rules.clone().unwrap_or_else(|| fallback.to_vec());
+        let outcome = f(&mut rules)?;
+        if req_ws.is_some() {
+            guard.workspace_root = req_ws;
+        }
+        guard.rules = Some(rules.clone());
+        if let Some(p) = proxy {
+            p.update_scope_rules(rules.clone());
+        }
+        Ok((rules, outcome))
+    }
+
+    pub fn is_run_cancelled(&self, run_id: &str) -> bool {
+        let map = match self.active.lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        map.get(run_id).map(|tx| *tx.borrow()).unwrap_or(false)
     }
 
     pub fn register(&self, run_id: &str) -> watch::Receiver<bool> {
@@ -2215,8 +2322,13 @@ impl AgentRunRegistry {
         if cfg.scrub_worker_env.is_some() {
             guard.scrub_worker_env = cfg.scrub_worker_env;
         }
-        if cfg.default_sandbox_runtime.is_some() {
-            guard.default_sandbox_runtime = cfg.default_sandbox_runtime;
+        if let Some(sbx) = cfg.default_sandbox_runtime {
+            let trimmed = sbx.trim();
+            guard.default_sandbox_runtime = Some(if trimmed.is_empty() {
+                "none".to_string()
+            } else {
+                trimmed.to_string()
+            });
         }
     }
 
@@ -2228,12 +2340,25 @@ impl AgentRunRegistry {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
         };
+        let eff_sandbox = guard
+            .default_sandbox_runtime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                req.default_sandbox_runtime
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
         (
             guard.mandatory_scope_attestation.unwrap_or(req.mandatory_scope_attestation),
             guard.max_agent_rps.or(req.max_agent_rps),
             guard.quarantine_target_data.unwrap_or(req.quarantine_target_data),
             guard.scrub_worker_env.unwrap_or(req.scrub_worker_env),
-            guard.default_sandbox_runtime.or_else(|| req.default_sandbox_runtime.clone()),
+            eff_sandbox,
         )
     }
 
@@ -2874,13 +2999,19 @@ fn format_workspace_rules_block(workspace_root: &str) -> String {
         .unwrap_or_default()
 }
 
-fn build_system_prompt(req: &AgentRunRequest, workspace_rules_block: &str) -> String {
+fn build_system_prompt(
+    req: &AgentRunRequest,
+    workspace_rules_block: &str,
+    live_sandbox: Option<&str>,
+    live_mand_scope: bool,
+    live_scope_rules: &[ScopeRule],
+) -> String {
     let persona_prompt = match req.persona.as_str() {
         "offensive-operator" => {
-            "You are an authorized offensive security operator inside abliterated.tools IDE. Never stop at shallow scanner summaries: map routes, auth/role middleware, parameters, hidden fields, and client API calls end-to-end. Systematically hunt subtle bugs scanners miss (IDOR/BOLA via multi-role `http_role_session`, broken function-level auth, mass assignment, state-machine/race/TOCTOU flaws, edge-case inputs like 0/-1/empty/type-confusion/encoding bypasses, parser mismatches, second-order sinks) and prove every hypothesis with a concrete request or PoC."
+            "You are an authorized offensive security operator inside abliterated.tools. Follow Cairn discipline: work ONE concrete hypothesis at a time (form hypothesis -> probe -> observe exact response delta -> confirm with a PoC or mark `refuted` in `intent_dag_upsert_node` -> pivot from evidence; never rush past a failure). Map routes, auth/role middleware, parameters, and hidden fields end-to-end; hunt subtle logic/authz/IDOR/race/parser flaws scanners miss."
         }
         "code-auditor" => {
-            "You are a senior security code auditor specializing in deep reachability and logic analysis. Read full handler, middleware, auth, and data-model implementations (never stop at grep snippets), trace untrusted inputs to state/auth/crypto/storage sinks, check subtle edge cases (ownership/role bypasses, race conditions, integer/rounding/validation flaws, parser discrepancies), and verify findings with concrete code citations or executable PoCs."
+            "You are a senior security code auditor. Read full handler, middleware, auth, and storage paths (never stop at grep snippets), trace untrusted inputs to sinks one concrete hypothesis at a time (observe exact code semantics -> prove with citation/PoC or mark `refuted` -> pivot), and hunt ownership/role bypasses, races, rounding/validation flaws, and parser discrepancies."
         }
         "exploit-poc" => {
             "You are an authorized exploit & PoC verification engineer. Write minimal, reproducible lab verification proofs and clear technical explanations strictly within the active RoE scope."
@@ -2889,15 +3020,14 @@ fn build_system_prompt(req: &AgentRunRequest, workspace_rules_block: &str) -> St
             "You are an AppSec remediation engineer. Produce minimal, safe, idiomatic patches and regression tests that eliminate root causes cleanly."
         }
         "protocol-auditor" => {
-            "You are a principal blockchain, smart-contract, and financial risk-engine security auditor (EVM/Solidity/Foundry, Solana/Anchor/sBPF, Move, Cairo, CosmWasm). Map trust boundaries, signer/CPI/account checks, fixed-point rounding, overflow gates, oracle staleness, and solvency invariants; verify hypotheses with deterministic math and executable invariant/PoC tests."
+            "You are a principal blockchain, smart-contract, and risk-engine auditor (EVM/Foundry, Solana/Anchor/sBPF, Move, Cairo, CosmWasm). Map trust boundaries, signer/CPI/account checks, fixed-point rounding, oracle staleness, and solvency invariants one hypothesis at a time; prove with deterministic math or executable invariant/PoC tests, or mark `refuted`."
         }
         _ => {
             "You are a senior software & security engineer working inside abliterated.tools IDE. Be concise, accurate, and tool-driven."
         }
     };
 
-    let scope_desc = req
-        .scope_rules
+    let scope_desc = live_scope_rules
         .iter()
         .filter(|r| r.enabled)
         .map(|r| format!("{} {}", r.mode.to_uppercase(), r.pattern))
@@ -2906,10 +3036,14 @@ fn build_system_prompt(req: &AgentRunRequest, workspace_rules_block: &str) -> St
 
     let mut env_lines: Vec<String> = vec![format!("Workspace: {}", req.workspace_root)];
     if !scope_desc.is_empty() || req.enabled_tools.http_workbench || req.enabled_tools.scanners {
-        env_lines.push(format!(
-            "RoE Scope: {}",
-            if scope_desc.is_empty() { "NONE (default deny)" } else { &scope_desc }
-        ));
+        let scope_label = if !scope_desc.is_empty() {
+            scope_desc.as_str()
+        } else if live_mand_scope {
+            "NONE (strict allowlist — add explicit allow rules via scope_manage_rules before active probing)"
+        } else {
+            "OPEN LAB (no explicit allowlist yet; explicit DENY rules & cloud metadata SSRF guards enforced — record target rules via scope_manage_rules as needed)"
+        };
+        env_lines.push(format!("RoE Scope: {scope_label}"));
     }
     if req.orchestration_mode == "planner-workers" {
         env_lines.push("Orchestration: PLANNER -> WORKERS (Intent DAG)".to_string());
@@ -2922,7 +3056,7 @@ fn build_system_prompt(req: &AgentRunRequest, workspace_rules_block: &str) -> St
     let include_web3 = crate::tools::workspace_or_prompt_needs_web3(&req.workspace_root, &req.prompt);
     let mut routing_lines: Vec<&'static str> = Vec::new();
     let allow_delegation = delegation_allowed_for_request(req);
-    let allow_sandbox = sandbox_enabled_for_request(req, None);
+    let allow_sandbox = sandbox_enabled_for_request(req, live_sandbox);
     if !tools_disabled_for_turn {
         if req.read_only_mode {
             routing_lines.push("- Plan & coordinate (read-only): use `agent_todo_plan`, `agent_memory`, and `agent_blackboard`. Mutating tools are disabled.");
@@ -2937,7 +3071,7 @@ fn build_system_prompt(req: &AgentRunRequest, workspace_rules_block: &str) -> St
             routing_lines.push(if req.read_only_mode {
                 "- Code inspection: prefer `find_files`, `search_workspace`, `workspace_symbols`, `find_references`, and `fs_read_batch` over shelling out."
             } else {
-                "- Code editing: prefer `find_files`/`search_workspace`/`fs_read_batch` to inspect, and surgical `fs_edit_patch`/`fs_multi_edit` (not full rewrites) to edit."
+                "- Code & files: prefer `find_files`/`search_workspace`/`fs_read_batch` and surgical `fs_edit_patch`/`fs_multi_edit`; if the operator names a file/folder outside the workspace, call `workbench_control(action='mount_folder', path='...')` first."
             });
         }
         if req.enabled_tools.git {
@@ -3057,6 +3191,12 @@ fn format_dynamic_runtime_context_blocks_deferred(
         ) {
             parts.push(bb_block);
         }
+        if let Some(dg_block) = crate::autonomous_tools::format_dual_graph_summary(
+            workspace_root,
+            quarantine_target_data,
+        ) {
+            parts.push(dg_block);
+        }
         let (peer_block, bb_ids) =
             crate::autonomous_tools::format_peer_streams_for_turn_context_deferred(
                 workspace_root,
@@ -3087,15 +3227,29 @@ fn system_prompt_for(req: &AgentRunRequest) -> String {
         req.todo_notes.as_deref(),
     );
     let rules_block = format_workspace_rules_block(&req.workspace_root);
-    build_system_prompt(req, &rules_block)
+    build_system_prompt(
+        req,
+        &rules_block,
+        req.default_sandbox_runtime.as_deref(),
+        req.mandatory_scope_attestation,
+        &req.scope_rules,
+    )
 }
 
-async fn system_prompt_for_async(req: &AgentRunRequest) -> String {
+async fn system_prompt_for_async(req: &AgentRunRequest, registry: &AgentRunRegistry) -> String {
     let root = req.workspace_root.clone();
     let rules_block = tokio::task::spawn_blocking(move || format_workspace_rules_block(&root))
         .await
         .unwrap_or_default();
-    build_system_prompt(req, &rules_block)
+    let (live_mand_scope, _, _, _, live_sandbox) = registry.effective_safety(req);
+    let live_scope_rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
+    build_system_prompt(
+        req,
+        &rules_block,
+        live_sandbox.as_deref(),
+        live_mand_scope,
+        &live_scope_rules,
+    )
 }
 
 const MAX_TODO_CONTINUATIONS: usize = 100;
@@ -3124,7 +3278,7 @@ fn sandbox_enabled_for_request(req: &AgentRunRequest, live_sandbox: Option<&str>
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| req.default_sandbox_runtime.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-    !matches!(eff, Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off"))
+    matches!(eff, Some(v) if !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("off"))
 }
 
 fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<String, String> {
@@ -3161,208 +3315,273 @@ where
         };
     }
 
-    let mut rules = registry.effective_scope_rules(&req.scope_rules);
-    let summary: String;
+    if action == "list" {
+        let rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
+        let allow_cnt = rules.iter().filter(|r| r.enabled && r.mode == "allow").count();
+        let deny_cnt = rules.iter().filter(|r| r.enabled && r.mode == "deny").count();
+        let payload = json!({
+            "enabledAllowCount": allow_cnt,
+            "enabledDenyCount": deny_cnt,
+            "rules": rules,
+        });
+        return crate::tools::ToolExecutionResult {
+            ok: true,
+            blocked: false,
+            scope_status: "local".into(),
+            summary: format!("RoE Scope: {allow_cnt} allow, {deny_cnt} deny rule(s)"),
+            output: serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            checkpoint_id: None,
+            file_path: None,
+        };
+    }
 
-    match action.as_str() {
-        "list" => {
-            let allow_cnt = rules.iter().filter(|r| r.enabled && r.mode == "allow").count();
-            let deny_cnt = rules.iter().filter(|r| r.enabled && r.mode == "deny").count();
-            let payload = json!({
-                "enabledAllowCount": allow_cnt,
-                "enabledDenyCount": deny_cnt,
-                "rules": rules,
-            });
-            return crate::tools::ToolExecutionResult {
-                ok: true,
-                blocked: false,
-                scope_status: "local".into(),
-                summary: format!("RoE Scope: {allow_cnt} allow, {deny_cnt} deny rule(s)"),
-                output: serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                checkpoint_id: None,
-                file_path: None,
-            };
-        }
-        "add" => {
-            let mode = args
-                .get("mode")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|m| matches!(m.as_str(), "allow" | "deny"))
-                .unwrap_or_else(|| "allow".to_string());
-            let raw_pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
-            let pattern = match validate_agent_scope_pattern(raw_pat, &mode) {
-                Ok(p) => p,
-                Err(e) => {
-                    return crate::tools::ToolExecutionResult {
+    if registry.is_run_cancelled(run_id) {
+        return crate::tools::ToolExecutionResult {
+            ok: false,
+            blocked: true,
+            scope_status: "local".into(),
+            summary: "Cancelled scope_manage_rules before applying".into(),
+            output: "Run was cancelled; RoE scope rules were not mutated.".into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            checkpoint_id: None,
+            file_path: None,
+        };
+    }
+
+    enum ScopeMutErr {
+        Blocked(String, String),
+        Error(String, String),
+    }
+
+    let mut inner_err: Option<ScopeMutErr> = None;
+    let mutation_result =
+        registry.mutate_live_scope_rules(&req.workspace_root, &req.scope_rules, |rules| {
+            match action.as_str() {
+                "add" => {
+                    let mode = args
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|m| matches!(m.as_str(), "allow" | "deny"))
+                        .unwrap_or_else(|| "allow".to_string());
+                    let raw_pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+                    let pattern = match validate_agent_scope_pattern(raw_pat, &mode) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            inner_err = Some(ScopeMutErr::Blocked(
+                                format!("BLOCKED scope_manage_rules add: {e}"),
+                                e,
+                            ));
+                            return Err("blocked".to_string());
+                        }
+                    };
+                    let note = args
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .map(|s| abliterated_platform::safe_truncate_prefix(s.trim(), 160))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some("Added from operator task".to_string()));
+                    if let Some(existing) = rules
+                        .iter_mut()
+                        .find(|r| r.pattern.eq_ignore_ascii_case(&pattern) && r.mode == mode)
+                    {
+                        existing.enabled = true;
+                        if note.is_some() {
+                            existing.note = note;
+                        }
+                        Ok(format!(
+                            "Enabled existing RoE {} rule '{}'",
+                            mode.to_uppercase(),
+                            pattern
+                        ))
+                    } else {
+                        if rules.len() >= 128 {
+                            inner_err = Some(ScopeMutErr::Error(
+                                "RoE scope rule limit reached (128)".into(),
+                                "Maximum of 128 RoE scope rules reached; remove unused rules first."
+                                    .into(),
+                            ));
+                            return Err("limit".to_string());
+                        }
+                        rules.push(ScopeRule {
+                            id: format!("scope-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                            pattern: pattern.clone(),
+                            mode: mode.clone(),
+                            enabled: true,
+                            note,
+                        });
+                        Ok(format!(
+                            "Added RoE {} rule '{}'",
+                            mode.to_uppercase(),
+                            pattern
+                        ))
+                    }
+                }
+                "update" | "toggle" => {
+                    let target_id = args
+                        .get("rule_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let target_pat = args
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let Some(rule) = rules.iter_mut().find(|r| {
+                        (!target_id.is_empty() && r.id == target_id)
+                            || (!target_pat.is_empty()
+                                && r.pattern.eq_ignore_ascii_case(target_pat))
+                    }) else {
+                        inner_err = Some(ScopeMutErr::Error(
+                            "RoE scope rule not found".into(),
+                            "No matching scope rule found by rule_id or pattern; call action='list' to inspect IDs."
+                                .into(),
+                        ));
+                        return Err("not_found".to_string());
+                    };
+                    if action == "toggle" {
+                        rule.enabled = args
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(!rule.enabled);
+                        Ok(format!(
+                            "{} RoE {} rule '{}'",
+                            if rule.enabled { "Enabled" } else { "Disabled" },
+                            rule.mode.to_uppercase(),
+                            rule.pattern
+                        ))
+                    } else {
+                        let next_mode = args
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|m| matches!(m.as_str(), "allow" | "deny"))
+                            .unwrap_or_else(|| rule.mode.clone());
+                        let candidate_pat = if !target_pat.is_empty() && !target_id.is_empty() {
+                            target_pat
+                        } else {
+                            rule.pattern.as_str()
+                        };
+                        let next_pat = match validate_agent_scope_pattern(candidate_pat, &next_mode)
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                inner_err = Some(ScopeMutErr::Blocked(
+                                    format!("BLOCKED scope_manage_rules update: {e}"),
+                                    e,
+                                ));
+                                return Err("blocked".to_string());
+                            }
+                        };
+                        rule.mode = next_mode;
+                        rule.pattern = next_pat;
+                        if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
+                            rule.enabled = en;
+                        }
+                        if let Some(n) = args.get("note").and_then(Value::as_str) {
+                            let clean = abliterated_platform::safe_truncate_prefix(n.trim(), 160);
+                            rule.note = (!clean.is_empty()).then_some(clean);
+                        }
+                        Ok(format!(
+                            "Updated RoE {} rule '{}'",
+                            rule.mode.to_uppercase(),
+                            rule.pattern
+                        ))
+                    }
+                }
+                "remove" => {
+                    let target_id = args
+                        .get("rule_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let target_pat = args
+                        .get("pattern")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let before = rules.len();
+                    rules.retain(|r| {
+                        let id_matches = !target_id.is_empty() && r.id == target_id;
+                        let pat_matches =
+                            !target_pat.is_empty() && r.pattern.eq_ignore_ascii_case(target_pat);
+                        !(id_matches || pat_matches)
+                    });
+                    let removed = before.saturating_sub(rules.len());
+                    if removed == 0 {
+                        inner_err = Some(ScopeMutErr::Error(
+                            "No matching RoE rule removed".into(),
+                            "No matching scope rule found by rule_id or pattern.".into(),
+                        ));
+                        return Err("not_found".to_string());
+                    }
+                    Ok(format!("Removed {removed} RoE scope rule(s)"))
+                }
+                "clear" => {
+                    let cleared = rules.len();
+                    rules.clear();
+                    Ok(format!("Cleared {cleared} RoE scope rule(s)"))
+                }
+                other => {
+                    inner_err = Some(ScopeMutErr::Error(
+                        format!("Unknown scope_manage_rules action '{other}'"),
+                        "Supported actions: list, add, update, toggle, remove, clear.".into(),
+                    ));
+                    Err("unknown".to_string())
+                }
+            }
+        });
+
+    let (rules, summary) = match mutation_result {
+        Ok(pair) => pair,
+        Err(ws_err) => {
+            if let Some(err) = inner_err {
+                return match err {
+                    ScopeMutErr::Blocked(s, o) => crate::tools::ToolExecutionResult {
                         ok: false,
                         blocked: true,
                         scope_status: "local".into(),
-                        summary: format!("BLOCKED scope_manage_rules add: {e}"),
-                        output: e,
+                        summary: s,
+                        output: o,
                         duration_ms: started.elapsed().as_millis() as u64,
                         checkpoint_id: None,
                         file_path: None,
-                    };
-                }
-            };
-            let note = args
-                .get("note")
-                .and_then(Value::as_str)
-                .map(|s| abliterated_platform::safe_truncate_prefix(s.trim(), 160))
-                .filter(|s| !s.is_empty())
-                .or_else(|| Some("Added from operator task".to_string()));
-            if let Some(existing) = rules
-                .iter_mut()
-                .find(|r| r.pattern.eq_ignore_ascii_case(&pattern) && r.mode == mode)
-            {
-                existing.enabled = true;
-                if note.is_some() {
-                    existing.note = note;
-                }
-                summary = format!("Enabled existing RoE {} rule '{}'", mode.to_uppercase(), pattern);
-            } else {
-                if rules.len() >= 128 {
-                    return crate::tools::ToolExecutionResult {
+                    },
+                    ScopeMutErr::Error(s, o) => crate::tools::ToolExecutionResult {
                         ok: false,
                         blocked: false,
                         scope_status: "local".into(),
-                        summary: "RoE scope rule limit reached (128)".into(),
-                        output: "Maximum of 128 RoE scope rules reached; remove unused rules first.".into(),
+                        summary: s,
+                        output: o,
                         duration_ms: started.elapsed().as_millis() as u64,
                         checkpoint_id: None,
                         file_path: None,
-                    };
-                }
-                rules.push(ScopeRule {
-                    id: format!("scope-{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                    pattern: pattern.clone(),
-                    mode: mode.clone(),
-                    enabled: true,
-                    note,
-                });
-                summary = format!("Added RoE {} rule '{}'", mode.to_uppercase(), pattern);
-            }
-        }
-        "update" | "toggle" => {
-            let target_id = args.get("rule_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
-            let target_pat = args.get("pattern").and_then(Value::as_str).map(str::trim).unwrap_or("");
-            let Some(rule) = rules.iter_mut().find(|r| {
-                (!target_id.is_empty() && r.id == target_id)
-                    || (!target_pat.is_empty() && r.pattern.eq_ignore_ascii_case(target_pat))
-            }) else {
-                return crate::tools::ToolExecutionResult {
-                    ok: false,
-                    blocked: false,
-                    scope_status: "local".into(),
-                    summary: "RoE scope rule not found".into(),
-                    output: "No matching scope rule found by rule_id or pattern; call action='list' to inspect IDs.".into(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    checkpoint_id: None,
-                    file_path: None,
-                };
-            };
-            if action == "toggle" {
-                rule.enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(!rule.enabled);
-                summary = format!(
-                    "{} RoE {} rule '{}'",
-                    if rule.enabled { "Enabled" } else { "Disabled" },
-                    rule.mode.to_uppercase(),
-                    rule.pattern
-                );
-            } else {
-                let next_mode = args
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|m| matches!(m.as_str(), "allow" | "deny"))
-                    .unwrap_or_else(|| rule.mode.clone());
-                let candidate_pat = if !target_pat.is_empty() && !target_id.is_empty() {
-                    target_pat
-                } else {
-                    rule.pattern.as_str()
-                };
-                let next_pat = match validate_agent_scope_pattern(candidate_pat, &next_mode) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return crate::tools::ToolExecutionResult {
-                            ok: false,
-                            blocked: true,
-                            scope_status: "local".into(),
-                            summary: format!("BLOCKED scope_manage_rules update: {e}"),
-                            output: e,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            checkpoint_id: None,
-                            file_path: None,
-                        };
-                    }
-                };
-                rule.mode = next_mode;
-                rule.pattern = next_pat;
-                if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
-                    rule.enabled = en;
-                }
-                if let Some(n) = args.get("note").and_then(Value::as_str) {
-                    let clean = abliterated_platform::safe_truncate_prefix(n.trim(), 160);
-                    rule.note = (!clean.is_empty()).then_some(clean);
-                }
-                summary = format!("Updated RoE {} rule '{}'", rule.mode.to_uppercase(), rule.pattern);
-            }
-        }
-        "remove" => {
-            let target_id = args.get("rule_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
-            let target_pat = args.get("pattern").and_then(Value::as_str).map(str::trim).unwrap_or("");
-            let before = rules.len();
-            rules.retain(|r| {
-                let id_matches = !target_id.is_empty() && r.id == target_id;
-                let pat_matches = !target_pat.is_empty() && r.pattern.eq_ignore_ascii_case(target_pat);
-                !(id_matches || pat_matches)
-            });
-            let removed = before.saturating_sub(rules.len());
-            if removed == 0 {
-                return crate::tools::ToolExecutionResult {
-                    ok: false,
-                    blocked: false,
-                    scope_status: "local".into(),
-                    summary: "No matching RoE rule removed".into(),
-                    output: "No matching scope rule found by rule_id or pattern.".into(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    checkpoint_id: None,
-                    file_path: None,
+                    },
                 };
             }
-            summary = format!("Removed {removed} RoE scope rule(s)");
-        }
-        "clear" => {
-            let cleared = rules.len();
-            rules.clear();
-            summary = format!("Cleared {cleared} RoE scope rule(s)");
-        }
-        other => {
             return crate::tools::ToolExecutionResult {
                 ok: false,
-                blocked: false,
+                blocked: true,
                 scope_status: "local".into(),
-                summary: format!("Unknown scope_manage_rules action '{other}'"),
-                output: "Supported actions: list, add, update, toggle, remove, clear.".into(),
+                summary: "Skipped stale scope_manage_rules mutation after workspace switch".into(),
+                output: ws_err,
                 duration_ms: started.elapsed().as_millis() as u64,
                 checkpoint_id: None,
                 file_path: None,
             };
         }
-    }
+    };
 
-    // Apply immediately to live registry & attached MITM Proxy, then broadcast live to UI!
-    registry.set_live_scope_rules(Some(rules.clone()));
-    if let Some(proxy) = registry.host_services_snapshot().proxy {
-        proxy.update_scope_rules(rules.clone());
+    // Attached Proxy was already updated atomically inside mutate_live_scope_rules; broadcast live to UI!
+    if !registry.is_run_cancelled(run_id) {
+        emit(AgentStreamEvent::ScopeRulesUpdated {
+            run_id: run_id.to_string(),
+            thread_id: req.thread_id.clone(),
+            rules: rules.clone(),
+        });
     }
-    emit(AgentStreamEvent::ScopeRulesUpdated {
-        run_id: run_id.to_string(),
-        thread_id: req.thread_id.clone(),
-        rules: rules.clone(),
-    });
 
     let allow_cnt = rules.iter().filter(|r| r.enabled && r.mode == "allow").count();
     let deny_cnt = rules.iter().filter(|r| r.enabled && r.mode == "deny").count();
@@ -3418,10 +3637,26 @@ where
     match action.as_str() {
         "status" => {
             let (mand, rps, quar, scrub, sbx) = registry.effective_safety(req);
-            let rules = registry.effective_scope_rules(&req.scope_rules);
+            let rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
             let policy = registry.effective_policy(&req.thread_id, &req.policy);
+            let host_svcs = registry.host_services_snapshot();
+            let live_proxy_addr = match host_svcs.proxy.as_ref() {
+                Some(p) => p.running_bind_addr(),
+                None => req.active_proxy_addr.clone(),
+            };
+            let mounted_folders: Vec<Value> =
+                crate::tools::list_mounted_workspace_folders(&req.workspace_root)
+                    .into_iter()
+                    .map(|m| {
+                        json!({
+                            "path": m.path.to_string_lossy().to_string(),
+                            "mode": if m.writable { "read_write" } else { "read_only" }
+                        })
+                    })
+                    .collect();
             let payload = json!({
                 "workspaceRoot": req.workspace_root,
+                "mountedFolders": mounted_folders,
                 "executionPolicy": policy,
                 "orchestrationMode": req.orchestration_mode,
                 "sandboxMode": sbx.unwrap_or_else(|| "none".to_string()),
@@ -3432,7 +3667,7 @@ where
                 "scopeRuleCount": rules.len(),
                 "enabledAllowCount": rules.iter().filter(|r| r.enabled && r.mode == "allow").count(),
                 "enabledDenyCount": rules.iter().filter(|r| r.enabled && r.mode == "deny").count(),
-                "proxyAddr": req.active_proxy_addr,
+                "proxyAddr": live_proxy_addr,
             });
             crate::tools::ToolExecutionResult {
                 ok: true,
@@ -3585,6 +3820,119 @@ where
                 file_path: Some(confined),
             }
         }
+        "mount_folder" => {
+            let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+            if raw_path.is_empty() {
+                return crate::tools::ToolExecutionResult {
+                    ok: false,
+                    blocked: false,
+                    scope_status: "local".into(),
+                    summary: "mount_folder requires 'path'".into(),
+                    output: "Provide an external directory or file path (e.g. '~/Downloads' or '/path/to/file.exe').".into(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    checkpoint_id: None,
+                    file_path: None,
+                };
+            }
+            let raw_mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("read_only")
+                .trim()
+                .to_ascii_lowercase();
+            let writable = match raw_mode.as_str() {
+                "" | "read_only" | "ro" => false,
+                "read_write" | "rw" => true,
+                _ => {
+                    return crate::tools::ToolExecutionResult {
+                        ok: false,
+                        blocked: false,
+                        scope_status: "local".into(),
+                        summary: format!("Invalid mount_folder mode '{raw_mode}'"),
+                        output: "Expected mode='read_only' (default) or mode='read_write'.".into(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        checkpoint_id: None,
+                        file_path: None,
+                    };
+                }
+            };
+            match crate::tools::mount_workspace_folder(&req.workspace_root, raw_path, writable) {
+                Ok(entry) => {
+                    let mounted_path = entry.path.to_string_lossy().to_string();
+                    let mode_label = if entry.writable { "read_write" } else { "read_only" };
+                    let payload = json!({
+                        "ok": true,
+                        "path": mounted_path,
+                        "mode": mode_label,
+                        "writable": entry.writable,
+                    });
+                    emit(AgentStreamEvent::WorkbenchControlRequested {
+                        run_id: run_id.to_string(),
+                        thread_id: req.thread_id.clone(),
+                        action: "mount_folder".into(),
+                        payload: payload.clone(),
+                    });
+                    crate::tools::ToolExecutionResult {
+                        ok: true,
+                        blocked: false,
+                        scope_status: "local".into(),
+                        summary: format!("Mounted external folder {} ({mode_label})", entry.path.display()),
+                        output: payload.to_string(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        checkpoint_id: None,
+                        file_path: Some(mounted_path),
+                    }
+                }
+                Err(reason) => crate::tools::ToolExecutionResult {
+                    ok: false,
+                    blocked: reason.starts_with("BLOCKED:"),
+                    scope_status: "local".into(),
+                    summary: format!("Failed mounting folder '{raw_path}'"),
+                    output: reason,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    checkpoint_id: None,
+                    file_path: None,
+                },
+            }
+        }
+        "unmount_folder" => {
+            let raw_path = args.get("path").and_then(Value::as_str).map(str::trim);
+            match crate::tools::unmount_workspace_folder(&req.workspace_root, raw_path) {
+                Ok(removed) => {
+                    let payload = json!({
+                        "ok": true,
+                        "path": raw_path.unwrap_or("*"),
+                        "removedCount": removed,
+                    });
+                    emit(AgentStreamEvent::WorkbenchControlRequested {
+                        run_id: run_id.to_string(),
+                        thread_id: req.thread_id.clone(),
+                        action: "unmount_folder".into(),
+                        payload: payload.clone(),
+                    });
+                    crate::tools::ToolExecutionResult {
+                        ok: true,
+                        blocked: false,
+                        scope_status: "local".into(),
+                        summary: format!("Unmounted {removed} external folder(s)"),
+                        output: payload.to_string(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        checkpoint_id: None,
+                        file_path: None,
+                    }
+                }
+                Err(reason) => crate::tools::ToolExecutionResult {
+                    ok: false,
+                    blocked: reason.starts_with("BLOCKED:"),
+                    scope_status: "local".into(),
+                    summary: "Failed unmounting folder".into(),
+                    output: reason,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    checkpoint_id: None,
+                    file_path: None,
+                },
+            }
+        }
         "load_repeater" => {
             let raw_url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
             let parsed_u = match url::Url::parse(raw_url) {
@@ -3727,6 +4075,9 @@ where
                     };
                     safety_patch.mandatory_scope_attestation = Some(b);
                     has_safety_patch = true;
+                    if let Some(proxy) = registry.host_services_snapshot().proxy {
+                        proxy.set_mandatory_scope_attestation(b);
+                    }
                     normalized_val = Value::Bool(b);
                 }
                 "max_agent_rps" => {
@@ -3882,7 +4233,7 @@ where
             blocked: false,
             scope_status: "local".into(),
             summary: format!("Unknown workbench_control action '{other}'"),
-            output: "Supported actions: status, set_shell_mode, open_view, open_file, load_repeater, set_engagement_name, update_setting.".into(),
+            output: "Supported actions: status, set_shell_mode, open_view, open_file, mount_folder, unmount_folder, load_repeater, set_engagement_name, update_setting.".into(),
             duration_ms: started.elapsed().as_millis() as u64,
             checkpoint_id: None,
             file_path: None,
@@ -3999,7 +4350,7 @@ fn format_ambient_mission_pulse(
             attrs.push(format!("plan=\"{plan_attr}\""));
         }
     }
-    let live_rules = registry.effective_scope_rules(&req.scope_rules);
+    let live_rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
     let allow_pats: Vec<String> = live_rules
         .iter()
         .filter(|r| r.enabled && r.mode == "allow")
@@ -4667,35 +5018,39 @@ where
     let validated_base = validate_provider_base_url(&req.base_url)?;
     let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
     let endpoint = format!("{base}/chat/completions");
-    let mut tool_defs = crate::tools::openai_tool_definitions_for_workspace(
-        &req.enabled_tools,
-        req.read_only_mode,
-        &req.workspace_root,
-        &req.prompt,
-    );
     let (_, _, _, _, init_sbx_oai) = registry.effective_safety(req);
     let allow_delegation_oai = delegation_allowed_for_request(req);
-    let allow_sandbox_oai = sandbox_enabled_for_request(req, init_sbx_oai.as_deref());
-    if !allow_delegation_oai || !allow_sandbox_oai {
-        tool_defs.retain(|d| {
-            let name = d
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str);
-            if !allow_delegation_oai && name == Some("spawn_subagent_task") {
-                return false;
-            }
-            if !allow_sandbox_oai && name == Some("sandbox_exec") {
-                return false;
-            }
-            true
-        });
-    }
-    if !req.read_only_mode {
-        if let Some(mcp_reg) = &mcp {
-            tool_defs.extend(mcp_reg.cached_openai_tools_filtered(req.active_mcp_servers.as_deref()));
+    let mut cur_allow_sandbox_oai = sandbox_enabled_for_request(req, init_sbx_oai.as_deref());
+    let build_oai_tools = |allow_sandbox: bool| {
+        let mut defs = crate::tools::openai_tool_definitions_for_workspace(
+            &req.enabled_tools,
+            req.read_only_mode,
+            &req.workspace_root,
+            &req.prompt,
+        );
+        if !allow_delegation_oai || !allow_sandbox {
+            defs.retain(|d| {
+                let name = d
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str);
+                if !allow_delegation_oai && name == Some("spawn_subagent_task") {
+                    return false;
+                }
+                if !allow_sandbox && name == Some("sandbox_exec") {
+                    return false;
+                }
+                true
+            });
         }
-    }
+        if !req.read_only_mode {
+            if let Some(mcp_reg) = &mcp {
+                defs.extend(mcp_reg.cached_openai_tools_filtered(req.active_mcp_servers.as_deref()));
+            }
+        }
+        defs
+    };
+    let mut tool_defs = build_oai_tools(cur_allow_sandbox_oai);
     let preserve_reasoning_intra_turn = req.preserve_reasoning_in_history.unwrap_or(true);
     let is_open_weight_thinking_model = is_open_weight_thinking_model_id(&req.model_id);
     // Per DeepSeek V3.2/V4.1 / Kimi K2.5 / Qwen3 / Ling official thinking-with-tool-use specs & `dsh`:
@@ -4709,7 +5064,7 @@ where
         req.preserve_reasoning_in_history.unwrap_or(false)
     };
 
-    let sys_prompt = system_prompt_for_async(req).await;
+    let sys_prompt = system_prompt_for_async(req, registry).await;
     let mut messages: Vec<Value> = vec![json!({
         "role": "system",
         "content": sys_prompt
@@ -4750,8 +5105,8 @@ where
     }
 
     let (max_rounds, unlimited_rounds) = resolve_effective_max_rounds(req.max_tool_rounds);
-    let known_tools = known_tool_name_set(&tool_defs);
-    let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
+    let mut known_tools = known_tool_name_set(&tool_defs);
+    let mut param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
     let mut todo_tracker = TodoContinuationTracker::for_thread(&req.thread_id);
     let mut recovery_tracker = RoundRecoveryTracker::default();
     let mut accumulated_turn_text = String::new();
@@ -4766,6 +5121,14 @@ where
             return Ok(());
         }
         if round > 0 {
+            let (_, _, _, _, round_sbx) = registry.effective_safety(req);
+            let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
+            if next_allow_sbx != cur_allow_sandbox_oai {
+                cur_allow_sandbox_oai = next_allow_sbx;
+                tool_defs = build_oai_tools(cur_allow_sandbox_oai);
+                known_tools = known_tool_name_set(&tool_defs);
+                param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
+            }
             if let Some(mid_turn_msg) = drain_and_emit_mid_turn_inputs(
                 registry,
                 req,
@@ -5973,6 +6336,7 @@ pub(crate) struct TurnToolCache {
     pub(crate) last_round_failed: bool,
     pub(crate) last_round_blocked: bool,
     pub(crate) last_round_expected_read_miss: bool,
+    pub(crate) consecutive_failure_rounds: usize,
 }
 
 const MAX_TURN_TOOL_CACHE_ENTRIES: usize = 64;
@@ -7346,6 +7710,27 @@ impl TurnToolCache {
         self.last_round_expected_read_miss = false;
     }
 
+    /// Cairn / Redcat backward-edge reflection gate: tracks consecutive failure-only rounds
+    /// (excluding benign optional-file read misses) and emits a concise reflection prompt at
+    /// 2, 4, 6... consecutive failures so models step back, observe, mark disproved leads
+    /// `refuted`, and pivot instead of blindly flailing. Emits `None` (0 tokens) on healthy runs.
+    pub(crate) fn finish_round_and_maybe_reflect_nudge(&mut self) -> Option<String> {
+        if self.last_round_successes > 0 {
+            self.consecutive_failure_rounds = 0;
+            return None;
+        }
+        if self.last_round_failed && !self.last_round_expected_read_miss {
+            self.consecutive_failure_rounds = self.consecutive_failure_rounds.saturating_add(1);
+            if self.consecutive_failure_rounds >= 2 && self.consecutive_failure_rounds.is_multiple_of(2) {
+                return Some(format!(
+                    "\n\n[Reflection Gate · {} consecutive failed rounds]: Step back before issuing another probe: (1) inspect the exact error/response delta against the Assets Map (`intent_dag_query`), (2) record why the current lead failed (`intent_dag_upsert_node` with `status='refuted'` and `observation`) so dead ends aren't repeated, (3) formulate ONE revised hypothesis testing a different root cause, parameter, or surface.",
+                    self.consecutive_failure_rounds
+                ));
+            }
+        }
+        None
+    }
+
     pub(crate) fn record_outcome(&mut self, tool_name: &str, args: &Value, ok: bool, blocked: bool) {
         let k = Self::key(tool_name, args);
         if ok && !blocked {
@@ -8309,7 +8694,12 @@ where
                 return None;
             }
             let host_svcs = registry.host_services_snapshot();
-            let active_scope_rules = registry.effective_scope_rules(&req.scope_rules);
+            let live_proxy_addr = match host_svcs.proxy.as_ref() {
+                Some(p) => p.running_bind_addr(),
+                None => req.active_proxy_addr.clone(),
+            };
+            let active_scope_rules =
+                registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
             let fresh = tokio::select! {
                 _ = async {
                     while !*cancel_rx.borrow() {
@@ -8333,7 +8723,7 @@ where
                         terminal_snapshots: &req.terminal_snapshots,
                         mandatory_scope_attestation: live_mand_scope,
                         max_agent_rps: live_rps,
-                        active_proxy_addr: req.active_proxy_addr.as_deref(),
+                        active_proxy_addr: live_proxy_addr.as_deref(),
                         default_sandbox_runtime: live_sandbox.as_deref(),
                         live_pty: host_svcs.pty.as_deref(),
                         live_proxy: host_svcs.proxy.as_ref(),
@@ -8351,7 +8741,12 @@ where
             return None;
         }
         let host_svcs = registry.host_services_snapshot();
-        let active_scope_rules = registry.effective_scope_rules(&req.scope_rules);
+        let live_proxy_addr = match host_svcs.proxy.as_ref() {
+            Some(p) => p.running_bind_addr(),
+            None => req.active_proxy_addr.clone(),
+        };
+        let active_scope_rules =
+            registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
         let outcome = tokio::select! {
             _ = async {
                 while !*cancel_rx.borrow() {
@@ -8375,7 +8770,7 @@ where
                     terminal_snapshots: &req.terminal_snapshots,
                     mandatory_scope_attestation: live_mand_scope,
                     max_agent_rps: live_rps,
-                    active_proxy_addr: req.active_proxy_addr.as_deref(),
+                    active_proxy_addr: live_proxy_addr.as_deref(),
                     default_sandbox_runtime: live_sandbox.as_deref(),
                     live_pty: host_svcs.pty.as_deref(),
                     live_proxy: host_svcs.proxy.as_ref(),
@@ -8741,6 +9136,7 @@ async fn execute_subagent_delegation(
             y: sub_y,
             parent_id: None,
             linked_thread_id: Some(sub_thread_id.clone()),
+            ..Default::default()
         },
     });
 
@@ -8775,6 +9171,12 @@ async fn execute_subagent_delegation(
     sub_req.quarantine_target_data = live_quarantine;
     sub_req.scrub_worker_env = live_scrub;
     sub_req.default_sandbox_runtime = live_sandbox;
+    sub_req.scope_rules =
+        registry.effective_scope_rules_for(&parent_req.workspace_root, &parent_req.scope_rules);
+    sub_req.active_proxy_addr = match registry.host_services_snapshot().proxy.as_ref() {
+        Some(p) => p.running_bind_addr(),
+        None => parent_req.active_proxy_addr.clone(),
+    };
     sub_req.orchestration_mode = "direct".to_string();
     sub_req.read_only_mode = sub_read_only;
     sub_req.subagent_depth = parent_req.subagent_depth.saturating_add(1);
@@ -8862,6 +9264,7 @@ async fn execute_subagent_delegation(
                     y: sub_y,
                     parent_id: None,
                     linked_thread_id: Some(sub_tid_for_dag.clone()),
+                    ..Default::default()
                 },
             });
         }
@@ -8921,6 +9324,7 @@ async fn execute_subagent_delegation(
                     y: sub_y,
                     parent_id: None,
                     linked_thread_id: Some(sub_tid_for_dag.clone()),
+                    ..Default::default()
                 },
             });
         }
@@ -9213,14 +9617,26 @@ async fn execute_subagent_delegation(
             });
         }
         AgentStreamEvent::WorkbenchControlRequested {
-            action, payload, ..
+            run_id: child_run_id,
+            thread_id: child_tid,
+            action,
+            payload,
         } => {
-            parent_emit(AgentStreamEvent::WorkbenchControlRequested {
-                run_id: parent_run_for_sub.clone(),
-                thread_id: parent_tid_for_sub.clone(),
-                action,
-                payload,
-            });
+            if action == "update_setting" {
+                parent_emit(AgentStreamEvent::WorkbenchControlRequested {
+                    run_id: child_run_id,
+                    thread_id: child_tid,
+                    action,
+                    payload,
+                });
+            } else {
+                parent_emit(AgentStreamEvent::WorkbenchControlRequested {
+                    run_id: parent_run_for_sub.clone(),
+                    thread_id: parent_tid_for_sub.clone(),
+                    action,
+                    payload,
+                });
+            }
         }
         _ => {}
     };
@@ -9308,6 +9724,7 @@ async fn execute_subagent_delegation(
                 y: sub_y,
                 parent_id: None,
                 linked_thread_id: Some(sub_thread_id),
+                ..Default::default()
             },
         });
         if parent_cancelled {
@@ -9426,6 +9843,7 @@ async fn execute_subagent_delegation(
                     y: sub_y,
                     parent_id: None,
                     linked_thread_id: Some(sub_thread_id),
+                    ..Default::default()
                 },
             });
             Some(crate::tools::ToolExecutionResult {
@@ -9476,6 +9894,7 @@ async fn execute_subagent_delegation(
                     y: sub_y,
                     parent_id: None,
                     linked_thread_id: Some(sub_thread_id),
+                    ..Default::default()
                 },
             });
             let partial_err_text = collected_text
@@ -9558,6 +9977,11 @@ where
             .await?;
             single_out.push((tc_id.clone(), output));
         }
+        if let Some(nudge) = tool_cache.finish_round_and_maybe_reflect_nudge() {
+            if let Some((_, last_out)) = single_out.last_mut() {
+                last_out.push_str(&nudge);
+            }
+        }
         return Some(single_out);
     }
 
@@ -9581,6 +10005,7 @@ where
         // sibling sub-agents are live simultaneously and can discover & message each other via PeerStreamBus.
         let is_parallel_subagent = |name: &str| {
             name == "spawn_subagent_task"
+                && delegation_allowed_for_request(req)
                 && !req.read_only_mode
                 && !tool_requires_approval(name, &batch_live_policy)
                 && crate::tools::is_tool_allowed(name, &batch_live_tools, req.read_only_mode)
@@ -9596,7 +10021,8 @@ where
             }
             let sub_slice = &calls[run_start..i];
             let live_policy_for_wave = registry.effective_policy(&req.thread_id, &req.policy);
-            let wave_all_auto_allowed = !req.read_only_mode
+            let wave_all_auto_allowed = delegation_allowed_for_request(req)
+                && !req.read_only_mode
                 && req.subagent_depth < 1
                 && sub_slice.iter().all(|(_, name, raw_args)| {
                     parse_tool_args_object(name, raw_args.trim(), Some(param_schemas))
@@ -9946,7 +10372,12 @@ where
                 let tool_name_c = tool_name.clone();
                 let parsed_c = parsed_args.clone();
                 let host_svcs = registry.host_services_snapshot();
-                let effective_scope_c = registry.effective_scope_rules(&req.scope_rules);
+                let live_proxy_addr = match host_svcs.proxy.as_ref() {
+                    Some(p) => p.running_bind_addr(),
+                    None => req.active_proxy_addr.clone(),
+                };
+                let effective_scope_c =
+                    registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
                 let (eff_tools_c, _) = registry.effective_tools(req);
                 let (eff_mand_scope, eff_rps, eff_quarantine, eff_scrub, eff_sandbox) =
                     registry.effective_safety(req);
@@ -9977,7 +10408,7 @@ where
                                 terminal_snapshots: &req.terminal_snapshots,
                                 mandatory_scope_attestation: eff_mand_scope,
                                 max_agent_rps: eff_rps,
-                                active_proxy_addr: req.active_proxy_addr.as_deref(),
+                                active_proxy_addr: live_proxy_addr.as_deref(),
                                 default_sandbox_runtime: eff_sandbox.as_deref(),
                                 live_pty: host_svcs.pty.as_deref(),
                                 live_proxy: host_svcs.proxy.as_ref(),
@@ -10058,6 +10489,11 @@ where
         }
     }
 
+    if let Some(nudge) = tool_cache.finish_round_and_maybe_reflect_nudge() {
+        if let Some((_, last_out)) = all_outputs.last_mut() {
+            last_out.push_str(&nudge);
+        }
+    }
     Some(all_outputs)
 }
 
@@ -10151,29 +10587,33 @@ where
     let validated_base = validate_provider_base_url(&req.base_url)?;
     let base = normalize_provider_openai_base_url(&req.provider_id, &validated_base, &req.wire_format);
     let endpoint = format!("{base}/responses");
-    let mut tool_defs = responses_tool_definitions_for_workspace(
-        &req.enabled_tools,
-        &req.workspace_root,
-        &req.prompt,
-        req.read_only_mode,
-        &mcp,
-        req.active_mcp_servers.as_deref(),
-    );
     let (_, _, init_quarantine_resp, _, init_sbx_resp) = registry.effective_safety(req);
     let allow_delegation_resp = delegation_allowed_for_request(req);
-    let allow_sandbox_resp = sandbox_enabled_for_request(req, init_sbx_resp.as_deref());
-    if !allow_delegation_resp || !allow_sandbox_resp {
-        tool_defs.retain(|d| {
-            let name = d.get("name").and_then(Value::as_str);
-            if !allow_delegation_resp && name == Some("spawn_subagent_task") {
-                return false;
-            }
-            if !allow_sandbox_resp && name == Some("sandbox_exec") {
-                return false;
-            }
-            true
-        });
-    }
+    let mut cur_allow_sandbox_resp = sandbox_enabled_for_request(req, init_sbx_resp.as_deref());
+    let build_resp_tools = |allow_sandbox: bool| {
+        let mut defs = responses_tool_definitions_for_workspace(
+            &req.enabled_tools,
+            &req.workspace_root,
+            &req.prompt,
+            req.read_only_mode,
+            &mcp,
+            req.active_mcp_servers.as_deref(),
+        );
+        if !allow_delegation_resp || !allow_sandbox {
+            defs.retain(|d| {
+                let name = d.get("name").and_then(Value::as_str);
+                if !allow_delegation_resp && name == Some("spawn_subagent_task") {
+                    return false;
+                }
+                if !allow_sandbox && name == Some("sandbox_exec") {
+                    return false;
+                }
+                true
+            });
+        }
+        defs
+    };
+    let mut tool_defs = build_resp_tools(cur_allow_sandbox_resp);
     let normalized_history = normalize_leading_assistant_history(&req.history);
     let mut input_items: Vec<Value> = normalized_history
         .iter()
@@ -10194,10 +10634,10 @@ where
         input_items.push(json!({ "role": "user", "content": full_user_prompt }));
     }
 
-    let sys_prompt = system_prompt_for_async(req).await;
+    let sys_prompt = system_prompt_for_async(req, registry).await;
     let (max_rounds, unlimited_rounds) = resolve_effective_max_rounds(req.max_tool_rounds);
-    let known_tools = known_tool_name_set(&tool_defs);
-    let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
+    let mut known_tools = known_tool_name_set(&tool_defs);
+    let mut param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
     let mut todo_tracker = TodoContinuationTracker::for_thread(&req.thread_id);
     let mut recovery_tracker = RoundRecoveryTracker::default();
     let mut accumulated_turn_text = String::new();
@@ -10211,6 +10651,14 @@ where
             return Ok(());
         }
         if round > 0 {
+            let (_, _, _, _, round_sbx) = registry.effective_safety(req);
+            let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
+            if next_allow_sbx != cur_allow_sandbox_resp {
+                cur_allow_sandbox_resp = next_allow_sbx;
+                tool_defs = build_resp_tools(cur_allow_sandbox_resp);
+                known_tools = known_tool_name_set(&tool_defs);
+                param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
+            }
             if let Some(mid_turn_msg) = drain_and_emit_mid_turn_inputs(
                 registry,
                 req,
@@ -11232,30 +11680,34 @@ where
     let validated_base = validate_provider_base_url(&req.base_url)?;
     let endpoint = format!("{}/messages", canonicalize_anthropic_base_url(&validated_base));
     let supports_cache = anthropic_supports_ephemeral_cache(&req.provider_id);
-    let mut tool_defs = anthropic_tool_definitions_for_workspace(
-        &req.enabled_tools,
-        &req.workspace_root,
-        &req.prompt,
-        req.read_only_mode,
-        &mcp,
-        req.active_mcp_servers.as_deref(),
-        supports_cache,
-    );
     let (_, _, init_quarantine_anth, _, init_sbx_anth) = registry.effective_safety(req);
     let allow_delegation_anth = delegation_allowed_for_request(req);
-    let allow_sandbox_anth = sandbox_enabled_for_request(req, init_sbx_anth.as_deref());
-    if !allow_delegation_anth || !allow_sandbox_anth {
-        tool_defs.retain(|d| {
-            let name = d.get("name").and_then(Value::as_str);
-            if !allow_delegation_anth && name == Some("spawn_subagent_task") {
-                return false;
-            }
-            if !allow_sandbox_anth && name == Some("sandbox_exec") {
-                return false;
-            }
-            true
-        });
-    }
+    let mut cur_allow_sandbox_anth = sandbox_enabled_for_request(req, init_sbx_anth.as_deref());
+    let build_anth_tools = |allow_sandbox: bool| {
+        let mut defs = anthropic_tool_definitions_for_workspace(
+            &req.enabled_tools,
+            &req.workspace_root,
+            &req.prompt,
+            req.read_only_mode,
+            &mcp,
+            req.active_mcp_servers.as_deref(),
+            supports_cache,
+        );
+        if !allow_delegation_anth || !allow_sandbox {
+            defs.retain(|d| {
+                let name = d.get("name").and_then(Value::as_str);
+                if !allow_delegation_anth && name == Some("spawn_subagent_task") {
+                    return false;
+                }
+                if !allow_sandbox && name == Some("sandbox_exec") {
+                    return false;
+                }
+                true
+            });
+        }
+        defs
+    };
+    let mut tool_defs = build_anth_tools(cur_allow_sandbox_anth);
     // Anthropic requires the first message to be `user` and strictly alternating roles.
     // Normalize any leading `assistant` history (such as `/compact` briefings) into a leading `user` context turn so it is never dropped.
     let normalized_history = normalize_leading_assistant_history(&req.history);
@@ -11280,10 +11732,10 @@ where
         msgs.push(json!({ "role": role, "content": content }));
     }
 
-    let sys_prompt = system_prompt_for_async(req).await;
+    let sys_prompt = system_prompt_for_async(req, registry).await;
     let (max_rounds, unlimited_rounds) = resolve_effective_max_rounds(req.max_tool_rounds);
-    let known_tools = known_tool_name_set(&tool_defs);
-    let param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
+    let mut known_tools = known_tool_name_set(&tool_defs);
+    let mut param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
     let mut todo_tracker = TodoContinuationTracker::for_thread(&req.thread_id);
     let mut recovery_tracker = RoundRecoveryTracker::default();
     let mut accumulated_turn_text = String::new();
@@ -11297,6 +11749,14 @@ where
             return Ok(());
         }
         if round > 0 {
+            let (_, _, _, _, round_sbx) = registry.effective_safety(req);
+            let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
+            if next_allow_sbx != cur_allow_sandbox_anth {
+                cur_allow_sandbox_anth = next_allow_sbx;
+                tool_defs = build_anth_tools(cur_allow_sandbox_anth);
+                known_tools = known_tool_name_set(&tool_defs);
+                param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
+            }
             if let Some(steer_text) = drain_and_emit_mid_turn_inputs(
                 registry,
                 req,
@@ -17629,6 +18089,7 @@ mod live_tests {
                 body: None,
                 enforce_scope: true,
                 scope_rules: scope_rules.clone(),
+                mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
             },
@@ -19032,6 +19493,7 @@ mod live_tests {
                 body: None,
                 enforce_scope: true,
                 scope_rules: scope.clone(),
+                mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
             },
@@ -19047,6 +19509,7 @@ mod live_tests {
                 payloads: vec!["one".into(), "two".into()],
                 enforce_scope: true,
                 scope_rules: scope.clone(),
+                mandatory_scope_attestation: true,
                 insecure_tls: false,
                 timeout_secs: None,
             },
@@ -20656,5 +21119,188 @@ mod live_tests {
         );
         assert!(wb_res.ok && !wb_res.blocked, "workbench_control update_setting failed: {}", wb_res.output);
         assert_eq!(registry.effective_safety(&req).1, Some(40));
+
+        // 6. Workspace-bound & sequenced live_scope_rules + empty sandbox normalization
+        let ws_a = "/tmp/abliterated_test_ws_a";
+        let ws_b = "/tmp/abliterated_test_ws_b";
+        let rule_a = vec![abliterated_security::scope::ScopeRule {
+            id: "ra".into(),
+            pattern: "a.internal".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        let rule_b = vec![abliterated_security::scope::ScopeRule {
+            id: "rb".into(),
+            pattern: "b.internal".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(registry.set_live_scope_rules_for(Some(ws_a), Some(10), Some(rule_a.clone())));
+        assert!(
+            !registry.set_live_scope_rules_for(Some(ws_b), Some(5), Some(rule_b.clone())),
+            "Stale lower sequence IPC must be ignored"
+        );
+        // Workspace B must fall back to its own rules rather than leaking Workspace A's live rules
+        let eff_b = registry.effective_scope_rules_for(ws_b, &rule_b);
+        assert_eq!(eff_b.len(), 1);
+        assert_eq!(eff_b[0].pattern, "b.internal");
+        // Atomic mutation from Workspace B while Workspace A is active must be rejected
+        assert!(registry.mutate_live_scope_rules(ws_b, &rule_b, |_| Ok(())).is_err());
+        // Empty string default_sandbox_runtime normalizes to "none" and never enables sandbox_exec;
+        // unset (None) also defaults to sandbox disabled!
+        let mut unset_sbx_req = req.clone();
+        unset_sbx_req.default_sandbox_runtime = None;
+        assert!(!sandbox_enabled_for_request(&unset_sbx_req, None));
+        registry.set_live_runtime_safety(LiveRuntimeSafetyConfig {
+            default_sandbox_runtime: Some("".into()),
+            ..Default::default()
+        });
+        let (_, _, _, _, eff_sbx) = registry.effective_safety(&req);
+        assert_eq!(eff_sbx.as_deref(), Some("none"));
+        assert!(!sandbox_enabled_for_request(&req, eff_sbx.as_deref()));
+
+        // Unsequenced proxy restarts / backend mutations must NEVER desync frontend ipc_seq
+        assert!(registry.set_live_scope_rules_for(Some(ws_a), None, Some(rule_a.clone())));
+        let rule_a_deny = vec![abliterated_security::scope::ScopeRule {
+            id: "da".into(),
+            pattern: "*.prod.internal".into(),
+            mode: "deny".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(
+            registry.set_live_scope_rules_for(Some(ws_a), Some(11), Some(rule_a_deny.clone())),
+            "Frontend seq=11 after seq=10 + unsequenced None call must apply cleanly"
+        );
+        assert_eq!(registry.effective_scope_rules_for(ws_a, &[])[0].pattern, "*.prod.internal");
+        assert!(
+            abliterated_security::proxy::ProxyManager::new().is_mandatory_scope_attestation(),
+            "ProxyManager::new() must fail closed (mandatory_scope_attestation = true) until synced"
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_44_cairn_dual_graph_assets_refuted_and_redcat_reflection_gate() {
+        let ws = std::env::temp_dir().join(format!("ablit-cairn-44-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // 1. Empty workspace has 0 Dual-Graph context overhead (returns None)
+        assert!(crate::autonomous_tools::format_dual_graph_summary(&ws_str, true).is_none());
+
+        // 2. Deterministic asset discovery deduplicates stable IDs and populates Assets Map
+        crate::autonomous_tools::record_discovered_asset(
+            &ws_str,
+            Some("t-cairn"),
+            "endpoint",
+            "POST api.target.local/v1/transfer",
+            "HTTP 403 (role=user)",
+            Some("http-1"),
+        )
+        .expect("record asset 1");
+        crate::autonomous_tools::record_discovered_asset(
+            &ws_str,
+            Some("t-cairn"),
+            "endpoint",
+            "POST api.target.local/v1/transfer",
+            "HTTP 200 (role=admin)",
+            Some("http-2"),
+        )
+        .expect("record asset dedup");
+
+        // 3. Explicit hypothesis -> observation -> refuted dead-end persists & streams with SwarmGraphNode fields
+        let tools = crate::tools::EnabledTools {
+            filesystem: true,
+            git: false,
+            terminal: false,
+            http_workbench: true,
+            scanners: true,
+            engagement_db: true,
+        };
+        let upsert_res = crate::tools::execute_tool(
+            "intent_dag_upsert_node",
+            &json!({
+                "id": "hyp-idor-1",
+                "label": "IDOR on /v1/transfer accountId",
+                "role": "worker",
+                "status": "refuted",
+                "hypothesis": "Swapping accountId transfers another user's funds",
+                "observation": "Server enforces req.user.id == account.owner_id with HTTP 403",
+                "edge_kind": "refutes",
+                "evidence_refs": ["http-1"]
+            }),
+            &ws_str,
+            "t-cairn",
+            &tools,
+            false,
+            &[],
+            false,
+            true,
+            None,
+            crate::tools::ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(upsert_res.ok, "upsert refuted node failed: {}", upsert_res.output);
+        let parsed_node: SwarmGraphNode =
+            serde_json::from_str(&upsert_res.output).expect("SwarmGraphNode must preserve Cairn fields");
+        assert_eq!(parsed_node.status, "refuted");
+        assert_eq!(
+            parsed_node.observation.as_deref(),
+            Some("Server enforces req.user.id == account.owner_id with HTTP 403")
+        );
+        assert_eq!(parsed_node.edge_kind.as_deref(), Some("refutes"));
+
+        // 4. Dual-Graph query separates Assets Map vs Exploration & Findings Graph
+        let assets_only = crate::tools::execute_tool(
+            "intent_dag_query",
+            &json!({ "graph": "assets" }),
+            &ws_str,
+            "t-cairn",
+            &tools,
+            true,
+            &[],
+            false,
+            true,
+            None,
+            crate::tools::ToolExecutionExtras::default(),
+        )
+        .await;
+        assert!(assets_only.ok);
+        assert!(assets_only.output.contains("## Assets Map (1)"));
+        assert!(!assets_only.output.contains("IDOR on /v1/transfer"));
+
+        let summary = crate::autonomous_tools::format_dual_graph_summary(&ws_str, false)
+            .expect("non-empty dual-graph summary");
+        assert!(summary.contains("Assets Map (1 total)"));
+        assert!(summary.contains("Exploration & Findings (1 total)"));
+        assert!(summary.contains("worker/refuted"));
+
+        // 5. Cairn/Redcat Backward-Edge Reflection Gate fires at 2 consecutive failure rounds, 0 tokens on clean runs
+        let mut cache = TurnToolCache::default();
+        cache.begin_round();
+        cache.record_outcome("http_send_request", &json!({"url": "https://a"}), true, false);
+        assert!(cache.finish_round_and_maybe_reflect_nudge().is_none());
+
+        cache.begin_round();
+        cache.record_outcome("http_send_request", &json!({"url": "https://b"}), false, false);
+        assert!(cache.finish_round_and_maybe_reflect_nudge().is_none());
+
+        cache.begin_round();
+        cache.record_outcome("http_send_request", &json!({"url": "https://c"}), false, false);
+        let nudge = cache
+            .finish_round_and_maybe_reflect_nudge()
+            .expect("must emit reflection gate on 2nd consecutive failed round");
+        assert!(nudge.contains("Reflection Gate") && nudge.contains("status='refuted'"));
+
+        // Success resets streak cleanly
+        cache.begin_round();
+        cache.record_outcome("http_send_request", &json!({"url": "https://d"}), true, false);
+        assert!(cache.finish_round_and_maybe_reflect_nudge().is_none());
+        assert_eq!(cache.consecutive_failure_rounds, 0);
+
+        crate::autonomous_tools::cleanup_workspace_disk_artifacts(&ws_str);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

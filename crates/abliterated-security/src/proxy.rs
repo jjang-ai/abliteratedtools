@@ -7,7 +7,8 @@ use crate::proxy_pool::{
     sanitize_proxy_error, SelectedProxy,
 };
 use crate::scope::{
-    evaluate_connect_scope, evaluate_scope, validate_resolved_ips_against_scope, ScopeRule,
+    evaluate_connect_scope_with_policy, evaluate_scope_with_policy,
+    validate_resolved_ips_against_scope, ScopeRule,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use chrono::Local;
@@ -89,7 +90,7 @@ pub fn record_live_http_capture(workspace_root: Option<&str>, rec: &CapturedHttp
 }
 
 fn record_live_proxy_capture(rec: &CapturedHttpRecord) {
-    record_live_http_capture(None, rec);
+    record_live_http_capture(rec.workspace_root.as_deref(), rec);
 }
 
 /// Returns up to `limit` most-recent live captures from the in-process ring buffer filtered to
@@ -248,6 +249,8 @@ pub struct InterceptedRequest {
     pub headers: HashMap<String, String>,
     pub body: String,
     pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,19 +280,39 @@ pub struct CapturedHttpRecord {
     pub req_body: String,
     pub res_headers: HashMap<String, String>,
     pub res_body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
 }
 
-#[derive(Default)]
 pub struct ProxyManager {
     lifecycle_lock: tokio::sync::Mutex<()>,
     running: Mutex<Option<RunningProxy>>,
     draining: Mutex<Vec<(JoinHandle<()>, oneshot::Receiver<()>)>>,
     scope_rules: Arc<RwLock<Vec<ScopeRule>>>,
+    mandatory_scope_attestation: Arc<AtomicBool>,
     intercept_enabled: Arc<AtomicBool>,
     mitm_enabled: Arc<AtomicBool>,
     allow_insecure_upstream_tls: Arc<AtomicBool>,
     ca_signer: Arc<RwLock<Option<Arc<LocalCaSigner>>>>,
     pending_intercepts: Arc<Mutex<HashMap<String, oneshot::Sender<InterceptResolution>>>>,
+}
+
+impl Default for ProxyManager {
+    fn default() -> Self {
+        Self {
+            lifecycle_lock: tokio::sync::Mutex::new(()),
+            running: Mutex::new(None),
+            draining: Mutex::new(Vec::new()),
+            scope_rules: Arc::new(RwLock::new(Vec::new())),
+            // Fail closed by default until operator preferences explicitly switch to lax mode
+            mandatory_scope_attestation: Arc::new(AtomicBool::new(true)),
+            intercept_enabled: Arc::new(AtomicBool::new(false)),
+            mitm_enabled: Arc::new(AtomicBool::new(false)),
+            allow_insecure_upstream_tls: Arc::new(AtomicBool::new(false)),
+            ca_signer: Arc::new(RwLock::new(None)),
+            pending_intercepts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 impl ProxyManager {
@@ -301,6 +324,14 @@ impl ProxyManager {
         if let Ok(mut guard) = self.scope_rules.write() {
             *guard = rules;
         }
+    }
+
+    pub fn set_mandatory_scope_attestation(&self, mandatory: bool) {
+        self.mandatory_scope_attestation.store(mandatory, Ordering::SeqCst);
+    }
+
+    pub fn is_mandatory_scope_attestation(&self) -> bool {
+        self.mandatory_scope_attestation.load(Ordering::SeqCst)
     }
 
     /// Enables or disables dynamic HTTPS/TLS MITM decryption on CONNECT tunnels.
@@ -617,6 +648,7 @@ impl ProxyManager {
         let intercept_cb = Arc::new(on_intercept);
         let resolved_cb = Arc::new(on_intercept_resolved);
         let rules = Arc::clone(&self.scope_rules);
+        let mandatory_scope_flag = Arc::clone(&self.mandatory_scope_attestation);
         let intercept_flag = Arc::clone(&self.intercept_enabled);
         let mitm_flag = Arc::clone(&self.mitm_enabled);
         let insecure_tls_flag = Arc::clone(&self.allow_insecure_upstream_tls);
@@ -660,6 +692,7 @@ impl ProxyManager {
                                 let client_clone = client.clone();
                                 let insecure_client_clone = insecure_client.clone();
                                 let rules_clone = Arc::clone(&rules);
+                                let mand_clone = Arc::clone(&mandatory_scope_flag);
                                 let iflag_clone = Arc::clone(&intercept_flag);
                                 let mflag_clone = Arc::clone(&mitm_flag);
                                 let itls_clone = Arc::clone(&insecure_tls_flag);
@@ -674,6 +707,7 @@ impl ProxyManager {
                                         client_clone,
                                         insecure_client_clone,
                                         rules_clone,
+                                        mand_clone,
                                         iflag_clone,
                                         mflag_clone,
                                         itls_clone,
@@ -1698,6 +1732,7 @@ async fn handle_proxy_conn<F, G, H>(
     client: reqwest::Client,
     insecure_client: reqwest::Client,
     scope_rules: Arc<RwLock<Vec<ScopeRule>>>,
+    mandatory_scope_attestation: Arc<AtomicBool>,
     intercept_enabled: Arc<AtomicBool>,
     mitm_enabled: Arc<AtomicBool>,
     allow_insecure_upstream_tls: Arc<AtomicBool>,
@@ -1762,7 +1797,12 @@ where
         } else {
             None
         };
-        let decision = evaluate_connect_scope(&clean_target, &current_rules, maybe_signer.is_some());
+        let decision = evaluate_connect_scope_with_policy(
+            &clean_target,
+            &current_rules,
+            maybe_signer.is_some(),
+            mandatory_scope_attestation.load(Ordering::SeqCst),
+        );
         if !decision.allowed {
             let msg = format!(
                 "Blocked by abliterated.tools RoE Scope Broker: {}",
@@ -1822,6 +1862,7 @@ where
                     insecure_client.clone(),
                     Arc::clone(&allow_insecure_upstream_tls),
                     Arc::clone(&scope_rules),
+                    Arc::clone(&mandatory_scope_attestation),
                     Arc::clone(&intercept_enabled),
                     Arc::clone(&pending_intercepts),
                     shutdown_rx.clone(),
@@ -1892,6 +1933,7 @@ where
             insecure_client.clone(),
             Arc::clone(&allow_insecure_upstream_tls),
             Arc::clone(&scope_rules),
+            Arc::clone(&mandatory_scope_attestation),
             Arc::clone(&intercept_enabled),
             Arc::clone(&pending_intercepts),
             shutdown_rx.clone(),
@@ -1920,6 +1962,7 @@ async fn process_http_exchange<S, F, G, H>(
     insecure_client: reqwest::Client,
     allow_insecure_upstream_tls: Arc<AtomicBool>,
     scope_rules: Arc<RwLock<Vec<ScopeRule>>>,
+    mandatory_scope_attestation: Arc<AtomicBool>,
     intercept_enabled: Arc<AtomicBool>,
     pending_intercepts: Arc<Mutex<HashMap<String, oneshot::Sender<InterceptResolution>>>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1933,6 +1976,9 @@ where
     G: Fn(InterceptedRequest) + Send + Sync,
     H: Fn(String) + Send + Sync,
 {
+    // Capture origin workspace at request ingress so mid-flight workspace switches cannot leak captures/intercepts
+    let origin_workspace_root =
+        current_active_proxy_workspace().map(|p| p.to_string_lossy().to_string());
     let mut lines = head_part.split("\r\n");
     let req_line = lines.next().unwrap_or("");
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -2071,7 +2117,11 @@ where
     }
 
     // Enforce RoE Scope Broker on forwarded HTTP requests
-    let decision = evaluate_scope(&url, &current_rules);
+    let decision = evaluate_scope_with_policy(
+        &url,
+        &current_rules,
+        mandatory_scope_attestation.load(Ordering::SeqCst),
+    );
     if !decision.allowed {
         let err_body = format!(
             "Blocked by abliterated.tools RoE Scope Broker: {}",
@@ -2123,6 +2173,7 @@ where
                 headers: req_headers.clone(),
                 body: initial_body_preview.clone(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
+                workspace_root: origin_workspace_root.clone(),
             });
 
             let wait_outcome = tokio::select! {
@@ -2217,7 +2268,11 @@ where
 
             // Re-read live RoE scope rules after waiting in intercept queue (covers both edited URLs and mid-pause rule updates)
             let latest_rules = scope_rules.read().map(|g| g.clone()).unwrap_or_default();
-            let final_decision = evaluate_scope(&url, &latest_rules);
+            let final_decision = evaluate_scope_with_policy(
+                &url,
+                &latest_rules,
+                mandatory_scope_attestation.load(Ordering::SeqCst),
+            );
             if !final_decision.allowed {
                 let msg = format!(
                     "Blocked by RoE Scope Broker after intercept: {}",
@@ -2349,6 +2404,7 @@ where
                                         req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
                                         res_headers: HashMap::new(),
                                         res_body: "[WSS WebSocket upgrade tunnelled]".into(),
+                                        workspace_root: origin_workspace_root.clone(),
                                     });
                                     tokio::select! {
                                         _ = shutdown_rx.changed() => {}
@@ -2386,6 +2442,7 @@ where
                         req_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
                         res_headers: HashMap::new(),
                         res_body: "[WebSocket upgrade tunnelled]".into(),
+                        workspace_root: origin_workspace_root.clone(),
                     });
                     tokio::select! {
                         _ = shutdown_rx.changed() => {}
@@ -2537,15 +2594,11 @@ where
                 }
             }
         } else {
-            // Direct request DNS rebinding / CIDR DENY check + pinned SocketAddr (fail-closed!)
+            // Direct request DNS rebinding / CIDR DENY & IMDS SSRF check + pinned SocketAddr (fail-closed!)
             let latest_rules = scope_rules.read().map(|g| g.clone()).unwrap_or_default();
             let clean_th = raw_host.trim_start_matches('[').trim_end_matches(']');
             let target_port = parsed.port_or_known_default().unwrap_or(80);
-            if clean_th.parse::<IpAddr>().is_err()
-                && latest_rules
-                    .iter()
-                    .any(|r| r.enabled && r.mode == "deny" && !r.pattern.trim().starts_with('/'))
-            {
+            if clean_th.parse::<IpAddr>().is_err() {
                 let resolved: Vec<SocketAddr> = match tokio::time::timeout(
                     Duration::from_secs(4),
                     tokio::net::lookup_host((clean_th, target_port)),
@@ -2811,6 +2864,7 @@ where
                     req_body: req_body_preview,
                     res_headers,
                     res_body: preview_bytes_utf8_chars(&preview_buf, MAX_CAPTURED_BODY_CHARS),
+                    workspace_root: origin_workspace_root.clone(),
                 });
                 return Ok(false);
             }
@@ -2888,6 +2942,7 @@ where
                     req_body: req_body_preview.clone(),
                     res_headers,
                     res_body: res_body.chars().take(MAX_CAPTURED_BODY_CHARS).collect(),
+                    workspace_root: origin_workspace_root.clone(),
                 });
                 return Ok(false);
             }
@@ -2929,6 +2984,7 @@ where
                     req_body: req_body_preview.clone(),
                     res_headers,
                     res_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                    workspace_root: origin_workspace_root.clone(),
                 });
                 return Ok(false);
             }
@@ -2986,6 +3042,7 @@ where
                 req_body: req_body_preview,
                 res_headers,
                 res_body: preview_bytes_utf8_chars(&body_bytes, MAX_CAPTURED_BODY_CHARS),
+                workspace_root: origin_workspace_root.clone(),
             });
         }
         Err(e) => {

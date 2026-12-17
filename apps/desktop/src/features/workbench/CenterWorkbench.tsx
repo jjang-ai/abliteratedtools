@@ -461,10 +461,15 @@ const RepeaterAndDecoderView: React.FC = () => {
     setRepeaterTabResponse,
     settings,
     proxyRunning,
+    activeProxyAddr,
+    proxyMitmEnabled,
     proxyIntercepting,
     interceptQueue,
     proxyPoolSnapshot,
+    toggleProxyRunning,
+    toggleProxyMitm,
     toggleProxyIntercepting,
+    resolveInterceptedRequest,
     setShellMode,
     setBottomOpen,
     setActiveBottomTab,
@@ -492,10 +497,15 @@ const RepeaterAndDecoderView: React.FC = () => {
       setRepeaterTabResponse: s.setRepeaterTabResponse,
       settings: s.settings,
       proxyRunning: s.proxyRunning,
+      activeProxyAddr: s.activeProxyAddr,
+      proxyMitmEnabled: s.proxyMitmEnabled,
       proxyIntercepting: s.proxyIntercepting,
       interceptQueue: s.interceptQueue,
       proxyPoolSnapshot: s.proxyPoolSnapshot,
+      toggleProxyRunning: s.toggleProxyRunning,
+      toggleProxyMitm: s.toggleProxyMitm,
       toggleProxyIntercepting: s.toggleProxyIntercepting,
+      resolveInterceptedRequest: s.resolveInterceptedRequest,
       setShellMode: s.setShellMode,
       setBottomOpen: s.setBottomOpen,
       setActiveBottomTab: s.setActiveBottomTab,
@@ -881,6 +891,156 @@ const RepeaterAndDecoderView: React.FC = () => {
         aria-labelledby={activeRep ? `repeater-tab-${toSafeDomId(activeRep.id)}` : undefined}
         style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}
       >
+      {/* Compact Local Proxy & Inline Intercept Bar — full proxy/MITM/intercept control in Pure Harness & IDE */}
+      <div
+        role="toolbar"
+        aria-label="Local HTTP Proxy and Intercept Controls"
+        style={{
+          padding: "4px 10px",
+          borderBottom: "1px solid var(--border-hairline)",
+          background: "var(--bg-void)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 6,
+          fontSize: "var(--fs-2xs)",
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+          <span
+            className="mono"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              color: proxyRunning ? "var(--sev-ok)" : "var(--ink-muted)",
+              fontWeight: proxyRunning ? 600 : 500,
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: "50%",
+                background: proxyRunning ? "var(--sev-ok)" : "var(--ink-muted)",
+                flexShrink: 0,
+              }}
+            />
+            {proxyRunning
+              ? `Proxy ${activeProxyAddr ?? `${settings.proxyHost}:${settings.proxyPort}`}`
+              : `Local Proxy Off (:${settings.proxyPort})`}
+          </span>
+          <button
+            type="button"
+            className={`code-action-btn bordered ${proxyRunning ? "gold" : ""}`}
+            onClick={() => toggleProxyRunning()}
+          >
+            {proxyRunning ? "Stop Proxy" : "Start Proxy"}
+          </button>
+          <button
+            type="button"
+            className={`code-action-btn bordered ${proxyMitmEnabled ? "gold" : ""}`}
+            aria-pressed={proxyMitmEnabled}
+            onClick={() => toggleProxyMitm()}
+            title="Toggle HTTPS/TLS MITM inspection using Local Root CA"
+          >
+            MITM: {proxyMitmEnabled ? "On" : "Off"}
+          </button>
+          <button
+            type="button"
+            className={`code-action-btn bordered ${proxyIntercepting ? "danger" : ""}`}
+            aria-pressed={proxyIntercepting}
+            disabled={!proxyRunning && !proxyIntercepting}
+            onClick={() => toggleProxyIntercepting()}
+            title={
+              !proxyRunning && !proxyIntercepting
+                ? "Start the Local HTTP Proxy first before arming Intercept"
+                : proxyIntercepting
+                  ? "Disarm live intercept breakpoint queue"
+                  : "Arm live intercept breakpoint queue"
+            }
+          >
+            {proxyIntercepting ? "Intercept: Armed" : "Intercept: Off"}
+          </button>
+        </div>
+        {interceptQueue.length > 0 && (() => {
+          const front = interceptQueue[0];
+          return (
+            <div
+              role="status"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                flexWrap: "wrap",
+                padding: "2px 7px",
+                borderRadius: 4,
+                background: "color-mix(in srgb, var(--sev-high) 12%, var(--bg-elevated))",
+                border: "1px solid color-mix(in srgb, var(--sev-high) 38%, transparent)",
+                maxWidth: "100%",
+              }}
+            >
+              <span
+                className="mono"
+                style={{
+                  color: "var(--sev-high)",
+                  fontWeight: 600,
+                  maxWidth: "calc(220px * var(--ui-zoom, 1))",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={`${front.method} ${front.url}`}
+              >
+                HELD ({interceptQueue.length}): {front.method} {front.url}
+              </span>
+              <button
+                type="button"
+                className="code-action-btn bordered gold"
+                onClick={() => {
+                  resolveInterceptedRequest(front.id, { action: "forward" });
+                  announce(`Forwarded ${front.method} ${front.url}`, "verbose");
+                  restoreFocusSafe(() => sendBtnRef.current, undefined, { onlyIfDropped: true });
+                }}
+              >
+                Forward
+              </button>
+              <button
+                type="button"
+                className="code-action-btn bordered danger"
+                onClick={() => {
+                  resolveInterceptedRequest(front.id, { action: "drop" });
+                  announce(`Dropped ${front.method} ${front.url}`, "verbose");
+                  restoreFocusSafe(() => sendBtnRef.current, undefined, { onlyIfDropped: true });
+                }}
+              >
+                Drop
+              </button>
+              <button
+                type="button"
+                className="code-action-btn bordered"
+                onClick={() => {
+                  setRepeaterDraft({
+                    method: front.method,
+                    url: front.url,
+                    headersText: Object.entries(front.headers ?? {})
+                      .map(([k, v]) => `${k}: ${v}`)
+                      .join("\n"),
+                    body: front.body ?? "",
+                  });
+                  pushToast("info", "Copied held request into Repeater draft");
+                }}
+              >
+                Copy to Draft
+              </button>
+            </div>
+          );
+        })()}
+      </div>
+
       {/* Slim Top Request Bar */}
       <div
         style={{
@@ -949,8 +1109,9 @@ const RepeaterAndDecoderView: React.FC = () => {
                 setBottomOpen(true);
                 setActiveBottomTab("proxy-stream");
               }}
+              title="Open full IDE Proxy Stream drawer for bulk intercept editing"
             >
-              Queue
+              IDE Queue
             </button>
             <button
               type="button"
@@ -1576,6 +1737,7 @@ const NODE_STATUS_OPTIONS: Array<{ value: IntentNode["status"]; label: string }>
   { value: "active", label: "Active" },
   { value: "completed", label: "Completed" },
   { value: "blocked", label: "Blocked" },
+  { value: "refuted", label: "Refuted (Dead-End)" },
 ];
 
 const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) => void }> = ({
@@ -1630,7 +1792,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
   const [selectedId, setSelectedId] = useState<string | undefined>(intentNodes[1]?.id ?? intentNodes[0]?.id);
   const nodeBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [objectiveInput, setObjectiveInput] = useState("");
-  const [nodeFilter, setNodeFilter] = useState<"all" | "active" | "blocked" | "finding">("all");
+  const [nodeFilter, setNodeFilter] = useState<"all" | "assets" | "active" | "blocked" | "refuted" | "finding">("all");
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
@@ -1958,13 +2120,16 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
 
   const matchesFilter = (node: IntentNode) => {
     if (nodeFilter === "all") return true;
+    if (nodeFilter === "assets") return node.role === "asset";
     if (nodeFilter === "finding") return node.role === "finding";
     return node.status === nodeFilter;
   };
 
   const colorFor = (status: string, role: string) => {
     if (status === "blocked") return "var(--sev-critical)";
+    if (status === "refuted") return "var(--ink-muted)";
     if (role === "finding") return "var(--sev-high)";
+    if (role === "asset") return "var(--agent-think)";
     if (status === "active") return "var(--accent-gold)";
     if (status === "queued") return "var(--sev-low)";
     return "var(--sev-ok)";
@@ -2145,7 +2310,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
             aria-label="Filter graph nodes"
             style={{ display: "inline-flex", alignItems: "center", gap: 3, flexWrap: "wrap" }}
           >
-            {(["all", "active", "blocked", "finding"] as const).map((f) => (
+            {(["all", "assets", "active", "blocked", "refuted", "finding"] as const).map((f) => (
               <button
                 key={f}
                 type="button"
@@ -2154,7 +2319,13 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                 onClick={() => setNodeFilter(f)}
                 style={{ padding: "2px 6px", fontSize: "var(--fs-2xs)" }}
               >
-                {f === "all" ? "All" : f === "finding" ? "Findings" : f[0].toUpperCase() + f.slice(1)}
+                {f === "all"
+                  ? "All"
+                  : f === "assets"
+                    ? "Assets"
+                    : f === "finding"
+                      ? "Findings"
+                      : f[0].toUpperCase() + f.slice(1)}
               </button>
             ))}
           </div>
@@ -2435,6 +2606,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                         ? `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y + GRAPH_NODE_H}`
                         : `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y}`;
                   const isBlocked = node.status === "blocked";
+                  const isRefuted = node.status === "refuted";
                   return (
                     <path
                       key={`${parent.id}->${node.id}`}
@@ -2442,8 +2614,8 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                       fill="none"
                       stroke={isBlocked ? "var(--sev-critical)" : "var(--ink-muted)"}
                       strokeWidth={1.6}
-                      strokeOpacity={dimmed ? 0.25 : 0.85}
-                      strokeDasharray={isBlocked ? "4 4" : undefined}
+                      strokeOpacity={dimmed ? 0.25 : isRefuted ? 0.5 : 0.85}
+                      strokeDasharray={isBlocked || isRefuted ? "4 4" : undefined}
                       markerEnd={isBlocked ? "url(#dag-arrow-blocked)" : "url(#dag-arrow)"}
                     />
                   );
@@ -2530,13 +2702,16 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                   }}
                 >
                   <div className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 600, color: accent }}>
-                    {node.role.toUpperCase()} · {node.status.toUpperCase()}
+                    {node.role === "asset" && node.assetKind
+                      ? `ASSET · ${node.assetKind.toUpperCase()}`
+                      : `${node.role.toUpperCase()} · ${node.status.toUpperCase()}`}
                   </div>
                   <div
                     style={{
                       fontSize: "var(--fs-sm)",
                       fontWeight: 600,
-                      color: "var(--ink-primary)",
+                      color: node.status === "refuted" ? "var(--ink-muted)" : "var(--ink-primary)",
+                      textDecoration: node.status === "refuted" ? "line-through" : undefined,
                       lineHeight: 1.3,
                       overflow: "hidden",
                       display: "-webkit-box",
@@ -2979,6 +3154,23 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                     >
                       {selected.detail}
                     </div>
+                    {selected.hypothesis && (
+                      <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-primary)", lineHeight: 1.45, overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                        <strong className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>HYPOTHESIS:</strong>
+                        {selected.hypothesis}
+                      </div>
+                    )}
+                    {selected.observation && (
+                      <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", lineHeight: 1.45, overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                        <strong className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>OBSERVATION:</strong>
+                        {selected.observation}
+                      </div>
+                    )}
+                    {selected.evidenceRefs && selected.evidenceRefs.length > 0 && (
+                      <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", overflowWrap: "anywhere" }}>
+                        Evidence: {selected.evidenceRefs.join(" · ")}
+                      </div>
+                    )}
                   </>
                 )}
               </div>

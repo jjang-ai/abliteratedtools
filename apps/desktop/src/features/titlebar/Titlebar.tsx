@@ -65,6 +65,7 @@ export const Titlebar: React.FC = () => {
     refreshWorkspaceCatalog,
     setActiveBottomTab,
     openSettingsAtSection,
+    openSpecialTab,
     stopAllActiveSwarms,
     pushToast,
     announce,
@@ -117,6 +118,7 @@ export const Titlebar: React.FC = () => {
       refreshWorkspaceCatalog: s.refreshWorkspaceCatalog,
       setActiveBottomTab: s.setActiveBottomTab,
       openSettingsAtSection: s.openSettingsAtSection,
+      openSpecialTab: s.openSpecialTab,
       stopAllActiveSwarms: s.stopAllActiveSwarms,
       pushToast: s.pushToast,
       announce: s.announce,
@@ -274,6 +276,19 @@ export const Titlebar: React.FC = () => {
     ? `:${runningAddr.slice(runningAddr.lastIndexOf(":") + 1)}`
     : `:${settings.proxyPort}`;
   const bottomUnseen = !bottomOpen && Object.keys(agentActivity.drawerUnseen).length > 0;
+  const harnessRailEntries = (["workspaces", "engagement", "http", "scanners"] as const)
+    .map((k) => agentActivity.railUnseen[k])
+    .filter((u): u is NonNullable<typeof u> => Boolean(u));
+  const relevantRailEntries =
+    shellMode === "harness"
+      ? harnessRailEntries
+      : Object.values(agentActivity.railUnseen).filter((u): u is NonNullable<typeof u> => Boolean(u));
+  const leftUnseen =
+    !leftOpen &&
+    (Object.keys(agentActivity.threadUnseen).length > 0 || relevantRailEntries.length > 0);
+  const leftUnseenHigh =
+    Object.values(agentActivity.threadUnseen).some((u) => u?.tone === "high") ||
+    relevantRailEntries.some((u) => u.tone === "high");
   const harnessInspectorUnseen =
     !rightOpen && shellMode === "harness" && Object.keys(agentActivity.harnessTabUnseen).length > 0;
 
@@ -324,11 +339,15 @@ export const Titlebar: React.FC = () => {
       className="titlebar"
       role="banner"
       aria-label="Application titlebar"
+      data-tauri-drag-region=""
       style={!isMac ? { paddingLeft: 12 } : undefined}
     >
       {/* Left: Brand + Clean Workspace Switcher */}
-      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: "0 1 auto" }}>
-        <div className="brand-mark titlebar-nodrag" title="abliterated.tools">
+      <div
+        data-tauri-drag-region=""
+        style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: "0 1 auto" }}
+      >
+        <div className="brand-mark" data-tauri-drag-region="" title="abliterated.tools">
           <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" style={{ flexShrink: 0 }}>
             <rect x="1" y="1" width="22" height="22" rx="5.2" fill="var(--bg-elevated)" stroke="var(--border-strong)" strokeWidth="1.2" />
             <path d="M12.1 5.1H13.5L15.7 10.4L13.5 11.3L11.7 6.9L12.1 5.1Z" fill="var(--ink-secondary)" />
@@ -434,7 +453,7 @@ export const Titlebar: React.FC = () => {
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {workspaceMenuEntries.slice(0, 12).map((ws) => {
+                  {workspaceMenuEntries.map((ws) => {
                     const isCurrent = Boolean(workspaceRoot && pathsEqualCrossPlatform(ws.workspaceRoot, workspaceRoot));
                     return (
                       <button
@@ -570,9 +589,14 @@ export const Titlebar: React.FC = () => {
             type="button"
             className="pill-btn sev-high"
             onClick={() => {
-              if (shellMode === "harness") setShellMode("ide");
-              setBottomOpen(true);
-              setActiveBottomTab("proxy-stream");
+              if (shellMode === "harness") {
+                openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                  subtitle: "Proxy, Intercept & HTTP Replay",
+                });
+              } else {
+                setBottomOpen(true);
+                setActiveBottomTab("proxy-stream");
+              }
             }}
             aria-label={
               interceptQueue.length > 0
@@ -709,6 +733,7 @@ export const Titlebar: React.FC = () => {
           <button
             type="button"
             className={`icon-btn ${leftOpen ? "active" : ""}`}
+            style={{ position: "relative" }}
             onClick={() => {
               const next = !leftOpen;
               setLeftOpen(next);
@@ -722,16 +747,23 @@ export const Titlebar: React.FC = () => {
             aria-pressed={leftOpen}
             aria-label={
               shellMode === "harness"
-                ? `Toggle Workspaces Rail (${sidebarKey})`
-                : `Toggle Left Sidebar (${sidebarKey})`
+                ? `Toggle Workspaces Rail (${sidebarKey})${leftUnseen ? ", unread updates" : ""}`
+                : `Toggle Left Sidebar (${sidebarKey})${leftUnseen ? ", unread updates" : ""}`
             }
             title={
               shellMode === "harness"
-                ? `Toggle Workspaces Rail (${sidebarKey})`
-                : `Toggle Left Sidebar (${sidebarKey})`
+                ? `Toggle Workspaces Rail (${sidebarKey})${leftUnseen ? " · Unread updates" : ""}`
+                : `Toggle Left Sidebar (${sidebarKey})${leftUnseen ? " · Unread updates" : ""}`
             }
           >
             <PanelLeft size={13} aria-hidden="true" />
+            {leftUnseen && (
+              <span
+                className={`agent-activity-dot${leftUnseenHigh ? " high" : ""}`}
+                aria-hidden="true"
+                style={{ position: "absolute", top: 3, right: 3 }}
+              />
+            )}
           </button>
 
           {shellMode === "ide" && (

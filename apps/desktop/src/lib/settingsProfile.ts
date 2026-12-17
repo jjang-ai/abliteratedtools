@@ -42,6 +42,11 @@ const VALID_THEMES = new Set<ThemeId>([
   "lyber-oled",
 ]);
 const VALID_ACCENTS = new Set<AccentIntensity>(["subtle", "standard", "vivid"]);
+const VALID_STARTUP_MODES = new Set<NonNullable<AppSettings["defaultStartupMode"]>>([
+  "remember",
+  "harness",
+  "ide",
+]);
 const VALID_SR = new Set<AppSettings["srVerbosity"]>(["off", "essential", "verbose"]);
 const VALID_AUTO_SAVE = new Set<AppSettings["autoSaveMode"]>(["off", "afterDelay", "onFocusChange"]);
 const VALID_RENDER_WHITESPACE = new Set<EditorRenderWhitespace>(["none", "selection", "boundary", "all"]);
@@ -131,6 +136,15 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
   return {
     themeId: normalizeTheme(p.themeId, base.themeId),
     uiLanguage: sanitizeUiLanguagePreference(p.uiLanguage, base.uiLanguage ?? "auto"),
+    ...(p.defaultStartupMode !== undefined || base.defaultStartupMode !== undefined
+      ? {
+          defaultStartupMode:
+            typeof p.defaultStartupMode === "string" &&
+            VALID_STARTUP_MODES.has(p.defaultStartupMode as NonNullable<AppSettings["defaultStartupMode"]>)
+              ? (p.defaultStartupMode as NonNullable<AppSettings["defaultStartupMode"]>)
+              : (base.defaultStartupMode ?? "remember"),
+        }
+      : {}),
     accentIntensity:
       typeof p.accentIntensity === "string" && VALID_ACCENTS.has(p.accentIntensity as AccentIntensity)
         ? (p.accentIntensity as AccentIntensity)
@@ -239,6 +253,56 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
               : (base.defaultOrchestrationMode ?? "direct"),
         }
       : {}),
+    ...(p.defaultZdrEnabled !== undefined || base.defaultZdrEnabled !== undefined
+      ? {
+          defaultZdrEnabled:
+            typeof p.defaultZdrEnabled === "boolean"
+              ? p.defaultZdrEnabled
+              : (base.defaultZdrEnabled ?? true),
+        }
+      : {}),
+    ...(p.defaultAutoCompactEnabled !== undefined || base.defaultAutoCompactEnabled !== undefined
+      ? {
+          defaultAutoCompactEnabled:
+            typeof p.defaultAutoCompactEnabled === "boolean"
+              ? p.defaultAutoCompactEnabled
+              : (base.defaultAutoCompactEnabled ?? true),
+        }
+      : {}),
+    ...(p.defaultAutoCompactThresholdPct !== undefined || base.defaultAutoCompactThresholdPct !== undefined
+      ? {
+          defaultAutoCompactThresholdPct: clampInt(
+            p.defaultAutoCompactThresholdPct,
+            50,
+            95,
+            base.defaultAutoCompactThresholdPct ?? 82
+          ),
+        }
+      : {}),
+    ...(p.defaultPreserveReasoningInHistory !== undefined || base.defaultPreserveReasoningInHistory !== undefined
+      ? {
+          defaultPreserveReasoningInHistory:
+            typeof p.defaultPreserveReasoningInHistory === "boolean"
+              ? p.defaultPreserveReasoningInHistory
+              : (base.defaultPreserveReasoningInHistory ?? true),
+        }
+      : {}),
+    ...(p.defaultIncludeStreamUsage !== undefined || base.defaultIncludeStreamUsage !== undefined
+      ? {
+          defaultIncludeStreamUsage:
+            typeof p.defaultIncludeStreamUsage === "boolean"
+              ? p.defaultIncludeStreamUsage
+              : (base.defaultIncludeStreamUsage ?? true),
+        }
+      : {}),
+    ...(p.defaultSendStoreFalse !== undefined || base.defaultSendStoreFalse !== undefined
+      ? {
+          defaultSendStoreFalse:
+            typeof p.defaultSendStoreFalse === "boolean"
+              ? p.defaultSendStoreFalse
+              : (base.defaultSendStoreFalse ?? true),
+        }
+      : {}),
     mandatoryScopeAttestation:
       typeof p.mandatoryScopeAttestation === "boolean"
         ? p.mandatoryScopeAttestation
@@ -257,6 +321,10 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
       typeof p.autoCheckUpdates === "boolean"
         ? p.autoCheckUpdates
         : (base.autoCheckUpdates ?? true),
+    includeBetaUpdates:
+      typeof p.includeBetaUpdates === "boolean"
+        ? p.includeBetaUpdates
+        : (base.includeBetaUpdates ?? false),
     skippedUpdateVersion:
       p.skippedUpdateVersion === null
         ? null
@@ -306,6 +374,7 @@ export interface PortableSettingsProfile {
   preferences: {
     themeId: ThemeId;
     uiLanguage?: UiLanguagePreference;
+    defaultStartupMode?: AppSettings["defaultStartupMode"];
     accentIntensity: AccentIntensity;
     uiFontSize: number;
     uiZoom: number;
@@ -328,6 +397,7 @@ export interface PortableSettingsProfile {
     defaultPersona?: AgentPersonaId;
     defaultOrchestrationMode?: OrchestrationMode;
     autoCheckUpdates?: boolean;
+    includeBetaUpdates?: boolean;
     customThemeName?: string | null;
     customThemeOverrides?: Record<string, string> | null;
     keybindingOverrides: Record<string, string>;
@@ -346,6 +416,7 @@ export function exportSanitizedSettingsProfile(settings: AppSettings): string {
     preferences: {
       themeId: settings.themeId,
       uiLanguage: sanitizeUiLanguagePreference(settings.uiLanguage, "auto"),
+      defaultStartupMode: settings.defaultStartupMode ?? "remember",
       accentIntensity: settings.accentIntensity,
       uiFontSize: settings.uiFontSize,
       uiZoom: settings.uiZoom ?? 100,
@@ -368,12 +439,11 @@ export function exportSanitizedSettingsProfile(settings: AppSettings): string {
       defaultPersona: settings.defaultPersona,
       defaultOrchestrationMode: settings.defaultOrchestrationMode,
       autoCheckUpdates: settings.autoCheckUpdates ?? true,
-      ...(settings.customThemeOverrides
-        ? {
-            customThemeName: settings.customThemeName ?? null,
-            customThemeOverrides: sanitizeCustomThemeOverrides(settings.customThemeOverrides),
-          }
-        : {}),
+      includeBetaUpdates: settings.includeBetaUpdates ?? false,
+      customThemeName: settings.customThemeOverrides ? (settings.customThemeName ?? null) : null,
+      customThemeOverrides: settings.customThemeOverrides
+        ? sanitizeCustomThemeOverrides(settings.customThemeOverrides)
+        : null,
       keybindingOverrides: sanitizeKeybindingOverrides(settings.keybindingOverrides),
       customPromptSnippets: sanitizeCustomPromptSnippets(settings.customPromptSnippets),
     },
@@ -438,6 +508,12 @@ export function parseSanitizedSettingsProfile(
       }
     }
   }
+  if (
+    typeof p.defaultStartupMode === "string" &&
+    VALID_STARTUP_MODES.has(p.defaultStartupMode as NonNullable<AppSettings["defaultStartupMode"]>)
+  ) {
+    patch.defaultStartupMode = p.defaultStartupMode as NonNullable<AppSettings["defaultStartupMode"]>;
+  }
   if (typeof p.accentIntensity === "string" && VALID_ACCENTS.has(p.accentIntensity as AccentIntensity)) {
     patch.accentIntensity = p.accentIntensity as AccentIntensity;
   }
@@ -499,7 +575,13 @@ export function parseSanitizedSettingsProfile(
   if (typeof p.autoCheckUpdates === "boolean") {
     patch.autoCheckUpdates = p.autoCheckUpdates;
   }
-  if (p.customThemeOverrides !== undefined) {
+  if (typeof p.includeBetaUpdates === "boolean") {
+    patch.includeBetaUpdates = p.includeBetaUpdates;
+  }
+  if (p.customThemeOverrides === null) {
+    patch.customThemeOverrides = null;
+    patch.customThemeName = null;
+  } else if (p.customThemeOverrides !== undefined) {
     const cleanOverrides = sanitizeCustomThemeOverrides(p.customThemeOverrides);
     if (cleanOverrides) {
       patch.customThemeOverrides = cleanOverrides;

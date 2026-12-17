@@ -18,6 +18,7 @@ import {
   Globe,
   KeyRound,
   Keyboard,
+  Lock,
   Palette,
   Pencil,
   Play,
@@ -32,6 +33,7 @@ import {
   Square,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   PROVIDER_PRESETS,
@@ -139,6 +141,7 @@ function resolveCanonicalTab(id: string): CanonicalSettingsTab {
     case "mcp":
       return "agent-defaults";
     case "safety":
+    case "security":
       return "safety";
     case "proxy":
       return "proxy";
@@ -370,7 +373,7 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     const el = settingsRootRef.current;
     if (!el) return;
-    const compactThreshold = Math.round(620 * ((settings.uiZoom ?? 100) / 100));
+    const compactThreshold = Math.round(740 * ((settings.uiZoom ?? 100) / 100));
     setCompactSettings((el.clientWidth || 900) < compactThreshold);
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver((entries) => {
@@ -2033,7 +2036,7 @@ export const SettingsPage: React.FC = () => {
         overflow: "hidden",
       }}
     >
-      {/* Responsive Settings Nav (sidebar >=620px, compact top strip <620px so narrow center panes never crush content) */}
+      {/* Responsive Settings Nav (sidebar >=740px, compact top strip <740px so narrow center panes never crush content) */}
       <nav
         aria-label="Settings sections"
         style={
@@ -2050,7 +2053,7 @@ export const SettingsPage: React.FC = () => {
                 gap: 6,
               }
             : {
-                width: "clamp(calc(172px * var(--ui-zoom, 1)), 24%, calc(224px * var(--ui-zoom, 1)))",
+                width: "clamp(calc(188px * var(--ui-zoom, 1)), 24%, calc(228px * var(--ui-zoom, 1)))",
                 flexShrink: 0,
                 minHeight: 0,
                 overflow: "hidden",
@@ -2465,8 +2468,57 @@ export const SettingsPage: React.FC = () => {
                 {t("settings.sec.appearance")}
               </h2>
               <p style={{ margin: "3px 0 0", color: "var(--ink-secondary)", fontSize: "var(--fs-sm)" }}>
-                Engineered around crisp Carbon Dark-Grey &amp; Pure White metallic gradients, with Lyber Obsidian &amp; Gold available as secondary themes, plus automatic OS language detection across 6 languages.
+                Flat matte Carbon Obsidian &amp; architectural Carbon Polar monochrome themes, with Lyber Obsidian &amp; Gold available as secondary themes, plus automatic OS language detection across 6 languages.
               </p>
+            </div>
+
+            {/* Default Startup Workspace Mode */}
+            <div
+              style={{
+                padding: "11px 13px",
+                borderRadius: 6,
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-hairline)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <span className="eyebrow">Startup Workspace Mode</span>
+                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", marginTop: 2 }}>
+                  Choose whether fresh launches open in serene Pure Harness Mode, Full IDE Mode, or your last active shell.
+                </div>
+              </div>
+              <div
+                className="segmented-control"
+                role="group"
+                aria-label="Default startup workspace mode"
+              >
+                {[
+                  { id: "harness" as const, label: "Pure Harness" },
+                  { id: "remember" as const, label: "Remember Last" },
+                  { id: "ide" as const, label: "Full IDE" },
+                ].map((opt) => {
+                  const active = (settings.defaultStartupMode ?? "remember") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`segmented-opt ${active ? "active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        updateSettings({ defaultStartupMode: opt.id });
+                        announce(`Startup workspace mode set to ${opt.label}`);
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Interface Language & OS Auto-Detection */}
@@ -2576,68 +2628,91 @@ export const SettingsPage: React.FC = () => {
                 aria-label="One-click visual presets"
                 style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}
               >
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => {
-                    updateSettings({
-                      themeId: "carbon-obsidian",
-                      accentIntensity: "standard",
-                      uiFontSize: 12,
-                      uiZoom: 100,
-                      editorFontSize: 12.5,
-                      terminalFontSize: 12,
-                      highContrastBorders: false,
-                      alwaysFocusRings: false,
-                      reducedMotion: false,
-                    });
-                    pushToast("success", "Applied Default Studio preset");
-                    announce("Applied Default Studio visual preset");
-                  }}
-                >
-                  Default Studio
-                </button>
-                <button
-                  type="button"
-                  className="pill-btn gold-outline"
-                  onClick={() => {
-                    updateSettings({
-                      accentIntensity: "vivid",
-                      uiFontSize: 13.5,
-                      uiZoom: 115,
-                      editorFontSize: 14,
-                      terminalFontSize: 13,
-                      highContrastBorders: true,
-                      alwaysFocusRings: true,
-                      reducedMotion: true,
-                    });
-                    pushToast("success", "Applied High-Visibility A11y preset (115% zoom + HC borders)");
-                    announce("Applied High-Visibility Accessibility visual preset");
-                  }}
-                >
-                  High-Visibility A11y
-                </button>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => {
-                    updateSettings({
-                      accentIntensity: "subtle",
-                      uiFontSize: 11.5,
-                      uiZoom: 90,
-                      editorFontSize: 12,
-                      terminalFontSize: 11.5,
-                      editorMinimap: false,
-                      highContrastBorders: false,
-                      alwaysFocusRings: false,
-                      reducedMotion: false,
-                    });
-                    pushToast("success", "Applied Compact Power-User preset (90% density)");
-                    announce("Applied Compact Power-User visual preset");
-                  }}
-                >
-                  Compact Power-User
-                </button>
+                {(() => {
+                  const isDefaultStudio =
+                    settings.accentIntensity === "standard" &&
+                    settings.uiFontSize === 12 &&
+                    settings.uiZoom === 100 &&
+                    !settings.highContrastBorders &&
+                    !settings.alwaysFocusRings;
+                  const isA11y =
+                    settings.highContrastBorders &&
+                    settings.alwaysFocusRings &&
+                    settings.uiZoom >= 115;
+                  const isCompactPower =
+                    settings.accentIntensity === "subtle" &&
+                    settings.uiZoom <= 90 &&
+                    !settings.editorMinimap;
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        aria-pressed={isDefaultStudio}
+                        className={`pill-btn ${isDefaultStudio ? "gold-outline" : ""}`}
+                        onClick={() => {
+                          updateSettings({
+                            themeId: "carbon-obsidian",
+                            accentIntensity: "standard",
+                            uiFontSize: 12,
+                            uiZoom: 100,
+                            editorFontSize: 12.5,
+                            terminalFontSize: 12,
+                            highContrastBorders: false,
+                            alwaysFocusRings: false,
+                            reducedMotion: false,
+                          });
+                          pushToast("success", "Applied Default Studio preset");
+                          announce("Applied Default Studio visual preset");
+                        }}
+                      >
+                        Default Studio
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={isA11y}
+                        className={`pill-btn ${isA11y ? "gold-outline" : ""}`}
+                        onClick={() => {
+                          updateSettings({
+                            accentIntensity: "vivid",
+                            uiFontSize: 13.5,
+                            uiZoom: 115,
+                            editorFontSize: 14,
+                            terminalFontSize: 13,
+                            highContrastBorders: true,
+                            alwaysFocusRings: true,
+                            reducedMotion: true,
+                          });
+                          pushToast("success", "Applied High-Visibility A11y preset (115% zoom + HC borders)");
+                          announce("Applied High-Visibility Accessibility visual preset");
+                        }}
+                      >
+                        High-Visibility A11y
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={isCompactPower}
+                        className={`pill-btn ${isCompactPower ? "gold-outline" : ""}`}
+                        onClick={() => {
+                          updateSettings({
+                            accentIntensity: "subtle",
+                            uiFontSize: 11.5,
+                            uiZoom: 90,
+                            editorFontSize: 12,
+                            terminalFontSize: 11.5,
+                            editorMinimap: false,
+                            highContrastBorders: false,
+                            alwaysFocusRings: false,
+                            reducedMotion: false,
+                          });
+                          pushToast("success", "Applied Compact Power-User preset (90% density)");
+                          announce("Applied Compact Power-User visual preset");
+                        }}
+                      >
+                        Compact Power-User
+                      </button>
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
@@ -3171,8 +3246,7 @@ export const SettingsPage: React.FC = () => {
               style={{
                 padding: 12,
                 borderRadius: 6,
-                background:
-                  "linear-gradient(180deg, color-mix(in srgb, var(--accent-gold) 10%, var(--bg-surface)) 0%, var(--bg-surface) 100%)",
+                background: "var(--bg-surface)",
                 border: "1px solid var(--accent-gold-edge)",
                 display: "flex",
                 flexDirection: "column",
@@ -3532,10 +3606,11 @@ export const SettingsPage: React.FC = () => {
                   {isExpanded && (
                   <div id={`settings-provider-body-${p.id}`} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)" }}>{p.tagline}</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(160px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 6, alignItems: "center" }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
                     <input
                       type="text"
                       className="field-input"
+                      style={{ flex: "1 1 200px", minWidth: 0 }}
                       value={
                         p.id in baseUrlDrafts
                           ? baseUrlDrafts[p.id]
@@ -3579,6 +3654,7 @@ export const SettingsPage: React.FC = () => {
                       }}
                       type="password"
                       className="field-input"
+                      style={{ flex: "1 1 200px", minWidth: 0 }}
                       value={keyDrafts[p.id] ?? ""}
                       onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
                       onKeyDown={(e) => {
@@ -3591,12 +3667,12 @@ export const SettingsPage: React.FC = () => {
                         st?.hasKey
                           ? "Enter new key to replace…"
                           : p.id === "ollama" || p.id === "custom"
-                            ? "Optional API key for local/custom endpoint…"
-                            : "Paste API Key for Keychain…"
+                            ? "Optional local/custom API key…"
+                            : "Paste API key…"
                       }
                       aria-label={`${p.name} API Key`}
                     />
-                    <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+                    <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", flexShrink: 0 }}>
                       <button
                         type="button"
                         className="pill-btn gold-outline"
@@ -3778,21 +3854,25 @@ export const SettingsPage: React.FC = () => {
                   {[
                     {
                       id: "full-auto-lab" as const,
-                      title: "⚡ Full Auto (Always Allow)",
-                      desc: "Zero permission prompts + unlimited autonomous todo continuation.",
+                      title: "Full Auto (Always Allow)",
+                      Icon: Zap,
+                      desc: "Zero permission prompts + unlimited autonomous continuation.",
                     },
                     {
                       id: "auto-in-scope" as const,
-                      title: "◐ Semi-Auto",
+                      title: "Semi-Auto",
+                      Icon: Shield,
                       desc: "Auto-allow reads, workspace edits & in-scope HTTP; ask before shell, BG process, delete & MCP.",
                     },
                     {
                       id: "ask" as const,
-                      title: "🔒 Always Ask",
+                      title: "Always Ask",
+                      Icon: Lock,
                       desc: "Prompt before every mutating file, shell, background, or network tool call.",
                     },
                   ].map((opt) => {
                     const active = activeThread.config.policy === opt.id;
+                    const PolicyIcon = opt.Icon;
                     return (
                       <button
                         key={opt.id}
@@ -3819,8 +3899,18 @@ export const SettingsPage: React.FC = () => {
                           gap: 3,
                         }}
                       >
-                        <span style={{ fontSize: "var(--fs-xs)", fontWeight: 700, color: active ? "var(--accent-gold)" : "var(--ink-primary)" }}>
-                          {opt.title}
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                            fontSize: "var(--fs-xs)",
+                            fontWeight: 700,
+                            color: active ? "var(--accent-gold)" : "var(--ink-primary)",
+                          }}
+                        >
+                          <PolicyIcon size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+                          <span>{opt.title}</span>
                         </span>
                         <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", lineHeight: 1.35 }}>
                           {opt.desc}
@@ -3863,8 +3953,8 @@ export const SettingsPage: React.FC = () => {
                       updateActiveAgentConfig({ orchestrationMode });
                     }}
                     options={[
-                      { value: "direct", label: "Direct Autonomous Agent Loop" },
-                      { value: "planner-workers", label: "Planner + Parallel Sub-Agent Workers" },
+                      { value: "direct", label: "Direct Agent Loop — Swarm Off (Default)" },
+                      { value: "planner-workers", label: "Swarm Mode — Planner + Parallel Workers" },
                     ]}
                   />
                 </div>
@@ -3872,25 +3962,46 @@ export const SettingsPage: React.FC = () => {
 
               <ToggleSwitch
                 checked={activeThread.config.autoCompactEnabled}
-                onChange={(autoCompactEnabled) => updateActiveAgentConfig({ autoCompactEnabled })}
+                onChange={(autoCompactEnabled) => {
+                  updateSettings({ defaultAutoCompactEnabled: autoCompactEnabled });
+                  updateActiveAgentConfig({ autoCompactEnabled });
+                }}
                 label="Auto-compact older turns near max context"
                 description="Automatically summarizes older messages before hitting discovered context_length and recovers on overflow"
               />
               <ToggleSwitch
                 checked={activeThread.config.preserveReasoningInHistory}
-                onChange={(preserveReasoningInHistory) => updateActiveAgentConfig({ preserveReasoningInHistory })}
+                onChange={(preserveReasoningInHistory) => {
+                  updateSettings({ defaultPreserveReasoningInHistory: preserveReasoningInHistory });
+                  updateActiveAgentConfig({ preserveReasoningInHistory });
+                }}
                 label="Preserve assistant reasoning_content across tool round trips"
-                description="Matches LyberRouter & reasoning-model native replay contract"
+                description="Matches open-weight reasoning-model (DeepSeek, Qwen, Kimi) native intra-turn replay contract"
               />
               <ToggleSwitch
                 checked={activeThread.config.includeStreamUsage}
-                onChange={(includeStreamUsage) => updateActiveAgentConfig({ includeStreamUsage })}
+                onChange={(includeStreamUsage) => {
+                  updateSettings({ defaultIncludeStreamUsage: includeStreamUsage });
+                  updateActiveAgentConfig({ includeStreamUsage });
+                }}
                 label="Request stream_options.include_usage"
                 description="Reports exact prompt, cached, and completion tokens on every turn"
               />
               <ToggleSwitch
+                checked={activeThread.config.zdrEnabled}
+                onChange={(zdrEnabled) => {
+                  updateSettings({ defaultZdrEnabled: zdrEnabled });
+                  updateActiveAgentConfig({ zdrEnabled });
+                }}
+                label="Zero Data Retention (ZDR) routing"
+                description="Requests ZDR-only upstream inference endpoints on Lyber.ai and compatible routers"
+              />
+              <ToggleSwitch
                 checked={activeThread.config.sendStoreFalse}
-                onChange={(sendStoreFalse) => updateActiveAgentConfig({ sendStoreFalse })}
+                onChange={(sendStoreFalse) => {
+                  updateSettings({ defaultSendStoreFalse: sendStoreFalse });
+                  updateActiveAgentConfig({ sendStoreFalse });
+                }}
                 label="Send store: false compatibility hint"
                 description="Stateless privacy hint accepted by Chat Completions & Responses"
               />
@@ -3911,9 +4022,11 @@ export const SettingsPage: React.FC = () => {
                     disabled={!activeThread.config.autoCompactEnabled}
                     aria-valuetext={`${activeThread.config.autoCompactThresholdPct}%`}
                     value={activeThread.config.autoCompactThresholdPct}
-                    onChange={(e) =>
-                      updateActiveAgentConfig({ autoCompactThresholdPct: Number(e.target.value) || 85 })
-                    }
+                    onChange={(e) => {
+                      const pct = Number(e.target.value) || 85;
+                      updateSettings({ defaultAutoCompactThresholdPct: pct });
+                      updateActiveAgentConfig({ autoCompactThresholdPct: pct });
+                    }}
                   />
                 </label>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
@@ -4859,10 +4972,17 @@ export const SettingsPage: React.FC = () => {
                     Enforced centrally across HTTP tools, Repeater, local proxy, and autonomous scanners.
                   </div>
                 </div>
-                <span className="meta-chip">
-                  {scopeRules.filter((r) => r.enabled && r.mode === "allow").length} allow ·{" "}
-                  {scopeRules.filter((r) => r.enabled && r.mode === "deny").length} deny
-                </span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  {workspaceRoot && (
+                    <span className="meta-chip mono" title={`Scope applies to workspace: ${workspaceRoot}`}>
+                      Workspace: {workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || workspaceRoot}
+                    </span>
+                  )}
+                  <span className="meta-chip">
+                    {scopeRules.filter((r) => r.enabled && r.mode === "allow").length} allow ·{" "}
+                    {scopeRules.filter((r) => r.enabled && r.mode === "deny").length} deny
+                  </span>
+                </div>
               </div>
 
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -4995,7 +5115,11 @@ export const SettingsPage: React.FC = () => {
                   disabled={!scopeTestTarget.trim()}
                   onClick={async () => {
                     try {
-                      const decision = await ipc.evaluateScopeTarget(scopeTestTarget.trim(), scopeRules);
+                      const decision = await ipc.evaluateScopeTarget(
+                        scopeTestTarget.trim(),
+                        scopeRules,
+                        settings.mandatoryScopeAttestation
+                      );
                       if (mountedRef.current) {
                         setScopeTestResult({ allowed: decision.allowed, reason: decision.reason });
                       }
@@ -5062,20 +5186,20 @@ export const SettingsPage: React.FC = () => {
                 checked={settings.mandatoryScopeAttestation}
                 onChange={(mandatoryScopeAttestation) => updateSettings({ mandatoryScopeAttestation })}
                 accent="gold"
-                label="Mandatory RoE Scope Allowlist"
-                description="Blocks active probes unless target matches an active ALLOW rule"
+                label="Strict Pre-Attested RoE Scope Allowlist"
+                description="Off by default (lax mode): agent can add targets mentioned in your prompt and probe immediately while always honoring explicit DENY rules. Turn on to block probes until targets are manually allowlisted."
               />
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(155px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 10, alignItems: "end" }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-                  <span className="eyebrow">Default sandbox_exec Runtime</span>
+                  <span className="eyebrow">Execution Sandbox Mode</span>
                   <Dropdown
-                    ariaLabel="Default sandbox_exec runtime profile"
+                    ariaLabel="Execution sandbox mode"
                     value={settings.sandboxMode}
                     onChange={(sandboxMode) => updateSettings({ sandboxMode })}
                     options={[
                       {
                         value: "none",
-                        label: `Auto-Detect Best (${sandboxBrowserStatus?.recommendedSandbox ?? "Docker → Podman → Seatbelt"})`,
+                        label: "Off — Direct Host Shell (Default)",
                       },
                       {
                         value: "macos-sandbox-exec",
@@ -7122,8 +7246,32 @@ export const SettingsPage: React.FC = () => {
                   <div style={{ padding: "7px 9px", borderRadius: 5, background: "var(--bg-canvas)", border: "1px solid var(--border-hairline)" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--fs-xs)", fontWeight: 600 }}>
                       <span>sandbox_exec</span>
-                      <span className="mono" style={{ color: sandboxBrowserStatus.recommendedSandbox ? "var(--sev-ok)" : "var(--ink-muted)" }}>
-                        {sandboxBrowserStatus.recommendedSandbox?.toUpperCase() ?? "UNAVAILABLE"}
+                      <span
+                        className="mono"
+                        style={{
+                          color:
+                            settings.sandboxMode === "none"
+                              ? "var(--ink-muted)"
+                              : settings.sandboxMode === "container"
+                                ? sandboxBrowserStatus.dockerRunning || sandboxBrowserStatus.podmanRunning
+                                  ? "var(--sev-ok)"
+                                  : "var(--ink-muted)"
+                                : sandboxBrowserStatus.seatbeltAvailable
+                                  ? "var(--sev-ok)"
+                                  : "var(--ink-muted)",
+                        }}
+                      >
+                        {settings.sandboxMode === "none"
+                          ? "OFF (DIRECT HOST)"
+                          : settings.sandboxMode === "container"
+                            ? sandboxBrowserStatus.dockerRunning
+                              ? "DOCKER"
+                              : sandboxBrowserStatus.podmanRunning
+                                ? "PODMAN"
+                                : "UNAVAILABLE"
+                            : sandboxBrowserStatus.seatbeltAvailable
+                              ? "SEATBELT"
+                              : "UNAVAILABLE"}
                       </span>
                     </div>
                     <div style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", marginTop: 3 }}>

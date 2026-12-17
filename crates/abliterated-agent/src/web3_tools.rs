@@ -7,7 +7,7 @@ use crate::tools::{
 };
 use abliterated_platform::{resolve_in_path, safe_truncate_prefix};
 use abliterated_security::repeater::{send_repeater_request_with_pool, RepeaterRequest};
-use abliterated_security::scope::{evaluate_scope, ScopeRule};
+use abliterated_security::scope::{evaluate_scope_with_policy, ScopeRule};
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -31,11 +31,11 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_detect_stack",
-                "description": "Auto-detect blockchain ecosystems (EVM/Solidity/Vyper/Foundry/Hardhat, Solana/Anchor/Pinocchio/sBPF/zero-copy accounts, Move, Cairo, CosmWasm), formal verification harnesses (Kani, Lean 4, Proptest, Foundry Invariants), economic protocol subsystems (cross-margin/liquidations, vaults, AMMs, oracles, bridges), and locally installed verification CLIs.",
+                "description": "Detect blockchain stack (EVM/Foundry/Hardhat, Solana/Anchor/sBPF, Move, Cairo, CosmWasm), formal provers (Kani/Lean), and protocol subsystems.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Optional workspace-relative subdirectory to inspect" }
+                        "path": { "type": "string" }
                     }
                 }
             }
@@ -45,14 +45,14 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_security_scan",
-                "description": "Run a multi-chain smart-contract, zero-copy account, fixed-point precision, and DeFi economic risk-invariant static security scan across Solidity, Vyper, Rust (Solana/CosmWasm), Move, and Cairo files.",
+                "description": "Multi-chain smart-contract, zero-copy account, and DeFi economic invariant static security scan.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Optional workspace-relative directory or file to scan" },
-                        "family": { "type": "string", "description": "Filter rule family: all | svm | evm | economic (default all)" },
-                        "include_tests": { "type": "boolean", "description": "Include test files and fuzz harnesses (default false)" },
-                        "limit": { "type": "integer", "description": "Max findings to return (default 80, max 200)" }
+                        "path": { "type": "string" },
+                        "family": { "type": "string", "enum": ["all", "svm", "evm", "economic"] },
+                        "include_tests": { "type": "boolean" },
+                        "limit": { "type": "integer", "description": "Default 80, max 200" }
                     }
                 }
             }
@@ -62,13 +62,13 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_invariant_scaffold",
-                "description": "Generate a tailored stateful invariant fuzzing or formal verification harness template (`foundry-invariant`, `rust-proptest`, or `kani-proof`) for a smart contract or financial risk-engine module.",
+                "description": "Generate stateful invariant fuzzing/formal proof harness (`foundry-invariant`, `rust-proptest`, `kani-proof`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "framework": { "type": "string", "description": "foundry-invariant | rust-proptest | kani-proof" },
-                        "target_path": { "type": "string", "description": "Optional workspace-relative contract or Rust module path to inspect for struct/function names" },
-                        "protocol_kind": { "type": "string", "description": "margin-engine | vault | amm | lending | generic (default generic)" }
+                        "framework": { "type": "string", "enum": ["foundry-invariant", "rust-proptest", "kani-proof"] },
+                        "target_path": { "type": "string" },
+                        "protocol_kind": { "type": "string", "enum": ["margin-engine", "vault", "amm", "lending", "generic"] }
                     },
                     "required": ["framework"]
                 }
@@ -81,7 +81,7 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_crypto_toolkit",
-                "description": "Deterministic Web3 crypto/ABI/math toolkit: Keccak-256, 4-byte EVM selectors, calldata/revert decoding, 8-byte Anchor discriminators, Base58<->hex, and 256-bit floor/ceil mul_div.",
+                "description": "Keccak-256, 4-byte EVM selectors, calldata/revert decode, Anchor discriminators, Base58<->hex, and 256-bit mul_div.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -89,10 +89,10 @@ pub fn push_web3_tool_definitions(
                             "type": "string",
                             "enum": ["keccak256", "evm_selector", "decode_calldata", "anchor_discriminator", "base58_hex", "fixed_point_math"]
                         },
-                        "input": { "type": "string", "description": "Signature, 0x hex, Base58, or Anchor global:/account:/error code" },
-                        "a": { "type": "string", "description": "fixed_point_math unsigned integer A" },
-                        "b": { "type": "string", "description": "fixed_point_math unsigned integer B" },
-                        "denominator": { "type": "string", "description": "fixed_point_math denominator or preset (wad|ray|bps|lamports|usdc|q64)" }
+                        "input": { "type": "string" },
+                        "a": { "type": "string" },
+                        "b": { "type": "string" },
+                        "denominator": { "type": "string", "description": "Integer or preset (wad|ray|bps|lamports|usdc|q64)" }
                     },
                     "required": ["operation"]
                 }
@@ -105,15 +105,15 @@ pub fn push_web3_tool_definitions(
             "type": "function",
             "function": {
                 "name": "web3_rpc_call",
-                "description": "RoE-scope-brokered JSON-RPC 2.0 call to local fork (anvil :8545 / solana-test-validator :8899) or authorized EVM/Solana RPC, with automatic EVM revert decoding.",
+                "description": "RoE-gated JSON-RPC 2.0 call to local fork or authorized EVM/Solana RPC with revert decoding.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "rpc_url": { "type": "string" },
                         "method": { "type": "string" },
                         "params": { "type": "array", "items": {} },
-                        "use_proxy_pool": { "type": "boolean", "description": "Default true; auto-bypasses remote proxies for localhost" },
-                        "insecure_tls": { "type": "boolean", "description": "Allow self-signed / lab TLS certificates (default false)" }
+                        "use_proxy_pool": { "type": "boolean" },
+                        "insecure_tls": { "type": "boolean" }
                     },
                     "required": ["rpc_url", "method"]
                 }
@@ -2210,7 +2210,8 @@ async fn exec_web3_rpc_call(
             started,
         );
     }
-    let decision = evaluate_scope(rpc_url, scope_rules);
+    let decision =
+        evaluate_scope_with_policy(rpc_url, scope_rules, extras.mandatory_scope_attestation);
     if !decision.allowed {
         return blocked_result(
             "out-of-scope",
@@ -2252,6 +2253,7 @@ async fn exec_web3_rpc_call(
             body: Some(body),
             enforce_scope: true,
             scope_rules: scope_rules.to_vec(),
+            mandatory_scope_attestation: extras.mandatory_scope_attestation,
             insecure_tls,
             timeout_secs: None,
         },

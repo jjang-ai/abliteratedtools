@@ -500,6 +500,20 @@ impl BgProcessManager {
     }
 
     pub fn list(&self) -> Result<Vec<BgProcessInfo>, String> {
+        self.list_for_workspace(None)
+    }
+
+    pub fn list_for_workspace(
+        &self,
+        workspace_root: Option<&str>,
+    ) -> Result<Vec<BgProcessInfo>, String> {
+        let canon_ws = workspace_root
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ws| {
+                let p = Path::new(ws);
+                normalize_path_for_compare(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            });
         let mut map = self
             .entries
             .lock()
@@ -507,6 +521,15 @@ impl BgProcessManager {
         let mut items: Vec<(u64, BgProcessInfo)> = Vec::with_capacity(map.len());
         for entry in map.values_mut() {
             refresh_entry_status(entry);
+            if let Some(ref ws_path) = canon_ws {
+                let p = Path::new(&entry.cwd);
+                let cwd_norm = normalize_path_for_compare(
+                    &std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+                );
+                if !abliterated_platform::path_starts_with_platform(&cwd_norm, ws_path) {
+                    continue;
+                }
+            }
             items.push((entry.seq, entry_to_info(entry)));
         }
         items.sort_by_key(|b| std::cmp::Reverse(b.0));
@@ -910,6 +933,15 @@ mod tests {
         let after = mgr.list().unwrap();
         let entry = after.iter().find(|p| p.id == sleeper.id).expect("sleeper tracked");
         assert_eq!(entry.status, "exited");
+
+        // 5. list_for_workspace must isolate entries by canonical workspace path (no prefix collision)
+        let matching = mgr.list_for_workspace(Some(&dir.to_string_lossy())).unwrap();
+        assert!(matching.iter().any(|p| p.id == sleeper.id));
+        let other = mgr.list_for_workspace(Some(&outside.to_string_lossy())).unwrap();
+        assert!(
+            !other.iter().any(|p| p.id == sleeper.id),
+            "Background process from Workspace A must never appear in Workspace B list"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);

@@ -119,7 +119,19 @@ const VALID_ACTION_HINTS = new Set<NonNullable<ToolCallCard["actionHint"]>>([
   "open-finding",
 ]);
 const VALID_INTENT_ROLES = new Set<IntentNode["role"]>(["objective", "planner", "worker", "asset", "finding"]);
-const VALID_INTENT_STATUSES = new Set<IntentNode["status"]>(["active", "completed", "queued", "blocked"]);
+const VALID_INTENT_STATUSES = new Set<IntentNode["status"]>(["active", "completed", "queued", "blocked", "refuted"]);
+const VALID_INTENT_EDGE_KINDS = new Set<NonNullable<IntentNode["edgeKind"]>>([
+  "spawns",
+  "yields",
+  "derived_from",
+  "proves",
+  "refutes",
+  "delegates",
+  "discovers",
+  "confirms",
+  "feeds",
+  "depends",
+]);
 const VALID_SWARM_STATUSES = new Set<SwarmSession["status"]>([
   "planning",
   "running",
@@ -322,6 +334,23 @@ export function sanitizeIntentNodes(raw: unknown): IntentNode[] | null {
     const laneId = typeof n.laneId === "string" && n.laneId.trim() ? n.laneId : undefined;
     const linkedFindingId =
       typeof n.linkedFindingId === "string" && n.linkedFindingId.trim() ? n.linkedFindingId : undefined;
+    const edgeKind =
+      typeof n.edgeKind === "string" && VALID_INTENT_EDGE_KINDS.has(n.edgeKind as NonNullable<IntentNode["edgeKind"]>)
+        ? (n.edgeKind as NonNullable<IntentNode["edgeKind"]>)
+        : undefined;
+    const hypothesis = typeof n.hypothesis === "string" && n.hypothesis.trim() ? n.hypothesis.slice(0, 320) : undefined;
+    const observation = typeof n.observation === "string" && n.observation.trim() ? n.observation.slice(0, 360) : undefined;
+    const assetKind = typeof n.assetKind === "string" && n.assetKind.trim() ? n.assetKind.slice(0, 32) : undefined;
+    const confidence =
+      typeof n.confidence === "number" && Number.isFinite(n.confidence)
+        ? Math.max(0, Math.min(1, n.confidence))
+        : undefined;
+    const evidenceRefs = Array.isArray(n.evidenceRefs)
+      ? n.evidenceRefs
+          .filter((r): r is string => typeof r === "string" && Boolean(r.trim()))
+          .slice(0, 24)
+          .map((r) => r.slice(0, 180))
+      : undefined;
     out.push({
       id: n.id,
       label: n.label,
@@ -332,6 +361,12 @@ export function sanitizeIntentNodes(raw: unknown): IntentNode[] | null {
       x: typeof n.x === "number" && Number.isFinite(n.x) ? Math.max(12, Math.round(n.x)) : 36,
       y: typeof n.y === "number" && Number.isFinite(n.y) ? Math.max(12, Math.round(n.y)) : 32,
       parentId: typeof n.parentId === "string" && n.parentId !== n.id ? n.parentId : undefined,
+      ...(edgeKind ? { edgeKind } : {}),
+      ...(hypothesis ? { hypothesis } : {}),
+      ...(observation ? { observation } : {}),
+      ...(assetKind ? { assetKind } : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
+      ...(evidenceRefs && evidenceRefs.length > 0 ? { evidenceRefs } : {}),
       linkedThreadId,
       linkedFindingId,
       swarmId,

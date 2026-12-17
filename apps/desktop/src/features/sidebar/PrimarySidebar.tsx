@@ -6353,12 +6353,26 @@ const EngagementView: React.FC = () => {
   const [testTarget, setTestTarget] = useState("");
   const [testResult, setTestResult] = useState<{ allowed: boolean; reason: string } | null>(null);
 
+  useEffect(() => {
+    setTestResult(null);
+    setScopeCtx(null);
+    setFindingCtx(null);
+  }, [workspaceRoot, scopeRules]);
+
+  useEffect(() => {
+    setTestTarget("");
+  }, [workspaceRoot]);
+
   const runScopeTest = async () => {
     const startRoot = workspaceRoot;
     const target = testTarget.trim();
     if (!target) return;
     try {
-      const res = await ipc.evaluateScopeTarget(target, scopeRules);
+      const res = await ipc.evaluateScopeTarget(
+        target,
+        scopeRules,
+        useWorkbenchStore.getState().settings.mandatoryScopeAttestation
+      );
       if (!engagementMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       setTestResult({ allowed: res.allowed, reason: res.reason });
       addAuditLog({
@@ -6376,14 +6390,33 @@ const EngagementView: React.FC = () => {
   return (
     <>
       <div className="sidebar-header">
-        <span className="eyebrow">Engagement & RoE</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <span className="eyebrow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            Engagement &amp; RoE
+          </span>
+          {workspaceRoot && (
+            <span
+              className="meta-chip mono"
+              title={`Active workspace scope: ${workspaceRoot}`}
+              style={{
+                maxWidth: "calc(110px * var(--ui-zoom, 1))",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {pathBasename(workspaceRoot)}
+            </span>
+          )}
+        </div>
         <button
           type="button"
-          className="pill-btn"
+          className="icon-btn"
+          aria-label="Configure RoE Scope Rules and Hardening in Settings"
           title="Configure RoE Scope Rules & Hardening in Settings"
           onClick={() => useWorkbenchStore.getState().openSettingsAtSection("safety")}
         >
-          Scope Settings →
+          <SlidersHorizontal size={12} aria-hidden="true" />
         </button>
       </div>
 
@@ -7764,6 +7797,7 @@ const ScannersView: React.FC = () => {
         target: scannerProfile === "nmap" || scannerProfile === "nuclei" ? scannerTarget : null,
         scopeRules: curState.scopeRules,
         scrubEnv: settings.defaultScrubWorkerEnv,
+        mandatoryScopeAttestation: settings.mandatoryScopeAttestation,
       });
       if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       if (res.blockedByScope) {
@@ -7968,7 +8002,7 @@ const ScannersView: React.FC = () => {
             onClick={() => {
               const prompt =
                 "Run a read-only Diff Security Scan on the current git changes and report reachable auth/validation regressions.";
-              setRightOpen(true);
+              useWorkbenchStore.getState().focusAgentStage();
               if (activeThreadBusy) {
                 seedComposerDraft(prompt);
                 pushToast("info", "Active thread is currently busy — drafted Diff Security Scan in composer");
@@ -7992,7 +8026,7 @@ const ScannersView: React.FC = () => {
             onClick={() => {
               const prompt =
                 "Run a Full-Repository Reachability Audit and generate source→sink evidence traces.";
-              setRightOpen(true);
+              useWorkbenchStore.getState().focusAgentStage();
               if (activeThreadBusy) {
                 seedComposerDraft(prompt);
                 pushToast("info", "Active thread is currently busy — drafted Reachability Audit in composer");

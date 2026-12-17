@@ -19,6 +19,7 @@ interface DropdownProps<T extends string = string> {
   ariaLabel?: string;
   placeholder?: string;
   compact?: boolean;
+  variant?: "default" | "ghost";
   align?: "left" | "right";
   direction?: "down" | "up";
   width?: number | string;
@@ -32,6 +33,7 @@ export function Dropdown<T extends string = string>({
   ariaLabel,
   placeholder = "Select…",
   compact = false,
+  variant = "default",
   align = "left",
   direction = "down",
   width = "100%",
@@ -308,7 +310,7 @@ export function Dropdown<T extends string = string>({
         type="button"
         role="combobox"
         disabled={disabled}
-        className={`ui-dropdown-trigger ${compact ? "compact" : ""} ${open ? "open" : ""}`}
+        className={`ui-dropdown-trigger ${compact ? "compact" : ""} ${variant === "ghost" ? "ui-dropdown-trigger--ghost" : ""} ${open ? "open" : ""}`}
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}

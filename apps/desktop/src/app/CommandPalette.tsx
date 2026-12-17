@@ -958,6 +958,10 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: "File: New File in Workspace…",
         detail: shortcutLabel("newFile"),
         run: () => {
+          if (!useWorkbenchStore.getState().workspaceRoot) {
+            pushToast("info", "Open a workspace folder first before creating a new file");
+            return;
+          }
           setNewFilePromptOpen(true);
         },
       },
@@ -2164,6 +2168,93 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         },
       },
       {
+        id: "cmd:agent-toggle-swarm-mode",
+        group: "Agent",
+        label: "Agent: Toggle Direct Thread / Swarm Mode",
+        detail: "Orchestration",
+        restoreFocus: true,
+        run: () => {
+          const st = useWorkbenchStore.getState();
+          const cur = st.threads.find((t) => t.id === st.activeThreadId) ?? st.threads[0];
+          const nextMode = cur?.config.orchestrationMode === "planner-workers" ? "direct" : "planner-workers";
+          updateActiveAgentConfig({ orchestrationMode: nextMode });
+          pushToast(
+            "info",
+            nextMode === "planner-workers"
+              ? "Swarm Mode enabled (sub-agents & multi-lane)"
+              : "Direct Thread Mode enabled (single-thread focus)"
+          );
+          announce(
+            nextMode === "planner-workers" ? "Swarm mode enabled" : "Switched to Direct Thread mode",
+            "essential"
+          );
+        },
+      },
+      {
+        id: "cmd:agent-cycle-sandbox",
+        group: "Agent",
+        label: `Security: Switch Sandbox Mode (current: ${
+          settings.sandboxMode === "container"
+            ? "OCI Container"
+            : settings.sandboxMode === "macos-sandbox-exec"
+              ? "Seatbelt"
+              : "Off (Direct Host)"
+        })`,
+        detail: "Host / Seatbelt / OCI",
+        restoreFocus: true,
+        run: () => {
+          const order: Array<"none" | "macos-sandbox-exec" | "container"> = [
+            "none",
+            "macos-sandbox-exec",
+            "container",
+          ];
+          const curMode = useWorkbenchStore.getState().settings.sandboxMode ?? "none";
+          const idx = order.indexOf(curMode);
+          const next = order[(idx + 1) % order.length];
+          updateSettings({ sandboxMode: next });
+          pushToast(
+            "info",
+            next === "none"
+              ? "Sandbox Mode: Off (Direct Host Shell)"
+              : next === "macos-sandbox-exec"
+                ? "Sandbox Mode: macOS Seatbelt"
+                : "Sandbox Mode: OCI Container"
+          );
+        },
+      },
+      {
+        id: "cmd:agent-jump-next-running",
+        group: "Agent",
+        label: "Agent: Jump to Next Running Stream / Lane",
+        detail: "Active Streams",
+        run: () => {
+          const st = useWorkbenchStore.getState();
+          const runningIds = Object.keys(st.activeRunIdsByThread).filter(
+            (tid) => Boolean(st.activeRunIdsByThread[tid]) && st.threads.some((t) => t.id === tid)
+          );
+          if (runningIds.length === 0) {
+            pushToast("info", "No active agent streams are running right now");
+            return;
+          }
+          const curIdx = runningIds.indexOf(st.activeThreadId);
+          const nextTid = runningIds[(curIdx + 1) % runningIds.length];
+          st.focusAgentStage({ threadId: nextTid });
+          const nextThread = st.threads.find((t) => t.id === nextTid);
+          announce(`Focused running stream ${nextThread?.title ?? nextTid}`, "essential");
+        },
+      },
+      {
+        id: "cmd:agent-stop-swarms",
+        group: "Agent",
+        label: "Agent: Stop All Running Swarms",
+        detail: "Swarm Halt",
+        restoreFocus: true,
+        run: () => {
+          useWorkbenchStore.getState().stopAllActiveSwarms();
+          pushToast("info", "Stopped all running Swarm sessions");
+        },
+      },
+      {
         id: "cmd:agent-stop-all",
         group: "Agent",
         label: "Agent: Stop All Active Runs & Swarms",
@@ -2212,7 +2303,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:theme-carbon-obsidian",
         group: "Theme",
-        label: "Theme: Carbon Obsidian (Dark-Grey Carbon + Crisp White + Silver Gradients)",
+        label: "Theme: Carbon Obsidian (Matte Deep Charcoal + Crisp White)",
         detail: "Default",
         restoreFocus: true,
         run: () => {
@@ -2223,7 +2314,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:theme-carbon-polar",
         group: "Theme",
-        label: "Theme: Carbon Polar (Pure White + Ash Silver + Graphite Gradients)",
+        label: "Theme: Carbon Polar (Architectural Pure White + Crisp Graphite)",
         detail: "Light Mode",
         restoreFocus: true,
         run: () => {
@@ -2234,7 +2325,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:theme-carbon-oled",
         group: "Theme",
-        label: "Theme: Carbon Pure OLED (True Black + Crisp White + Titanium Gradients)",
+        label: "Theme: Carbon Pure OLED (True Black + Crisp Monochrome)",
         detail: "High Contrast",
         restoreFocus: true,
         run: () => {
@@ -2484,6 +2575,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
     settings.editorBracketPairGuides,
     settings.editorTabSize,
     settings.editorInsertSpaces,
+    settings.sandboxMode,
     settings.keybindingOverrides,
     activeThreadProvider,
     remoteModelsByProvider,

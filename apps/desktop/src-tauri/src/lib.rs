@@ -201,29 +201,63 @@ async fn write_workspace_rules(
     .map_err(|e| format!("Write workspace rules task failed: {e}"))?
 }
 
-fn resolve_safe_default_workspace(cwd: Option<std::path::PathBuf>, home_dir: &str) -> String {
-    let Some(p) = cwd else {
-        return home_dir.to_string();
-    };
-    let norm = abliterated_platform::normalize_path_for_compare(&p);
-    // Avoid opening filesystem root (`/` on macOS Finder launch, `C:\` on Windows) or protected dirs
-    if norm.parent().is_none() || is_protected_credential_path(&norm) {
-        return home_dir.to_string();
+fn is_app_install_or_bundle_dir(norm: &std::path::Path, exe_dir: Option<&std::path::Path>) -> bool {
+    if let Some(ed) = exe_dir {
+        let norm_ed = abliterated_platform::normalize_path_for_compare(ed);
+        if abliterated_platform::path_starts_with_platform(norm, &norm_ed) {
+            return true;
+        }
+    }
+    let lowered = norm.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    if lowered.contains(".app/contents") {
+        return true;
     }
     #[cfg(windows)]
     {
-        for var in ["SYSTEMROOT", "WINDIR"] {
+        for var in ["SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
             if let Ok(sys_dir) = std::env::var(var) {
                 let sys_norm = abliterated_platform::normalize_path_for_compare(
                     std::path::Path::new(&sys_dir),
                 );
-                if abliterated_platform::path_starts_with_platform(&norm, &sys_norm) {
-                    return home_dir.to_string();
+                if abliterated_platform::path_starts_with_platform(norm, &sys_norm) {
+                    return true;
                 }
             }
         }
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let programs = std::path::Path::new(&local_app_data).join("Programs");
+            let prog_norm = abliterated_platform::normalize_path_for_compare(&programs);
+            if abliterated_platform::path_starts_with_platform(norm, &prog_norm) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_safe_default_workspace_with_exe(
+    cwd: Option<std::path::PathBuf>,
+    exe_dir: Option<&std::path::Path>,
+    home_dir: &str,
+) -> String {
+    let Some(p) = cwd else {
+        return home_dir.to_string();
+    };
+    let norm = abliterated_platform::normalize_path_for_compare(&p);
+    // Avoid opening filesystem root (`/` on macOS Finder launch, `C:\` on Windows),
+    // protected credential dirs, or the app's own binary/release install directory.
+    if norm.parent().is_none()
+        || is_protected_credential_path(&norm)
+        || is_app_install_or_bundle_dir(&norm, exe_dir)
+    {
+        return home_dir.to_string();
     }
     norm.to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+fn resolve_safe_default_workspace(cwd: Option<std::path::PathBuf>, home_dir: &str) -> String {
+    resolve_safe_default_workspace_with_exe(cwd, None, home_dir)
 }
 
 #[tauri::command]
@@ -240,7 +274,14 @@ async fn get_default_workspace() -> String {
             }
         }
         let info = platform_info();
-        resolve_safe_default_workspace(std::env::current_dir().ok(), &info.home_dir)
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+        resolve_safe_default_workspace_with_exe(
+            std::env::current_dir().ok(),
+            exe_dir.as_deref(),
+            &info.home_dir,
+        )
     })
     .await
     .unwrap_or_else(|_| platform_info().home_dir)
@@ -996,11 +1037,16 @@ async fn start_bg_process(
 }
 
 #[tauri::command]
-async fn list_bg_processes(state: State<'_, AppState>) -> Result<Vec<BgProcessInfo>, String> {
+async fn list_bg_processes(
+    state: State<'_, AppState>,
+    workspace_root: Option<String>,
+) -> Result<Vec<BgProcessInfo>, String> {
     let mgr = Arc::clone(&state.bg_processes);
-    tauri::async_runtime::spawn_blocking(move || mgr.list())
-        .await
-        .map_err(|e| format!("List background processes task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.list_for_workspace(workspace_root.as_deref())
+    })
+    .await
+    .map_err(|e| format!("List background processes task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1334,8 +1380,12 @@ async fn prune_workspace_agent_blackboard_for_threads(
 }
 
 #[tauri::command]
-fn evaluate_scope_target(target: String, rules: Vec<ScopeRule>) -> ScopeDecision {
-    scope::evaluate_scope(&target, &rules)
+fn evaluate_scope_target(
+    target: String,
+    rules: Vec<ScopeRule>,
+    mandatory_scope_attestation: Option<bool>,
+) -> ScopeDecision {
+    scope::evaluate_scope_with_policy(&target, &rules, mandatory_scope_attestation.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -1357,8 +1407,11 @@ async fn send_http_repeater(
     mut req: RepeaterRequest,
     mandatory_scope_attestation: Option<bool>,
 ) -> RepeaterResponse {
-    if mandatory_scope_attestation == Some(true) {
-        req.enforce_scope = true;
+    if let Some(mand) = mandatory_scope_attestation {
+        req.mandatory_scope_attestation = mand;
+        if mand {
+            req.enforce_scope = true;
+        }
     }
     repeater::send_repeater_request(req).await
 }
@@ -1368,8 +1421,11 @@ async fn run_http_batch(
     mut req: BatchTestRequest,
     mandatory_scope_attestation: Option<bool>,
 ) -> Vec<BatchResultRow> {
-    if mandatory_scope_attestation == Some(true) {
-        req.enforce_scope = true;
+    if let Some(mand) = mandatory_scope_attestation {
+        req.mandatory_scope_attestation = mand;
+        if mand {
+            req.enforce_scope = true;
+        }
     }
     repeater::run_repeater_batch(req).await
 }
@@ -1455,6 +1511,7 @@ async fn filter_httpql(records: Vec<HttpRecordSummary>, query: String) -> Result
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_local_proxy(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1463,7 +1520,23 @@ async fn start_local_proxy(
     scope_rules: Vec<ScopeRule>,
     mitm_enabled: Option<bool>,
     allow_insecure_tls: Option<bool>,
+    workspace_root: Option<String>,
+    mandatory_scope_attestation: Option<bool>,
+    seq: Option<u64>,
 ) -> Result<String, String> {
+    if let Some(mand) = mandatory_scope_attestation {
+        state.proxy.set_mandatory_scope_attestation(mand);
+    }
+    let applied = state
+        .agent_runs
+        .set_live_scope_rules_for(workspace_root.as_deref(), seq, Some(scope_rules.clone()));
+    let effective_rules = if applied {
+        scope_rules
+    } else {
+        state
+            .agent_runs
+            .effective_scope_rules_for(workspace_root.as_deref().unwrap_or(""), &scope_rules)
+    };
     let app_cap = app.clone();
     let app_int = app.clone();
     let app_res = app.clone();
@@ -1472,7 +1545,7 @@ async fn start_local_proxy(
         .start_with_options(
             host,
             port,
-            scope_rules,
+            effective_rules,
             mitm_enabled,
             allow_insecure_tls,
             move |rec| {
@@ -1495,9 +1568,18 @@ async fn stop_local_proxy(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn update_proxy_scope_rules(state: State<'_, AppState>, scope_rules: Vec<ScopeRule>) {
-    state.proxy.update_scope_rules(scope_rules.clone());
-    state.agent_runs.set_live_scope_rules(Some(scope_rules));
+fn update_proxy_scope_rules(
+    state: State<'_, AppState>,
+    scope_rules: Vec<ScopeRule>,
+    workspace_root: Option<String>,
+    seq: Option<u64>,
+) {
+    // Atomically updates both AgentRunRegistry and attached ProxyManager under live_scope_rules lock
+    let _ = state.agent_runs.set_live_scope_rules_for(
+        workspace_root.as_deref(),
+        seq,
+        Some(scope_rules),
+    );
 }
 
 #[tauri::command]
@@ -1952,6 +2034,9 @@ fn set_thread_live_policy(
 
 #[tauri::command]
 fn update_live_runtime_safety(state: State<'_, AppState>, cfg: LiveRuntimeSafetyConfig) {
+    if let Some(mand) = cfg.mandatory_scope_attestation {
+        state.proxy.set_mandatory_scope_attestation(mand);
+    }
     state.agent_runs.set_live_runtime_safety(cfg);
 }
 
@@ -2092,7 +2177,6 @@ async fn save_workspace_snapshot(
     };
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&snap.workspace_root)?;
-        abliterated_security::proxy::set_active_proxy_workspace(Some(&snap.workspace_root));
         db.save_workspace_snapshot(&snap)
     })
     .await
@@ -2109,7 +2193,6 @@ async fn load_workspace_snapshot(
     };
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&workspace_root)?;
-        abliterated_security::proxy::set_active_proxy_workspace(Some(&workspace_root));
         db.load_workspace_snapshot(&workspace_root)
     })
     .await
@@ -2181,6 +2264,7 @@ async fn delete_workspace_snapshot(
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
+            abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
             abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
         })
         .await;
@@ -2189,6 +2273,7 @@ async fn delete_workspace_snapshot(
     tauri::async_runtime::spawn_blocking(move || {
         let deleted = db.delete_workspace_snapshot(&workspace_root)?;
         abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
+        abliterated_agent::tools::clear_mounted_workspace_folders(&workspace_root);
         abliterated_agent::autonomous_tools::cleanup_workspace_disk_artifacts(&workspace_root);
         Ok(deleted)
     })
@@ -2893,8 +2978,8 @@ fn build_native_app_menu(
                 true,
                 None::<&str>,
             )?,
-            &reg_check("mode:ide", "Full IDE Mode", true)?,
-            &reg_check("mode:harness", "Pure Agentic Harness Mode", false)?,
+            &reg_check("mode:ide", "Full IDE Mode", false)?,
+            &reg_check("mode:harness", "Pure Agentic Harness Mode", true)?,
             &reg_check("toggle-zen", "Zen Mode", false)?,
             &sep()?,
             &themes_submenu,
@@ -3379,6 +3464,24 @@ mod tests {
         let app_data = std::path::PathBuf::from(platform_info().app_data_dir);
         assert_eq!(resolve_safe_default_workspace(Some(app_data), &home), home);
         assert_eq!(resolve_safe_default_workspace(None, &home), home);
+        // Never trap startup workspace inside the app's own release/binary directory or .app bundle
+        let release_dir = std::path::PathBuf::from("/tmp/release/windows-x64");
+        assert_eq!(
+            resolve_safe_default_workspace_with_exe(
+                Some(release_dir.clone()),
+                Some(release_dir.as_path()),
+                &home,
+            ),
+            home
+        );
+        assert_eq!(
+            resolve_safe_default_workspace_with_exe(
+                Some(std::path::PathBuf::from("/Applications/abliterated.tools.app/Contents/MacOS")),
+                None,
+                &home,
+            ),
+            home
+        );
     }
 
     #[test]

@@ -186,6 +186,24 @@ export const App: React.FC = () => {
       })
       .catch(() => {});
 
+    // Immediately push persisted runtime safety & proxy TLS flags before awaiting workspace/keychain IPCs
+    const stInitial = useWorkbenchStore.getState();
+    ipc
+      .updateLiveRuntimeSafety({
+        mandatoryScopeAttestation: stInitial.settings.mandatoryScopeAttestation,
+        maxAgentRps: Math.max(1, Math.min(120, Math.round(stInitial.settings.maxAgentRps || 15))),
+        quarantineTargetData: stInitial.settings.defaultQuarantineUntrusted,
+        scrubWorkerEnv: stInitial.settings.defaultScrubWorkerEnv,
+        defaultSandboxRuntime: stInitial.settings.sandboxMode || "none",
+      })
+      .catch(() => {});
+    if (stInitial.settings.proxyMitmEnabled) {
+      ipc.setProxyMitm(true).catch(() => {});
+    }
+    if (stInitial.settings.proxyAllowInsecureTls) {
+      ipc.setProxyAllowInsecureTls(true).catch(() => {});
+    }
+
     // Boot workspace hydration (restores last active workspace -> first registered -> default) + respectful Lyber env auto-import + live model discovery
     (async () => {
       try {
@@ -243,18 +261,6 @@ export const App: React.FC = () => {
       void st.refreshProviderKeyStatuses();
       void st.refreshMcpServers();
       void st.refreshLyberAccountStatus();
-      ipc
-        .updateLiveRuntimeSafety({
-          mandatoryScopeAttestation: st.settings.mandatoryScopeAttestation,
-          maxAgentRps: Math.max(1, Math.min(120, Math.round(st.settings.maxAgentRps || 15))),
-          quarantineTargetData: st.settings.defaultQuarantineUntrusted,
-          scrubWorkerEnv: st.settings.defaultScrubWorkerEnv,
-          defaultSandboxRuntime:
-            st.settings.sandboxMode && st.settings.sandboxMode !== "none"
-              ? st.settings.sandboxMode
-              : "",
-        })
-        .catch(() => {});
       const activeThread = st.threads.find((t) => t.id === st.activeThreadId);
       const activeProv = activeThread?.config.provider ?? "lyber";
       await syncProviderModels(activeProv);
@@ -296,7 +302,8 @@ export const App: React.FC = () => {
           action.startsWith("theme:") ||
           action.startsWith("mode:") ||
           action.startsWith("agent:policy-") ||
-          action === "toggle-zen"
+          action === "toggle-zen" ||
+          action === "toggle-harness-mode"
         ) {
           setMenuSyncNonce((n) => n + 1);
         }
@@ -963,7 +970,11 @@ export const App: React.FC = () => {
         rescueFocusToWorkbench();
       } else if (matches("newFile")) {
         e.preventDefault();
-        st.setNewFilePromptOpen(true);
+        if (!st.workspaceRoot) {
+          st.pushToast("info", "Open a workspace folder first to create files");
+        } else {
+          st.setNewFilePromptOpen(true);
+        }
       } else if (matches("closeActiveTab")) {
         e.preventDefault();
         dispatchWorkbenchMenuAction("close-tab");
@@ -1073,11 +1084,23 @@ export const App: React.FC = () => {
         e.preventDefault();
         dispatchWorkbenchMenuAction("agent:new-thread");
       } else if (matches("stopAgentRun")) {
+        const activeThr = st.threads.find((t) => t.id === st.activeThreadId);
+        const activeSwarmForThr = activeThr?.swarmId
+          ? st.swarmSessions.find(
+              (sw) =>
+                sw.id === activeThr.swarmId &&
+                (sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing")
+            )
+          : null;
         if (st.activeRunIdsByThread[st.activeThreadId] || st.compactingThreads[st.activeThreadId]) {
           e.preventDefault();
           const wasRunning = Boolean(st.activeRunIdsByThread[st.activeThreadId]);
           st.stopActiveRun();
           st.announce(wasRunning ? "Stopped active agent stream" : "Cancelled thread compaction", "verbose");
+        } else if (activeSwarmForThr) {
+          e.preventDefault();
+          st.stopSwarm(activeSwarmForThr.id);
+          st.announce(`Stopped swarm ${activeSwarmForThr.title}`, "verbose");
         }
       } else if (matches("toggleLocalProxy")) {
         e.preventDefault();

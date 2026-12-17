@@ -109,6 +109,49 @@ pub fn evaluate_scope(target: &str, rules: &[ScopeRule]) -> ScopeDecision {
     }
 }
 
+/// Evaluates a target against RoE rules while respecting `mandatory_allowlist`:
+/// - Explicit `DENY` rules are ALWAYS enforced regardless of `mandatory_allowlist`.
+/// - When `mandatory_allowlist == true`, behaves identically to `evaluate_scope` (strict default-deny).
+/// - When `mandatory_allowlist == false` AND no enabled `ALLOW` rules exist yet, permits valid
+///   http/https targets unless they match an explicit `DENY` rule or cloud-metadata/link-local SSRF guards.
+/// - When explicit `ALLOW` rules DO exist, they are enforced normally.
+pub fn evaluate_scope_with_policy(
+    target: &str,
+    rules: &[ScopeRule],
+    mandatory_allowlist: bool,
+) -> ScopeDecision {
+    let decision = evaluate_scope(target, rules);
+    if decision.allowed || mandatory_allowlist {
+        return decision;
+    }
+    if decision.matched_rule.is_some() {
+        return decision;
+    }
+    let has_enabled_allow = rules.iter().any(|r| r.enabled && r.mode == "allow");
+    if has_enabled_allow {
+        return decision;
+    }
+    let trimmed = target.trim();
+    let (scheme_ok, _scheme, host, _port, _path) = extract_host_and_path(trimmed);
+    if !scheme_ok || host.is_empty() {
+        return decision;
+    }
+    if let Err(err) = validate_agent_scope_pattern(&host, "allow") {
+        return ScopeDecision {
+            allowed: false,
+            target: trimmed.to_string(),
+            matched_rule: None,
+            reason: err,
+        };
+    }
+    ScopeDecision {
+        allowed: true,
+        target: trimmed.to_string(),
+        matched_rule: None,
+        reason: "Authorized in lax RoE mode (no allowlist configured; explicit deny & metadata guards active)".to_string(),
+    }
+}
+
 fn ip_is_forbidden_agent_allow(ip: IpAddr) -> bool {
     let blocked_v4: &[Ipv4Net] = &[
         Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
@@ -259,7 +302,8 @@ pub fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<Str
                         }
                         if matches!(
                             clean_dom,
-                            "metadata.google.internal"
+                            "metadata"
+                                | "metadata.google.internal"
                                 | "metadata.goog"
                                 | "metadata.azure.internal"
                                 | "instance-data"
@@ -283,19 +327,13 @@ pub fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<Str
 }
 
 /// Resolves `host:port` via DNS and checks every resolved IP against enabled RoE DENY rules
-/// so DNS rebinding / alias hostnames cannot bypass IP/CIDR deny rules in scanners or headless browsers.
-/// Fails CLOSED on DNS timeout, resolution error, or empty address list whenever any non-path-only
-/// DENY rule is active.
+/// and forbidden cloud-metadata / link-local ranges so DNS rebinding / alias hostnames cannot
+/// bypass IP/CIDR deny rules or SSRF protections in scanners, HTTP tools, or headless browsers.
+/// Fails CLOSED on DNS timeout, resolution error, or empty address list.
 pub async fn enforce_dns_deny_scope(host: &str, port: u16, rules: &[ScopeRule]) -> Result<(), String> {
     let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
     if clean_host.is_empty() {
         return Err("Empty host rejected during DNS scope verification".to_string());
-    }
-    let has_host_or_ip_deny = rules
-        .iter()
-        .any(|r| r.enabled && r.mode == "deny" && !r.pattern.trim().starts_with('/'));
-    if !has_host_or_ip_deny {
-        return Ok(());
     }
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         return validate_resolved_ips_against_scope(&[ip], Some(port), rules);
@@ -310,16 +348,16 @@ pub async fn enforce_dns_deny_scope(host: &str, port: u16, rules: &[ScopeRule]) 
             let ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
             if ips.is_empty() {
                 return Err(format!(
-                    "DNS lookup for '{clean_host}' returned no addresses while RoE deny rules are active (fail-closed)."
+                    "DNS lookup for '{clean_host}' returned no addresses during RoE & SSRF verification (fail-closed)."
                 ));
             }
             validate_resolved_ips_against_scope(&ips, Some(port), rules)
         }
         Ok(Err(e)) => Err(format!(
-            "DNS lookup failed for '{clean_host}' while RoE deny rules are active (fail-closed): {e}"
+            "DNS lookup failed for '{clean_host}' during RoE & SSRF verification (fail-closed): {e}"
         )),
         Err(_) => Err(format!(
-            "DNS lookup timed out for '{clean_host}' while RoE deny rules are active (fail-closed)."
+            "DNS lookup timed out for '{clean_host}' during RoE & SSRF verification (fail-closed)."
         )),
     }
 }
@@ -468,6 +506,48 @@ pub fn evaluate_connect_scope(
     }
 }
 
+/// Policy-aware HTTPS CONNECT scope evaluation matching `evaluate_scope_with_policy`:
+/// explicit DENY rules (including opaque path-deny fail-closed checks without MITM) and cloud metadata
+/// guards are ALWAYS enforced; when `mandatory_allowlist == false` and no enabled ALLOW rules exist,
+/// non-metadata CONNECT targets are permitted cleanly out of the box.
+pub fn evaluate_connect_scope_with_policy(
+    authority: &str,
+    rules: &[ScopeRule],
+    mitm_enabled: bool,
+    mandatory_allowlist: bool,
+) -> ScopeDecision {
+    let decision = evaluate_connect_scope(authority, rules, mitm_enabled);
+    if decision.allowed || mandatory_allowlist {
+        return decision;
+    }
+    if decision.matched_rule.is_some() {
+        return decision;
+    }
+    let has_enabled_allow = rules.iter().any(|r| r.enabled && r.mode == "allow");
+    if has_enabled_allow {
+        return decision;
+    }
+    let target_url = format!("https://{}", authority.trim());
+    let (scheme_ok, _scheme, host, _port, _path) = extract_host_and_path(&target_url);
+    if !scheme_ok || host.is_empty() {
+        return decision;
+    }
+    if let Err(err) = validate_agent_scope_pattern(&host, "allow") {
+        return ScopeDecision {
+            allowed: false,
+            target: target_url,
+            matched_rule: None,
+            reason: err,
+        };
+    }
+    ScopeDecision {
+        allowed: true,
+        target: target_url,
+        matched_rule: None,
+        reason: "Authorized CONNECT in lax RoE mode (no allowlist configured; explicit deny & metadata guards active)".to_string(),
+    }
+}
+
 /// Validates every resolved DNS IP against active IP/CIDR (and port-scoped IP) `DENY` rules so
 /// DNS aliases or rebinding domains pointing to denied internal/metadata networks cannot bypass RoE scope.
 pub fn validate_resolved_ips_against_scope(
@@ -475,6 +555,38 @@ pub fn validate_resolved_ips_against_scope(
     target_port: Option<u16>,
     rules: &[ScopeRule],
 ) -> Result<(), String> {
+    let explicit_ip_allow = |ip: IpAddr| -> bool {
+        let ip_str = ip.to_string();
+        rules.iter().any(|r| {
+            if !r.enabled || r.mode != "allow" {
+                return false;
+            }
+            let pat = r.pattern.trim();
+            let host_only = pat
+                .strip_prefix("http://")
+                .or_else(|| pat.strip_prefix("https://"))
+                .unwrap_or(pat)
+                .split('/')
+                .next()
+                .unwrap_or(pat)
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let is_ip_or_cidr = host_only.parse::<IpAddr>().is_ok()
+                || host_only.parse::<IpNet>().is_ok()
+                || host_only
+                    .rsplit_once(':')
+                    .map(|(h, p)| h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() && p.chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or(false);
+            is_ip_or_cidr && matches_pattern(&ip_str, None, target_port, "/", pat, true)
+        })
+    };
+    for ip in ips {
+        if ip_is_forbidden_agent_allow(*ip) && !explicit_ip_allow(*ip) {
+            return Err(format!(
+                "DNS target resolved to forbidden cloud metadata/link-local address '{ip}' (SSRF guard)."
+            ));
+        }
+    }
     let deny_rules: Vec<&ScopeRule> = rules
         .iter()
         .filter(|r| r.enabled && r.mode == "deny")
@@ -1120,5 +1232,79 @@ mod tests {
         let ip_10: IpAddr = "10.0.0.1".parse().unwrap();
         assert!(validate_resolved_ips_against_scope(&[ip_10], Some(8080), &port_ip_rules).is_err());
         assert!(validate_resolved_ips_against_scope(&[ip_10], Some(443), &port_ip_rules).is_ok());
+    }
+
+    #[test]
+    fn lax_roe_allows_normal_targets_but_blocks_deny_and_metadata_ssrf() {
+        let empty: Vec<ScopeRule> = vec![];
+        // Strict allowlist mode fail-closes when 0 allow rules exist
+        assert!(!evaluate_scope_with_policy("https://example.com/api", &empty, true).allowed);
+        // Lax out-of-the-box mode allows valid non-metadata targets when 0 allow rules exist
+        assert!(evaluate_scope_with_policy("https://example.com/api", &empty, false).allowed);
+        assert!(evaluate_scope_with_policy("http://127.0.0.1:8080/health", &empty, false).allowed);
+        assert!(evaluate_connect_scope_with_policy("example.com:443", &empty, false, false).allowed);
+
+        // Cloud metadata / link-local SSRF MUST stay fail-closed even in lax mode AND under wildcard domain ALLOW rules
+        assert!(!evaluate_scope_with_policy("http://169.254.169.254/latest/meta-data", &empty, false).allowed);
+        assert!(!evaluate_scope_with_policy("http://metadata/computeMetadata/v1", &empty, false).allowed);
+        assert!(!evaluate_scope_with_policy("http://metadata.google.internal/computeMetadata/v1", &empty, false).allowed);
+        assert!(!evaluate_scope_with_policy("http://[fd00:ec2::254]/latest/meta-data", &empty, false).allowed);
+        assert!(!evaluate_connect_scope_with_policy("169.254.169.254:80", &empty, false, false).allowed);
+        let imds_ip: IpAddr = "169.254.169.254".parse().unwrap();
+        let ali_imds: IpAddr = "100.100.100.200".parse().unwrap();
+        let aws_v6_imds: IpAddr = "fd00:ec2::254".parse().unwrap();
+        assert!(validate_resolved_ips_against_scope(&[imds_ip], Some(80), &empty).is_err());
+        assert!(validate_resolved_ips_against_scope(&[ali_imds], Some(80), &empty).is_err());
+        assert!(validate_resolved_ips_against_scope(&[aws_v6_imds], Some(80), &empty).is_err());
+        let wildcard_allow = vec![ScopeRule {
+            id: "w1".into(),
+            pattern: "*.target.com".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(
+            validate_resolved_ips_against_scope(&[imds_ip], Some(80), &wildcard_allow).is_err(),
+            "DNS rebinding to IMDS must stay blocked even under wildcard domain allow rule"
+        );
+
+        // Long valid URLs (>300 chars) and paths containing `..` (e.g. git compare) must work in lax mode
+        let long_oauth = format!("https://example.com/oauth/callback?state={}", "a".repeat(360));
+        assert!(evaluate_scope_with_policy(&long_oauth, &empty, false).allowed);
+        assert!(evaluate_scope_with_policy("https://github.com/org/repo/compare/v1..v2", &empty, false).allowed);
+
+        // Explicit DENY rules MUST still block in lax mode
+        let deny_prod = vec![ScopeRule {
+            id: "d1".into(),
+            pattern: "*.prod.example.com".into(),
+            mode: "deny".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(!evaluate_scope_with_policy("https://api.prod.example.com/v1", &deny_prod, false).allowed);
+        assert!(evaluate_scope_with_policy("https://staging.example.com/v1", &deny_prod, false).allowed);
+    }
+
+    #[tokio::test]
+    async fn enforce_dns_deny_scope_blocks_imds_even_under_wildcard_allow_without_deny_rules() {
+        let wildcard_allow = vec![ScopeRule {
+            id: "w1".into(),
+            pattern: "*.target.com".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(
+            enforce_dns_deny_scope("169.254.169.254", 80, &wildcard_allow).await.is_err(),
+            "IMDS IP must be blocked even when ALLOW rules exist with 0 DENY rules"
+        );
+        assert!(
+            enforce_dns_deny_scope("100.100.100.200", 80, &wildcard_allow).await.is_err(),
+            "Alibaba IMDS IP must be blocked under wildcard ALLOW rules"
+        );
+        assert!(
+            enforce_dns_deny_scope("fd00:ec2::254", 80, &wildcard_allow).await.is_err(),
+            "AWS IPv6 IMDS must be blocked under wildcard ALLOW rules"
+        );
     }
 }

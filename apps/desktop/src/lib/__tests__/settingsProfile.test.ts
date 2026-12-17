@@ -192,3 +192,46 @@ test("buildMonacoTheme emits sticky scroll, whitespace, indent & WCAG AA bracket
     );
   }
 });
+
+test("sanitizeAppSettings & portable profiles preserve includeBetaUpdates, startup mode, and new agent defaults", () => {
+  const clean = sanitizeAppSettings(
+    {
+      includeBetaUpdates: true,
+      defaultStartupMode: "ide",
+      defaultZdrEnabled: false,
+      defaultAutoCompactEnabled: false,
+      defaultAutoCompactThresholdPct: 72,
+      defaultPreserveReasoningInHistory: false,
+      defaultIncludeStreamUsage: false,
+      defaultSendStoreFalse: true,
+      sandboxMode: "none",
+    },
+    BASE_SETTINGS
+  );
+  assert.equal(clean.includeBetaUpdates, true);
+  assert.equal(clean.defaultStartupMode, "ide");
+  assert.equal(clean.defaultZdrEnabled, false);
+  assert.equal(clean.defaultAutoCompactEnabled, false);
+  assert.equal(clean.defaultAutoCompactThresholdPct, 72);
+  assert.equal(clean.defaultPreserveReasoningInHistory, false);
+  assert.equal(clean.defaultIncludeStreamUsage, false);
+  assert.equal(clean.defaultSendStoreFalse, true);
+  assert.equal(clean.sandboxMode, "none");
+
+  // Invalid startup mode falls back cleanly to base/default ("remember")
+  const fallback = sanitizeAppSettings(
+    { defaultStartupMode: "invalid" as unknown as "harness" },
+    BASE_SETTINGS
+  );
+  assert.equal(fallback.defaultStartupMode, "remember");
+
+  // Portable export/import preserves includeBetaUpdates & clears customThemeOverrides when null
+  const exported = exportSanitizedSettingsProfile({ ...clean, customThemeOverrides: null });
+  const parsed = parseSanitizedSettingsProfile(exported);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.patch.includeBetaUpdates, true);
+    assert.equal(parsed.patch.defaultStartupMode, "ide");
+    assert.equal(parsed.patch.customThemeOverrides, null);
+  }
+});

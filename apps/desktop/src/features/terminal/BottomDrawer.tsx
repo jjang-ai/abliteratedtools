@@ -4461,14 +4461,14 @@ export const BottomDrawer: React.FC = () => {
               <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                 <button
                   type="button"
-                  className={`code-action-btn ${proxyRunning ? "gold" : ""}`}
+                  className={`code-action-btn bordered ${proxyRunning ? "gold" : ""}`}
                   onClick={() => toggleProxyRunning()}
                 >
                   {proxyRunning ? "Stop Proxy" : "Start Proxy"}
                 </button>
                 <button
                   type="button"
-                  className={`code-action-btn ${proxyIntercepting ? "danger" : ""}`}
+                  className={`code-action-btn bordered ${proxyIntercepting ? "danger" : ""}`}
                   aria-pressed={proxyIntercepting}
                   disabled={!proxyRunning && !proxyIntercepting}
                   title={
@@ -4484,7 +4484,7 @@ export const BottomDrawer: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  className={`code-action-btn ${proxyMitmEnabled ? "gold" : ""}`}
+                  className={`code-action-btn bordered ${proxyMitmEnabled ? "gold" : ""}`}
                   aria-pressed={proxyMitmEnabled}
                   onClick={() => toggleProxyMitm()}
                   title="Toggle HTTPS MITM TLS inspection using Local Root CA"
@@ -4493,7 +4493,7 @@ export const BottomDrawer: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  className={`code-action-btn ${proxyAllowInsecureTls ? "gold" : ""}`}
+                  className={`code-action-btn bordered ${proxyAllowInsecureTls ? "gold" : ""}`}
                   aria-pressed={proxyAllowInsecureTls}
                   onClick={() => toggleProxyAllowInsecureTls()}
                   title="Allow self-signed upstream certificates when proxying local/lab HTTPS targets"

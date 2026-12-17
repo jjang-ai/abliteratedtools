@@ -8,7 +8,7 @@ use abliterated_platform::{
 };
 use abliterated_security::browser::find_chromium_browser;
 use abliterated_security::proxy_pool::{global_proxy_pool, is_loopback_url, ProxyRotationStrategy};
-use abliterated_security::scope::{evaluate_scope, ScopeRule};
+use abliterated_security::scope::{evaluate_scope_with_policy, ScopeRule};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -232,7 +232,7 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                 "type": "function",
                 "function": {
                     "name": "sandbox_exec",
-                    "description": "Check available isolated sandbox runtimes (Docker, Podman, macOS Seatbelt). Read-only mode: action='status' only.",
+                    "description": "Check available sandbox runtimes (Docker, Podman, Seatbelt).",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -247,19 +247,19 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                 "type": "function",
                 "function": {
                     "name": "sandbox_exec",
-                    "description": "Run commands in an isolated Docker/Podman container (--cap-drop=ALL, --network=none default) or macOS Seatbelt sandbox (blocks host credentials, .git writes, and network by default).",
+                    "description": "Run commands in an isolated Docker/Podman container or macOS Seatbelt sandbox (no network/creds by default).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["status", "run"] },
-                            "runtime": { "type": "string", "enum": ["auto", "docker", "podman", "seatbelt"], "description": "Default 'auto' (or Settings default)" },
-                            "command": { "type": "string", "description": "Command for action='run'" },
-                            "cwd": { "type": "string", "description": "Optional workspace-relative working directory inside the sandbox" },
-                            "image": { "type": "string", "description": "OCI image for Docker/Podman (default alpine:3.20)" },
-                            "allow_network": { "type": "boolean", "description": "Allow outbound network (default false)" },
-                            "read_only_workspace": { "type": "boolean", "description": "Read-only workspace mount (default true)" },
-                            "memory_mb": { "type": "integer", "description": "Memory cap MiB (64..=4096, default 512)" },
-                            "timeout_secs": { "type": "integer", "description": "Timeout secs (5..=300, default 90)" }
+                            "runtime": { "type": "string", "enum": ["auto", "docker", "podman", "seatbelt"] },
+                            "command": { "type": "string" },
+                            "cwd": { "type": "string" },
+                            "image": { "type": "string", "description": "Default alpine:3.20" },
+                            "allow_network": { "type": "boolean" },
+                            "read_only_workspace": { "type": "boolean", "description": "Default true" },
+                            "memory_mb": { "type": "integer", "description": "64..=4096, default 512" },
+                            "timeout_secs": { "type": "integer", "description": "5..=300, default 90" }
                         },
                         "required": ["action"]
                     }
@@ -273,7 +273,7 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                 "type": "function",
                 "function": {
                     "name": "headless_browser",
-                    "description": "Check Chromium CDP, Playwright, and proxy status. Read-only mode: action='status' only.",
+                    "description": "Check Chromium CDP, Playwright, and proxy status.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -287,7 +287,7 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                 "type": "function",
                 "function": {
                     "name": "proxy_pool",
-                    "description": "Inspect upstream Proxy Pool (credentials masked). Read-only mode: 'status' or 'list' only.",
+                    "description": "Inspect upstream Proxy Pool (credentials masked).",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -302,23 +302,22 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                 "type": "function",
                 "function": {
                     "name": "headless_browser",
-                    "description": "Drive Chromium via native CDP (headless=true default, headless=false for visible window) with per-request CDP Fetch RoE Scope Broker enforcement, ephemeral profile, and proxy routing. Saves screenshots to .abliterated/browser-shots/.",
+                    "description": "Drive Chromium via CDP (headless=true default, false for visible window) with per-request RoE enforcement & proxy routing.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["status", "inspect", "screenshot", "interact"] },
-                            "url": { "type": "string", "description": "In-scope http(s) URL" },
-                            "headless": { "type": "boolean", "description": "true (default) or false for visible Chrome" },
-                            "keep_open": { "type": "boolean", "description": "When headless=false, keep the visible Chrome window open after the tool returns for operator inspection (default false)" },
+                            "url": { "type": "string" },
+                            "headless": { "type": "boolean" },
+                            "keep_open": { "type": "boolean" },
                             "proxy_mode": { "type": "string", "enum": ["auto", "direct", "local-mitm", "proxy-pool"] },
-                            "use_local_proxy": { "type": "boolean", "description": "Alias for proxy_mode='local-mitm'" },
-                            "proxy_port": { "type": "integer", "description": "Optional loopback port for local-mitm" },
-                            "wait_ms": { "type": "integer", "description": "Post-load wait ms (0..=10000, default 600)" },
+                            "use_local_proxy": { "type": "boolean" },
+                            "proxy_port": { "type": "integer" },
+                            "wait_ms": { "type": "integer", "description": "0..=10000, default 600" },
                             "screenshot_name": { "type": "string" },
-                            "timeout_secs": { "type": "integer", "description": "Session timeout secs (5..=120, default 45)" },
+                            "timeout_secs": { "type": "integer", "description": "5..=120, default 45" },
                             "steps": {
                                 "type": "array",
-                                "description": "Interaction steps for action='interact' (max 25)",
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -344,13 +343,13 @@ pub fn sandbox_browser_tool_definitions(enabled: &EnabledTools, read_only_only: 
                 "type": "function",
                 "function": {
                     "name": "proxy_pool",
-                    "description": "Manage Upstream Proxy Pool (http/https/socks5/socks5h/host:port[:user:pass]) with credential masking, rotation, health checks, and auto-failover across HTTP tools & Chromium.",
+                    "description": "Manage upstream Proxy Pool (rotation, health checks, failover).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "action": { "type": "string", "enum": ["status", "list", "import", "set_strategy", "health_check", "clear"] },
-                            "proxies_text": { "type": "string", "description": "Newline/comma-separated proxies for 'import'" },
-                            "replace": { "type": "boolean", "description": "Replace existing list (default false = append)" },
+                            "proxies_text": { "type": "string" },
+                            "replace": { "type": "boolean" },
                             "strategy": { "type": "string", "enum": ["off", "round-robin", "random", "sticky"] }
                         },
                         "required": ["action"]
@@ -849,6 +848,17 @@ async fn exec_sandbox_tool(
             Ok(p) => p,
             Err(e) => return err_res(e, true, "local", started),
         };
+        if !abliterated_platform::path_starts_with_platform(
+            Path::new(&resolved),
+            Path::new(&confined_ws),
+        ) {
+            return err_res(
+                "BLOCKED: sandbox_exec cwd must stay inside the active workspace root (external mounted folders are not mounted into sandboxes).".into(),
+                true,
+                "local",
+                started,
+            );
+        }
         if !Path::new(&resolved).is_dir() {
             return err_res(
                 format!("sandbox_exec cwd '{rel}' is not an existing directory inside the workspace."),
@@ -878,8 +888,11 @@ async fn exec_sandbox_tool(
         .unwrap_or("auto")
         .trim()
         .to_ascii_lowercase();
-    let policy_runtime = extras.default_sandbox_runtime.unwrap_or("auto");
-    if policy_runtime.eq_ignore_ascii_case("none") || policy_runtime.eq_ignore_ascii_case("off") {
+    let policy_runtime = extras.default_sandbox_runtime.unwrap_or("none").trim();
+    if policy_runtime.is_empty()
+        || policy_runtime.eq_ignore_ascii_case("none")
+        || policy_runtime.eq_ignore_ascii_case("off")
+    {
         return err_res(
             "Sandbox isolation is OFF by default (Settings → Security & Scope → Sandbox Mode). Run commands directly with pty_exec, or enable macOS Seatbelt / Container sandbox in Settings.".into(),
             true,
@@ -1579,6 +1592,7 @@ struct CdpSession {
     next_id: u64,
     scope_rules: Vec<ScopeRule>,
     mandatory_scope_attestation: bool,
+    uses_local_proxy: bool,
     network_log: Vec<Value>,
     blocked_requests: Vec<String>,
     console_errors: Vec<String>,
@@ -1591,6 +1605,7 @@ impl CdpSession {
         ws_url: &str,
         scope_rules: Vec<ScopeRule>,
         mandatory_scope_attestation: bool,
+        uses_local_proxy: bool,
     ) -> Result<Self, String> {
         let parsed = Url::parse(ws_url).map_err(|e| format!("Invalid CDP WS URL: {e}"))?;
         let host = parsed.host_str().unwrap_or("127.0.0.1");
@@ -1651,6 +1666,7 @@ impl CdpSession {
             next_id: 1,
             scope_rules,
             mandatory_scope_attestation,
+            uses_local_proxy,
             network_log: Vec::new(),
             blocked_requests: Vec::new(),
             console_errors: Vec::new(),
@@ -1824,9 +1840,25 @@ impl CdpSession {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let allow_non_network = url == "about:blank" || url.starts_with("data:") || url.starts_with("blob:");
-                let allowed = allow_non_network
+                let mut allowed = allow_non_network
                     || validate_browser_url(url, &self.scope_rules, self.mandatory_scope_attestation)
                         .is_ok();
+                if allowed && !allow_non_network && !self.uses_local_proxy {
+                    if let Ok(parsed) = Url::parse(url) {
+                        if let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default()) {
+                            if abliterated_security::scope::enforce_dns_deny_scope(h, p, &self.scope_rules)
+                                .await
+                                .is_err()
+                            {
+                                allowed = false;
+                            }
+                        } else {
+                            allowed = false;
+                        }
+                    } else {
+                        allowed = false;
+                    }
+                }
                 if allowed {
                     self.send_fire_and_forget("Fetch.continueRequest", json!({ "requestId": req_id }))
                         .await;
@@ -2059,7 +2091,7 @@ fn validate_browser_url(
         "wss" => parsed.as_str().replacen("wss://", "https://", 1),
         _ => parsed.as_str().to_string(),
     };
-    let scope = evaluate_scope(&scope_probe, scope_rules);
+    let scope = evaluate_scope_with_policy(&scope_probe, scope_rules, mandatory_scope_attestation);
     if !scope.allowed {
         return Err((
             format!(
@@ -2332,7 +2364,13 @@ async fn spawn_chromium_cdp(
         .map(str::to_string)
         .ok_or("No CDP page target found")?;
 
-    let mut session = CdpSession::connect(&page_ws, scope_rules, mandatory_scope_attestation).await?;
+    let mut session = CdpSession::connect(
+        &page_ws,
+        scope_rules,
+        mandatory_scope_attestation,
+        proxy_url.is_some(),
+    )
+    .await?;
     let _ = session.call("Page.enable", json!({})).await;
     let _ = session.call("Runtime.enable", json!({})).await;
     let _ = session.call("Log.enable", json!({})).await;
@@ -2515,7 +2553,7 @@ async fn exec_headless_browser_tool(
                     }
                 } else {
                     return err_res(
-                        "proxy_mode='local-mitm' requested, but the local HTTPQL MITM Proxy is not running. Start it in Settings → Network & Proxy (or via local_proxy_control) or pass proxy_mode='direct'.".into(),
+                        "proxy_mode='local-mitm' requested, but the local HTTPQL MITM Proxy is not running. Start it in Settings → Network & Proxy (or HTTP & Proxy) or pass proxy_mode='direct'.".into(),
                         false,
                         "local",
                         started,
@@ -3147,9 +3185,29 @@ mod tests {
         .await;
         assert!(!ro_run.ok && ro_run.blocked);
 
-        // 4. On macOS, verify live Seatbelt denies read_only writes AND denies .git/hooks overwrite even when rw!
+        // 4. On macOS, verify sandbox defaults to OFF when policy is None/none, and Seatbelt denies
+        //    read_only writes AND denies .git/hooks overwrite even when rw when macos-sandbox-exec is enabled!
         #[cfg(target_os = "macos")]
         {
+            let off_by_default = exec_sandbox_tool(
+                &json!({
+                    "action": "run",
+                    "runtime": "seatbelt",
+                    "command": "echo SHOULD_BLOCK"
+                }),
+                &ws_str,
+                false,
+                true,
+                ToolExecutionExtras::default(),
+                Instant::now(),
+            )
+            .await;
+            assert!(!off_by_default.ok && off_by_default.blocked, "Sandbox must default to OFF when runtime policy is unset");
+
+            let seatbelt_extras = ToolExecutionExtras {
+                default_sandbox_runtime: Some("macos-sandbox-exec"),
+                ..Default::default()
+            };
             let run_ro = exec_sandbox_tool(
                 &json!({
                     "action": "run",
@@ -3161,7 +3219,7 @@ mod tests {
                 &ws_str,
                 false,
                 true,
-                ToolExecutionExtras::default(),
+                seatbelt_extras,
                 Instant::now(),
             )
             .await;
@@ -3182,7 +3240,10 @@ mod tests {
                 &ws_str,
                 false,
                 true,
-                ToolExecutionExtras::default(),
+                ToolExecutionExtras {
+                    default_sandbox_runtime: Some("macos-sandbox-exec"),
+                    ..Default::default()
+                },
                 Instant::now(),
             )
             .await;

@@ -356,8 +356,21 @@ jobs:
               "${PRE_FLAG[@]}"
           fi
 
+      - name: Check optional deploy secret gates
+        id: gates
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${VPS_SSH_KEY:-}" && -n "${VPS_HOST:-}" ]]; then echo "has_vps=true" >> "$GITHUB_OUTPUT"; else echo "has_vps=false" >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "${HOMEBREW_TAP_TOKEN:-}" ]]; then echo "has_homebrew=true" >> "$GITHUB_OUTPUT"; else echo "has_homebrew=false" >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "${PYPI_API_TOKEN:-}" ]]; then echo "has_pypi=true" >> "$GITHUB_OUTPUT"; else echo "has_pypi=false" >> "$GITHUB_OUTPUT"; fi
+
       - name: Host signed DMG & version.json on abliterated.tools + purge Cloudflare cache
-        if: ${{ inputs.publish_website != false && secrets.VPS_SSH_KEY != '' && secrets.VPS_HOST != '' }}
+        if: ${{ inputs.publish_website != false && steps.gates.outputs.has_vps == 'true' }}
         env:
           OUT_DIR: ${{ steps.build.outputs.out_dir }}
           DMG_PATH: ${{ steps.build.outputs.dmg_path }}
@@ -437,7 +450,7 @@ jobs:
           fi
 
       - name: Auto-update Homebrew Cask tap (jjang-ai/homebrew-abliterated)
-        if: ${{ steps.meta.outputs.is_prerelease != 'true' && inputs.publish_homebrew != false && secrets.HOMEBREW_TAP_TOKEN != '' }}
+        if: ${{ steps.meta.outputs.is_prerelease != 'true' && inputs.publish_homebrew != false && steps.gates.outputs.has_homebrew == 'true' }}
         env:
           VER: ${{ steps.meta.outputs.version }}
           SHA256: ${{ steps.build.outputs.sha256 }}
@@ -494,7 +507,7 @@ jobs:
           rm -rf "$TAP_DIR"
 
       - name: Build & verify Python CLI package (isolated venv without publish credentials)
-        if: ${{ (inputs.publish_pypi == true || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && secrets.PYPI_API_TOKEN != '' }}
+        if: ${{ (inputs.publish_pypi == true || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && steps.gates.outputs.has_pypi == 'true' }}
         run: |
           set -euo pipefail
           PYPI_VENV="$RUNNER_TEMP/pypi-venv"
@@ -505,7 +518,7 @@ jobs:
           "$PYPI_VENV/bin/python" -m twine check pypi/dist/*
 
       - name: Upload Python CLI launcher to PyPI
-        if: ${{ (inputs.publish_pypi == true || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && secrets.PYPI_API_TOKEN != '' }}
+        if: ${{ (inputs.publish_pypi == true || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && steps.gates.outputs.has_pypi == 'true' }}
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}

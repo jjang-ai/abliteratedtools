@@ -133,8 +133,11 @@ const TOKEN_BUDGET_OPTIONS = [
 interface SwarmViewMemoryEntry {
   viewMode: "lanes" | "compare" | "dag";
   selectedThreadId: string | null;
-  followUpText: string;
+  followUpByThread: Record<string, string>;
   broadcastDraft: string;
+  inspectorHeight: number;
+  inspectorCollapsed: boolean;
+  scrollByThread: Record<string, { scrollTop: number; nearBottom: boolean }>;
 }
 const SWARM_VIEW_MEMORY_BY_WORKSPACE = new Map<string, SwarmViewMemoryEntry>();
 function readSwarmViewMemory(wsRoot: string): SwarmViewMemoryEntry {
@@ -144,8 +147,11 @@ function readSwarmViewMemory(wsRoot: string): SwarmViewMemoryEntry {
   const fresh: SwarmViewMemoryEntry = {
     viewMode: "lanes",
     selectedThreadId: null,
-    followUpText: "",
+    followUpByThread: {},
     broadcastDraft: "",
+    inspectorHeight: 220,
+    inspectorCollapsed: false,
+    scrollByThread: {},
   };
   SWARM_VIEW_MEMORY_BY_WORKSPACE.set(key, fresh);
   return fresh;
@@ -210,7 +216,10 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     blackboardEntries,
     activeThreadId,
     activeRunIdsByThread,
+    runStartedAtByThread,
     compactingThreads,
+    expandedTimelineKeys,
+    toggleTimelineExpanded,
     remoteModelsByProvider,
     syncingProviders,
     syncProviderModels,
@@ -255,7 +264,10 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       blackboardEntries: s.blackboardEntries,
       activeThreadId: s.activeThreadId,
       activeRunIdsByThread: s.activeRunIdsByThread,
+      runStartedAtByThread: s.runStartedAtByThread,
       compactingThreads: s.compactingThreads,
+      expandedTimelineKeys: s.expandedTimelineKeys,
+      toggleTimelineExpanded: s.toggleTimelineExpanded,
       remoteModelsByProvider: s.remoteModelsByProvider,
       syncingProviders: s.syncingProviders,
       syncProviderModels: s.syncProviderModels,
@@ -334,51 +346,73 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
     () => readSwarmViewMemory(workspaceRoot).selectedThreadId
   );
-  const [followUpText, setFollowUpText] = useState(() => readSwarmViewMemory(workspaceRoot).followUpText);
+  const [followUpByThread, setFollowUpByThread] = useState<Record<string, string>>(
+    () => ({ ...readSwarmViewMemory(workspaceRoot).followUpByThread })
+  );
+  const followUpText = selectedThreadId ? (followUpByThread[selectedThreadId] ?? "") : "";
+  const setFollowUpText = useCallback(
+    (next: string) => {
+      if (!selectedThreadId) return;
+      setFollowUpByThread((prev) => ({ ...prev, [selectedThreadId]: next }));
+    },
+    [selectedThreadId]
+  );
   const [broadcastDraft, setBroadcastDraft] = useState(() => readSwarmViewMemory(workspaceRoot).broadcastDraft);
-  const prevSwarmWsRef = useRef(workspaceRoot);
+  const [inspectorHeight, setInspectorHeight] = useState(() => readSwarmViewMemory(workspaceRoot).inspectorHeight);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(() => readSwarmViewMemory(workspaceRoot).inspectorCollapsed);
+  const [boundWorkspace, setBoundWorkspace] = useState(workspaceRoot);
   useEffect(() => {
-    if (prevSwarmWsRef.current !== workspaceRoot) {
-      prevSwarmWsRef.current = workspaceRoot;
+    if (boundWorkspace !== workspaceRoot) {
       const mem = readSwarmViewMemory(workspaceRoot);
       setViewMode(mem.viewMode);
       setSelectedThreadId(mem.selectedThreadId);
-      setFollowUpText(mem.followUpText);
+      setFollowUpByThread({ ...mem.followUpByThread });
       setBroadcastDraft(mem.broadcastDraft);
+      setInspectorHeight(mem.inspectorHeight);
+      setInspectorCollapsed(mem.inspectorCollapsed);
       setLaneCtxMenu(null);
       setConfirmDeleteSwarm(false);
       setPendingRevertCheckpointId(null);
       setAddingLane(false);
+      setBoundWorkspace(workspaceRoot);
     }
-  }, [workspaceRoot]);
+  }, [boundWorkspace, workspaceRoot]);
   useEffect(() => {
     setLaneCtxMenu(null);
     setConfirmDeleteSwarm(false);
     setPendingRevertCheckpointId(null);
   }, [activeSwarmId]);
   useEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
     readSwarmViewMemory(workspaceRoot).viewMode = viewMode;
-  }, [workspaceRoot, viewMode]);
+  }, [boundWorkspace, workspaceRoot, viewMode]);
   useEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
     readSwarmViewMemory(workspaceRoot).selectedThreadId = selectedThreadId;
-  }, [workspaceRoot, selectedThreadId]);
+  }, [boundWorkspace, workspaceRoot, selectedThreadId]);
   useEffect(() => {
-    readSwarmViewMemory(workspaceRoot).followUpText = followUpText;
-  }, [workspaceRoot, followUpText]);
+    if (boundWorkspace !== workspaceRoot) return;
+    readSwarmViewMemory(workspaceRoot).followUpByThread = followUpByThread;
+  }, [boundWorkspace, workspaceRoot, followUpByThread]);
   useEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
     readSwarmViewMemory(workspaceRoot).broadcastDraft = broadcastDraft;
-  }, [workspaceRoot, broadcastDraft]);
+  }, [boundWorkspace, workspaceRoot, broadcastDraft]);
+  useEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
+    readSwarmViewMemory(workspaceRoot).inspectorHeight = inspectorHeight;
+  }, [boundWorkspace, workspaceRoot, inspectorHeight]);
+  useEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
+    readSwarmViewMemory(workspaceRoot).inspectorCollapsed = inspectorCollapsed;
+  }, [boundWorkspace, workspaceRoot, inspectorCollapsed]);
   const [blackboardOpen, setBlackboardOpen] = useState(false);
   const [expandedBlackboardIds, setExpandedBlackboardIds] = useState<Record<string, boolean>>({});
   const blackboardToggleBtnRef = useRef<HTMLButtonElement>(null);
   const broadcastInputRef = useRef<HTMLInputElement>(null);
-  const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
-  const [expandedInspectorTools, setExpandedInspectorTools] = useState<Record<string, boolean>>({});
   const [showTranscriptJumpLatest, setShowTranscriptJumpLatest] = useState(false);
   const [steeringLaneBusy, setSteeringLaneBusy] = useState(false);
-  const [inspectorHeight, setInspectorHeight] = useState(220);
   const [lanesPaneHeight, setLanesPaneHeight] = useState(0);
-  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [addingLane, setAddingLane] = useState(false);
   const [confirmDeleteSwarm, setConfirmDeleteSwarm] = useState(false);
@@ -411,6 +445,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   const isNearBottomRef = useRef(true);
   const userScrolledUpRef = useRef(false);
   const lastTranscriptScrollTopRef = useRef(0);
+  const suppressTranscriptScrollRef = useRef(false);
+  const renderedInspectedThreadRef = useRef<string | null>(selectedThreadId);
   const composerInputRef = useRef<HTMLInputElement>(null);
   const objectiveInputRef = useRef<HTMLInputElement>(null);
   const lanesTabRef = useRef<HTMLButtonElement>(null);
@@ -574,28 +610,67 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   const lastMsgLen = lastMsg?.content.length ?? 0;
   const lastReasoningLen = lastMsg?.reasoningTrace?.length ?? 0;
   const lastToolCount = lastMsg?.toolCalls?.length ?? 0;
-  useEffect(() => {
-    isNearBottomRef.current = true;
-    userScrolledUpRef.current = false;
-    setShowTranscriptJumpLatest(false);
+  const lastToolSig =
+    lastMsg?.toolCalls?.map((t) => `${t.status}:${t.outputPreview?.length ?? 0}`).join(",") ?? "";
+  const lastTimelineLen = lastMsg?.timeline?.length ?? 0;
+  const lastRetryNotice = lastMsg?.retryNotice ?? "";
+
+  React.useLayoutEffect(() => {
+    if (boundWorkspace !== workspaceRoot) return;
+    renderedInspectedThreadRef.current = selectedThreadId;
+    suppressTranscriptScrollRef.current = true;
+    const saved = selectedThreadId
+      ? readSwarmViewMemory(workspaceRoot).scrollByThread[selectedThreadId]
+      : undefined;
+    const stickBottom = saved ? saved.nearBottom : true;
+    isNearBottomRef.current = stickBottom;
+    userScrolledUpRef.current = !stickBottom;
+    setShowTranscriptJumpLatest(!stickBottom);
     setPendingRevertCheckpointId(null);
-  }, [selectedThreadId, workspaceRoot]);
+    const applyScroll = () => {
+      const el = transcriptScrollRef.current;
+      if (!el || inspectorCollapsed) return;
+      if (stickBottom) {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = Math.min(maxScroll, Math.max(0, Math.round(saved?.scrollTop ?? maxScroll)));
+      }
+      lastTranscriptScrollTopRef.current = el.scrollTop;
+    };
+    applyScroll();
+    const raf = requestAnimationFrame(() => {
+      applyScroll();
+      suppressTranscriptScrollRef.current = false;
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      suppressTranscriptScrollRef.current = false;
+    };
+  }, [boundWorkspace, selectedThreadId, workspaceRoot, inspectorCollapsed]);
 
   useEffect(() => {
     if (isInspectedRunning) {
       setPendingRevertCheckpointId(null);
     }
   }, [isInspectedRunning]);
-  useEffect(() => {
+
+  React.useLayoutEffect(() => {
     const el = transcriptScrollRef.current;
     if (!el || inspectorCollapsed || !isNearBottomRef.current || userScrolledUpRef.current) return;
-    const raf = requestAnimationFrame(() => {
-      if (!transcriptScrollRef.current || !isNearBottomRef.current || userScrolledUpRef.current) return;
-      transcriptScrollRef.current.scrollTop = transcriptScrollRef.current.scrollHeight;
-      lastTranscriptScrollTopRef.current = transcriptScrollRef.current.scrollTop;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [inspectedThread?.messages.length, lastMsgLen, lastReasoningLen, lastToolCount, inspectorCollapsed]);
+    el.scrollTop = el.scrollHeight;
+    lastTranscriptScrollTopRef.current = el.scrollTop;
+  }, [
+    selectedThreadId,
+    inspectedThread?.messages.length,
+    lastMsgLen,
+    lastReasoningLen,
+    lastToolCount,
+    lastToolSig,
+    lastTimelineLen,
+    lastRetryNotice,
+    inspectorCollapsed,
+  ]);
 
   const effectiveInspectorMaxH =
     lanesPaneHeight > 0 ? Math.max(130, Math.min(440, Math.floor(lanesPaneHeight * 0.48))) : 440;
@@ -725,7 +800,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       if (text) {
         const started = await useWorkbenchStore.getState().sendUserMessage(text, {
           targetThreadId: activeSession.coordinatorThreadId,
-          readOnlyOverride: true,
+          readOnlyOverride: activeSession.readOnlyLanes,
           skipContextChips: true,
         });
         if (started && mountedRef.current) {
@@ -743,12 +818,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   };
 
   const openThreadInDock = (threadId: string) => {
-    setActiveThread(threadId);
-    if (useWorkbenchStore.getState().shellMode === "harness") {
-      setHarnessPeekOpen(false);
-    } else {
-      setRightOpen(true);
-    }
+    useWorkbenchStore.getState().focusAgentStage({ threadId });
     announce("Opened swarm lane in active conversation view", "verbose");
   };
 
@@ -923,15 +993,15 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       {/* Top Mode & Swarm Launcher Bar */}
       <div
         style={{
-          padding: "6px 10px",
-          maxHeight: "34%",
-          overflowY: "auto",
+          padding: "8px 10px",
           borderBottom: "1px solid var(--border-hairline)",
           background: "var(--bg-surface)",
           display: "flex",
           flexDirection: "column",
-          gap: 6,
+          gap: 7,
           flexShrink: 0,
+          maxHeight: "42%",
+          overflowY: "auto",
         }}
       >
         <div
@@ -1182,9 +1252,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
           </div>
         )}
 
-        {/* Multi-Lane Swarm Launcher Row (auto-open when no session exists, collapsible otherwise) */}
+        {/* Multi-Lane Swarm Launcher (Clean 2-row layout — spacious in both Harness & narrow IDE panes) */}
         {viewMode === "lanes" && (!activeSession || launcherOpen) && (
-          <div id="swarm-launcher-panel" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <div
+            id="swarm-launcher-panel"
+            style={{ display: "flex", flexDirection: "column", gap: 6 }}
+          >
             <input
               ref={objectiveInputRef}
               type="text"
@@ -1204,51 +1277,53 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                   restoreFocusRaf(() => launcherToggleBtnRef.current, () => lanesTabRef.current);
                 }
               }}
-              style={{ flex: "1 1 min(calc(210px * var(--ui-zoom, 1)), 100%)", minWidth: 0 }}
+              style={{ width: "100%", minWidth: 0 }}
             />
-            <div style={{ width: "min(calc(96px * var(--ui-zoom, 1)), 100%)", flexShrink: 0 }}>
-              <Dropdown
-                compact
-                ariaLabel="Number of parallel swarm lanes"
-                value={String(desiredLanes)}
-                onChange={(v) => setDesiredLanes(Math.max(2, Math.min(4, Number(v) || 3)))}
-                options={LANE_COUNT_OPTIONS}
-              />
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <div style={{ minWidth: "calc(102px * var(--ui-zoom, 1))", flexShrink: 0 }}>
+                <Dropdown
+                  compact
+                  ariaLabel="Number of parallel swarm lanes"
+                  value={String(desiredLanes)}
+                  onChange={(v) => setDesiredLanes(Math.max(2, Math.min(4, Number(v) || 3)))}
+                  options={LANE_COUNT_OPTIONS}
+                />
+              </div>
+              <div style={{ minWidth: "calc(118px * var(--ui-zoom, 1))", flexShrink: 0 }}>
+                <Dropdown
+                  compact
+                  ariaLabel="Optional aggregate token budget ceiling for this swarm"
+                  value={tokenBudget ? String(tokenBudget) : ""}
+                  onChange={(v) => setTokenBudget(v ? Number(v) : null)}
+                  options={TOKEN_BUDGET_OPTIONS}
+                />
+              </div>
+              <button
+                type="button"
+                className={`pill-btn ${readOnlyLanes ? "gold-outline" : ""}`}
+                aria-pressed={readOnlyLanes}
+                title={
+                  readOnlyLanes
+                    ? "Read-Only Analysis Lanes (safe parallel reads, search, git diff/log, diagnostics)"
+                    : "Policy-Guarded Workspace Tools (file edits & approvals enforced per lane)"
+                }
+                onClick={() => setReadOnlyLanes((v) => !v)}
+                style={{ flexShrink: 0 }}
+              >
+                <Shield size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{readOnlyLanes ? "Read-Only" : "Write-Guarded"}</span>
+              </button>
+              <button
+                type="button"
+                className="pill-btn gold"
+                disabled={launching || !objectiveInput.trim()}
+                onClick={() => void handleLaunch()}
+                style={{ flexShrink: 0, marginLeft: "auto" }}
+              >
+                <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{launching ? "Planning…" : "Spawn Swarm"}</span>
+              </button>
             </div>
-            <div style={{ width: "min(calc(100px * var(--ui-zoom, 1)), 100%)", flexShrink: 0 }}>
-              <Dropdown
-                compact
-                ariaLabel="Optional aggregate token budget ceiling for this swarm"
-                value={tokenBudget ? String(tokenBudget) : ""}
-                onChange={(v) => setTokenBudget(v ? Number(v) : null)}
-                options={TOKEN_BUDGET_OPTIONS}
-              />
-            </div>
-            <button
-              type="button"
-              className={`pill-btn ${readOnlyLanes ? "gold-outline" : ""}`}
-              aria-pressed={readOnlyLanes}
-              title={
-                readOnlyLanes
-                  ? "Read-Only Analysis Lanes (safe parallel reads, search, git diff/log, diagnostics)"
-                  : "Policy-Guarded Workspace Tools (file edits & approvals enforced per lane)"
-              }
-              onClick={() => setReadOnlyLanes((v) => !v)}
-              style={{ flexShrink: 0 }}
-            >
-              <Shield size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>{readOnlyLanes ? "Read-Only" : "Write-Guarded"}</span>
-            </button>
-            <button
-              type="button"
-              className="pill-btn gold"
-              disabled={launching || !objectiveInput.trim()}
-              onClick={() => void handleLaunch()}
-              style={{ flexShrink: 0 }}
-            >
-              <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>{launching ? "Planning…" : "Spawn Swarm"}</span>
-            </button>
           </div>
         )}
       </div>
@@ -2064,8 +2139,6 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
           <div
             style={{
               padding: "6px 10px",
-              maxHeight: "22%",
-              overflowY: "auto",
               borderBottom: "1px solid var(--border-hairline)",
               background: "var(--bg-void)",
               display: "flex",
@@ -2074,6 +2147,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
               flexWrap: "wrap",
               gap: 8,
               flexShrink: 0,
+              maxHeight: "32%",
+              overflowY: "auto",
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
@@ -2126,7 +2201,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", whiteSpace: "nowrap" }}>
                   Budget
                 </span>
-                <div style={{ width: "calc(92px * var(--ui-zoom, 1))", flexShrink: 0 }}>
+                <div style={{ minWidth: "calc(114px * var(--ui-zoom, 1))", flexShrink: 0 }}>
                   <Dropdown
                     compact
                     ariaLabel="Active swarm token budget ceiling"
@@ -3008,7 +3083,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           onClick={() => openThreadInDock(lane.threadId)}
                         >
                           <ExternalLink size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                          <span>Dock</span>
+                          <span>Chat</span>
                         </button>
                         {(() => {
                           const lt = threads.find((t) => t.id === lane.threadId);
@@ -3150,7 +3225,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           onClick={() => openThreadInDock(activeSession.coordinatorThreadId)}
                         >
                           <ExternalLink size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                          <span>Dock</span>
+                          <span>Chat</span>
                         </button>
                         {(() => {
                           const synthMsg = [...(coordThread?.messages ?? [])]
@@ -3239,7 +3314,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         flex: 1,
                         minWidth: "min(calc(160px * var(--ui-zoom, 1)), 100%)",
                         maxWidth: "calc(380px * var(--ui-zoom, 1))",
-                        height: "calc(24px * var(--ui-zoom, 1))",
+                        height: "calc(26px * var(--ui-zoom, 1))",
                         padding: "0 8px",
                         fontSize: "var(--fs-2xs)",
                       }}
@@ -3528,11 +3603,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         <span aria-hidden="true">·</span>
                         <LiveLaneElapsedTimer
                           runKey={`${inspectedRunId ?? ""}:${selectedThreadId ?? ""}`}
-                          startedAtMs={
-                            selectedThreadId
-                              ? useWorkbenchStore.getState().runStartedAtByThread[selectedThreadId]
-                              : undefined
-                          }
+                          startedAtMs={selectedThreadId ? runStartedAtByThread[selectedThreadId] : undefined}
                         />
                       </span>
                     )}
@@ -3707,7 +3778,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       onClick={() => openThreadInDock(inspectedThread.id)}
                     >
                       <ExternalLink size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                      <span>Open in Dock</span>
+                      <span>Open in Chat</span>
                     </button>
                     <button
                       type="button"
@@ -3748,18 +3819,38 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       onScroll={() => {
                         const el = transcriptScrollRef.current;
                         if (!el) return;
+                        if (
+                          suppressTranscriptScrollRef.current ||
+                          renderedInspectedThreadRef.current !== selectedThreadId
+                        ) {
+                          lastTranscriptScrollTopRef.current = el.scrollTop;
+                          return;
+                        }
                         const prevTop = lastTranscriptScrollTopRef.current;
                         lastTranscriptScrollTopRef.current = el.scrollTop;
-                        if (el.scrollTop < prevTop - 2) {
+                        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+                        const scrollingUp = el.scrollTop < prevTop - 1;
+                        if (scrollingUp && dist > 2) {
                           userScrolledUpRef.current = true;
                           isNearBottomRef.current = false;
+                          if (selectedThreadId && boundWorkspace === workspaceRoot) {
+                            readSwarmViewMemory(workspaceRoot).scrollByThread[selectedThreadId] = {
+                              scrollTop: el.scrollTop,
+                              nearBottom: false,
+                            };
+                          }
                           setShowTranscriptJumpLatest(true);
                           return;
                         }
-                        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-                        const near = dist < (userScrolledUpRef.current ? 32 : 64);
+                        const near = (!scrollingUp || dist <= 2) && dist < (userScrolledUpRef.current ? 32 : 64);
                         if (near) userScrolledUpRef.current = false;
                         isNearBottomRef.current = near;
+                        if (selectedThreadId && boundWorkspace === workspaceRoot) {
+                          readSwarmViewMemory(workspaceRoot).scrollByThread[selectedThreadId] = {
+                            scrollTop: el.scrollTop,
+                            nearBottom: near,
+                          };
+                        }
                         setShowTranscriptJumpLatest((p) => (p === !near ? p : !near));
                       }}
                       className="selectable"
@@ -3853,7 +3944,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                   if (blk.kind === "reasoning") {
                                     if (!blk.text.trim()) return null;
                                     const rKey = `${msg.id}:${blk.id}`;
-                                    const rOpen = !!expandedThinking[rKey];
+                                    const rOpen = Boolean(expandedTimelineKeys[rKey]);
                                     const rDomId = `swarm-think-${rKey.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
                                     return (
                                       <div key={blk.id} className="think-trace-block" style={{ minWidth: 0 }}>
@@ -3862,9 +3953,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                           className={`think-trace-trigger${blk.streaming ? " streaming" : ""}`}
                                           aria-expanded={rOpen}
                                           aria-controls={rOpen ? rDomId : undefined}
-                                          onClick={() =>
-                                            setExpandedThinking((prev) => ({ ...prev, [rKey]: !prev[rKey] }))
-                                          }
+                                          onClick={() => toggleTimelineExpanded(rKey, false)}
                                         >
                                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                                             <ChevronRight
@@ -3903,7 +3992,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
 
                                   if (blk.kind === "exchange") {
                                     const exKey = `ex:${blk.id}`;
-                                    const exOpen = !!expandedThinking[exKey];
+                                    const exOpen = Boolean(expandedTimelineKeys[exKey]);
                                     const exDomId = `swarm-ex-${blk.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
                                     const dirVerb =
                                       blk.direction === "received"
@@ -3961,9 +4050,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                             aria-expanded={exOpen}
                                             aria-controls={exOpen ? exDomId : undefined}
                                             title={`${dirVerb} ${blk.peerLabel} [${blk.topic}] — ${blk.title}`}
-                                            onClick={() =>
-                                              setExpandedThinking((prev) => ({ ...prev, [exKey]: !prev[exKey] }))
-                                            }
+                                            onClick={() => toggleTimelineExpanded(exKey, false)}
                                             style={{ flex: 1, minWidth: 0 }}
                                           >
                                             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
@@ -4212,20 +4299,15 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                               <button
                                                 type="button"
                                                 className="code-action-btn"
-                                                aria-expanded={Boolean(expandedInspectorTools[tc.id])}
-                                                onClick={() =>
-                                                  setExpandedInspectorTools((prev) => ({
-                                                    ...prev,
-                                                    [tc.id]: !prev[tc.id],
-                                                  }))
-                                                }
+                                                aria-expanded={Boolean(expandedTimelineKeys[`tc:${tc.id}`])}
+                                                onClick={() => toggleTimelineExpanded(`tc:${tc.id}`, false)}
                                               >
-                                                {expandedInspectorTools[tc.id] ? "Hide" : "Output"}
+                                                {expandedTimelineKeys[`tc:${tc.id}`] ? "Hide" : "Output"}
                                               </button>
                                             )}
                                           </div>
                                       </div>
-                                      {expandedInspectorTools[tc.id] && tc.status !== "awaiting-approval" && (tc.outputPreview || tc.argsPreview) && (
+                                      {expandedTimelineKeys[`tc:${tc.id}`] && tc.status !== "awaiting-approval" && (tc.outputPreview || tc.argsPreview) && (
                                         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                                           {tc.outputPreview && (
                                             <>
@@ -4558,6 +4640,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           if (el) {
                             el.scrollTop = el.scrollHeight;
                             lastTranscriptScrollTopRef.current = el.scrollTop;
+                            if (selectedThreadId) {
+                              readSwarmViewMemory(workspaceRoot).scrollByThread[selectedThreadId] = {
+                                scrollTop: el.scrollTop,
+                                nearBottom: true,
+                              };
+                            }
                           }
                         }}
                         style={{

@@ -90,7 +90,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       btnSecondaryBg: "#151519",
       btnSecondaryHoverBg: "#1E1E25",
       chromeBarBg: "#09090B",
-      accentGradient: "linear-gradient(135deg, #FFFFFF 0%, #D4D4D8 60%, #A1A1AA 100%)",
+      accentGradient: "#FAFAFA",
     },
     syntax: {
       keyword: "F4F5F8",
@@ -139,7 +139,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       btnSecondaryBg: "#FFFFFF",
       btnSecondaryHoverBg: "#F4F5F7",
       chromeBarBg: "#FFFFFF",
-      accentGradient: "linear-gradient(135deg, #09090B 0%, #3F3F46 60%, #71717A 100%)",
+      accentGradient: "#111113",
     },
     syntax: {
       keyword: "14161B",
@@ -188,7 +188,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       btnSecondaryBg: "#121216",
       btnSecondaryHoverBg: "#1B1B21",
       chromeBarBg: "#000000",
-      accentGradient: "linear-gradient(135deg, #FFFFFF 0%, #D4D4D8 60%, #9497A3 100%)",
+      accentGradient: "#FFFFFF",
     },
     syntax: {
       keyword: "FFFFFF",
@@ -232,12 +232,12 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       sevLow: "#B5B3A6",
       sevOk: "#4EBF80",
       agentThink: "#A292E8",
-      btnPrimaryBg: "linear-gradient(135deg, #F5D55C 0%, #E8C547 55%, #CCA62D 100%)",
-      btnPrimaryHoverBg: "linear-gradient(135deg, #FBE27E 0%, #F2D052 55%, #DBB538 100%)",
-      btnSecondaryBg: "linear-gradient(180deg, #242420 0%, #191916 100%)",
-      btnSecondaryHoverBg: "linear-gradient(180deg, #2E2E29 0%, #21211D 100%)",
-      chromeBarBg: "linear-gradient(180deg, #141412 0%, #0B0B0A 100%)",
-      accentGradient: "linear-gradient(135deg, #F5D55C 0%, #E8C547 60%, #B89322 100%)",
+      btnPrimaryBg: "#E8C547",
+      btnPrimaryHoverBg: "#F5D55C",
+      btnSecondaryBg: "#1C1C18",
+      btnSecondaryHoverBg: "#252521",
+      chromeBarBg: "#0B0B0A",
+      accentGradient: "#E8C547",
     },
     syntax: {
       keyword: "E8C547",
@@ -281,12 +281,12 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       sevLow: "#C4C2B6",
       sevOk: "#46D185",
       agentThink: "#B4A3FF",
-      btnPrimaryBg: "linear-gradient(135deg, #FFE86E 0%, #FFD700 55%, #D9B300 100%)",
-      btnPrimaryHoverBg: "linear-gradient(135deg, #FFF099 0%, #FFE033 55%, #E6BF00 100%)",
-      btnSecondaryBg: "linear-gradient(180deg, #1E1E1B 0%, #121210 100%)",
-      btnSecondaryHoverBg: "linear-gradient(180deg, #292924 0%, #1B1B18 100%)",
-      chromeBarBg: "linear-gradient(180deg, #0E0E0C 0%, #000000 100%)",
-      accentGradient: "linear-gradient(135deg, #FFE86E 0%, #FFD700 60%, #C29E00 100%)",
+      btnPrimaryBg: "#FFD700",
+      btnPrimaryHoverBg: "#FFE766",
+      btnSecondaryBg: "#141412",
+      btnSecondaryHoverBg: "#20201C",
+      chromeBarBg: "#000000",
+      accentGradient: "#FFD700",
     },
     syntax: {
       keyword: "FFD700",
@@ -414,6 +414,9 @@ export function applyThemeToDocument(
 
   for (const [key, val] of Object.entries(vars)) {
     root.style.setProperty(key, val);
+  }
+  if (typeof root.style.removeProperty === "function") {
+    root.style.removeProperty("background-color");
   }
   return palette;
 }
@@ -555,7 +558,15 @@ export function mergeCustomOverridesIntoPalette(
       inkMuted: pick("--ink-muted", t.inkMuted),
       accentGold: pick("--accent-gold", t.accentGold),
       accentGoldBright: pick("--accent-gold-bright", t.accentGoldBright),
+      accentGoldWash: pick("--accent-gold-wash", t.accentGoldWash),
+      accentGoldEdge: pick("--accent-gold-edge", t.accentGoldEdge),
       accentInk: pick("--accent-ink", t.accentInk),
+      sevCritical: pick("--sev-critical", t.sevCritical),
+      sevHigh: pick("--sev-high", t.sevHigh),
+      sevMedium: pick("--sev-medium", t.sevMedium),
+      sevLow: pick("--sev-low", t.sevLow),
+      sevOk: pick("--sev-ok", t.sevOk),
+      agentThink: pick("--agent-think", t.agentThink),
     },
   };
 }

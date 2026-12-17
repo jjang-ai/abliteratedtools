@@ -869,7 +869,26 @@ pub fn parse_locale_candidate_list(raw: &str) -> Option<String> {
     None
 }
 
-/// Detects the user's preferred OS locale (`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE` or macOS `AppleLocale`)
+/// Parses macOS `defaults read -g AppleLanguages` plist output (e.g. `(\n    "ko-US",\n    "en-US"\n)`)
+/// and returns the first valid normalized BCP-47 language tag.
+pub fn parse_apple_languages_plist(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line
+            .trim()
+            .trim_matches(|c| matches!(c, '(' | ')' | ',' | '"' | '\'' | ';'))
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(found) = parse_locale_candidate_list(trimmed) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Detects the user's preferred OS locale (`LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`,
+/// macOS `AppleLanguages` preferred UI language list, or `AppleLocale`)
 /// safely without shell expansion, cached once per process via `OnceLock`.
 pub fn detect_os_locale() -> Option<String> {
     CACHED_OS_LOCALE
@@ -884,6 +903,17 @@ pub fn detect_os_locale() -> Option<String> {
 
             #[cfg(target_os = "macos")]
             {
+                if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+                    .args(["read", "-g", "AppleLanguages"])
+                    .output()
+                {
+                    if out.status.success() {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        if let Some(found) = parse_apple_languages_plist(&raw) {
+                            return Some(found);
+                        }
+                    }
+                }
                 if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
                     .args(["read", "-g", "AppleLocale"])
                     .output()
@@ -2357,5 +2387,22 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_apple_languages_plist_extracts_primary_ui_language() {
+        assert_eq!(
+            parse_apple_languages_plist("(\n    \"ko-US\",\n    \"en-US\"\n)\n"),
+            Some("ko-US".to_string())
+        );
+        assert_eq!(
+            parse_apple_languages_plist("(\n    \"zh-Hans-CN\",\n    \"en\"\n)"),
+            Some("zh-Hans-CN".to_string())
+        );
+        assert_eq!(
+            parse_apple_languages_plist("(\n    \"ja-JP\"\n)"),
+            Some("ja-JP".to_string())
+        );
+        assert_eq!(parse_apple_languages_plist("(\n    \"C\"\n)"), None);
     }
 }

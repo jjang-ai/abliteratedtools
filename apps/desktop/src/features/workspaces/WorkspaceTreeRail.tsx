@@ -99,6 +99,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     sendNoteToThread,
     openSpecialTab,
     openSettingsAtSection,
+    focusHarnessInspectorTab,
     setActiveView,
     setBottomOpen,
     setActiveBottomTab,
@@ -137,6 +138,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       sendNoteToThread: s.sendNoteToThread,
       openSpecialTab: s.openSpecialTab,
       openSettingsAtSection: s.openSettingsAtSection,
+      focusHarnessInspectorTab: s.focusHarnessInspectorTab,
       setActiveView: s.setActiveView,
       setBottomOpen: s.setBottomOpen,
       setActiveBottomTab: s.setActiveBottomTab,
@@ -399,6 +401,24 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
           }
         },
       },
+      {
+        id: "edit-scope",
+        label: "Edit Scope & RoE Rules…",
+        icon: <Shield size={12} />,
+        disabled: !ws.existsOnDisk,
+        onSelect: () => {
+          if (ws.isActive) {
+            if (shellMode === "harness") {
+              openSettingsAtSection("safety");
+            } else {
+              setLeftOpen(true);
+              setActiveView("engagement");
+            }
+          } else {
+            void openWorkspace(ws.root, { postSwitchAction: "open-scope" });
+          }
+        },
+      },
       { id: "div-1", divider: true },
       {
         id: "add-folders",
@@ -408,7 +428,12 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       },
       {
         id: "reveal-finder",
-        label: "Reveal in Finder",
+        label:
+          typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
+            ? "Reveal in Finder"
+            : typeof navigator !== "undefined" && /Win/i.test(navigator.platform)
+              ? "Reveal in Explorer"
+              : "Reveal in File Manager",
         icon: <ExternalLink size={12} />,
         disabled: !ws.existsOnDisk,
         onSelect: () => {
@@ -903,7 +928,12 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     </div>
   );
 
-  const renderStatusDot = (running: boolean, awaitingApproval: boolean, unseen: boolean) => {
+  const renderStatusDot = (
+    running: boolean,
+    awaitingApproval: boolean,
+    unseen: boolean,
+    unseenTone?: "ok" | "high" | "gold"
+  ) => {
     if (awaitingApproval) {
       return (
         <>
@@ -930,6 +960,12 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       );
     }
     if (unseen) {
+      const toneColor =
+        unseenTone === "high"
+          ? "var(--sev-critical)"
+          : unseenTone === "ok"
+            ? "var(--sev-ok)"
+            : "var(--accent-gold)";
       return (
         <>
           <span
@@ -938,11 +974,13 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
               width: 5,
               height: 5,
               borderRadius: "50%",
-              background: "var(--accent-gold)",
+              background: toneColor,
               flexShrink: 0,
             }}
           />
-          <span className="sr-only">Unread update</span>
+          <span className="sr-only">
+            {unseenTone === "high" ? "Error update" : unseenTone === "ok" ? "Completed update" : "Unread update"}
+          </span>
         </>
       );
     }
@@ -953,18 +991,23 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
     let running = false;
     let approval = false;
     let unseen = false;
+    let unseenTone: "ok" | "high" | "gold" | undefined;
     for (const t of threads) {
-      if (activeRunIdsByThread[t.id]) running = true;
+      if (activeRunIdsByThread[t.id] || compactingThreads[t.id]) running = true;
       if (threadHasPendingApproval(t)) approval = true;
-      if (t.id !== activeThreadId && agentActivity.threadUnseen[t.id]) unseen = true;
+      if (t.id !== activeThreadId && agentActivity.threadUnseen[t.id]) {
+        unseen = true;
+        const tone = agentActivity.threadUnseen[t.id]?.tone;
+        if (tone === "high" || (!unseenTone && tone)) unseenTone = tone;
+      }
     }
     for (const sw of swarmSessions) {
       if (sw.status === "running" || sw.status === "planning" || sw.status === "synthesizing") {
         running = true;
       }
     }
-    return { running, approval, unseen };
-  }, [threads, swarmSessions, activeRunIdsByThread, activeThreadId, agentActivity.threadUnseen]);
+    return { running, approval, unseen, unseenTone };
+  }, [threads, swarmSessions, activeRunIdsByThread, compactingThreads, activeThreadId, agentActivity.threadUnseen]);
 
   const iconHitSize = "calc(18px * var(--ui-zoom, 1))";
   const chevronHitSize = "calc(16px * var(--ui-zoom, 1))";
@@ -1523,8 +1566,13 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
                         color: ws.isActive ? "var(--ink-primary)" : "var(--ink-secondary)",
                       }}
                     >
-                      {ws.isActive && !isExpanded && (activeWsRollup.approval || activeWsRollup.running || activeWsRollup.unseen)
-                        ? renderStatusDot(activeWsRollup.running, activeWsRollup.approval, activeWsRollup.unseen)
+                      {ws.isActive && (activeWsRollup.approval || activeWsRollup.running || (!isExpanded && activeWsRollup.unseen))
+                        ? renderStatusDot(
+                            activeWsRollup.running,
+                            activeWsRollup.approval,
+                            !isExpanded && activeWsRollup.unseen,
+                            activeWsRollup.unseenTone
+                          )
                         : (
                           <FolderOpen
                             size={12}
@@ -2249,12 +2297,17 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
       {/* Serene Pure Harness Quick-Access Navigation + Pinned Settings Floor */}
       {host === "harness" && (() => {
         const enabledScopeCount = scopeRules.filter((r) => r.enabled).length;
+        const engagementUnseen = agentActivity.railUnseen.engagement;
+        const httpUnseen = agentActivity.railUnseen.http;
+        const scannersUnseen = agentActivity.railUnseen.scanners;
         const scopeFindingsLabel =
-          findings.length > 0
-            ? `Scope & Findings (${findings.length} finding${findings.length === 1 ? "" : "s"})`
-            : enabledScopeCount > 0
-              ? `Scope & Findings (${enabledScopeCount} active scope rule${enabledScopeCount === 1 ? "" : "s"})`
-              : "Scope & Findings";
+          findings.length > 0 && enabledScopeCount > 0
+            ? `Scope & Findings (${findings.length} finding${findings.length === 1 ? "" : "s"}, ${enabledScopeCount} scope rule${enabledScopeCount === 1 ? "" : "s"})`
+            : findings.length > 0
+              ? `Scope & Findings (${findings.length} finding${findings.length === 1 ? "" : "s"})`
+              : enabledScopeCount > 0
+                ? `Scope & Findings (${enabledScopeCount} active scope rule${enabledScopeCount === 1 ? "" : "s"})`
+                : "Scope & Findings";
         const httpProxyLabel = proxyRunning ? "HTTP & Proxy (MITM proxy running)" : "HTTP & Proxy";
         const swarmDagLabel =
           swarmSessions.length > 0
@@ -2284,8 +2337,11 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
               title={scopeFindingsLabel}
               aria-label={scopeFindingsLabel}
               onClick={() => {
-                setLeftOpen(true);
-                setActiveView("engagement");
+                if (findings.length > 0) {
+                  focusHarnessInspectorTab("swarm");
+                } else {
+                  openSettingsAtSection("safety");
+                }
               }}
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -2294,11 +2350,20 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
                   Scope &amp; Findings
                 </span>
               </span>
-              {(findings.length > 0 || enabledScopeCount > 0) && (
-                <span className="mono" aria-hidden="true" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                  {findings.length > 0 ? findings.length : enabledScopeCount}
-                </span>
-              )}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {engagementUnseen && (
+                  <span className={`agent-activity-dot ${engagementUnseen.tone}`} aria-hidden="true" />
+                )}
+                {(findings.length > 0 || enabledScopeCount > 0) && (
+                  <span className="mono" aria-hidden="true" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                    {findings.length > 0 && enabledScopeCount > 0
+                      ? `${findings.length}F·${enabledScopeCount}S`
+                      : findings.length > 0
+                        ? `${findings.length}F`
+                        : `${enabledScopeCount}S`}
+                  </span>
+                )}
+              </span>
             </button>
             <button
               type="button"
@@ -2306,7 +2371,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
               title={httpProxyLabel}
               aria-label={httpProxyLabel}
               onClick={() => {
-                openSpecialTab("repeater", "special:repeater", "HTTP Repeater");
+                openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                  subtitle: "Proxy, Intercept & HTTP Replay",
+                });
               }}
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -2315,7 +2382,11 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
                   HTTP &amp; Proxy
                 </span>
               </span>
-              {proxyRunning && <span className="agent-activity-dot ok" aria-hidden="true" />}
+              {proxyRunning ? (
+                <span className="agent-activity-dot ok" aria-hidden="true" />
+              ) : httpUnseen ? (
+                <span className={`agent-activity-dot ${httpUnseen.tone}`} aria-hidden="true" />
+              ) : null}
             </button>
             <button
               type="button"
@@ -2333,6 +2404,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
                   Scanners &amp; Web3
                 </span>
               </span>
+              {scannersUnseen && (
+                <span className={`agent-activity-dot ${scannersUnseen.tone}`} aria-hidden="true" />
+              )}
             </button>
             <button
               type="button"

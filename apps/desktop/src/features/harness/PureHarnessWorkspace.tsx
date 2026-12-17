@@ -80,6 +80,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     activeThreadId,
     activeRunIdsByThread,
     swarmSessions,
+    intentNodes,
     findings,
     checkpoints,
     bgProcesses,
@@ -113,6 +114,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     selectSwarmSession,
     deleteSwarmSession,
     stopSwarm,
+    resumeSwarmLane,
     openWorkspaceFileRef,
     openDiffTab,
     openSpecialTab,
@@ -145,6 +147,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       activeThreadId: s.activeThreadId,
       activeRunIdsByThread: s.activeRunIdsByThread,
       swarmSessions: s.swarmSessions,
+      intentNodes: s.intentNodes,
       findings: s.findings,
       checkpoints: s.checkpoints,
       bgProcesses: s.bgProcesses,
@@ -178,6 +181,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       selectSwarmSession: s.selectSwarmSession,
       deleteSwarmSession: s.deleteSwarmSession,
       stopSwarm: s.stopSwarm,
+      resumeSwarmLane: s.resumeSwarmLane,
       openWorkspaceFileRef: s.openWorkspaceFileRef,
       openDiffTab: s.openDiffTab,
       openSpecialTab: s.openSpecialTab,
@@ -852,14 +856,15 @@ export const PureHarnessWorkspace: React.FC = () => {
             >
               <div
                 style={{
-                  height: "calc(28px * var(--ui-zoom, 1))",
-                  padding: "0 8px",
+                  minHeight: "calc(36px * var(--ui-zoom, 1))",
+                  padding: "4px 10px",
                   borderBottom: "1px solid var(--border-hairline)",
-                  background: "var(--bg-void)",
+                  background: "var(--bg-surface)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  gap: 6,
+                  flexWrap: "wrap",
+                  gap: 8,
                   flexShrink: 0,
                 }}
               >
@@ -898,7 +903,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", maxWidth: "100%", flexShrink: 0 }}>
                   {pendingApprovalThread && (
                     <button
                       type="button"
@@ -910,6 +915,39 @@ export const PureHarnessWorkspace: React.FC = () => {
                       <span>Approval needed</span>
                     </button>
                   )}
+                  {!pendingApprovalThread && activeThreadId && Boolean(activeRunIdsByThread[activeThreadId]) && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={closePeekAndRestoreFocus}
+                      title="Active mission is streaming live — return to watch continuation"
+                      style={{ color: "var(--accent-gold)" }}
+                    >
+                      <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6 }} />
+                      <span>Live</span>
+                    </button>
+                  )}
+                  {!pendingApprovalThread &&
+                    activeThreadId &&
+                    !activeRunIdsByThread[activeThreadId] &&
+                    agentActivity.threadUnseen[activeThreadId] && (
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={closePeekAndRestoreFocus}
+                        title="Active mission has new output — return to mission"
+                        style={{
+                          color:
+                            agentActivity.threadUnseen[activeThreadId]?.tone === "high"
+                              ? "var(--sev-critical)"
+                              : "var(--sev-ok)",
+                        }}
+                      >
+                        <span>
+                          {agentActivity.threadUnseen[activeThreadId]?.tone === "high" ? "Error" : "Updated"}
+                        </span>
+                      </button>
+                    )}
                   <button
                     type="button"
                     className="pill-btn gold-outline"
@@ -1033,10 +1071,11 @@ export const PureHarnessWorkspace: React.FC = () => {
             <div
               role="tablist"
               aria-label="Harness Inspector Views"
+              className="scroll-strip"
               style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-                gap: 2,
+                display: "flex",
+                alignItems: "center",
+                gap: 3,
                 padding: "0 6px 6px",
               }}
             >
@@ -1061,13 +1100,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                     onKeyDown={(e) => handleInspectorTabKeyDown(e, idx)}
                     style={{
                       position: "relative",
-                      padding: "4px 5px",
-                      borderRadius: 4,
+                      flex: "1 0 auto",
+                      padding: "4px 7px",
+                      borderRadius: 5,
                       border: active
-                        ? "1px solid color-mix(in srgb, var(--accent-gold) 50%, var(--border-strong))"
+                        ? "1px solid var(--border-strong)"
                         : "1px solid transparent",
                       background: active
-                        ? "color-mix(in srgb, var(--accent-gold) 13%, var(--bg-elevated))"
+                        ? "var(--bg-elevated)"
                         : "transparent",
                       color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
                       fontSize: "var(--fs-2xs)",
@@ -1077,7 +1117,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                       alignItems: "center",
                       justifyContent: "center",
                       gap: 4,
-                      minWidth: 0,
+                      whiteSpace: "nowrap",
                     }}
                   >
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -2818,7 +2858,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                     gap: 6,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                     <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                       <Layers size={11} aria-hidden="true" color="var(--accent-gold)" />
                       <span>Agent Swarms ({swarmSessions.length})</span>
@@ -2836,6 +2876,21 @@ export const PureHarnessWorkspace: React.FC = () => {
                       <span>Swarm Hub</span>
                     </button>
                   </div>
+                  {(() => {
+                    const assetCount = intentNodes.filter((n) => n.role === "asset").length;
+                    const refutedCount = intentNodes.filter((n) => n.status === "refuted").length;
+                    if (assetCount === 0 && refutedCount === 0) return null;
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: "var(--fs-2xs)" }} className="mono">
+                        {assetCount > 0 && (
+                          <span style={{ color: "var(--agent-think)" }}>Assets · {assetCount}</span>
+                        )}
+                        {refutedCount > 0 && (
+                          <span style={{ color: "var(--ink-muted)" }}>Refuted · {refutedCount}</span>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {swarmSessions.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
                       Launch a multi-lane swarm to fan out parallel read-only or autonomous workers across modules and synthesize findings.
@@ -3027,9 +3082,12 @@ export const PureHarnessWorkspace: React.FC = () => {
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                           {sw.lanes.map((lane) => {
                             const laneApproval = getPendingApprovalForThread(lane.threadId, threads);
+                            const laneRunning = Boolean(activeRunIdsByThread[lane.threadId]) || lane.status === "running";
+                            const isCurrentLane = activeThreadId === lane.threadId;
+                            const canQuickResume = !laneRunning && (lane.status === "paused" || lane.status === "error");
                             const dotColor = laneApproval
                               ? "var(--sev-medium)"
-                              : lane.status === "running"
+                              : laneRunning
                                 ? "var(--accent-gold)"
                                 : lane.status === "completed"
                                   ? "var(--sev-ok)"
@@ -3037,42 +3095,66 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     ? "var(--sev-critical)"
                                     : "var(--ink-muted)";
                             return (
-                              <button
+                              <span
                                 key={lane.id}
-                                type="button"
-                                className="pill-btn"
-                                onClick={() =>
-                                  focusAgentStage({
-                                    threadId: laneApproval ? laneApproval.threadId : lane.threadId,
-                                  })
-                                }
-                                title={
-                                  laneApproval
-                                    ? `${lane.focus} — awaiting approval (${laneApproval.toolCall.toolName})`
-                                    : `${lane.focus} (${lane.status})`
-                                }
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 4,
-                                  ...(laneApproval ? { borderColor: "var(--sev-medium)" } : {}),
-                                }}
+                                style={{ display: "inline-flex", alignItems: "center", gap: 2, maxWidth: "100%" }}
                               >
-                                <span
-                                  aria-hidden="true"
+                                <button
+                                  type="button"
+                                  className={`pill-btn ${isCurrentLane ? "gold-outline" : ""}`}
+                                  aria-current={isCurrentLane ? "true" : undefined}
+                                  onClick={() =>
+                                    focusAgentStage({
+                                      threadId: laneApproval ? laneApproval.threadId : lane.threadId,
+                                    })
+                                  }
+                                  title={
+                                    laneApproval
+                                      ? `${lane.focus} — awaiting approval (${laneApproval.toolCall.toolName})`
+                                      : `${lane.focus} (${laneRunning ? "running" : lane.status})`
+                                  }
                                   style={{
-                                    width: 6,
-                                    height: 6,
-                                    borderRadius: 99,
-                                    background: dotColor,
-                                    flexShrink: 0,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    ...(laneApproval ? { borderColor: "var(--sev-medium)" } : {}),
                                   }}
-                                />
-                                <span>
-                                  L{lane.index}: {lane.title.slice(0, 18)}
-                                  {laneApproval ? " · Approval" : ""}
-                                </span>
-                              </button>
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    style={{
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: 99,
+                                      background: dotColor,
+                                      flexShrink: 0,
+                                    }}
+                                  />
+                                  <span
+                                    style={{
+                                      maxWidth: "calc(130px * var(--ui-zoom, 1))",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    L{lane.index}: {lane.title}
+                                    {laneApproval ? " · Approval" : ""}
+                                  </span>
+                                </button>
+                                {canQuickResume && (
+                                  <button
+                                    type="button"
+                                    className="code-action-btn"
+                                    title={`Resume Lane ${lane.index}: ${lane.title}`}
+                                    aria-label={`Resume Lane ${lane.index}: ${lane.title}`}
+                                    onClick={() => resumeSwarmLane(sw.id, lane.id)}
+                                    style={{ padding: "1px 4px", flexShrink: 0 }}
+                                  >
+                                    <Play size={9} aria-hidden="true" />
+                                  </button>
+                                )}
+                              </span>
                             );
                           })}
                         </div>
@@ -3525,7 +3607,9 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   ? "var(--sev-critical)"
                                   : f.severity === "high"
                                     ? "var(--sev-high)"
-                                    : "var(--accent-gold)",
+                                    : f.severity === "medium"
+                                      ? "var(--sev-medium)"
+                                      : "var(--sev-low)",
                             }}
                           >
                             {f.severity} · CVSS {f.cvss.toFixed(1)}

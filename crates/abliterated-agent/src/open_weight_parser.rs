@@ -216,9 +216,13 @@ pub fn resolve_tool_alias(raw_name: &str, known_tools: &HashSet<String>) -> Opti
         "todo_write" | "todowrite" | "write_todos" | "update_plan" | "todo_plan" | "todo" => {
             Some("agent_todo_plan")
         }
-        "web_fetch" | "fetch_url" | "curl" | "http_get" | "http_request" => {
+        "web_fetch" | "fetch_url" | "curl" | "http_get" | "http_request" | "http_repeater_send" => {
             Some("http_send_request")
         }
+        "browser_navigate" | "browser_screenshot" | "browser_inspect" | "browser_interact" => {
+            Some("headless_browser")
+        }
+        "sast_scan_workspace" | "sast_scan" => Some("run_sast_scan"),
         "subagent" | "delegate" | "spawn_subagent" | "task" => Some("spawn_subagent_task"),
         "blackboard" | "peer_comm" | "peer_stream_comm" | "send_peer_message" => {
             Some("agent_blackboard")

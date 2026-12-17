@@ -456,6 +456,7 @@ export interface InterceptedRequest {
   headers: Record<string, string>;
   body: string;
   timestamp: string;
+  workspaceRoot?: string | null;
   receivedAtMs?: number;
 }
 
@@ -1018,9 +1019,11 @@ export const ipc = {
     });
   },
 
-  async listBgProcesses(): Promise<BgProcessInfo[]> {
+  async listBgProcesses(workspaceRoot?: string | null): Promise<BgProcessInfo[]> {
     if (!isTauriRuntime()) return [];
-    return tauriInvoke("list_bg_processes");
+    return tauriInvoke("list_bg_processes", {
+      workspaceRoot: workspaceRoot ?? null,
+    });
   },
 
   async readBgProcessLogs(
@@ -1089,17 +1092,32 @@ export const ipc = {
     return unlisten;
   },
 
-  async evaluateScopeTarget(target: string, rules: ScopeRule[]): Promise<ScopeDecision> {
+  async evaluateScopeTarget(
+    target: string,
+    rules: ScopeRule[],
+    mandatoryScopeAttestation?: boolean
+  ): Promise<ScopeDecision> {
     if (!isTauriRuntime()) {
-      const allowed = rules.some((r) => r.enabled && r.mode === "allow" && target.includes(r.pattern.replace("*.", "")));
+      const hasAllow = rules.some((r) => r.enabled && r.mode === "allow");
+      const allowed =
+        rules.some((r) => r.enabled && r.mode === "allow" && target.includes(r.pattern.replace("*.", ""))) ||
+        (!hasAllow && mandatoryScopeAttestation === false);
       return {
         allowed,
         target,
-        matchedRule: allowed ? "preview-rule" : null,
-        reason: allowed ? "Matched preview allow rule" : "Blocked in preview mode",
+        matchedRule: allowed && hasAllow ? "preview-rule" : null,
+        reason: allowed
+          ? hasAllow
+            ? "Matched preview allow rule"
+            : "Authorized in lax RoE mode (preview)"
+          : "Blocked in preview mode",
       };
     }
-    return tauriInvoke("evaluate_scope_target", { target, rules });
+    return tauriInvoke("evaluate_scope_target", {
+      target,
+      rules,
+      mandatoryScopeAttestation: mandatoryScopeAttestation ?? null,
+    });
   },
 
   async discoverTools(): Promise<DetectedTool[]> {
@@ -1498,7 +1516,13 @@ export const ipc = {
     host: string,
     port: number,
     scopeRules: ScopeRule[],
-    opts?: { mitmEnabled?: boolean; allowInsecureTls?: boolean }
+    opts?: {
+      mitmEnabled?: boolean;
+      allowInsecureTls?: boolean;
+      workspaceRoot?: string | null;
+      mandatoryScopeAttestation?: boolean;
+      seq?: number;
+    }
   ): Promise<string> {
     if (!isTauriRuntime()) return `${host}:${port}`;
     return tauriInvoke("start_local_proxy", {
@@ -1507,6 +1531,9 @@ export const ipc = {
       scopeRules,
       mitmEnabled: opts?.mitmEnabled ?? null,
       allowInsecureTls: opts?.allowInsecureTls ?? null,
+      workspaceRoot: opts?.workspaceRoot ?? null,
+      mandatoryScopeAttestation: opts?.mandatoryScopeAttestation ?? null,
+      seq: opts?.seq ?? null,
     });
   },
 
@@ -1515,9 +1542,16 @@ export const ipc = {
     return tauriInvoke("stop_local_proxy");
   },
 
-  async updateProxyScopeRules(scopeRules: ScopeRule[]): Promise<void> {
+  async updateProxyScopeRules(
+    scopeRules: ScopeRule[],
+    opts?: { workspaceRoot?: string | null; seq?: number }
+  ): Promise<void> {
     if (!isTauriRuntime()) return;
-    return tauriInvoke("update_proxy_scope_rules", { scopeRules });
+    return tauriInvoke("update_proxy_scope_rules", {
+      scopeRules,
+      workspaceRoot: opts?.workspaceRoot ?? null,
+      seq: opts?.seq ?? null,
+    });
   },
 
   async setProxyIntercept(enabled: boolean): Promise<void> {
@@ -1584,6 +1618,7 @@ export const ipc = {
     target: string | null;
     scopeRules: ScopeRule[];
     scrubEnv: boolean;
+    mandatoryScopeAttestation?: boolean;
   }): Promise<ScannerRunResult> {
     if (!isTauriRuntime()) {
       return {

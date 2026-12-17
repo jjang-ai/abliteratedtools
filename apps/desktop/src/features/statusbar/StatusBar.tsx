@@ -15,6 +15,7 @@ import {
   Radio,
   Save,
   Settings,
+  Shield,
   ShieldAlert,
   Sparkles,
   X,
@@ -33,8 +34,11 @@ export const StatusBar: React.FC = () => {
     gitSummary,
     findings,
     sastDiagnostics,
+    scopeRules,
     runningThreadCount,
     standaloneRunningCount,
+    nextRunningThreadId,
+    firstCompactingThreadId,
     activeSwarmCount,
     compactingCount,
     pendingApprovalCount,
@@ -88,12 +92,21 @@ export const StatusBar: React.FC = () => {
       }
       let runningCount = 0;
       let standaloneRunning = 0;
+      const standaloneRunningIds: string[] = [];
       for (const [tid, rid] of Object.entries(s.activeRunIdsByThread)) {
         if (rid) {
           runningCount += 1;
-          if (!swarmThreadIds.has(tid)) standaloneRunning += 1;
+          if (!swarmThreadIds.has(tid)) {
+            standaloneRunning += 1;
+            standaloneRunningIds.push(tid);
+          }
         }
       }
+      const nextRunningTid =
+        standaloneRunningIds.find((tid) => tid !== s.activeThreadId) ?? standaloneRunningIds[0] ?? null;
+      const compactingIds = Object.keys(s.compactingThreads);
+      const firstCompactingTid =
+        compactingIds.find((tid) => tid !== s.activeThreadId) ?? compactingIds[0] ?? null;
       let pendingApprovals = 0;
       let firstApprovalTid: string | null = null;
       for (const thr of s.threads) {
@@ -113,10 +126,13 @@ export const StatusBar: React.FC = () => {
         gitSummary: s.gitSummary,
         findings: s.findings,
         sastDiagnostics: s.sastDiagnostics,
+        scopeRules: s.scopeRules,
         runningThreadCount: runningCount,
         standaloneRunningCount: standaloneRunning,
+        nextRunningThreadId: nextRunningTid,
+        firstCompactingThreadId: firstCompactingTid,
         activeSwarmCount: liveSwarms,
-        compactingCount: Object.keys(s.compactingThreads).length,
+        compactingCount: compactingIds.length,
         pendingApprovalCount: pendingApprovals,
         firstPendingApprovalThreadId: firstApprovalTid,
         activeRuntimeProbes: s.agentActivity.activeRuntimeProbes,
@@ -341,41 +357,94 @@ export const StatusBar: React.FC = () => {
       aria-label="Workbench status bar"
       onContextMenu={openStatusContextMenu}
     >
-      <div className="status-group" style={{ flexShrink: 0, maxWidth: "42%" }}>
-        <button
-          ref={gitBranchBtnRef}
-          type="button"
-          className="status-item"
-          onClick={() => {
-            if (shellMode === "harness") {
-              focusHarnessInspectorTab("changes");
-            } else {
-              setActiveView("git");
-            }
-          }}
-          aria-label={`Git branch ${gitSummary.branch}${gitSummary.files.length > 0 ? `, ${gitSummary.files.length} changed file${gitSummary.files.length === 1 ? "" : "s"}` : ""}. ${shellMode === "harness" ? "Open Harness Changes Inspector" : "Open Source Control"}`}
-          title={
-            shellMode === "harness"
-              ? `Changes & Checkpoints (branch: ${gitSummary.branch})`
-              : `Source Control & Worktrees (branch: ${gitSummary.branch})`
-          }
-          style={{ minWidth: 0, flexShrink: 1, overflow: "hidden" }}
-        >
-          <GitBranch size={12} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
-          <span
-            style={{
-              maxWidth: "min(calc(140px * var(--ui-zoom, 1)), 16vw)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
+      <div className="status-group" style={{ flexShrink: 0, maxWidth: "44%" }}>
+        {(gitSummary.isRepo || Boolean(gitSummary.branch)) && (
+          <button
+            ref={gitBranchBtnRef}
+            type="button"
+            className="status-item"
+            onClick={() => {
+              if (shellMode === "harness") {
+                focusHarnessInspectorTab("changes");
+              } else {
+                setActiveView("git");
+              }
             }}
+            aria-label={`Git branch ${gitSummary.branch}${gitSummary.files.length > 0 ? `, ${gitSummary.files.length} changed file${gitSummary.files.length === 1 ? "" : "s"}` : ""}. ${shellMode === "harness" ? "Open Harness Changes Inspector" : "Open Source Control"}`}
+            title={
+              shellMode === "harness"
+                ? `Changes & Checkpoints (branch: ${gitSummary.branch})`
+                : `Source Control & Worktrees (branch: ${gitSummary.branch})`
+            }
+            style={{ minWidth: 0, flexShrink: 1, overflow: "hidden" }}
           >
-            {gitSummary.branch}
-          </span>
-          {gitSummary.files.length > 0 && (
-            <span style={{ color: "var(--sev-medium)", flexShrink: 0 }}>*{gitSummary.files.length}</span>
-          )}
-        </button>
+            <GitBranch size={12} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+            <span
+              style={{
+                maxWidth: "min(calc(140px * var(--ui-zoom, 1)), 16vw)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {gitSummary.branch}
+            </span>
+            {gitSummary.files.length > 0 && (
+              <span style={{ color: "var(--sev-medium)", flexShrink: 0 }}>*{gitSummary.files.length}</span>
+            )}
+          </button>
+        )}
+
+        {(() => {
+          const enabledRules = scopeRules.filter((r) => r.enabled);
+          const allowCount = enabledRules.filter((r) => r.mode === "allow").length;
+          const denyCount = enabledRules.filter((r) => r.mode === "deny").length;
+          const label =
+            enabledRules.length > 0
+              ? `Scope: ${enabledRules.length}`
+              : settings.mandatoryScopeAttestation
+                ? "Scope: Strict"
+                : "Scope: Lax";
+          const tip =
+            enabledRules.length > 0
+              ? `Active workspace RoE scope: ${allowCount} allow, ${denyCount} deny — click to manage scope rules`
+              : settings.mandatoryScopeAttestation
+                ? "Strict RoE attestation enabled (0 allow rules) — click to configure scope"
+                : "Lax RoE scope (agent can add target scope automatically from prompts; deny rules always enforced) — click to manage scope";
+          return (
+            <button
+              type="button"
+              className="status-item"
+              onClick={() => openSettingsAtSection("safety")}
+              aria-label={tip}
+              title={tip}
+              style={{
+                color:
+                  enabledRules.length === 0 && settings.mandatoryScopeAttestation
+                    ? "var(--sev-medium)"
+                    : "var(--ink-secondary)",
+              }}
+            >
+              <Shield size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span className="mono">{label}</span>
+            </button>
+          );
+        })()}
+
+        {settings.sandboxMode !== "none" && (
+          <button
+            type="button"
+            className="status-item"
+            onClick={() => openSettingsAtSection("safety")}
+            aria-label={`Sandbox isolation active (${settings.sandboxMode === "container" ? "Container" : "Seatbelt"}). Click to configure`}
+            title={`Execution sandbox enabled: ${settings.sandboxMode === "container" ? "OCI Container" : "macOS Seatbelt"} — click to configure`}
+            style={{ color: "var(--sev-ok)" }}
+          >
+            <span className="mono">
+              {settings.sandboxMode === "container" ? "Sandbox: OCI" : "Sandbox: Seatbelt"}
+            </span>
+          </button>
+        )}
 
         {(critCount > 0 || highCount > 0) && (
           <button
@@ -398,7 +467,9 @@ export const StatusBar: React.FC = () => {
             aria-label={`${critCount} critical, ${highCount} high findings and SAST diagnostics`}
             title={
               shellMode === "harness"
-                ? "Inspect Findings Ledger in Harness Inspector"
+                ? activeFindingsSevereCount > 0
+                  ? "Inspect Findings Ledger in Harness Inspector (Swarm & Findings)"
+                  : "Open SAST Diagnostics in IDE Problems"
                 : "Findings & SAST Diagnostics"
             }
           >
@@ -415,9 +486,14 @@ export const StatusBar: React.FC = () => {
             type="button"
             className="status-item"
             onClick={() => {
-              if (shellMode === "harness") setShellMode("ide");
-              setBottomOpen(true);
-              setActiveBottomTab("proxy-stream");
+              if (shellMode === "harness") {
+                openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                  subtitle: "Proxy, Intercept & HTTP Replay",
+                });
+              } else {
+                setBottomOpen(true);
+                setActiveBottomTab("proxy-stream");
+              }
             }}
             aria-label={
               interceptQueueCount > 0
@@ -502,30 +578,40 @@ export const StatusBar: React.FC = () => {
           if (activeRuntimeProbes.proxyPool > 0) probeParts.push(`PX×${activeRuntimeProbes.proxyPool}`);
           if (probeParts.length === 0) return null;
           return (
-            <span
+            <button
+              type="button"
               className="status-item mono"
-              role="status"
-              aria-live="polite"
-              title={`Active runtime tool probes: ${probeParts.join(", ")}`}
-              style={{ color: "var(--accent-gold)", cursor: "default", fontWeight: 600 }}
+              onClick={() => {
+                useWorkbenchStore
+                  .getState()
+                  .focusAgentStage(nextRunningThreadId ? { threadId: nextRunningThreadId } : undefined);
+              }}
+              aria-label={`Active runtime tool probes: ${probeParts.join(", ")}. Click to view active stream`}
+              title={`Active runtime tool probes: ${probeParts.join(", ")} — click to view active stream`}
+              style={{ color: "var(--accent-gold)", fontWeight: 600 }}
             >
               <Loader2 size={10} className="spin" aria-hidden="true" style={{ flexShrink: 0 }} />
               <span>{probeParts.join(" · ")}</span>
-            </span>
+            </button>
           );
         })()}
 
         {compactingCount > 0 && (
-          <span
+          <button
+            type="button"
             className="status-item"
-            role="status"
-            aria-live="polite"
-            title={`Compacting context on ${compactingCount} thread${compactingCount === 1 ? "" : "s"}`}
-            style={{ color: "var(--accent-gold)", cursor: "default" }}
+            onClick={() => {
+              useWorkbenchStore
+                .getState()
+                .focusAgentStage(firstCompactingThreadId ? { threadId: firstCompactingThreadId } : undefined);
+            }}
+            aria-label={`Compacting context on ${compactingCount} thread${compactingCount === 1 ? "" : "s"}. Click to focus`}
+            title={`Compacting context on ${compactingCount} thread${compactingCount === 1 ? "" : "s"} — click to focus`}
+            style={{ color: "var(--accent-gold)" }}
           >
             <Loader2 size={11} className="spin" aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>Compacting…</span>
-          </span>
+          </button>
         )}
 
         {activeSwarmCount > 0 && (
@@ -550,11 +636,13 @@ export const StatusBar: React.FC = () => {
           <button
             type="button"
             className="status-item"
-            aria-label={`${standaloneRunningCount} running agent turn${standaloneRunningCount === 1 ? "" : "s"}. Click to focus Agent`}
+            aria-label={`${standaloneRunningCount} running agent turn${standaloneRunningCount === 1 ? "" : "s"}. Click to focus running stream`}
             onClick={() => {
-              useWorkbenchStore.getState().focusAgentStage();
+              useWorkbenchStore
+                .getState()
+                .focusAgentStage(nextRunningThreadId ? { threadId: nextRunningThreadId } : undefined);
             }}
-            title={`${standaloneRunningCount} standalone active agent turn(s)`}
+            title={`${standaloneRunningCount} active agent turn(s) — click to jump to running stream`}
             style={{ color: "var(--accent-gold)", fontWeight: 600 }}
           >
             <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6, flexShrink: 0 }} />

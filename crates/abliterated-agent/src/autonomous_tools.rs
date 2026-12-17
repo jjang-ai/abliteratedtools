@@ -11,7 +11,7 @@ use abliterated_ide::search::{self, SearchQuery};
 use abliterated_platform::{normalize_path_for_compare, path_starts_with_platform, safe_truncate_prefix};
 use abliterated_security::httpql::{matches_httpql, HttpRecordSummary};
 use abliterated_security::repeater::{send_repeater_request_with_pool, RepeaterRequest};
-use abliterated_security::scope::{evaluate_scope, ScopeRule};
+use abliterated_security::scope::{evaluate_scope_with_policy, ScopeRule};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1503,6 +1503,23 @@ pub(crate) fn build_captured_http_record(
 pub(crate) fn record_agent_http_capture(workspace_root: &str, record_json: &Value) {
     if let Ok(rec) = serde_json::from_value::<abliterated_security::proxy::CapturedHttpRecord>(record_json.clone()) {
         abliterated_security::proxy::record_live_http_capture(Some(workspace_root), &rec);
+        // Deterministically enrich the separate Workspace Assets Map (0 extra LLM turns/tokens)
+        let clean_path = rec.path.split('?').next().unwrap_or(&rec.path);
+        let label = format!("{} {}{}", rec.method.to_ascii_uppercase(), rec.host, clean_path);
+        let tags_sfx = if rec.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", rec.tags.join(", "))
+        };
+        let detail = format!("HTTP {} ({}B, {}ms){tags_sfx}", rec.status, rec.length, rec.duration_ms);
+        let _ = record_discovered_asset(
+            workspace_root,
+            None,
+            "endpoint",
+            &label,
+            &detail,
+            Some(&rec.id),
+        );
     }
 }
 
@@ -1577,18 +1594,16 @@ pub fn push_autonomous_tool_definitions(
     enabled: &crate::tools::EnabledTools,
     read_only_only: bool,
 ) {
-    // 1. Always-available autonomous mission checklist / scratchpad
     defs.push(json!({
         "type": "function",
         "function": {
             "name": "agent_todo_plan",
-            "description": "Create/update the live mission checklist & working notes (`pending` -> `in_progress` -> `completed` / `blocked`).",
+            "description": "Update live mission checklist (`pending`|`in_progress`|`completed`|`blocked`).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "items": {
                         "type": "array",
-                        "description": "Ordered steps (1–40)",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1600,19 +1615,18 @@ pub fn push_autonomous_tool_definitions(
                             "required": ["title", "status"]
                         }
                     },
-                    "notes": { "type": "string", "description": "Optional working notes" }
+                    "notes": { "type": "string" }
                 },
                 "required": ["items"]
             }
         }
     }));
 
-    // 1b. Durable workspace-scoped memory ledger
     defs.push(json!({
         "type": "function",
         "function": {
             "name": "agent_memory",
-            "description": "Persist/recall durable workspace facts, build/test commands, and invariants across compactions.",
+            "description": "Persist/recall durable workspace facts, commands, and invariants across compactions.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1620,30 +1634,29 @@ pub fn push_autonomous_tool_definitions(
                         "type": "string",
                         "enum": if read_only_only { json!(["list", "read"]) } else { json!(["list", "read", "write", "delete"]) }
                     },
-                    "key": { "type": "string", "description": "Short topic key" },
-                    "content": { "type": "string", "description": "Note body for 'write' (max 2000 chars)" }
+                    "key": { "type": "string" },
+                    "content": { "type": "string" }
                 },
                 "required": ["action"]
             }
         }
     }));
 
-    // 1c. Shared Cross-Agent Blackboard & Live Cross-Stream Communication Bus
     defs.push(json!({
         "type": "function",
         "function": {
             "name": "agent_blackboard",
-            "description": "Cross-stream communication & shared blackboard across chats, sub-agents, and Swarm lanes: `list_streams` discovers sibling streams/lanes; `read_stream` pulls bounded context from another chat/lane; `send` delivers live mid-turn context to a specific `target_thread_id` (or '*' to broadcast to all active sibling streams); `post`/`read`/`merge_completed` manage durable workspace handoffs.",
+            "description": "Cross-stream peer bus & shared blackboard (`list_streams`, `read_stream`, `send` to target_thread_id or '*', `post`, `read`, `merge_completed`).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["post", "read", "merge_completed", "list_streams", "read_stream", "send"] },
-                    "topic": { "type": "string", "description": "discovery | finding | endpoint | invariant | handoff | question | artifact | blocker" },
+                    "topic": { "type": "string" },
                     "title": { "type": "string" },
-                    "content": { "type": "string", "description": "Verified details & file:line refs (max 4000 chars)" },
+                    "content": { "type": "string" },
                     "author_label": { "type": "string" },
-                    "target_thread_id": { "type": "string", "description": "Peer stream thread ID (from list_streams) or '*' for live broadcast" },
-                    "notify_peers": { "type": "boolean", "description": "When action='post', also push live into running sibling streams" },
+                    "target_thread_id": { "type": "string" },
+                    "notify_peers": { "type": "boolean" },
                     "file_refs": { "type": "array", "items": { "type": "string" } },
                     "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
                     "since_id": { "type": "string" },
@@ -1654,23 +1667,22 @@ pub fn push_autonomous_tool_definitions(
         }
     }));
 
-    // 1d. Live inspectable & steerable sub-agent delegation (same model or another live ready model!)
     if !read_only_only {
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "spawn_subagent_task",
-                "description": "OPTIONAL — do NOT call for routine single-target tasks, normal code edits, or focused audits (work directly in the main thread instead). Only spawn a sub-agent when the operator explicitly asks to delegate/parallelize/use another model, OR when a massive engagement genuinely splits into 3+ completely independent subsystems/targets. Defaults to read_only=true; set read_only=false only when delegating an explicit edit or active probe sub-task.",
+                "description": "Spawn an independent sub-agent stream (only when parallelizing independent subsystems or delegating to another model).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "objective": { "type": "string", "description": "Exact question, scope, and deliverable" },
-                        "title": { "type": "string", "description": "Optional short label shown in the thread rail (e.g. 'Auth Bypass Audit')" },
+                        "objective": { "type": "string" },
+                        "title": { "type": "string" },
                         "focus_paths": { "type": "array", "items": { "type": "string" } },
-                        "model_id": { "type": "string", "description": "Optional live ready model ID (defaults to parent model if omitted or unavailable)" },
-                        "provider_id": { "type": "string", "description": "Optional provider ID if targeting another configured provider" },
+                        "model_id": { "type": "string" },
+                        "provider_id": { "type": "string" },
                         "reasoning_effort": { "type": "string", "enum": ["default", "minimal", "low", "medium", "high", "xhigh"] },
-                        "read_only": { "type": "boolean", "description": "Default true (safe isolated recon/audit). Set false to allow edits/active probes." },
+                        "read_only": { "type": "boolean", "description": "Default true" },
                         "max_rounds": { "type": "integer", "description": "2..=40, default 16" }
                     },
                     "required": ["objective"]
@@ -1679,13 +1691,12 @@ pub fn push_autonomous_tool_definitions(
         }));
     }
 
-    // 2. Background Process Tools (under enabled.terminal)
     if enabled.terminal {
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "bg_process_list",
-                "description": "List managed background processes (servers, validators, watchers) with PIDs and detected listening ports.",
+                "description": "List managed background processes with PIDs and detected ports.",
                 "parameters": { "type": "object", "properties": {} }
             }
         }));
@@ -1693,7 +1704,7 @@ pub fn push_autonomous_tool_definitions(
             "type": "function",
             "function": {
                 "name": "bg_process_logs",
-                "description": "Read trailing stdout/stderr logs from a managed background process.",
+                "description": "Read trailing stdout/stderr from a background process.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1710,7 +1721,7 @@ pub fn push_autonomous_tool_definitions(
                 "type": "function",
                 "function": {
                     "name": "bg_process_start",
-                    "description": "Spawn a long-running background server/validator/watcher with scrubbed env and automatic port detection.",
+                    "description": "Start a long-running background server/watcher with scrubbed env & port detection.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1728,7 +1739,7 @@ pub fn push_autonomous_tool_definitions(
                 "type": "function",
                 "function": {
                     "name": "bg_process_write_stdin",
-                    "description": "Write input to a running background process stdin.",
+                    "description": "Write stdin to a running background process.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1743,7 +1754,7 @@ pub fn push_autonomous_tool_definitions(
                 "type": "function",
                 "function": {
                     "name": "bg_process_stop",
-                    "description": "Stop a managed background process and its process group.",
+                    "description": "Stop a managed background process group.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1757,18 +1768,17 @@ pub fn push_autonomous_tool_definitions(
         }
     }
 
-    // 3. Attack-Surface & Sink Radar
     if enabled.scanners {
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "audit_surface_radar",
-                "description": "Map attack surfaces & dangerous sinks (entrypoints, command-exec, sql-query, deser-eval, fs-path, outbound-http, unsafe-dom, auth-session, crypto-random, template-xxe) with file:line locations.",
+                "description": "Map attack entrypoints & dangerous sinks (command-exec, sql-query, deser-eval, fs-path, outbound-http, unsafe-dom, auth-session, crypto-random, template-xxe).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "category": { "type": "string", "description": "all | entrypoints | command-exec | sql-query | deser-eval | fs-path | outbound-http | unsafe-dom | auth-session | crypto-random | template-xxe" },
+                        "category": { "type": "string" },
                         "include_tests": { "type": "boolean" },
                         "limit": { "type": "integer", "description": "Default 80, max 200" }
                     }
@@ -1777,13 +1787,12 @@ pub fn push_autonomous_tool_definitions(
         }));
     }
 
-    // 4. HTTP Security Posture Auditor & Proxy Traffic HTTPQL Query
     if enabled.http_workbench {
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "proxy_query_traffic",
-                "description": "Query live & saved captured proxy HTTP traffic via HTTPQL (e.g. `req.method == \"POST\" && resp.status >= 400`).",
+                "description": "Query captured proxy HTTP traffic with HTTPQL (e.g. `req.method == \"POST\" && resp.status >= 400`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1800,16 +1809,16 @@ pub fn push_autonomous_tool_definitions(
                 "type": "function",
                 "function": {
                     "name": "http_security_audit",
-                    "description": "RoE-scope-brokered HTTP/TLS security header, cookie, and CORS (arbitrary + null origin) audit for an authorized endpoint.",
+                    "description": "RoE-gated HTTP security header, cookie, and CORS audit.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "url": { "type": "string" },
-                            "method": { "type": "string", "description": "Default GET" },
+                            "method": { "type": "string" },
                             "headers": { "type": "object" },
-                            "check_cors": { "type": "boolean", "description": "Default true" },
-                            "insecure_tls": { "type": "boolean", "description": "Accept self-signed lab TLS certificates (default false)" },
-                            "use_proxy_pool": { "type": "boolean", "description": "Route via Proxy Pool if active (default true; auto-bypasses remote proxies for localhost)" }
+                            "check_cors": { "type": "boolean" },
+                            "insecure_tls": { "type": "boolean" },
+                            "use_proxy_pool": { "type": "boolean" }
                         },
                         "required": ["url"]
                     }
@@ -1818,17 +1827,17 @@ pub fn push_autonomous_tool_definitions(
         }
     }
 
-    // 5. Dual-Graph Intent & Attack-Path DAG (persisted per workspace + live UI canvas sync)
     defs.push(json!({
         "type": "function",
         "function": {
             "name": "intent_dag_query",
-            "description": "Query the persisted workspace Dual-Graph (attack hypotheses, assets, causal edges, verified goals, and linked evidence).",
+            "description": "Query separated Workspace Assets Map (`graph='assets'`) and Exploration/Hypotheses/Findings Graph (`graph='exploration'` or `'both'`).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "node_id": { "type": "string", "description": "Optional specific node ID to inspect" },
-                    "status": { "type": "string", "enum": ["all", "queued", "active", "completed", "blocked"] },
+                    "graph": { "type": "string", "enum": ["both", "assets", "exploration"] },
+                    "node_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["all", "queued", "active", "completed", "blocked", "refuted"] },
                     "role": { "type": "string", "enum": ["all", "objective", "planner", "worker", "asset", "finding"] },
                     "limit": { "type": "integer", "description": "Default 40, max 120" }
                 }
@@ -1840,20 +1849,22 @@ pub fn push_autonomous_tool_definitions(
             "type": "function",
             "function": {
                 "name": "intent_dag_upsert_node",
-                "description": "Create or update a persisted node on the workspace Intent & Attack-Path Dual-Graph (live-synced to Swarm & DAG canvas).",
+                "description": "Upsert a node on the Dual-Graph: Assets Map (`role='asset'`, `asset_kind`) or Exploration/Findings (`hypothesis`, `observation`, `status='refuted'|'completed'`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "id": { "type": "string", "description": "Optional stable node ID to update; omit to generate one" },
-                        "label": { "type": "string", "description": "Short node title (e.g. 'Auth Bypass Hypothesis')" },
+                        "id": { "type": "string" },
+                        "label": { "type": "string" },
                         "role": { "type": "string", "enum": ["objective", "planner", "worker", "asset", "finding"] },
-                        "status": { "type": "string", "enum": ["queued", "active", "completed", "blocked"] },
-                        "detail": { "type": "string", "description": "Concise evidence or verification detail" },
-                        "parent_id": { "type": "string", "description": "Optional parent node ID for DAG edge" },
-                        "edge_kind": { "type": "string", "enum": ["spawns", "yields", "derived_from", "proves"], "description": "Causal relation from parent_id -> id" },
-                        "hypothesis": { "type": "string", "description": "Testable attack or audit hypothesis" },
-                        "confidence": { "type": "number", "description": "0.0..=1.0 confidence score" },
-                        "evidence_refs": { "type": "array", "items": { "type": "string" }, "description": "Finding IDs, HTTP record IDs, or file:line refs" }
+                        "asset_kind": { "type": "string", "enum": ["host", "service", "endpoint", "auth_role", "parameter", "contract"] },
+                        "status": { "type": "string", "enum": ["queued", "active", "completed", "blocked", "refuted"] },
+                        "detail": { "type": "string" },
+                        "parent_id": { "type": "string" },
+                        "edge_kind": { "type": "string", "enum": ["spawns", "yields", "derived_from", "proves", "refutes"] },
+                        "hypothesis": { "type": "string" },
+                        "observation": { "type": "string" },
+                        "confidence": { "type": "number" },
+                        "evidence_refs": { "type": "array", "items": { "type": "string" } }
                     },
                     "required": ["label"]
                 }
@@ -1861,21 +1872,20 @@ pub fn push_autonomous_tool_definitions(
         }));
     }
 
-    // 6. Findings Ledger & Provenance-Gated Goal Proof
     if enabled.engagement_db && !read_only_only {
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "engagement_upsert_finding",
-                "description": "Create/update an evidence-backed finding in the workspace SQLite Findings Ledger. Defaults status to 'draft' unless poc/poc_command/evidence_http_ids are supplied.",
+                "description": "Create/update an evidence-backed vulnerability finding in SQLite (defaults 'draft' without PoC/HTTP evidence).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "id": { "type": "string", "description": "Optional existing ID to update" },
+                        "id": { "type": "string" },
                         "title": { "type": "string" },
                         "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
                         "status": { "type": "string", "enum": ["draft", "confirmed", "reported", "patched"] },
-                        "cwe": { "type": "string", "description": "e.g. CWE-89, CWE-287, CWE-639" },
+                        "cwe": { "type": "string" },
                         "verification_status": { "type": "string", "enum": ["hypothesis", "static", "dynamically_verified"] },
                         "cvss": { "type": "number" },
                         "cvss_vector": { "type": "string" },
@@ -1885,8 +1895,8 @@ pub fn push_autonomous_tool_definitions(
                         "description": { "type": "string" },
                         "source_sink_trace": { "type": "array", "items": { "type": "string" } },
                         "poc": { "type": "string" },
-                        "poc_command": { "type": "string", "description": "Reproducible PoC command (curl/foundry/pytest)" },
-                        "evidence_http_ids": { "type": "array", "items": { "type": "string" }, "description": "Captured HTTP record IDs proving exploitability" },
+                        "poc_command": { "type": "string" },
+                        "evidence_http_ids": { "type": "array", "items": { "type": "string" } },
                         "checkpoint_id": { "type": "string" },
                         "remediation": { "type": "string" }
                     },
@@ -1898,16 +1908,16 @@ pub fn push_autonomous_tool_definitions(
             "type": "function",
             "function": {
                 "name": "engagement_prove_goal",
-                "description": "Provenance-gated goal completion: verifies that cited finding_ids, http_record_ids, or workspace evidence_files actually exist before marking an engagement goal/DAG node proven.",
+                "description": "Verify cited finding_ids, http_record_ids, or evidence_files exist before marking a goal/DAG node proven.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "goal": { "type": "string", "description": "Objective or vulnerability hypothesis proven" },
-                        "summary": { "type": "string", "description": "Concise verified proof summary" },
+                        "goal": { "type": "string" },
+                        "summary": { "type": "string" },
                         "finding_ids": { "type": "array", "items": { "type": "string" } },
                         "http_record_ids": { "type": "array", "items": { "type": "string" } },
                         "evidence_files": { "type": "array", "items": { "type": "string" } },
-                        "dag_node_id": { "type": "string", "description": "Optional existing Dual-Graph node ID to mark completed" },
+                        "dag_node_id": { "type": "string" },
                         "poc_command": { "type": "string" }
                     },
                     "required": ["goal", "summary"]
@@ -3632,17 +3642,21 @@ struct PersistedDagNode {
     detail: String,
     x: i32,
     y: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     edge_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     hypothesis: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asset_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     confidence: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     evidence_refs: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_thread_id: Option<String>,
     updated_at: String,
 }
@@ -3820,6 +3834,8 @@ fn persist_dag_node(
             parent_id: node.parent_id.clone().or_else(|| existing.parent_id.clone()),
             edge_kind: node.edge_kind.clone().or_else(|| existing.edge_kind.clone()),
             hypothesis: node.hypothesis.clone().or_else(|| existing.hypothesis.clone()),
+            observation: node.observation.clone().or_else(|| existing.observation.clone()),
+            asset_kind: node.asset_kind.clone().or_else(|| existing.asset_kind.clone()),
             confidence: node.confidence.or(existing.confidence),
             evidence_refs: merged_refs,
             linked_thread_id: node
@@ -3841,12 +3857,184 @@ fn persist_dag_node(
     Ok(final_node)
 }
 
+/// Deterministically records a discovered target entity into the Workspace Assets Map (`role = "asset"`)
+/// with a stable deduplicated ID so HTTP probes, scanners, browser sessions, and Web3 stack detectors
+/// continuously enrich the Assets Map without extra LLM turns or token burn.
+pub(crate) fn record_discovered_asset(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+    asset_kind: &str,
+    label: &str,
+    detail: &str,
+    evidence_ref: Option<&str>,
+) -> Result<(), String> {
+    let trimmed_label = label.trim();
+    if trimmed_label.is_empty() || workspace_root.trim().is_empty() {
+        return Ok(());
+    }
+    let clean_kind = match asset_kind.trim().to_ascii_lowercase().as_str() {
+        "host" | "service" | "endpoint" | "auth_role" | "parameter" | "contract" => {
+            asset_kind.trim().to_ascii_lowercase()
+        }
+        _ => "endpoint".to_string(),
+    };
+    let norm_label = safe_truncate_prefix(trimmed_label, 84);
+    let mut hasher = Sha256::new();
+    hasher.update(clean_kind.as_bytes());
+    hasher.update(b"::");
+    hasher.update(norm_label.to_ascii_lowercase().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let stable_id = format!("asset-{}-{}", &clean_kind[..clean_kind.len().min(3)], &digest[..8]);
+    let hash_slot = u32::from_str_radix(&digest[..4], 16).unwrap_or(0) as i32;
+    let node = PersistedDagNode {
+        id: stable_id,
+        label: norm_label,
+        role: "asset".to_string(),
+        status: "completed".to_string(),
+        detail: safe_truncate_prefix(detail.trim(), 220),
+        x: 44 + (hash_slot % 2) * 230,
+        y: 64 + ((hash_slot / 2) % 8) * 96,
+        parent_id: None,
+        edge_kind: Some("discovers".to_string()),
+        hypothesis: None,
+        observation: None,
+        asset_kind: Some(clean_kind),
+        confidence: Some(1.0),
+        evidence_refs: evidence_ref
+            .map(|r| vec![safe_truncate_prefix(r.trim(), 160)])
+            .unwrap_or_default(),
+        linked_thread_id: thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96)),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let path = workspace_dag_file_path(workspace_root)?;
+    let _guard = workspace_dag_lock()
+        .lock()
+        .map_err(|_| "Workspace DAG lock poisoned".to_string())?;
+    let nodes = load_dag_nodes_unlocked(&path)?;
+    let existed = nodes.iter().any(|n| n.id == node.id);
+    drop(_guard);
+    let merged = persist_dag_node(workspace_root, &node, false)?;
+    if !existed {
+        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(val) = serde_json::to_value(&merged) {
+                push_pending_ui_event(tid, AutonomousUiNotification::SwarmNodeUpserted { node: val });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compact, compaction-proof Dual-Graph summary separating the **Assets Map** from the
+/// **Exploration / Hypothesis / Findings Graph** (including `refuted` dead-ends so neither the
+/// main loop nor Swarm workers repeat disproved paths). Returns `None` when empty (0 token tax).
+pub(crate) fn format_dual_graph_summary(
+    workspace_root: &str,
+    quarantine_target_data: bool,
+) -> Option<String> {
+    let path = workspace_dag_file_path(workspace_root).ok()?;
+    let nodes = {
+        let _guard = workspace_dag_lock().lock().unwrap_or_else(|p| p.into_inner());
+        load_dag_nodes_unlocked(&path).ok()?
+    };
+    if nodes.is_empty() {
+        return None;
+    }
+    let assets: Vec<&PersistedDagNode> = nodes.iter().filter(|n| n.role == "asset").collect();
+    let exploration: Vec<&PersistedDagNode> = nodes.iter().filter(|n| n.role != "asset").collect();
+    let mut sections: Vec<String> = Vec::new();
+    if !assets.is_empty() {
+        let mut lines = Vec::new();
+        for a in assets.iter().rev().take(10) {
+            let kind = a.asset_kind.as_deref().unwrap_or("asset");
+            let det = if a.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", safe_truncate_prefix(&a.detail, 70))
+            };
+            lines.push(format!("- [{kind}] {}{det}", safe_truncate_prefix(&a.label, 64)));
+        }
+        sections.push(format!("Assets Map ({} total):\n{}", assets.len(), lines.join("\n")));
+    }
+    if !exploration.is_empty() {
+        let mut lines = Vec::new();
+        for e in exploration.iter().rev().take(10) {
+            let obs = e
+                .observation
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|o| format!(" | obs: {}", safe_truncate_prefix(o, 70)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{}] {} ({}/{}){obs}",
+                e.id,
+                safe_truncate_prefix(&e.label, 58),
+                e.role,
+                e.status
+            ));
+        }
+        sections.push(format!(
+            "Exploration & Findings ({} total):\n{}",
+            exploration.len(),
+            lines.join("\n")
+        ));
+    }
+    let joined = safe_truncate_prefix(&sections.join("\n"), 1_200);
+    Some(wrap_quarantine("workspace_dual_graph", &joined, quarantine_target_data))
+}
+
+fn format_dag_node_line(n: &PersistedDagNode) -> String {
+    let parent = n
+        .parent_id
+        .as_deref()
+        .map(|p| {
+            let ek = n.edge_kind.as_deref().unwrap_or("yields");
+            format!(" <-[{ek}]- {p}")
+        })
+        .unwrap_or_default();
+    let kind_sfx = n
+        .asset_kind
+        .as_deref()
+        .map(|k| format!("/{k}"))
+        .unwrap_or_default();
+    let conf = n
+        .confidence
+        .map(|c| format!(" conf={c:.2}"))
+        .unwrap_or_default();
+    let hyp = n
+        .hypothesis
+        .as_deref()
+        .map(|h| format!("\n  hypothesis: {h}"))
+        .unwrap_or_default();
+    let obs = n
+        .observation
+        .as_deref()
+        .map(|o| format!("\n  observation: {o}"))
+        .unwrap_or_default();
+    let refs = if n.evidence_refs.is_empty() {
+        String::new()
+    } else {
+        format!("\n  evidence: [{}]", n.evidence_refs.join(", "))
+    };
+    format!(
+        "- [{}] {} ({}{kind_sfx}/{}{conf}){parent}: {}{hyp}{obs}{refs}",
+        n.id, n.label, n.role, n.status, n.detail
+    )
+}
+
 fn exec_intent_dag_query(
     args: &Value,
     workspace_root: &str,
     quarantine_target_data: bool,
     started: Instant,
 ) -> ToolExecutionResult {
+    let graph_filter = args
+        .get("graph")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "both".to_string());
     let node_id = args
         .get("node_id")
         .and_then(Value::as_str)
@@ -3879,6 +4067,12 @@ fn exec_intent_dag_query(
     let filtered: Vec<&PersistedDagNode> = nodes
         .iter()
         .filter(|n| {
+            if graph_filter == "assets" && n.role != "asset" {
+                return false;
+            }
+            if graph_filter == "exploration" && n.role == "asset" {
+                return false;
+            }
             if let Some(id) = node_id {
                 if n.id != id {
                     return false;
@@ -3902,46 +4096,36 @@ fn exec_intent_dag_query(
         return ok_local_or_scope(
             "local",
             format!("0 matching Dual-Graph nodes ({} total)", nodes.len()),
-            "No Dual-Graph nodes match the query yet. Use `intent_dag_upsert_node` to record assets, hypotheses, and findings.".into(),
+            "No Dual-Graph nodes match the query yet. Use `intent_dag_upsert_node` to record assets, hypotheses, refuted dead-ends, and findings.".into(),
             started,
         );
     }
-    let lines: Vec<String> = filtered
+    let asset_lines: Vec<String> = filtered
         .iter()
-        .map(|n| {
-            let parent = n
-                .parent_id
-                .as_deref()
-                .map(|p| {
-                    let ek = n.edge_kind.as_deref().unwrap_or("yields");
-                    format!(" <-[{ek}]- {p}")
-                })
-                .unwrap_or_default();
-            let conf = n
-                .confidence
-                .map(|c| format!(" conf={c:.2}"))
-                .unwrap_or_default();
-            let hyp = n
-                .hypothesis
-                .as_deref()
-                .map(|h| format!("\n  hypothesis: {h}"))
-                .unwrap_or_default();
-            let refs = if n.evidence_refs.is_empty() {
-                String::new()
-            } else {
-                format!("\n  evidence: [{}]", n.evidence_refs.join(", "))
-            };
-            format!(
-                "- [{}] {} ({}/{}{conf}){parent}: {}{hyp}{refs}",
-                n.id, n.label, n.role, n.status, n.detail
-            )
-        })
+        .filter(|n| n.role == "asset")
+        .map(|n| format_dag_node_line(n))
         .collect();
+    let exp_lines: Vec<String> = filtered
+        .iter()
+        .filter(|n| n.role != "asset")
+        .map(|n| format_dag_node_line(n))
+        .collect();
+    let mut parts = Vec::new();
+    if !asset_lines.is_empty() {
+        parts.push(format!("## Assets Map ({})\n{}", asset_lines.len(), asset_lines.join("\n")));
+    }
+    if !exp_lines.is_empty() {
+        parts.push(format!(
+            "## Exploration & Findings Graph ({})\n{}",
+            exp_lines.len(),
+            exp_lines.join("\n")
+        ));
+    }
     let body = format!(
-        "Dual-Graph Nodes ({} shown / {} total):\n{}",
+        "Dual-Graph ({} shown / {} total):\n{}",
         filtered.len(),
         nodes.len(),
-        lines.join("\n")
+        parts.join("\n\n")
     );
     ok_local_or_scope(
         "local",
@@ -3995,8 +4179,9 @@ fn exec_intent_dag_upsert_node(
         .as_str()
     {
         "queued" => "queued",
-        "completed" | "done" => "completed",
+        "completed" | "done" | "confirmed" | "verified" => "completed",
         "blocked" => "blocked",
+        "refuted" | "disproved" | "dead_end" | "false_positive" => "refuted",
         _ => "active",
     };
     let detail = args
@@ -4015,13 +4200,43 @@ fn exec_intent_dag_upsert_node(
         .get("edge_kind")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "spawns" | "yields" | "derived_from" | "proves"));
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "spawns"
+                    | "yields"
+                    | "derived_from"
+                    | "proves"
+                    | "refutes"
+                    | "delegates"
+                    | "discovers"
+                    | "confirms"
+                    | "feeds"
+                    | "depends"
+            )
+        });
     let hypothesis = args
         .get("hypothesis")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| safe_truncate_prefix(s, 280));
+    let observation = args
+        .get("observation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 320));
+    let asset_kind = args
+        .get("asset_kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "host" | "service" | "endpoint" | "auth_role" | "parameter" | "contract"
+            )
+        });
     let confidence = args
         .get("confidence")
         .and_then(Value::as_f64)
@@ -4060,6 +4275,8 @@ fn exec_intent_dag_upsert_node(
         parent_id: parent_id.clone(),
         edge_kind: edge_kind.clone(),
         hypothesis: hypothesis.clone(),
+        observation: observation.clone(),
+        asset_kind: asset_kind.clone(),
         confidence,
         evidence_refs: evidence_refs.clone(),
         linked_thread_id: Some(safe_truncate_prefix(thread_id.trim(), 96)),
@@ -4286,7 +4503,8 @@ async fn exec_http_security_audit(
         .to_uppercase();
     let check_cors = args.get("check_cors").and_then(Value::as_bool).unwrap_or(true);
 
-    let pre_scope = evaluate_scope(&url, scope_rules);
+    let pre_scope =
+        evaluate_scope_with_policy(&url, scope_rules, extras.mandatory_scope_attestation);
     if !pre_scope.allowed {
         return blocked_with_scope(
             "out-of-scope",
@@ -4325,6 +4543,7 @@ async fn exec_http_security_audit(
             body: None,
             enforce_scope: true,
             scope_rules: scope_rules.to_vec(),
+            mandatory_scope_attestation: extras.mandatory_scope_attestation,
             insecure_tls,
             timeout_secs: None,
         },
@@ -4440,6 +4659,7 @@ async fn exec_http_security_audit(
                 body: None,
                 enforce_scope: true,
                 scope_rules: scope_rules.to_vec(),
+                mandatory_scope_attestation: extras.mandatory_scope_attestation,
                 insecure_tls,
                 timeout_secs: Some(10),
             },
@@ -5181,6 +5401,8 @@ async fn exec_engagement_prove_goal(
             parent_id: None,
             edge_kind: Some("proves".into()),
             hypothesis: Some(safe_truncate_prefix(&goal, 280)),
+            observation: Some(safe_truncate_prefix(&summary, 320)),
+            asset_kind: None,
             confidence: Some(1.0),
             evidence_refs: verified_refs.clone(),
             linked_thread_id: Some(safe_truncate_prefix(thread_id_owned.trim(), 96)),

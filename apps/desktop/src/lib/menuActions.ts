@@ -323,9 +323,11 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
 
   if (actionId.startsWith("view:")) {
     const view = actionId.slice("view:".length) as ActivityViewId;
-    if (view !== "workspaces") {
-      ensureIdeMode();
+    if (view === "workspaces" && st.shellMode === "harness") {
+      st.setLeftOpen(true);
+      return;
     }
+    ensureIdeMode();
     st.setLeftOpen(true);
     st.setActiveView(view);
     return;

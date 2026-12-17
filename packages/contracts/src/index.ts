@@ -640,6 +640,7 @@ export interface HttpRecord {
   durationMs: number;
   tags: string[];
   timestamp: string;
+  workspaceRoot?: string | null;
   reqHeaders: Record<string, string>;
   reqBody: string;
   resHeaders: Record<string, string>;
@@ -650,14 +651,26 @@ export interface IntentNode {
   id: string;
   label: string;
   role: "objective" | "planner" | "worker" | "asset" | "finding";
-  status: "active" | "completed" | "queued" | "blocked";
+  status: "active" | "completed" | "queued" | "blocked" | "refuted";
   model?: string;
   detail: string;
   x: number;
   y: number;
   parentId?: string;
-  edgeKind?: "delegates" | "discovers" | "confirms" | "feeds" | "depends";
+  edgeKind?:
+    | "spawns"
+    | "yields"
+    | "derived_from"
+    | "proves"
+    | "refutes"
+    | "delegates"
+    | "discovers"
+    | "confirms"
+    | "feeds"
+    | "depends";
   hypothesis?: string;
+  observation?: string;
+  assetKind?: string;
   confidence?: number;
   evidenceRefs?: string[];
   linkedFindingId?: string;
@@ -748,6 +761,7 @@ export type UiLanguagePreference = "auto" | SupportedLanguage;
 export interface AppSettings {
   themeId: ThemeId;
   uiLanguage?: UiLanguagePreference;
+  defaultStartupMode?: "remember" | "harness" | "ide";
   accentIntensity: "subtle" | "standard" | "vivid";
   uiFontSize: number;
   uiZoom: number;
@@ -777,6 +791,12 @@ export interface AppSettings {
   defaultMaxCostMicroUsdc?: number | null;
   defaultPersona?: AgentPersonaId;
   defaultOrchestrationMode?: OrchestrationMode;
+  defaultZdrEnabled?: boolean;
+  defaultAutoCompactEnabled?: boolean;
+  defaultAutoCompactThresholdPct?: number;
+  defaultPreserveReasoningInHistory?: boolean;
+  defaultIncludeStreamUsage?: boolean;
+  defaultSendStoreFalse?: boolean;
   mandatoryScopeAttestation: boolean;
   maxAgentRps: number;
   sandboxMode: "none" | "macos-sandbox-exec" | "container";

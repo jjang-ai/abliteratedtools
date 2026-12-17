@@ -333,7 +333,7 @@ function renderToolCategoryIcon(cat: ToolCategory, running: boolean): React.Reac
 const DOCK_SESSION_MEMORY: {
   workspaceRoot: string;
   draftsByThread: Record<string, string>;
-  scrollByThread: Record<string, { ratio: number; nearBottom: boolean }>;
+  scrollByThread: Record<string, { ratio: number; scrollTop?: number; nearBottom: boolean }>;
   todoPlanOpen: boolean;
 } = {
   workspaceRoot: "",
@@ -671,6 +671,8 @@ export const AgentDock: React.FC<{
   const programmaticScrollTargetRef = useRef<number | null>(null);
   const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userScrolledUpRef = useRef(false);
+  const suppressScrollRef = useRef(false);
+  const renderedThreadIdRef = useRef(activeThreadId);
   const lastScrollTopRef = useRef(0);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const activeThreadForInit = threads.find((t) => t.id === activeThreadId) ?? threads[0];
@@ -1366,8 +1368,10 @@ export const AgentDock: React.FC<{
     }
   };
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     clearProgrammaticScroll();
+    renderedThreadIdRef.current = activeThread.id;
+    suppressScrollRef.current = true;
     const savedScroll = DOCK_SESSION_MEMORY.scrollByThread[activeThread.id];
     const shouldStickBottom = savedScroll ? savedScroll.nearBottom : true;
     isNearBottomRef.current = shouldStickBottom;
@@ -1380,14 +1384,21 @@ export const AgentDock: React.FC<{
         el.scrollTop = el.scrollHeight;
       } else {
         const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-        el.scrollTop = Math.round((savedScroll?.ratio ?? 1) * maxScroll);
+        el.scrollTop =
+          typeof savedScroll?.scrollTop === "number"
+            ? Math.min(maxScroll, Math.max(0, Math.round(savedScroll.scrollTop)))
+            : Math.round((savedScroll?.ratio ?? 1) * maxScroll);
       }
       lastScrollTopRef.current = el.scrollTop;
     };
     applyScroll();
-    const raf = requestAnimationFrame(applyScroll);
+    const raf = requestAnimationFrame(() => {
+      applyScroll();
+      suppressScrollRef.current = false;
+    });
     return () => {
       cancelAnimationFrame(raf);
+      suppressScrollRef.current = false;
       clearProgrammaticScroll();
     };
   }, [activeThread.id]);
@@ -1403,16 +1414,22 @@ export const AgentDock: React.FC<{
   const handleStreamScroll = () => {
     const el = streamScrollRef.current;
     if (!el) return;
+    if (suppressScrollRef.current || renderedThreadIdRef.current !== activeThread.id) {
+      lastScrollTopRef.current = el.scrollTop;
+      return;
+    }
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
     const distance = maxScroll - el.scrollTop;
     const prevTop = lastScrollTopRef.current;
     lastScrollTopRef.current = el.scrollTop;
-    if (el.scrollTop < prevTop - 2) {
+    const scrollingUp = el.scrollTop < prevTop - 1;
+    if (scrollingUp && distance > 2) {
       clearProgrammaticScroll();
       userScrolledUpRef.current = true;
       isNearBottomRef.current = false;
       DOCK_SESSION_MEMORY.scrollByThread[activeThread.id] = {
         ratio: maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 1,
+        scrollTop: el.scrollTop,
         nearBottom: false,
       };
       setShowJumpLatest(true);
@@ -1427,11 +1444,12 @@ export const AgentDock: React.FC<{
         return;
       }
     }
-    const near = distance < (userScrolledUpRef.current ? 32 : 72);
+    const near = (!scrollingUp || distance <= 2) && distance < (userScrolledUpRef.current ? 32 : 72);
     if (near) userScrolledUpRef.current = false;
     isNearBottomRef.current = near;
     DOCK_SESSION_MEMORY.scrollByThread[activeThread.id] = {
       ratio: maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 1,
+      scrollTop: el.scrollTop,
       nearBottom: near,
     };
     setShowJumpLatest((prev) => (prev === !near ? prev : !near));
@@ -2932,6 +2950,100 @@ export const AgentDock: React.FC<{
         );
       })()}
 
+      {/* Sleek 1-Line Swarm Lane / Coordinator Breadcrumb when inspecting a Swarm thread */}
+      {!activeThread.parentThreadId && activeThread.swarmId && (() => {
+        const ownerSwarm = swarmSessions.find((sw) => sw.id === activeThread.swarmId);
+        if (!ownerSwarm) return null;
+        const ownerLane = ownerSwarm.lanes.find((l) => l.threadId === activeThread.id);
+        const laneRunning = Boolean(activeRunIdsByThread[activeThread.id] || compactingThreads[activeThread.id]);
+        const laneCompactingOnly = Boolean(compactingThreads[activeThread.id] && !activeRunIdsByThread[activeThread.id]);
+        return (
+          <nav
+            aria-label="Swarm session lane navigation"
+            style={{
+              padding: "4px 8px",
+              borderBottom: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 6,
+              fontSize: "var(--fs-2xs)",
+              flexShrink: 0,
+            }}
+          >
+            <button
+              type="button"
+              className="tool-inline-action"
+              onClick={() => {
+                useWorkbenchStore.getState().selectSwarmSession(ownerSwarm.id);
+                openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                  subtitle: "Multi-Lane Harness & DAG",
+                });
+              }}
+              title={`Open Swarm Hub for "${ownerSwarm.title}"`}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                flex: "1 1 auto",
+                minWidth: 0,
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <ArrowLeft size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                Swarm: {ownerSwarm.title}
+                {ownerLane ? ` · L${ownerLane.index}: ${ownerLane.title}` : " · Coordinator"}
+              </span>
+            </button>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, marginLeft: "auto" }}>
+              {ownerLane && ownerSwarm.coordinatorThreadId && (
+                <button
+                  type="button"
+                  className="tool-inline-action"
+                  onClick={() => {
+                    useWorkbenchStore.getState().focusAgentStage({ threadId: ownerSwarm.coordinatorThreadId });
+                  }}
+                  title="Jump to Swarm Coordinator / Synthesis thread"
+                >
+                  Coordinator
+                </button>
+              )}
+              {laneRunning ? (
+                <button
+                  type="button"
+                  className="tool-inline-action"
+                  style={{ color: "var(--sev-critical)" }}
+                  onClick={() => useWorkbenchStore.getState().stopThreadRun(activeThread.id)}
+                  title={laneCompactingOnly ? "Cancel lane compaction" : "Stop only this lane"}
+                >
+                  {laneCompactingOnly ? "Cancel Compaction" : ownerLane ? "Stop Lane" : "Stop"}
+                </button>
+              ) : ownerLane && (ownerLane.status === "paused" || ownerLane.status === "error") ? (
+                <button
+                  type="button"
+                  className="tool-inline-action"
+                  style={{ color: "var(--accent-gold)" }}
+                  onClick={() => useWorkbenchStore.getState().resumeSwarmLane(ownerSwarm.id, ownerLane.id)}
+                  title={`Resume Lane ${ownerLane.index} from current progress`}
+                >
+                  Resume Lane
+                </button>
+              ) : ownerLane ? (
+                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                  {ownerLane.status}
+                </span>
+              ) : null}
+            </span>
+          </nav>
+        );
+      })()}
+
       {/* 1-Click Lyber.ai Quick-Connect Strip when Default Provider has no Keychain credential yet */}
       {cfg.provider === "lyber" &&
         !lyberAccountStatus?.hasStoredKey &&
@@ -2942,9 +3054,8 @@ export const AgentDock: React.FC<{
             aria-label="Connect Lyber.ai recommended provider"
             style={{
               padding: "5px 8px",
-              borderBottom: "1px solid var(--accent-gold-edge)",
-              background:
-                "linear-gradient(90deg, color-mix(in srgb, var(--accent-gold) 12%, var(--bg-surface)) 0%, var(--bg-surface) 100%)",
+              borderBottom: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -3770,15 +3881,28 @@ export const AgentDock: React.FC<{
                 aria-pressed={cfg.orchestrationMode === "planner-workers"}
                 onClick={() => {
                   updateActiveAgentConfig({ orchestrationMode: "planner-workers" });
-                  openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
-                    subtitle: "Multi-Lane Harness & DAG",
-                  });
+                  announce("Swarm mode enabled for this session");
                 }}
               >
                 <Layers size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span>{tI18n("agent.swarmMode")}</span>
               </button>
             </div>
+            {cfg.orchestrationMode === "planner-workers" && (
+              <button
+                type="button"
+                className="code-action-btn"
+                style={{ alignSelf: "flex-start", marginTop: 2 }}
+                onClick={() => {
+                  setConfigOpen(false);
+                  openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                    subtitle: "Multi-Lane Harness & DAG",
+                  });
+                }}
+              >
+                Open Swarm Hub ↗
+              </button>
+            )}
           </div>
 
           {/* Pure-API Provider */}
@@ -4411,6 +4535,12 @@ export const AgentDock: React.FC<{
               checked={cfg.includeStreamUsage}
               onChange={(includeStreamUsage) => updateActiveAgentConfig({ includeStreamUsage })}
               label="Include Exact Stream Usage Accounting"
+              accent="gold"
+            />
+            <ToggleSwitch
+              checked={cfg.zdrEnabled}
+              onChange={(zdrEnabled) => updateActiveAgentConfig({ zdrEnabled })}
+              label="Zero Data Retention (ZDR)"
               accent="gold"
             />
             <ToggleSwitch
@@ -7191,36 +7321,34 @@ export const AgentDock: React.FC<{
                 closeAllDockPopovers();
                 setCtxBreakdownOpen(next);
               }}
-              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "1px 4px", opacity: pctUsed < 50 && !ctxBreakdownOpen ? 0.65 : 1 }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "1px 4px" }}
             >
-              {pctUsed >= 50 && (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: "calc(24px * var(--ui-zoom, 1))",
+                  height: "calc(4px * var(--ui-zoom, 1))",
+                  borderRadius: 2,
+                  background: "var(--border-strong)",
+                  overflow: "hidden",
+                  display: "inline-block",
+                  flexShrink: 0,
+                }}
+              >
                 <span
-                  aria-hidden="true"
                   style={{
-                    width: "calc(24px * var(--ui-zoom, 1))",
-                    height: "calc(4px * var(--ui-zoom, 1))",
-                    borderRadius: 2,
-                    background: "var(--border-strong)",
-                    overflow: "hidden",
-                    display: "inline-block",
-                    flexShrink: 0,
+                    display: "block",
+                    height: "100%",
+                    width: `${Math.max(pctUsed > 0 ? 4 : 0, Math.min(100, pctUsed))}%`,
+                    background:
+                      ctxHealth.level === "critical"
+                        ? "var(--sev-critical)"
+                        : ctxHealth.level === "warn"
+                          ? "var(--sev-high)"
+                          : "var(--ink-secondary)",
                   }}
-                >
-                  <span
-                    style={{
-                      display: "block",
-                      height: "100%",
-                      width: `${Math.min(100, pctUsed)}%`,
-                      background:
-                        ctxHealth.level === "critical"
-                          ? "var(--sev-critical)"
-                          : ctxHealth.level === "warn"
-                            ? "var(--sev-high)"
-                            : "var(--accent-gold)",
-                    }}
-                  />
-                </span>
-              )}
+                />
+              </span>
               <span
                 style={{
                   fontWeight: ctxHealth.level !== "ok" ? 600 : 400,
@@ -7233,7 +7361,9 @@ export const AgentDock: React.FC<{
                         : undefined,
                 }}
               >
-                {isPreRunEstimate ? `~${pctUsed}%` : `${pctUsed}%`} ctx
+                {effectiveDisplayTokens > 0
+                  ? `${isPreRunEstimate ? "~" : ""}${formatTokenCount(effectiveDisplayTokens)}/${formatTokenCount(activeThread.maxContextTokens)} (${pctUsed}%)`
+                  : `${isPreRunEstimate ? "~" : ""}${pctUsed}% ctx`}
               </span>
             </button>
             {activeThread.lastCompactionNotice && (
@@ -7753,18 +7883,21 @@ export const AgentDock: React.FC<{
             }}
           >
             <span className="mono" style={{ fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" }}>
-              {interceptQueue.length > 0
-                ? `Proxy Intercept: ${interceptQueue.length} request${interceptQueue.length === 1 ? "" : "s"} HELD (120s timeout)`
-                : "Proxy Intercept ARMED — proxied HTTP requests pause for manual approval"}
+              {`Proxy Intercept: ${interceptQueue.length} request${interceptQueue.length === 1 ? "" : "s"} HELD (120s timeout)`}
             </span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
               <button
                 type="button"
                 className="code-action-btn"
                 onClick={() => {
-                  setShellMode("ide");
-                  setBottomOpen(true);
-                  setActiveBottomTab("proxy-stream");
+                  if (shellMode === "harness") {
+                    openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+                      subtitle: "Proxy, Intercept & HTTP Replay",
+                    });
+                  } else {
+                    setBottomOpen(true);
+                    setActiveBottomTab("proxy-stream");
+                  }
                 }}
               >
                 Queue
@@ -8629,9 +8762,11 @@ export const AgentDock: React.FC<{
           }}
           aria-label="Agent prompt composer"
           placeholder={
-            cfg.orchestrationMode === "planner-workers"
-              ? "Define scoped objective for Planner → Workers… (type @ for context, / for playbooks)"
-              : tI18n("agent.placeholder")
+            activeRunId
+              ? "Send a live mid-turn steering note (or queue a follow-up)…"
+              : cfg.orchestrationMode === "planner-workers"
+                ? "Define scoped objective for Planner → Workers… (type @ for context, / for playbooks)"
+                : tI18n("agent.placeholder")
           }
           style={{
             resize: "none",
@@ -8669,11 +8804,12 @@ export const AgentDock: React.FC<{
               </span>
             </button>
 
-            <div style={{ minWidth: "calc(84px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}>
+            <div style={{ minWidth: "fit-content", maxWidth: "100%", flexShrink: 0 }}>
               <Dropdown
                 compact
+                variant="ghost"
                 direction="up"
-                width="100%"
+                width="auto"
                 value={cfg.reasoningEffort}
                 onChange={(reasoningEffort) => updateActiveAgentConfig({ reasoningEffort })}
                 options={reasoningOptions.map((opt) => ({
@@ -8684,11 +8820,12 @@ export const AgentDock: React.FC<{
               />
             </div>
 
-            <div style={{ minWidth: "calc(68px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}>
+            <div style={{ minWidth: "fit-content", maxWidth: "100%", flexShrink: 0 }}>
               <Dropdown
                 compact
+                variant="ghost"
                 direction="up"
-                width="100%"
+                width="auto"
                 value={cfg.policy}
                 onChange={(policy) => {
                   if (policy === "full-auto-lab") {
