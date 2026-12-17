@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abliterated-agent"
-version = "0.1.1-beta.3"
+version = "0.1.1-beta.4"
 dependencies = [
  "abliterated-db",
  "abliterated-ide",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "abliterated-db"
-version = "0.1.1-beta.3"
+version = "0.1.1-beta.4"
 dependencies = [
  "abliterated-platform",
  "chrono",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "abliterated-desktop"
-version = "0.1.1-beta.3"
+version = "0.1.1-beta.4"
 dependencies = [
  "abliterated-agent",
  "abliterated-db",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "abliterated-ide"
-version = "0.1.1-beta.3"
+version = "0.1.1-beta.4"
 dependencies = [
  "abliterated-platform",
  "ignore",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "abliterated-platform"
-version = "0.1.1-beta.3"
+version = "0.1.1-beta.4"
 dependencies = [
  "libc",
  "serde",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "abliterated-security"
-version = "0.1.1-beta.3"
+version = "0.1.1-beta.4"
 dependencies = [
  "abliterated-platform",
  "base64 0.22.1",
