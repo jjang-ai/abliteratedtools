@@ -470,6 +470,7 @@ export const AgentDock: React.FC<{
     removeContextChip,
     sendUserMessage,
     stopActiveRun,
+    stopAllActiveSwarms,
     steerActiveAgentRun,
     resolveToolApproval,
     openCheckpointDiff,
@@ -567,6 +568,7 @@ export const AgentDock: React.FC<{
       removeContextChip: s.removeContextChip,
       sendUserMessage: s.sendUserMessage,
       stopActiveRun: s.stopActiveRun,
+      stopAllActiveSwarms: s.stopAllActiveSwarms,
       steerActiveAgentRun: s.steerActiveAgentRun,
       resolveToolApproval: s.resolveToolApproval,
       openCheckpointDiff: s.openCheckpointDiff,
@@ -706,6 +708,9 @@ export const AgentDock: React.FC<{
   const focusRafRef = useRef<number | null>(null);
   const customModelToggleRef = useRef<HTMLButtonElement>(null);
   const customModelInputRef = useRef<HTMLInputElement>(null);
+  const advancedToggleBtnRef = useRef<HTMLButtonElement>(null);
+  const tempSliderRef = useRef<HTMLInputElement>(null);
+  const topPSliderRef = useRef<HTMLInputElement>(null);
   const contextPopoverRef = useRef<HTMLDivElement>(null);
   const contextTriggerRef = useRef<HTMLButtonElement>(null);
   const contextCloseBtnRef = useRef<HTMLButtonElement>(null);
@@ -829,7 +834,9 @@ export const AgentDock: React.FC<{
   }, [configOpen, ctxBreakdownOpen, refreshMcpServers]);
   const cfg = activeThread.config;
   const [confirmDeleteThread, setConfirmDeleteThread] = useState(false);
-  const [maxTokensDraft, setMaxTokensDraft] = useState<string>(() => String(cfg.maxTokens));
+  const [maxTokensDraft, setMaxTokensDraft] = useState<string>(() =>
+    cfg.maxTokens === null || cfg.maxTokens === undefined ? "" : String(cfg.maxTokens)
+  );
   const [maxRoundsDraft, setMaxRoundsDraft] = useState<string>(() => String(cfg.maxToolRounds));
   const [thinkBudgetDraft, setThinkBudgetDraft] = useState<string>(() =>
     cfg.thinkingTokenBudget === null || cfg.thinkingTokenBudget === undefined ? "" : String(cfg.thinkingTokenBudget)
@@ -842,7 +849,7 @@ export const AgentDock: React.FC<{
     setCompareThreadOpen(false);
   }, [activeThread.id]);
   useEffect(() => {
-    setMaxTokensDraft(String(cfg.maxTokens));
+    setMaxTokensDraft(cfg.maxTokens === null || cfg.maxTokens === undefined ? "" : String(cfg.maxTokens));
   }, [activeThread.id, cfg.maxTokens, configOpen]);
   useEffect(() => {
     setMaxRoundsDraft(String(cfg.maxToolRounds));
@@ -875,14 +882,21 @@ export const AgentDock: React.FC<{
   const isSyncingProvider = !!syncingProviders[cfg.provider];
   const displayModel = effectiveModel || (isSyncingProvider ? "discovering…" : "auto-discover");
   const rightOpen = useWorkbenchStore((s) => s.rightOpen);
+  // Live discovered READY models (from GET /models or /api/tags) — hoisted above context breakdown so meter stays live
+  const liveModels = (remoteModelsByProvider[cfg.provider] ?? []).filter((m) => m.ready);
+  const liveModelMeta = liveModels.find((m) => m.id === effectiveModel);
+  const effectiveMaxContextTokens = liveModelMeta?.contextLength || activeThread.maxContextTokens || 131072;
+  const effectiveMaxOutputTokens = liveModelMeta?.maxOutputTokens || activeThread.maxOutputTokens;
+  const effectiveDefaultOutputTokens = liveModelMeta?.defaultOutputTokens ?? null;
   const liveCtxBreakdown = React.useMemo(
     () =>
       computePromptContextBreakdown({
         messages: activeThread.messages,
         reportedContextTokens: activeThread.contextTokens,
-        maxContextTokens: activeThread.maxContextTokens,
+        maxContextTokens: effectiveMaxContextTokens,
         requestedMaxTokens: cfg.maxTokens,
-        modelMaxOutputTokens: activeThread.maxOutputTokens,
+        modelMaxOutputTokens: effectiveMaxOutputTokens,
+        modelDefaultOutputTokens: effectiveDefaultOutputTokens,
         enabledTools: cfg.enabledTools,
         activeMcpCount:
           mcpServers.length > 0
@@ -894,8 +908,9 @@ export const AgentDock: React.FC<{
     [
       activeThread.messages,
       activeThread.contextTokens,
-      activeThread.maxContextTokens,
-      activeThread.maxOutputTokens,
+      effectiveMaxContextTokens,
+      effectiveMaxOutputTokens,
+      effectiveDefaultOutputTokens,
       activeThread.lastCompactionNotice,
       cfg.maxTokens,
       cfg.enabledTools,
@@ -911,7 +926,7 @@ export const AgentDock: React.FC<{
   const isPreRunEstimate = activeThread.contextTokens === 0 && effectiveDisplayTokens > 0;
   const ctxHealth = computeContextHealth(
     effectiveDisplayTokens,
-    activeThread.maxContextTokens,
+    effectiveMaxContextTokens,
     cfg.autoCompactThresholdPct
   );
   const pctUsed = ctxHealth.pct;
@@ -1299,8 +1314,6 @@ export const AgentDock: React.FC<{
     setThreadMatchIdx((cur) => (cur + delta + matchedMessageIds.length) % matchedMessageIds.length);
   };
 
-  // Live discovered READY models (from GET /models or /api/tags) — zero hardcoded or offline/paused slugs
-  const liveModels = (remoteModelsByProvider[cfg.provider] ?? []).filter((m) => m.ready);
   const modelDropdownOptions = liveModels.map((m) => ({
     value: m.id,
     label: m.label || m.id,
@@ -1310,7 +1323,6 @@ export const AgentDock: React.FC<{
   const activeCoordSwarm = swarmSessions.find((sw) => sw.coordinatorThreadId === activeThread.id);
 
   // Model-aware reasoning options (dynamically preserves discovered efforts like "minimal" and active config)
-  const liveModelMeta = liveModels.find((m) => m.id === effectiveModel);
   const allowedEfforts: ReasoningEffort[] =
     liveModelMeta && liveModelMeta.reasoningEffortOptions.length > 0
       ? (["default", ...liveModelMeta.reasoningEffortOptions] as ReasoningEffort[])
@@ -1327,12 +1339,16 @@ export const AgentDock: React.FC<{
   const reasoningOptions = dynamicEfforts.map((value) => ({
     value,
     label:
-      effortLabelLookup.get(value) ??
-      value
-        .split(/[-_]+/)
-        .filter(Boolean)
-        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-        .join(" "),
+      value === "default"
+        ? liveModelMeta?.defaultReasoningEffort && liveModelMeta.defaultReasoningEffort !== "default"
+          ? `Auto (${liveModelMeta.defaultReasoningEffort})`
+          : "Auto"
+        : (effortLabelLookup.get(value) ??
+          value
+            .split(/[-_]+/)
+            .filter(Boolean)
+            .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+            .join(" ")),
   }));
 
   const lastMessage = activeThread.messages[activeThread.messages.length - 1];
@@ -1374,17 +1390,12 @@ export const AgentDock: React.FC<{
     };
   }, [activeThread.id]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!isNearBottomRef.current || userScrolledUpRef.current) return;
     const el = streamScrollRef.current;
     if (!el) return;
-    const raf = requestAnimationFrame(() => {
-      if (isNearBottomRef.current && !userScrolledUpRef.current) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
-      }
-    });
-    return () => cancelAnimationFrame(raf);
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
   }, [streamActivityKey]);
 
   const handleStreamScroll = () => {
@@ -2718,8 +2729,12 @@ export const AgentDock: React.FC<{
         )}
       </div>
 
-      {/* Actionable Setup Strip for Non-Lyber Providers When Unconfigured */}
-      {cfg.provider !== "lyber" && liveModels.length === 0 && !isSyncingProvider && (
+      {/* Actionable Setup Strip for Non-Lyber Providers When Unconfigured (suppressed when bottom banner already handles sync error / Ollama empty) */}
+      {cfg.provider !== "lyber" &&
+        cfg.provider !== "ollama" &&
+        liveModels.length === 0 &&
+        !isSyncingProvider &&
+        !providerSyncErrorsByProvider[cfg.provider] && (
         <div
           role="region"
           aria-label={`Configure ${providerPreset.name}`}
@@ -2737,10 +2752,16 @@ export const AgentDock: React.FC<{
           }}
         >
           <span
-            title={`${providerPreset.name}: configure API key or endpoint URL to discover live models`}
+            title={
+              cfg.provider === "custom"
+                ? `${providerPreset.name}: configure endpoint URL (optional API key) to discover live models`
+                : `${providerPreset.name}: configure API key or endpoint URL to discover live models`
+            }
             style={{ color: "var(--ink-secondary)", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
           >
-            {providerPreset.name}: configure API key or endpoint URL to discover live models
+            {cfg.provider === "custom"
+              ? `${providerPreset.name}: configure endpoint URL to discover live models`
+              : `${providerPreset.name}: configure API key or endpoint URL to discover live models`}
           </span>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <button
@@ -3691,7 +3712,7 @@ export const AgentDock: React.FC<{
                 aria-pressed={cfg.orchestrationMode === "direct"}
                 onClick={() => updateActiveAgentConfig({ orchestrationMode: "direct" })}
               >
-                Direct Thread
+                {tI18n("agent.directMode")}
               </button>
               <button
                 type="button"
@@ -3705,7 +3726,7 @@ export const AgentDock: React.FC<{
                 }}
               >
                 <Layers size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>Planner → Workers</span>
+                <span>{tI18n("agent.swarmMode")}</span>
               </button>
             </div>
           </div>
@@ -3870,23 +3891,56 @@ export const AgentDock: React.FC<{
 
           {/* Collapsible Advanced Sampling, Wire Format & Hardening Controls */}
           <div style={{ paddingTop: 6, borderTop: "1px solid var(--border-hairline)", display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
               <button
+                ref={advancedToggleBtnRef}
                 type="button"
                 className="pill-btn"
                 aria-expanded={advancedConfigOpen}
                 aria-controls={advancedConfigOpen ? "agent-config-advanced" : undefined}
                 onClick={() => setAdvancedConfigOpen((v) => !v)}
-                style={{ justifyContent: "space-between", flex: 1, minWidth: 0, flexWrap: "wrap", rowGap: 2 }}
+                style={{ justifyContent: "space-between", flex: "1 1 min(calc(150px * var(--ui-zoom, 1)), 100%)", minWidth: 0, flexWrap: "wrap", rowGap: 2 }}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, overflow: "hidden" }}>
                   {advancedConfigOpen ? <ChevronDown size={11} aria-hidden="true" style={{ flexShrink: 0 }} /> : <ChevronRight size={11} aria-hidden="true" style={{ flexShrink: 0 }} />}
                   <span className="pill-btn-label">Advanced Parameters</span>
                 </span>
                 <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                  T:{cfg.temperature} · {cfg.maxToolRounds === 0 ? "∞" : `${cfg.maxToolRounds}r`}
+                  {cfg.temperature === null && cfg.topP === null && cfg.maxTokens === null
+                    ? "Auto"
+                    : `T:${cfg.temperature === null ? "Auto" : cfg.temperature}`} · {cfg.maxToolRounds === 0 ? "∞" : `${cfg.maxToolRounds}r`}
                 </span>
               </button>
+              {(cfg.temperature !== null ||
+                cfg.topP !== null ||
+                cfg.topK !== null ||
+                cfg.maxTokens !== null ||
+                cfg.thinkingTokenBudget !== null ||
+                cfg.reasoningEffort !== "default") && (
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  aria-label="Reset sampling, token cap, and reasoning effort to Auto"
+                  title="Reset sampling, token cap, and reasoning effort back to provider Auto defaults"
+                  onClick={() => {
+                    updateActiveAgentConfig({
+                      temperature: null,
+                      topP: null,
+                      topK: null,
+                      maxTokens: null,
+                      thinkingTokenBudget: null,
+                      reasoningEffort: "default",
+                    });
+                    setMaxTokensDraft("");
+                    setThinkBudgetDraft("");
+                    setTopKDraft("");
+                    announce("Reset generation parameters to Auto", "essential");
+                    restoreFocusRaf(() => advancedToggleBtnRef.current);
+                  }}
+                >
+                  Reset Auto
+                </button>
+              )}
               <button
                 type="button"
                 className="code-action-btn"
@@ -3942,32 +3996,94 @@ export const AgentDock: React.FC<{
               gap: 7,
             }}
           >
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-              <span className="eyebrow">Temp ({cfg.temperature})</span>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+              <div className="eyebrow" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                <label htmlFor="agent-temp-slider">
+                  Temp (
+                  {cfg.temperature === null
+                    ? typeof liveModelMeta?.defaultTemperature === "number"
+                      ? `Auto · ${liveModelMeta.defaultTemperature}`
+                      : "Auto"
+                    : cfg.temperature}
+                  )
+                </label>
+                {cfg.temperature !== null && (
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    aria-label="Reset temperature to Auto"
+                    style={{
+                      padding: "0 calc(5px * var(--ui-zoom, 1))",
+                      minHeight: "calc(16px * var(--ui-zoom, 1))",
+                      fontSize: "var(--fs-2xs)",
+                    }}
+                    onClick={() => {
+                      updateActiveAgentConfig({ temperature: null });
+                      announce("Temperature reset to Auto", "essential");
+                      restoreFocusRaf(() => tempSliderRef.current);
+                    }}
+                  >
+                    Auto
+                  </button>
+                )}
+              </div>
               <input
+                ref={tempSliderRef}
+                id="agent-temp-slider"
                 type="range"
                 className="ui-slider"
                 min={0}
                 max={1.5}
                 step={0.05}
-                value={cfg.temperature}
-                aria-valuetext={String(cfg.temperature)}
+                value={cfg.temperature ?? liveModelMeta?.defaultTemperature ?? 0.7}
+                aria-valuetext={cfg.temperature === null ? "Auto" : String(cfg.temperature)}
                 onChange={(e) => updateActiveAgentConfig({ temperature: parseFloat(e.target.value) })}
               />
-            </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-              <span className="eyebrow">Top-P ({cfg.topP})</span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+              <div className="eyebrow" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                <label htmlFor="agent-top-p-slider">
+                  Top-P (
+                  {cfg.topP === null
+                    ? typeof liveModelMeta?.defaultTopP === "number"
+                      ? `Auto · ${liveModelMeta.defaultTopP}`
+                      : "Auto"
+                    : cfg.topP}
+                  )
+                </label>
+                {cfg.topP !== null && (
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    aria-label="Reset Top-P to Auto"
+                    style={{
+                      padding: "0 calc(5px * var(--ui-zoom, 1))",
+                      minHeight: "calc(16px * var(--ui-zoom, 1))",
+                      fontSize: "var(--fs-2xs)",
+                    }}
+                    onClick={() => {
+                      updateActiveAgentConfig({ topP: null });
+                      announce("Top-P reset to Auto", "essential");
+                      restoreFocusRaf(() => topPSliderRef.current);
+                    }}
+                  >
+                    Auto
+                  </button>
+                )}
+              </div>
               <input
+                ref={topPSliderRef}
+                id="agent-top-p-slider"
                 type="range"
                 className="ui-slider"
                 min={0.1}
                 max={1}
                 step={0.05}
-                value={cfg.topP}
-                aria-valuetext={String(cfg.topP)}
+                value={cfg.topP ?? liveModelMeta?.defaultTopP ?? 1.0}
+                aria-valuetext={cfg.topP === null ? "Auto" : String(cfg.topP)}
                 onChange={(e) => updateActiveAgentConfig({ topP: parseFloat(e.target.value) })}
               />
-            </label>
+            </div>
             <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
               <span className="eyebrow">
                 Max Tokens
@@ -3980,24 +4096,43 @@ export const AgentDock: React.FC<{
                 className="field-input"
                 min={256}
                 max={liveModelMeta?.maxOutputTokens || undefined}
+                placeholder={
+                  liveModelMeta?.defaultOutputTokens
+                    ? `Auto (${Math.round(liveModelMeta.defaultOutputTokens / 1024)}k)`
+                    : liveModelMeta?.maxOutputTokens
+                      ? `Auto (≤${Math.round(liveModelMeta.maxOutputTokens / 1024)}k)`
+                      : "Auto"
+                }
                 value={maxTokensDraft}
                 onChange={(e) => {
                   const v = e.target.value;
                   setMaxTokensDraft(v);
-                  const parsed = Number(v);
+                  const raw = v.trim();
+                  if (!raw) {
+                    updateActiveAgentConfig({ maxTokens: null });
+                    return;
+                  }
+                  const parsed = Number(raw);
                   const maxCap =
                     liveModelMeta?.maxOutputTokens && liveModelMeta.maxOutputTokens >= 256
                       ? liveModelMeta.maxOutputTokens
                       : 262144;
-                  if (v.trim() !== "" && Number.isFinite(parsed) && parsed >= 256 && parsed <= maxCap) {
+                  if (Number.isFinite(parsed) && parsed >= 256 && parsed <= maxCap) {
                     updateActiveAgentConfig({ maxTokens: Math.round(parsed) });
                   }
                 }}
                 onBlur={() => {
                   const raw = maxTokensDraft.trim();
+                  if (!raw) {
+                    setMaxTokensDraft("");
+                    if (cfg.maxTokens !== null) {
+                      updateActiveAgentConfig({ maxTokens: null });
+                    }
+                    return;
+                  }
                   const parsed = Number(raw);
-                  if (!raw || !Number.isFinite(parsed)) {
-                    setMaxTokensDraft(String(cfg.maxTokens));
+                  if (!Number.isFinite(parsed)) {
+                    setMaxTokensDraft(cfg.maxTokens === null ? "" : String(cfg.maxTokens));
                     return;
                   }
                   const maxCap =
@@ -7531,8 +7666,8 @@ export const AgentDock: React.FC<{
           </div>
         )}
 
-        {/* Slim Contextual MITM Intercept Armed Strip (hidden completely when proxy or intercept is OFF) */}
-        {proxyRunning && proxyIntercepting && (
+        {/* Slim Contextual MITM Intercept Held-Requests Strip (shown only when requests are actively held) */}
+        {proxyRunning && proxyIntercepting && interceptQueue.length > 0 && (
           <div
             role="status"
             style={{
@@ -7621,7 +7756,17 @@ export const AgentDock: React.FC<{
                 color: "var(--ink-secondary)",
               }}
             >
-              <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+              <span
+                style={{
+                  minWidth: 0,
+                  overflowWrap: "anywhere",
+                  display: "-webkit-box",
+                  WebkitLineClamp: 3,
+                  WebkitBoxOrient: "vertical",
+                  overflow: "hidden",
+                }}
+                title={syncErr ?? undefined}
+              >
                 {syncErr
                   ? `Model sync failed for ${providerPreset.name}: ${syncErr}`
                   : modelPausedOrMissing
@@ -8201,11 +8346,12 @@ export const AgentDock: React.FC<{
           </div>
         )}
 
-        {/* Unified Flagship Composer Card (supports Explorer file drag-and-drop) */}
+        {/* Unified Flagship Composer Card (supports Explorer file, OS file/image drag-and-drop & screenshot paste) */}
         <div
-          className="agent-composer-card"
+          className={`agent-composer-card${composerDragOver ? " drag-over" : ""}`}
           onDragOver={(e) => {
-            if (e.dataTransfer.types.includes("application/x-abliterated-file")) {
+            const types = e.dataTransfer.types;
+            if (types.includes("application/x-abliterated-file") || types.includes("Files")) {
               e.preventDefault();
               e.dataTransfer.dropEffect = "copy";
               if (!composerDragOver) setComposerDragOver(true);
@@ -8219,31 +8365,76 @@ export const AgentDock: React.FC<{
           onDrop={(e) => {
             const droppedPath = e.dataTransfer.getData("application/x-abliterated-file");
             setComposerDragOver(false);
-            if (!droppedPath) return;
+            if (droppedPath) {
+              e.preventDefault();
+              e.stopPropagation();
+              const startRoot = workspaceRoot;
+              void ipc
+                .readFileText(droppedPath)
+                .then((content) => {
+                  if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                  const rel = startRoot ? relativeToRoot(startRoot, droppedPath) : pathBasename(droppedPath);
+                  const bounded =
+                    content.length > 24000
+                      ? `${content.slice(0, 24000)}\n...[truncated ${content.length - 24000} chars]`
+                      : content;
+                  attachContextChip({
+                    id: `file:${droppedPath}`,
+                    kind: "file",
+                    label: `@${pathBasename(droppedPath)}`,
+                    detail: rel,
+                    payload: `File: ${rel}\n\`\`\`\n${bounded}\n\`\`\``,
+                  });
+                  pushToast("info", `Attached @${pathBasename(droppedPath)} to context`);
+                })
+                .catch(() => {
+                  if (mountedRef.current) pushToast("error", `Could not read dropped file ${pathBasename(droppedPath)}`);
+                });
+              return;
+            }
+            const droppedFiles = Array.from(e.dataTransfer.files ?? []);
+            if (droppedFiles.length === 0) return;
             e.preventDefault();
             e.stopPropagation();
-            const startRoot = workspaceRoot;
-            void ipc
-              .readFileText(droppedPath)
-              .then((content) => {
-                if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                const rel = startRoot ? relativeToRoot(startRoot, droppedPath) : pathBasename(droppedPath);
-                const bounded =
-                  content.length > 24000
-                    ? `${content.slice(0, 24000)}\n...[truncated ${content.length - 24000} chars]`
-                    : content;
-                attachContextChip({
-                  id: `file:${droppedPath}`,
-                  kind: "file",
-                  label: `@${pathBasename(droppedPath)}`,
-                  detail: rel,
-                  payload: `File: ${rel}\n\`\`\`\n${bounded}\n\`\`\``,
-                });
-                pushToast("info", `Attached @${pathBasename(droppedPath)} to context`);
-              })
-              .catch(() => {
-                if (mountedRef.current) pushToast("error", `Could not read dropped file ${pathBasename(droppedPath)}`);
-              });
+            for (const f of droppedFiles.slice(0, 4)) {
+              if (f.type.startsWith("image/") && f.size <= 4 * 1024 * 1024) {
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (!mountedRef.current || typeof reader.result !== "string") return;
+                  attachContextChip({
+                    id: `img:${f.name}:${f.size}`,
+                    kind: "image",
+                    label: `IMG ${f.name}`,
+                    detail: `${Math.max(1, Math.round(f.size / 1024))} KB`,
+                    imageDataUrl: reader.result,
+                    payload: `[Attached image: ${f.name} (${f.type}, ${Math.max(1, Math.round(f.size / 1024))} KB)]`,
+                  });
+                  pushToast("info", `Attached image ${f.name}`);
+                };
+                reader.readAsDataURL(f);
+              } else if (f.size <= 512 * 1024) {
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (!mountedRef.current || typeof reader.result !== "string") return;
+                  const text = reader.result;
+                  const bounded =
+                    text.length > 24000
+                      ? `${text.slice(0, 24000)}\n...[truncated ${text.length - 24000} chars]`
+                      : text;
+                  attachContextChip({
+                    id: `file:${f.name}:${f.size}`,
+                    kind: "file",
+                    label: `@${f.name}`,
+                    detail: f.name,
+                    payload: `File: ${f.name}\n\`\`\`\n${bounded}\n\`\`\``,
+                  });
+                  pushToast("info", `Attached @${f.name} to context`);
+                };
+                reader.readAsText(f);
+              } else {
+                pushToast("info", `Skipped ${f.name} (exceeds 512 KB text / 4 MB image drop cap)`);
+              }
+            }
           }}
           style={
             composerDragOver
@@ -8269,6 +8460,35 @@ export const AgentDock: React.FC<{
           aria-autocomplete="list"
           rows={2}
           value={composerText}
+          onPaste={(e) => {
+            const items = Array.from(e.clipboardData?.items ?? []);
+            const imgItem = items.find((it) => it.type.startsWith("image/"));
+            if (!imgItem) return;
+            const file = imgItem.getAsFile();
+            if (!file) return;
+            if (file.size > 4 * 1024 * 1024) {
+              e.preventDefault();
+              pushToast("warning", "Skipped pasted screenshot (exceeds 4 MB cap)");
+              return;
+            }
+            e.preventDefault();
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (!mountedRef.current || typeof reader.result !== "string") return;
+              const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+              const uid = Math.random().toString(36).slice(2, 6);
+              attachContextChip({
+                id: `img:clipboard-${stamp}-${uid}`,
+                kind: "image",
+                label: `IMG screenshot-${stamp}.png`,
+                detail: `${Math.max(1, Math.round(file.size / 1024))} KB`,
+                imageDataUrl: reader.result,
+                payload: `[Pasted clipboard screenshot (${file.type}, ${Math.max(1, Math.round(file.size / 1024))} KB)]`,
+              });
+              pushToast("info", "Attached clipboard screenshot to context");
+            };
+            reader.readAsDataURL(file);
+          }}
           onChange={(e) => {
             setSlashIdx(0);
             setSlashDismissed(false);
@@ -8428,72 +8648,131 @@ export const AgentDock: React.FC<{
                 ariaLabel="Quick switch permission mode (Full Auto, Semi-Auto, Always Ask)"
               />
             </div>
-          </div>
-
-          {activeRunId || compactingThreadId ? (
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%", flexShrink: 0 }}>
-              {activeRunId && composerText.trim() && (
-                <>
-                  <button
-                    type="button"
-                    className="pill-btn gold-outline"
-                    disabled={steeringBusy}
-                    aria-label="Steer active agent run mid-turn"
-                    style={{ flexShrink: 0 }}
-                    onClick={() => {
-                      void handleSteer();
-                      restoreFocusRaf(() => composerRef.current);
-                    }}
-                    title="Inject live mid-turn steering note into the running agent at the next round boundary (does not cancel)"
-                  >
-                    <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span>{steeringBusy ? `${tI18n("agent.steer")}…` : tI18n("agent.steer")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    aria-label="Queue follow-up prompt"
-                    style={{ flexShrink: 0 }}
-                    onClick={() => {
-                      handleSend();
-                      restoreFocusRaf(() => composerRef.current);
-                    }}
-                    title="Queue follow-up prompt to run automatically after the active turn finishes (Enter)"
-                  >
-                    <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span>{tI18n("agent.queue")}</span>
-                  </button>
-                </>
-              )}
+            {cfg.orchestrationMode === "planner-workers" && (
               <button
                 type="button"
-                className="pill-btn danger"
-                aria-label={activeRunId ? "Stop active agent run" : "Cancel thread compaction"}
-                title={activeRunId ? "Stop active agent run" : "Cancel thread compaction"}
+                className="pill-btn gold-outline"
+                aria-label="Swarm Mode active — click to switch back to Direct Thread mode"
+                title="Swarm Mode ON (sub-agents & multi-lane enabled). Click to switch back to Direct Thread mode."
                 onClick={() => {
-                  stopActiveRun();
+                  updateActiveAgentConfig({ orchestrationMode: "direct" });
+                  announce("Switched to Direct Thread mode (Swarm off)", "essential");
                   restoreFocusRaf(() => composerRef.current);
                 }}
                 style={{ flexShrink: 0 }}
               >
-                <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>{tI18n("agent.stop")}</span>
+                <Layers size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{tI18n("agent.swarmMode")}</span>
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="pill-btn gold"
-              style={{ flexShrink: 0 }}
-              onClick={() => {
-                handleSend();
-                restoreFocusRaf(() => composerRef.current);
-              }}
-            >
-              <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>{cfg.orchestrationMode === "planner-workers" ? tI18n("agent.launch") : tI18n("agent.send")}</span>
-            </button>
-          )}
+            )}
+          </div>
+
+          {(() => {
+            const runningSwarmCount = swarmSessions.filter(
+              (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
+            ).length;
+            if (activeRunId || compactingThreadId) {
+              return (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%", flexShrink: 0 }}>
+                  {activeRunId && composerText.trim() && (
+                    <>
+                      <button
+                        type="button"
+                        className="pill-btn gold-outline"
+                        disabled={steeringBusy}
+                        aria-label="Steer active agent run mid-turn"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => {
+                          void handleSteer();
+                          restoreFocusRaf(() => composerRef.current);
+                        }}
+                        title="Inject live mid-turn steering note into the running agent at the next round boundary (does not cancel)"
+                      >
+                        <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <span>{steeringBusy ? `${tI18n("agent.steer")}…` : tI18n("agent.steer")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        aria-label="Queue follow-up prompt"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => {
+                          handleSend();
+                          restoreFocusRaf(() => composerRef.current);
+                        }}
+                        title="Queue follow-up prompt to run automatically after the active turn finishes (Enter)"
+                      >
+                        <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <span>{tI18n("agent.queue")}</span>
+                      </button>
+                    </>
+                  )}
+                  {runningSwarmCount > 0 && (
+                    <button
+                      type="button"
+                      className="pill-btn danger"
+                      aria-label={`Stop all active swarm lanes (${runningSwarmCount})`}
+                      title="Immediately stop all running swarm lanes, planner, and synthesis"
+                      onClick={() => {
+                        stopAllActiveSwarms();
+                        restoreFocusRaf(() => composerRef.current);
+                      }}
+                      style={{ flexShrink: 0 }}
+                    >
+                      <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span>{tI18n("agent.stopSwarm")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    aria-label={activeRunId ? "Stop active agent run" : "Cancel thread compaction"}
+                    title={activeRunId ? "Stop active agent run" : "Cancel thread compaction"}
+                    onClick={() => {
+                      stopActiveRun();
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                    style={{ flexShrink: 0 }}
+                  >
+                    <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>{tI18n("agent.stop")}</span>
+                  </button>
+                </div>
+              );
+            }
+            return (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%", flexShrink: 0 }}>
+                {runningSwarmCount > 0 && (
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    aria-label={`Stop all active swarm lanes (${runningSwarmCount})`}
+                    title="Immediately stop all running swarm lanes, planner, and synthesis"
+                    onClick={() => {
+                      stopAllActiveSwarms();
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                    style={{ flexShrink: 0 }}
+                  >
+                    <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>{tI18n("agent.stopSwarm")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pill-btn gold"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    handleSend();
+                    restoreFocusRaf(() => composerRef.current);
+                  }}
+                >
+                  <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>{cfg.orchestrationMode === "planner-workers" ? tI18n("agent.launch") : tI18n("agent.send")}</span>
+                </button>
+              </div>
+            );
+          })()}
         </div>
         </div>
       </div>

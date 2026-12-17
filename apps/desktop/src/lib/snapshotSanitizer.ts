@@ -54,7 +54,7 @@ const VALID_SUBAGENT_STATUSES = new Set<NonNullable<AgentThread["subagentStatus"
 ]);
 const VALID_ORCHESTRATION = new Set<OrchestrationMode>(["direct", "planner-workers"]);
 const VALID_WIRE_FORMATS = new Set<WireFormat>(["openai-chat", "openai-responses", "anthropic-messages", "gemini"]);
-const VALID_EFFORTS = new Set<ReasoningEffort>(["default", "none", "low", "medium", "high", "xhigh", "max"]);
+const VALID_EFFORTS = new Set<ReasoningEffort>(["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const VALID_PERSONAS = new Set<AgentPersonaId>([
   "offensive-operator",
   "code-auditor",
@@ -76,6 +76,7 @@ const VALID_CHIP_KINDS = new Set<ContextChip["kind"]>([
   "target",
   "git-diff",
   "peer",
+  "image",
 ]);
 const VALID_TODO_STATUSES = new Set<AgentTodoStatus>(["pending", "in_progress", "completed", "blocked"]);
 
@@ -319,6 +320,8 @@ export function sanitizeIntentNodes(raw: unknown): IntentNode[] | null {
     const linkedThreadId =
       typeof n.linkedThreadId === "string" && n.linkedThreadId.trim() ? n.linkedThreadId : undefined;
     const laneId = typeof n.laneId === "string" && n.laneId.trim() ? n.laneId : undefined;
+    const linkedFindingId =
+      typeof n.linkedFindingId === "string" && n.linkedFindingId.trim() ? n.linkedFindingId : undefined;
     out.push({
       id: n.id,
       label: n.label,
@@ -330,6 +333,7 @@ export function sanitizeIntentNodes(raw: unknown): IntentNode[] | null {
       y: typeof n.y === "number" && Number.isFinite(n.y) ? Math.max(12, Math.round(n.y)) : 32,
       parentId: typeof n.parentId === "string" && n.parentId !== n.id ? n.parentId : undefined,
       linkedThreadId,
+      linkedFindingId,
       swarmId,
       laneId,
     });
@@ -412,10 +416,25 @@ export function sanitizeAgentConfig(raw: unknown, defaultCfg: AgentConfig): { co
         typeof c.policy === "string" && VALID_POLICIES.has(c.policy as ExecutionPolicy)
           ? (c.policy as ExecutionPolicy)
           : defaultCfg.policy,
-      temperature: clampFinite(c.temperature, 0, 2, defaultCfg.temperature, false),
-      topP: clampFinite(c.topP, 0, 1, defaultCfg.topP, false),
+      temperature:
+        c.temperature === null || c.temperature === undefined
+          ? null
+          : typeof c.temperature === "boolean" || typeof c.temperature === "object" || (typeof c.temperature === "string" && c.temperature.trim() === "")
+            ? defaultCfg.temperature
+            : clampFinite(c.temperature, 0, 2, defaultCfg.temperature ?? 0.7, false),
+      topP:
+        c.topP === null || c.topP === undefined
+          ? null
+          : typeof c.topP === "boolean" || typeof c.topP === "object" || (typeof c.topP === "string" && c.topP.trim() === "")
+            ? defaultCfg.topP
+            : clampFinite(c.topP, 0, 1, defaultCfg.topP ?? 1.0, false),
       topK,
-      maxTokens: clampFinite(c.maxTokens, 64, 1_000_000, defaultCfg.maxTokens, true),
+      maxTokens:
+        c.maxTokens === null || c.maxTokens === undefined
+          ? null
+          : typeof c.maxTokens === "boolean" || typeof c.maxTokens === "object" || (typeof c.maxTokens === "string" && c.maxTokens.trim() === "")
+            ? defaultCfg.maxTokens
+            : clampFinite(c.maxTokens, 64, 1_000_000, defaultCfg.maxTokens ?? 16384, true),
       toolChoice:
         typeof c.toolChoice === "string" && VALID_TOOL_CHOICES.has(c.toolChoice as ToolChoiceMode)
           ? (c.toolChoice as ToolChoiceMode)
@@ -502,18 +521,32 @@ function sanitizeToolCallCard(raw: unknown): ToolCallCard | null {
   };
 }
 
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
+const MAX_PERSISTED_IMAGE_DATA_URL_CHARS = 6 * 1024 * 1024;
+
 function sanitizeContextChip(raw: unknown): ContextChip | null {
   const c = asRec(raw);
   if (!c) return null;
   if (typeof c.id !== "string" || !c.id.trim()) return null;
   if (typeof c.kind !== "string" || !VALID_CHIP_KINDS.has(c.kind as ContextChip["kind"])) return null;
   if (typeof c.label !== "string") return null;
+  let imageDataUrl: string | undefined;
+  if (c.kind === "image" && typeof c.imageDataUrl === "string") {
+    const trimmed = c.imageDataUrl.trim();
+    if (
+      trimmed.length <= MAX_PERSISTED_IMAGE_DATA_URL_CHARS &&
+      SAFE_IMAGE_DATA_URL_RE.test(trimmed)
+    ) {
+      imageDataUrl = trimmed;
+    }
+  }
   return {
     id: c.id,
     kind: c.kind as ContextChip["kind"],
     label: c.label,
     detail: typeof c.detail === "string" ? c.detail : "",
     payload: typeof c.payload === "string" ? c.payload : undefined,
+    ...(imageDataUrl ? { imageDataUrl } : {}),
   };
 }
 
@@ -857,14 +890,17 @@ export function sanitizeHydratedSnapshot(
   if (intentNodes) {
     const nodeMap = new Map(intentNodes.map((n) => [n.id, n]));
     const threadIds = threads ? new Set(threads.map((t) => t.id)) : null;
+    const findingIds = findings ? new Set(findings.map((f) => f.id)) : null;
     const swarmIds = swarmSessions ? new Set(swarmSessions.map((sw) => sw.id)) : null;
 
-    // First clean dangling parentId / linkedThreadId / swarmId
+    // First clean dangling parentId / linkedThreadId / linkedFindingId / swarmId
     const cleanedNodes = intentNodes.map((n) => ({
       ...n,
       parentId: n.parentId && n.parentId !== n.id && nodeMap.has(n.parentId) ? n.parentId : undefined,
       linkedThreadId:
         n.linkedThreadId && (!threadIds || threadIds.has(n.linkedThreadId)) ? n.linkedThreadId : undefined,
+      linkedFindingId:
+        n.linkedFindingId && (!findingIds || findingIds.has(n.linkedFindingId)) ? n.linkedFindingId : undefined,
       swarmId: n.swarmId && (!swarmIds || swarmIds.has(n.swarmId)) ? n.swarmId : undefined,
     }));
 

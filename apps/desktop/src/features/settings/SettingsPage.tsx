@@ -184,7 +184,7 @@ export const SettingsPage: React.FC = () => {
     providerBaseUrls,
     remoteModelsByProvider,
     syncingProviders,
-    threads,
+    activeThreadConfig,
     activeThreadId,
     httpRecords,
     auditLogs,
@@ -228,6 +228,7 @@ export const SettingsPage: React.FC = () => {
     setProviderBaseUrl,
     setProviderKeyStatus,
     refreshMcpServers,
+    mcpServerHealth,
     setMcpServerHealth,
     setRemoteModels,
     syncProviderModels,
@@ -253,7 +254,7 @@ export const SettingsPage: React.FC = () => {
       providerBaseUrls: s.providerBaseUrls,
       remoteModelsByProvider: s.remoteModelsByProvider,
       syncingProviders: s.syncingProviders,
-      threads: s.threads,
+      activeThreadConfig: (s.threads.find((t) => t.id === s.activeThreadId) ?? s.threads[0])?.config,
       activeThreadId: s.activeThreadId,
       httpRecords: s.httpRecords,
       auditLogs: s.auditLogs,
@@ -297,6 +298,7 @@ export const SettingsPage: React.FC = () => {
       setProviderBaseUrl: s.setProviderBaseUrl,
       setProviderKeyStatus: s.setProviderKeyStatus,
       refreshMcpServers: s.refreshMcpServers,
+      mcpServerHealth: s.mcpServerHealth,
       setMcpServerHealth: s.setMcpServerHealth,
       setRemoteModels: s.setRemoteModels,
       syncProviderModels: s.syncProviderModels,
@@ -431,6 +433,7 @@ export const SettingsPage: React.FC = () => {
   const [mcpConnecting, setMcpConnecting] = useState(false);
   const mcpNameInputRef = useRef<HTMLInputElement>(null);
   const mcpRemoveBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const mcpTestBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Local CA & Upstream Proxy Pool State
   const [caStatus, setCaStatus] = useState<LocalCaStatus | null>(null);
@@ -462,10 +465,10 @@ export const SettingsPage: React.FC = () => {
   const proxyPortInputRef = useRef<HTMLInputElement>(null);
   const [proxyPortDraft, setProxyPortDraft] = useState<string>(() => String(settings.proxyPort));
   const [defaultMaxRoundsDraft, setDefaultMaxRoundsDraft] = useState<string>(() =>
-    String((threads.find((t) => t.id === activeThreadId) ?? threads[0])?.config.maxToolRounds ?? 0)
+    String(activeThreadConfig?.maxToolRounds ?? 0)
   );
   const [maxCostMicroUsdcDraft, setMaxCostMicroUsdcDraft] = useState<string>(() => {
-    const val = (threads.find((t) => t.id === activeThreadId) ?? threads[0])?.config.maxCostMicroUsdc;
+    const val = activeThreadConfig?.maxCostMicroUsdc;
     return val === null || val === undefined ? "" : String(val);
   });
   const [maxRpsDraft, setMaxRpsDraft] = useState<string>(() => String(settings.maxAgentRps));
@@ -1293,7 +1296,7 @@ export const SettingsPage: React.FC = () => {
         args: parseShellArgsQuoteAware(mcpArgs),
         enabled: true,
       };
-      const res = await ipc.discoverMcpServer(cfg);
+      const res = await ipc.discoverMcpServer(cfg, workspaceRoot || null);
       if (!mountedRef.current) return;
       const canonicalId = res.serverId || cfg.id;
       setMcpDiscoveries((prev) => ({ ...prev, [canonicalId]: res }));
@@ -1475,7 +1478,10 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const activeThread = threads.find((t) => t.id === activeThreadId) ?? threads[0];
+  const activeThread = {
+    id: activeThreadId,
+    config: activeThreadConfig ?? useWorkbenchStore.getState().threads[0].config,
+  };
 
   useEffect(() => {
     if (activeThread) {
@@ -1527,7 +1533,20 @@ export const SettingsPage: React.FC = () => {
     }
   }, [labProvider, remoteModelsByProvider, labModel]);
 
+  const flushBaseUrlDraft = (providerId: ProviderId) => {
+    if (providerId in baseUrlDrafts) {
+      const committed = baseUrlDrafts[providerId];
+      setBaseUrlDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[providerId];
+        return copy;
+      });
+      setProviderBaseUrl(providerId, committed);
+    }
+  };
+
   const handleSaveKey = async (providerId: ProviderId) => {
+    flushBaseUrlDraft(providerId);
     setSavingProvider(providerId);
     let saved = false;
     try {
@@ -1551,7 +1570,7 @@ export const SettingsPage: React.FC = () => {
           void refreshLyberAccountStatus();
         }
       }
-      if (!status.hasKey) {
+      if (!status.hasKey && providerId !== "ollama" && providerId !== "custom") {
         setRemoteModels(providerId, []);
       }
       pushToast(
@@ -1614,6 +1633,7 @@ export const SettingsPage: React.FC = () => {
     providerId: ProviderId,
     opts?: { restoreTarget?: () => HTMLElement | null | undefined; skipFocusRestore?: boolean }
   ) => {
+    flushBaseUrlDraft(providerId);
     setSyncingCatalog(providerId);
     setCatalogMsg(null);
     try {
@@ -1694,7 +1714,7 @@ export const SettingsPage: React.FC = () => {
         reasoningEffort: labEffort,
         thinkingTokenBudget: parseThinkingBudget(labBudget),
         maxTokens: labMaxTokens,
-        temperature: 0.1,
+        temperature: null,
         testToolCall: labTestTool,
         prompt: labPrompt.trim() || null,
         chatTemplateKwargsJson: labKwargs.trim() || null,
@@ -1786,8 +1806,8 @@ export const SettingsPage: React.FC = () => {
           modelId: item.model,
           reasoningEffort: item.effort,
           thinkingTokenBudget: null,
-          maxTokens: 384,
-          temperature: 0.1,
+          maxTokens: 1024,
+          temperature: null,
           testToolCall: item.tool,
           prompt: item.tool ? null : "Reply with exactly: ABLITERATED_OK",
           chatTemplateKwargsJson: null,
@@ -1859,7 +1879,7 @@ export const SettingsPage: React.FC = () => {
           reasoningEffort: labEffort,
           thinkingTokenBudget: parseThinkingBudget(labBudget),
           maxTokens: labMaxTokens,
-          temperature: 0.1,
+          temperature: null,
           testToolCall: labTestTool,
           prompt: labTestTool ? null : labPrompt.trim() || "Reply with exactly: ABLITERATED_OK",
           chatTemplateKwargsJson: labKwargs.trim() || null,
@@ -3459,7 +3479,12 @@ export const SettingsPage: React.FC = () => {
 
             {PROVIDER_PRESETS.map((p) => {
               const st = keyStatuses[p.id];
-              const isConfigured = Boolean(st?.hasKey) || p.id === "lyber" || Boolean(keyDrafts[p.id]?.trim()) || (providerBaseUrls[p.id] && providerBaseUrls[p.id] !== p.baseUrl);
+              const isConfigured =
+                Boolean(st?.hasKey) ||
+                p.id === "lyber" ||
+                Boolean(keyDrafts[p.id]?.trim()) ||
+                (p.id === "ollama" && (remoteModelsByProvider[p.id]?.length ?? 0) > 0) ||
+                (providerBaseUrls[p.id] && providerBaseUrls[p.id] !== p.baseUrl);
               const isExpanded = isConfigured || Boolean(expandedProviders[p.id]);
               return (
                 <div
@@ -3562,7 +3587,13 @@ export const SettingsPage: React.FC = () => {
                           void handleSaveKey(p.id);
                         }
                       }}
-                      placeholder={st?.hasKey ? "Enter new key to replace…" : "Paste API Key for Keychain…"}
+                      placeholder={
+                        st?.hasKey
+                          ? "Enter new key to replace…"
+                          : p.id === "ollama" || p.id === "custom"
+                            ? "Optional API key for local/custom endpoint…"
+                            : "Paste API Key for Keychain…"
+                      }
                       aria-label={`${p.name} API Key`}
                     />
                     <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
@@ -4581,6 +4612,7 @@ export const SettingsPage: React.FC = () => {
               ) : (
                 mcpServers.map((srv) => {
                   const disc = mcpDiscoveries[srv.id];
+                  const persistedHealth = mcpServerHealth[srv.id];
                   return (
                     <div
                       key={srv.id}
@@ -4596,28 +4628,109 @@ export const SettingsPage: React.FC = () => {
                     >
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                         <div className="mono" style={{ fontSize: "var(--fs-sm)", minWidth: 0, flex: "1 1 min(calc(180px * var(--ui-zoom, 1)), 100%)", overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                          <strong style={{ color: "var(--accent-gold)" }}>{srv.name}</strong>{" "}
+                          <strong
+                            style={{
+                              color: srv.enabled ? "var(--accent-gold)" : "var(--ink-muted)",
+                              textDecoration: srv.enabled ? "none" : "line-through",
+                            }}
+                          >
+                            {srv.name}
+                          </strong>{" "}
                           <span style={{ color: "var(--ink-muted)" }}>
                             ({srv.command} {srv.args.join(" ")})
                           </span>
+                          {!srv.enabled && (
+                            <span className="meta-chip" style={{ marginLeft: 6 }}>Disabled</span>
+                          )}
                         </div>
-                        <button
-                          ref={(el) => {
-                            mcpRemoveBtnRefs.current[srv.id] = el;
-                          }}
-                          type="button"
-                          className={`icon-btn ${pendingRemoveMcpServer?.id === srv.id ? "active" : ""}`}
-                          aria-expanded={pendingRemoveMcpServer?.id === srv.id}
-                          aria-controls={pendingRemoveMcpServer?.id === srv.id ? `settings-rm-mcp-${srv.id}` : undefined}
-                          aria-label={`Remove MCP server ${srv.name}`}
-                          onClick={() =>
-                            setPendingRemoveMcpServer((cur) =>
-                              cur?.id === srv.id ? null : { id: srv.id, name: srv.name }
-                            )
-                          }
-                        >
-                          <Trash2 size={11} aria-hidden="true" />
-                        </button>
+                        <div style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            disabled={mcpConnecting}
+                            aria-label={`${srv.enabled ? "Disable" : "Enable"} MCP server ${srv.name}`}
+                            title={srv.enabled ? "Disable MCP server" : "Enable MCP server"}
+                            onClick={async () => {
+                              try {
+                                const nextList = await ipc.setMcpServerEnabled(srv.id, !srv.enabled);
+                                if (!mountedRef.current) return;
+                                setMcpServers(nextList);
+                                await refreshMcpServers();
+                                const msg = `${srv.name} ${srv.enabled ? "disabled" : "enabled"}`;
+                                pushToast("info", msg);
+                                announce(`MCP server ${msg}`, "essential");
+                              } catch (e) {
+                                if (mountedRef.current) pushToast("error", `Toggle failed: ${String(e)}`);
+                              }
+                            }}
+                          >
+                            {srv.enabled ? "Disable" : "Enable"}
+                          </button>
+                          <button
+                            ref={(el) => {
+                              mcpTestBtnRefs.current[srv.id] = el;
+                            }}
+                            type="button"
+                            className="code-action-btn"
+                            disabled={mcpConnecting}
+                            aria-label={`Test MCP server ${srv.name}`}
+                            title="Test connection & refresh discovered MCP tools"
+                            onClick={async () => {
+                              if (mcpConnecting) return;
+                              setMcpConnecting(true);
+                              try {
+                                const res = await ipc.discoverMcpServer(srv, workspaceRoot || null);
+                                if (!mountedRef.current) return;
+                                const cid = res.serverId || srv.id;
+                                setMcpDiscoveries((prev) => ({ ...prev, [cid]: res }));
+                                setMcpServerHealth(cid, {
+                                  ok: res.ok,
+                                  toolCount: res.tools.length,
+                                  error: res.error,
+                                  checkedAt: new Date().toISOString(),
+                                });
+                                const nextList = await refreshMcpServers();
+                                if (mountedRef.current) setMcpServers(nextList);
+                                const msg = res.ok
+                                  ? `MCP '${srv.name}' ready (${res.tools.length} tools)`
+                                  : `MCP '${srv.name}' error: ${res.error}`;
+                                pushToast(res.ok ? "success" : "error", msg);
+                                announce(msg, "essential");
+                              } catch (e) {
+                                if (mountedRef.current) pushToast("error", `Reconnect failed: ${String(e)}`);
+                              } finally {
+                                if (mountedRef.current) {
+                                  setMcpConnecting(false);
+                                  restoreFocusSafe(
+                                    () => mcpTestBtnRefs.current[srv.id],
+                                    () => mcpConnectBtnRef.current,
+                                    { onlyIfDropped: true }
+                                  );
+                                }
+                              }
+                            }}
+                          >
+                            <RefreshCw size={10} aria-hidden="true" />
+                            <span>Test</span>
+                          </button>
+                          <button
+                            ref={(el) => {
+                              mcpRemoveBtnRefs.current[srv.id] = el;
+                            }}
+                            type="button"
+                            className={`icon-btn ${pendingRemoveMcpServer?.id === srv.id ? "active" : ""}`}
+                            aria-expanded={pendingRemoveMcpServer?.id === srv.id}
+                            aria-controls={pendingRemoveMcpServer?.id === srv.id ? `settings-rm-mcp-${srv.id}` : undefined}
+                            aria-label={`Remove MCP server ${srv.name}`}
+                            onClick={() =>
+                              setPendingRemoveMcpServer((cur) =>
+                                cur?.id === srv.id ? null : { id: srv.id, name: srv.name }
+                              )
+                            }
+                          >
+                            <Trash2 size={11} aria-hidden="true" />
+                          </button>
+                        </div>
                       </div>
                       {pendingRemoveMcpServer?.id === srv.id && (
                         <div
@@ -4700,13 +4813,19 @@ export const SettingsPage: React.FC = () => {
                           </div>
                         </div>
                       )}
-                      {disc && (
+                      {disc ? (
                         <div className="mono" style={{ fontSize: "var(--fs-xs)", color: disc.ok ? "var(--sev-ok)" : "var(--sev-critical)", overflowWrap: "anywhere" }}>
                           {disc.ok
                             ? `Discovered ${disc.tools.length} tool(s): ${disc.tools.map((t) => t.name).join(", ")}`
                             : `Error: ${disc.error}`}
                         </div>
-                      )}
+                      ) : persistedHealth ? (
+                        <div className="mono" style={{ fontSize: "var(--fs-xs)", color: persistedHealth.ok ? "var(--sev-ok)" : "var(--sev-critical)", overflowWrap: "anywhere" }}>
+                          {persistedHealth.ok
+                            ? `Last probe: ${persistedHealth.toolCount} tool(s) ready`
+                            : `Last error: ${persistedHealth.error ?? "Disconnected"}`}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })
@@ -5718,13 +5837,23 @@ export const SettingsPage: React.FC = () => {
                       disabled={proxyPoolBusy || !proxyPoolDraft.trim()}
                       onClick={() => {
                         if (proxyPoolBusy || !proxyPoolDraft.trim()) return;
+                        const prevTotal = useWorkbenchStore.getState().proxyPoolSnapshot?.total ?? 0;
                         setProxyPoolBusy(true);
                         void importProxyPoolList(proxyPoolDraft, false)
                           .then((snap) => {
                             if (!mountedRef.current) return;
+                            const added = Math.max(0, snap.total - prevTotal);
+                            if (added === 0) {
+                              pushToast(
+                                "info",
+                                "No new valid proxies added — check format (http://, https://, socks5://) or duplicates."
+                              );
+                              announce("No new valid proxies added");
+                              return;
+                            }
                             setProxyPoolDraft("");
-                            pushToast("success", `Imported proxies (${snap.total} total, strategy: ${snap.strategy})`);
-                            announce(`Imported proxies, ${snap.total} total`);
+                            pushToast("success", `Imported ${added} proxies (${snap.total} total, strategy: ${snap.strategy})`);
+                            announce(`Imported ${added} proxies, ${snap.total} total`);
                           })
                           .catch((e) => {
                             if (mountedRef.current) pushToast("error", `Import failed: ${String(e)}`);
@@ -5754,6 +5883,14 @@ export const SettingsPage: React.FC = () => {
                         void importProxyPoolList(proxyPoolDraft, true)
                           .then((snap) => {
                             if (!mountedRef.current) return;
+                            if (snap.total === 0) {
+                              pushToast(
+                                "error",
+                                "No valid proxy URLs parsed — draft preserved (use http://, https://, or socks5://)."
+                              );
+                              announce("No valid proxy URLs parsed");
+                              return;
+                            }
                             setProxyPoolDraft("");
                             pushToast("success", `Replaced proxy list (${snap.total} total, strategy: ${snap.strategy})`);
                             announce(`Replaced proxy list, ${snap.total} total`);
@@ -7282,6 +7419,8 @@ export const SettingsPage: React.FC = () => {
                     onChange={(p) => {
                       const nextP = p as ProviderId;
                       setLabProvider(nextP);
+                      setLabBudget("");
+                      setLabKwargs("");
                       const pr = PROVIDER_PRESETS.find((x) => x.id === nextP);
                       const discovered = (remoteModelsByProvider[nextP] ?? []).filter((m) => m.ready);
                       const pref = discovered[0];
@@ -7832,6 +7971,21 @@ export const SettingsPage: React.FC = () => {
                   }}
                   label="Automatically check for updates (quietly every 24h)"
                   description="HTTPS-only check against abliterated.tools with zero telemetry and no modal popups. Declined or skipped versions never nag again."
+                />
+
+                <ToggleSwitch
+                  checked={Boolean(settings.includeBetaUpdates || APP_VERSION.includes("-"))}
+                  disabled={APP_VERSION.includes("-")}
+                  onChange={(next) => {
+                    updateSettings({ includeBetaUpdates: next });
+                    announce(next ? "Beta prerelease channel enabled" : "Switched to stable release channel", "essential");
+                  }}
+                  label="Include beta / prerelease builds"
+                  description={
+                    APP_VERSION.includes("-")
+                      ? "Active while running a beta build — automatically tracks newer betas and the next stable release."
+                      : "Opt into signed beta prereleases before general release. Running a beta build automatically tracks newer betas and the next stable release."
+                  }
                 />
 
                 {appUpdateInfo?.error && (

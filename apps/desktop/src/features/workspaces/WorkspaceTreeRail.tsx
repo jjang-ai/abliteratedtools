@@ -2184,30 +2184,32 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host }) =>
         )}
       </div>
 
-      {/* Subtle Bottom Action: Add Workspace(s) */}
-      <div
-        style={{
-          padding: "6px 8px",
-          borderTop: "1px solid var(--border-hairline)",
-          flexShrink: 0,
-          display: "flex",
-          alignItems: "center",
-          gap: 5,
-        }}
-      >
-        <button
-          ref={bottomAddWorkspaceBtnRef}
-          type="button"
-          className="pill-btn"
-          disabled={pickingFolders}
-          onClick={() => void handleAddWorkspaceFolders("bottom")}
-          style={{ flex: 1, justifyContent: "center" }}
-          title="Select one or multiple folders to add to Workspaces"
+      {/* Bottom Add Workspace button only when workspace list is empty (header '+' handles additions otherwise) */}
+      {workspaceEntries.length === 0 && (
+        <div
+          style={{
+            padding: "6px 8px",
+            borderTop: "1px solid var(--border-hairline)",
+            flexShrink: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+          }}
         >
-          <FolderPlus size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-          <span className="pill-btn-label">{pickingFolders ? "…" : t("workspaces.addButton")}</span>
-        </button>
-      </div>
+          <button
+            ref={bottomAddWorkspaceBtnRef}
+            type="button"
+            className="pill-btn"
+            disabled={pickingFolders}
+            onClick={() => void handleAddWorkspaceFolders("bottom")}
+            style={{ flex: 1, justifyContent: "center" }}
+            title="Select one or multiple folders to add to Workspaces"
+          >
+            <FolderPlus size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span className="pill-btn-label">{pickingFolders ? "…" : t("workspaces.addButton")}</span>
+          </button>
+        </div>
+      )}
 
       <ContextMenu
         open={Boolean(ctxMenu)}

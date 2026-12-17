@@ -3082,7 +3082,6 @@ const GitView: React.FC = () => {
     gitSummary,
     gitRefreshNonce,
     checkpoints,
-    threads,
     activeThreadId,
     activeRunIdsByThread,
     providerBaseUrls,
@@ -3114,7 +3113,6 @@ const GitView: React.FC = () => {
       gitSummary: s.gitSummary,
       gitRefreshNonce: s.gitRefreshNonce,
       checkpoints: s.checkpoints,
-      threads: s.threads,
       activeThreadId: s.activeThreadId,
       activeRunIdsByThread: s.activeRunIdsByThread,
       providerBaseUrls: s.providerBaseUrls,
@@ -3745,7 +3743,8 @@ const GitView: React.FC = () => {
         diff.trim() ||
         gitSummary.files.map((f) => `${f.status} ${f.path}`).join("\n") ||
         "Minor workspace update";
-      const activeThread = threads.find((t) => t.id === activeThreadId) ?? threads[0];
+      const storeState = useWorkbenchStore.getState();
+      const activeThread = storeState.threads.find((t) => t.id === storeState.activeThreadId) ?? storeState.threads[0];
       if (!activeThread) {
         pushToast("error", "No active agent thread configured");
         return;
@@ -7140,11 +7139,13 @@ const HttpSidebarView: React.FC = () => {
               : `${proxyMitmEnabled ? "MITM" : "Proxy"} :${settings.proxyPort} · OFF`}
           </button>
           {(() => {
+            const enabledEntries = proxyPoolSnapshot.entries.filter((e) => e.enabled);
             const poolAllDead =
               proxyPoolSnapshot.strategy !== "off" &&
               proxyPoolSnapshot.enabledCount > 0 &&
               proxyPoolSnapshot.healthyCount === 0 &&
-              proxyPoolSnapshot.entries.some((e) => e.enabled && e.healthy === false);
+              enabledEntries.length > 0 &&
+              enabledEntries.every((e) => e.healthy === false);
             return (
               <button
                 type="button"
@@ -7471,7 +7472,6 @@ const ScannersView: React.FC = () => {
     detectedTools,
     sastDiagnostics,
     providerBaseUrls,
-    threads,
     activeThreadId,
     activeRunIdsByThread,
     compactingThreads,
@@ -7503,7 +7503,6 @@ const ScannersView: React.FC = () => {
       detectedTools: s.detectedTools,
       sastDiagnostics: s.sastDiagnostics,
       providerBaseUrls: s.providerBaseUrls,
-      threads: s.threads,
       activeThreadId: s.activeThreadId,
       activeRunIdsByThread: s.activeRunIdsByThread,
       compactingThreads: s.compactingThreads,
@@ -7806,7 +7805,8 @@ const ScannersView: React.FC = () => {
     runningLyberWfRef.current = true;
     setRunningLyberWf(true);
     try {
-      const activeThread = threads.find((t) => t.id === activeThreadId);
+      const storeState = useWorkbenchStore.getState();
+      const activeThread = storeState.threads.find((t) => t.id === storeState.activeThreadId);
       const customOverride =
         activeThread?.config.provider === "lyber" ? activeThread.config.customModelOverride.trim() : "";
       let lyberModels = (remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);

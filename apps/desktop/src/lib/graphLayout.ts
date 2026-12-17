@@ -4,9 +4,9 @@
 import type { IntentNode } from "@abliterated/contracts";
 
 export const GRAPH_NODE_W = 216;
-export const GRAPH_NODE_H = 74;
+export const GRAPH_NODE_H = 84;
 export const GRAPH_COL_GAP = 72;
-export const GRAPH_ROW_GAP = 26;
+export const GRAPH_ROW_GAP = 32;
 export const GRAPH_PAD_X = 36;
 export const GRAPH_PAD_Y = 32;
 

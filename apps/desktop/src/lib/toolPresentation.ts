@@ -82,11 +82,13 @@ export function isGroupableReadTool(tc: ToolCallCard): boolean {
   if (
     (tc.toolName === "agent_memory" ||
       tc.toolName === "agent_blackboard" ||
+      tc.toolName === "scope_manage_rules" ||
+      tc.toolName === "workbench_control" ||
       tc.toolName === "proxy_pool" ||
       tc.toolName === "local_proxy_control" ||
       tc.toolName === "sandbox_exec" ||
       tc.toolName === "headless_browser") &&
-    /^(listed|read|status|checked|proxy status|proxy pool:|local root ca|local mitm proxy|sandbox status:|browser status:|workspace memory empty|memory ['"]|no sibling streams|shared blackboard empty)/i.test(
+    /^(listed|read|status|checked|roe scope:|workbench status|proxy status|proxy pool:|local root ca|local mitm proxy|sandbox status:|browser status:|workspace memory empty|memory ['"]|no sibling streams|shared blackboard empty)/i.test(
       tc.summary.trim()
     )
   ) {
@@ -324,6 +326,7 @@ export function formatToolPresentation(tc: ToolCallCard): ToolPresentation {
     name === "workspace_sbom" ||
     name === "scope_check" ||
     name === "scope_list_rules" ||
+    name === "scope_manage_rules" ||
     name === "engagement_upsert_finding" ||
     name === "engagement_prove_goal" ||
     name === "engagement_query_findings" ||
@@ -362,12 +365,15 @@ export function formatToolPresentation(tc: ToolCallCard): ToolPresentation {
     name === "agent_memory" ||
     name === "agent_blackboard" ||
     name === "intent_dag_upsert_node" ||
-    name === "intent_dag_query"
+    name === "intent_dag_query" ||
+    name === "workbench_control"
   ) {
     const verb =
       name === "agent_todo_plan"
         ? "Plan"
-        : name === "agent_memory"
+        : name === "workbench_control"
+          ? "Workbench"
+          : name === "agent_memory"
           ? "Memory"
           : name === "intent_dag_upsert_node" || name === "intent_dag_query"
             ? "Intent DAG"

@@ -12,7 +12,10 @@ pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PRIMARY_MANIFEST_URL: &str = "https://abliterated.tools/version.json";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/jjang-ai/abliteratedtools/releases/latest";
+const GITHUB_RELEASES_LIST_URL: &str =
+    "https://api.github.com/repos/jjang-ai/abliteratedtools/releases?per_page=5";
 const MAX_UPDATE_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_GITHUB_RELEASES_LIST_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +30,15 @@ pub struct AppUpdateCheckResult {
     pub sha256: Option<String>,
     pub source: String,
     pub checked_at: String,
+    #[serde(default)]
+    pub is_prerelease: bool,
+    #[serde(default)]
+    pub channel: String,
     pub error: Option<String>,
+}
+
+pub fn is_prerelease_semver(raw: &str) -> bool {
+    parse_semver(raw).is_some_and(|p| p.pre.is_some())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,20 +267,29 @@ pub fn is_safe_update_url(raw: &str) -> bool {
     }
 }
 
-fn parse_manifest_payload(body: &[u8], current_version: &str, checked_at: String) -> Result<AppUpdateCheckResult, String> {
-    let val: Value = serde_json::from_slice(body).map_err(|e| format!("Invalid update manifest JSON: {e}"))?;
-    let raw_ver = val
+fn extract_manifest_entry(
+    entry: &Value,
+    current_version: &str,
+    checked_at: String,
+    channel: &str,
+    allow_prerelease: bool,
+) -> Result<AppUpdateCheckResult, String> {
+    let raw_ver = entry
         .get("version")
         .and_then(Value::as_str)
         .ok_or_else(|| "Update manifest missing version".to_string())?;
     let latest_version = normalize_semver(raw_ver)
         .ok_or_else(|| "Update manifest contains invalid semantic version".to_string())?;
+    let is_pre = is_prerelease_semver(&latest_version);
+    if is_pre && !allow_prerelease {
+        return Err("Ignoring prerelease version on stable update channel".to_string());
+    }
     let update_available =
         compare_semver(&latest_version, current_version) == Some(Ordering::Greater);
 
-    let release_url = val
+    let release_url = entry
         .get("releaseUrl")
-        .or_else(|| val.get("release_url"))
+        .or_else(|| entry.get("release_url"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|u| is_safe_update_url(u))
@@ -283,29 +303,29 @@ fn parse_manifest_payload(body: &[u8], current_version: &str, checked_at: String
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let platform_dl_key = "downloadUrl";
 
-    let download_url = val
+    let download_url = entry
         .get(platform_dl_key)
-        .or_else(|| val.get("downloadUrl"))
-        .or_else(|| val.get("download_url"))
+        .or_else(|| entry.get("downloadUrl"))
+        .or_else(|| entry.get("download_url"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|u| is_safe_update_url(u))
         .map(String::from)
         .or_else(|| release_url.clone());
 
-    let release_notes = val
+    let release_notes = entry
         .get("notes")
-        .or_else(|| val.get("releaseNotes"))
+        .or_else(|| entry.get("releaseNotes"))
         .and_then(Value::as_str)
         .and_then(|s| sanitize_update_text(s, 1_200));
 
-    let published_at = val
+    let published_at = entry
         .get("publishedAt")
-        .or_else(|| val.get("published_at"))
+        .or_else(|| entry.get("published_at"))
         .and_then(Value::as_str)
         .and_then(|s| sanitize_update_text(s, 48));
 
-    let sha256 = sanitize_sha256(val.get("sha256").and_then(Value::as_str));
+    let sha256 = sanitize_sha256(entry.get("sha256").and_then(Value::as_str));
 
     Ok(AppUpdateCheckResult {
         current_version: current_version.to_string(),
@@ -318,23 +338,65 @@ fn parse_manifest_payload(body: &[u8], current_version: &str, checked_at: String
         sha256,
         source: "manifest".to_string(),
         checked_at,
+        is_prerelease: is_pre,
+        channel: channel.to_string(),
         error: None,
     })
 }
 
-fn parse_github_release_payload(body: &[u8], current_version: &str, checked_at: String) -> Result<AppUpdateCheckResult, String> {
-    let val: Value = serde_json::from_slice(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
-    if val.get("draft").and_then(Value::as_bool).unwrap_or(false)
-        || val.get("prerelease").and_then(Value::as_bool).unwrap_or(false)
-    {
-        return Err("Ignoring draft or prerelease tag".into());
+fn parse_manifest_payload(
+    body: &[u8],
+    current_version: &str,
+    checked_at: String,
+    include_prereleases: bool,
+) -> Result<AppUpdateCheckResult, String> {
+    let val: Value = serde_json::from_slice(body).map_err(|e| format!("Invalid update manifest JSON: {e}"))?;
+    let stable = extract_manifest_entry(&val, current_version, checked_at.clone(), "stable", false);
+    if include_prereleases {
+        if let Some(beta_obj) = val.get("beta").filter(|v| v.is_object()) {
+            if let Ok(beta_res) =
+                extract_manifest_entry(beta_obj, current_version, checked_at, "beta", true)
+            {
+                match stable {
+                    Ok(stable_res) => {
+                        let pick_beta = match (
+                            beta_res.latest_version.as_deref(),
+                            stable_res.latest_version.as_deref(),
+                        ) {
+                            (Some(bv), Some(sv)) => compare_semver(bv, sv) == Some(Ordering::Greater),
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        return Ok(if pick_beta { beta_res } else { stable_res });
+                    }
+                    Err(_) => return Ok(beta_res),
+                }
+            }
+        }
     }
+    stable
+}
+
+fn parse_github_release_obj(
+    val: &Value,
+    current_version: &str,
+    checked_at: String,
+    include_prereleases: bool,
+) -> Result<AppUpdateCheckResult, String> {
+    if val.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+        return Err("Ignoring draft release".into());
+    }
+    let gh_prerelease = val.get("prerelease").and_then(Value::as_bool).unwrap_or(false);
     let raw_ver = val
         .get("tag_name")
         .and_then(Value::as_str)
         .ok_or_else(|| "GitHub release missing tag_name".to_string())?;
     let latest_version = normalize_semver(raw_ver)
         .ok_or_else(|| "GitHub release tag is not valid SemVer".to_string())?;
+    let is_pre = gh_prerelease || is_prerelease_semver(&latest_version);
+    if is_pre && !include_prereleases {
+        return Err("Ignoring prerelease tag on stable channel".into());
+    }
     let update_available =
         compare_semver(&latest_version, current_version) == Some(Ordering::Greater);
 
@@ -344,7 +406,7 @@ fn parse_github_release_payload(body: &[u8], current_version: &str, checked_at: 
         .map(str::trim)
         .filter(|u| is_safe_update_url(u))
         .map(String::from)
-        .or_else(|| Some("https://github.com/jjang-ai/abliteratedtools/releases/latest".to_string()));
+        .or_else(|| Some("https://github.com/jjang-ai/abliteratedtools/releases".to_string()));
 
     let asset_dl = val
         .get("assets")
@@ -407,11 +469,46 @@ fn parse_github_release_payload(body: &[u8], current_version: &str, checked_at: 
         sha256: None,
         source: "github".to_string(),
         checked_at,
+        is_prerelease: is_pre,
+        channel: if is_pre { "beta".to_string() } else { "stable".to_string() },
         error: None,
     })
 }
 
-async fn fetch_bounded_json(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+fn parse_github_release_payload(
+    body: &[u8],
+    current_version: &str,
+    checked_at: String,
+    include_prereleases: bool,
+) -> Result<AppUpdateCheckResult, String> {
+    let val: Value = serde_json::from_slice(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    if let Some(arr) = val.as_array() {
+        let mut best: Option<AppUpdateCheckResult> = None;
+        for item in arr {
+            if let Ok(cand) = parse_github_release_obj(item, current_version, checked_at.clone(), include_prereleases) {
+                let replace = match (&best, &cand.latest_version) {
+                    (None, _) => true,
+                    (Some(cur), Some(cv)) => cur
+                        .latest_version
+                        .as_deref()
+                        .is_none_or(|bv| compare_semver(cv, bv) == Some(Ordering::Greater)),
+                    _ => false,
+                };
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+        return best.ok_or_else(|| "No eligible GitHub releases found".to_string());
+    }
+    parse_github_release_obj(&val, current_version, checked_at, include_prereleases)
+}
+
+async fn fetch_bounded_json(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut resp = client
         .get(url)
         .header("Accept", "application/json")
@@ -427,8 +524,11 @@ async fn fetch_bounded_json(client: &reqwest::Client, url: &str) -> Result<Vec<u
         .await
         .map_err(|e| format!("Stream read failed: {e}"))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_UPDATE_MANIFEST_BYTES {
-            return Err("Update manifest exceeded 64 KiB safety limit".into());
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Update manifest exceeded {} KiB safety limit",
+                max_bytes / 1024
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -437,9 +537,13 @@ async fn fetch_bounded_json(client: &reqwest::Client, url: &str) -> Result<Vec<u
 
 /// Checks for newer releases via the official `abliterated.tools/version.json` manifest
 /// with fallback to GitHub Releases API. Sends zero telemetry or user/workspace identifiers.
-pub async fn check_for_app_update() -> AppUpdateCheckResult {
+/// When `include_prereleases` is true (or the running build itself is a prerelease), evaluates
+/// both stable and opt-in beta channels and selects the highest SemVer.
+pub async fn check_for_app_update(include_prereleases: bool) -> AppUpdateCheckResult {
     let checked_at = chrono::Utc::now().to_rfc3339();
     let current = normalize_semver(CURRENT_APP_VERSION).unwrap_or_else(|| CURRENT_APP_VERSION.to_string());
+    let effective_beta = include_prereleases || is_prerelease_semver(&current);
+    let default_channel = if effective_beta { "beta" } else { "stable" }.to_string();
 
     let client = match reqwest::Client::builder()
         .https_only(true)
@@ -462,21 +566,28 @@ pub async fn check_for_app_update() -> AppUpdateCheckResult {
                 sha256: None,
                 source: "offline".to_string(),
                 checked_at,
+                is_prerelease: false,
+                channel: default_channel,
                 error: Some(format!("HTTP client initialization failed: {e}")),
             };
         }
     };
 
-    let primary_err = match fetch_bounded_json(&client, PRIMARY_MANIFEST_URL).await {
-        Ok(bytes) => match parse_manifest_payload(&bytes, &current, checked_at.clone()) {
+    let primary_err = match fetch_bounded_json(&client, PRIMARY_MANIFEST_URL, MAX_UPDATE_MANIFEST_BYTES).await {
+        Ok(bytes) => match parse_manifest_payload(&bytes, &current, checked_at.clone(), effective_beta) {
             Ok(res) => return res,
             Err(e) => e,
         },
         Err(e) => e,
     };
 
-    let gh_err = match fetch_bounded_json(&client, GITHUB_LATEST_RELEASE_URL).await {
-        Ok(bytes) => match parse_github_release_payload(&bytes, &current, checked_at.clone()) {
+    let (gh_url, gh_cap) = if effective_beta {
+        (GITHUB_RELEASES_LIST_URL, MAX_GITHUB_RELEASES_LIST_BYTES)
+    } else {
+        (GITHUB_LATEST_RELEASE_URL, MAX_UPDATE_MANIFEST_BYTES)
+    };
+    let gh_err = match fetch_bounded_json(&client, gh_url, gh_cap).await {
+        Ok(bytes) => match parse_github_release_payload(&bytes, &current, checked_at.clone(), effective_beta) {
             Ok(res) => return res,
             Err(e) => e,
         },
@@ -494,6 +605,8 @@ pub async fn check_for_app_update() -> AppUpdateCheckResult {
         sha256: None,
         source: "offline".to_string(),
         checked_at,
+        is_prerelease: false,
+        channel: default_channel,
         error: Some(format!(
             "Update feed unreachable ({primary_err}; fallback: {gh_err})"
         )),
@@ -561,10 +674,13 @@ mod tests {
             json.to_string().as_bytes(),
             "0.1.0",
             "2026-12-20T00:00:00Z".into(),
+            false,
         )
         .expect("valid manifest");
         assert!(res.update_available);
         assert_eq!(res.latest_version.as_deref(), Some("0.2.0"));
+        assert!(!res.is_prerelease);
+        assert_eq!(res.channel, "stable");
         // Evil releaseUrl must fall back to official abliterated.tools
         assert_eq!(
             res.release_url.as_deref(),
@@ -579,5 +695,37 @@ mod tests {
             res.sha256.as_deref(),
             Some("95567cb71e5caa48eae7e304405b7188f52eae9b6b85ac60012eaede07ddf281")
         );
+
+        // Beta channel isolation: stable users stay on 0.1.0; opt-in beta users see 0.1.1-beta.1
+        let with_beta = serde_json::json!({
+            "version": "0.1.0",
+            "downloadUrl": "https://abliterated.tools/downloads/abliterated.tools-0.1.0-arm64.dmg",
+            "beta": {
+                "version": "0.1.1-beta.1",
+                "downloadUrl": "https://abliterated.tools/downloads/abliterated.tools-0.1.1-beta.1-arm64.dmg",
+                "notes": "Beta polish"
+            }
+        });
+        let stable_only = parse_manifest_payload(
+            with_beta.to_string().as_bytes(),
+            "0.1.0",
+            "2026-12-20T00:00:00Z".into(),
+            false,
+        )
+        .expect("stable check");
+        assert!(!stable_only.update_available);
+        assert_eq!(stable_only.latest_version.as_deref(), Some("0.1.0"));
+
+        let beta_opted = parse_manifest_payload(
+            with_beta.to_string().as_bytes(),
+            "0.1.0",
+            "2026-12-20T00:00:00Z".into(),
+            true,
+        )
+        .expect("beta check");
+        assert!(beta_opted.update_available);
+        assert!(beta_opted.is_prerelease);
+        assert_eq!(beta_opted.channel, "beta");
+        assert_eq!(beta_opted.latest_version.as_deref(), Some("0.1.1-beta.1"));
     }
 }

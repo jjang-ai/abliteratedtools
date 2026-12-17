@@ -3,4 +3,4 @@
 
 """Official verified CLI installer and launcher for abliterated.tools."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1b1"

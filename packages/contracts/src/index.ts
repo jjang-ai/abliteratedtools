@@ -38,7 +38,15 @@ export type ProviderId =
   | "ollama"
   | "custom";
 
-export type ReasoningEffort = "default" | "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort =
+  | "default"
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export type ToolChoiceMode = "auto" | "none" | "required";
 
@@ -56,7 +64,9 @@ export interface RemoteModelDescriptor {
   ready: boolean;
   contextLength: number;
   maxOutputTokens: number;
+  maxOutputTokensExplicit?: boolean;
   defaultOutputTokens: number | null;
+  defaultThinkingBudget?: number | null;
   reasoningEffortOptions: string[];
   supportedParameters: string[];
   modifiedWeights: boolean;
@@ -140,10 +150,10 @@ export interface AgentConfig {
   thinkingTokenBudget: number | null;
   persona: AgentPersonaId;
   policy: ExecutionPolicy;
-  temperature: number;
-  topP: number;
+  temperature: number | null;
+  topP: number | null;
   topK: number | null;
-  maxTokens: number;
+  maxTokens: number | null;
   toolChoice: ToolChoiceMode;
   responseFormat: ResponseFormatMode;
   includeStreamUsage: boolean;
@@ -171,10 +181,11 @@ export interface AgentConfig {
 
 export interface ContextChip {
   id: string;
-  kind: "file" | "terminal" | "process" | "http" | "finding" | "target" | "git-diff" | "peer";
+  kind: "file" | "terminal" | "process" | "http" | "finding" | "target" | "git-diff" | "peer" | "image";
   label: string;
   detail: string;
   payload?: string;
+  imageDataUrl?: string;
 }
 
 export type AgentTodoStatus = "pending" | "in_progress" | "completed" | "blocked";
@@ -645,6 +656,11 @@ export interface IntentNode {
   x: number;
   y: number;
   parentId?: string;
+  edgeKind?: "delegates" | "discovers" | "confirms" | "feeds" | "depends";
+  hypothesis?: string;
+  confidence?: number;
+  evidenceRefs?: string[];
+  linkedFindingId?: string;
   linkedThreadId?: string;
   swarmId?: string;
   laneId?: string;
@@ -767,6 +783,7 @@ export interface AppSettings {
   terminalFontSize: number;
   terminalVisibleToAgentByDefault: boolean;
   autoCheckUpdates?: boolean;
+  includeBetaUpdates?: boolean;
   skippedUpdateVersion?: string | null;
   updateSnoozedUntil?: number | null;
   customThemeName?: string | null;
@@ -938,5 +955,7 @@ export interface AppUpdateCheckResult {
   sha256: string | null;
   source: "manifest" | "github" | "offline" | string;
   checkedAt: string;
+  isPrerelease?: boolean;
+  channel?: "stable" | "beta" | string;
   error: string | null;
 }

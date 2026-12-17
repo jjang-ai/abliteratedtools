@@ -78,12 +78,20 @@ function finiteNonNeg(v: unknown, fallback = 0): number {
  * AND remaining context headroom (contextLength - usedPromptTokens - safetyMargin).
  */
 export function clampRequestedMaxTokens(
-  requestedMaxTokens: number,
+  requestedMaxTokens: number | null | undefined,
   modelMaxOutputTokens: number | undefined | null,
   modelMaxContextTokens: number | undefined | null,
-  estimatedPromptTokens: number
+  estimatedPromptTokens: number,
+  modelDefaultOutputTokens?: number | undefined | null
 ): number {
-  let effective = Math.max(256, Math.floor(finitePositive(requestedMaxTokens, 4096)));
+  const autoTarget =
+    typeof modelDefaultOutputTokens === "number" && Number.isFinite(modelDefaultOutputTokens) && modelDefaultOutputTokens > 0
+      ? modelDefaultOutputTokens
+      : typeof modelMaxOutputTokens === "number" && Number.isFinite(modelMaxOutputTokens) && modelMaxOutputTokens > 0
+        ? Math.min(modelMaxOutputTokens, 32768)
+        : 16384;
+  const rawRequested = requestedMaxTokens === null || requestedMaxTokens === undefined ? autoTarget : requestedMaxTokens;
+  let effective = Math.max(256, Math.floor(finitePositive(rawRequested, 4096)));
   if (typeof modelMaxOutputTokens === "number" && Number.isFinite(modelMaxOutputTokens) && modelMaxOutputTokens > 0) {
     effective = Math.min(effective, Math.floor(modelMaxOutputTokens));
   }
@@ -184,8 +192,9 @@ export function computePromptContextBreakdown(input: {
   messages: Array<Pick<AgentMessage, "content" | "reasoningTrace" | "toolCalls">>;
   reportedContextTokens?: number;
   maxContextTokens: number;
-  requestedMaxTokens: number;
+  requestedMaxTokens: number | null | undefined;
   modelMaxOutputTokens?: number | null;
+  modelDefaultOutputTokens?: number | null;
   enabledTools: AgentConfig["enabledTools"];
   activeMcpCount: number;
   attachedChips: Array<Pick<ContextChip, "label" | "detail" | "payload">>;
@@ -232,7 +241,8 @@ export function computePromptContextBreakdown(input: {
     input.requestedMaxTokens,
     input.modelMaxOutputTokens,
     safeMax,
-    totalEstimatedInputTokens
+    totalEstimatedInputTokens,
+    input.modelDefaultOutputTokens
   );
   const freeHeadroomTokens = Math.max(0, safeMax - totalEstimatedInputTokens - outputReserveTokens);
 

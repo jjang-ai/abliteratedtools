@@ -861,18 +861,26 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
 }
 
 fn is_test_source_path(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.contains("/test/")
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.contains("/test/")
         || lower.contains("/tests/")
         || lower.ends_with(".t.sol")
         || lower.ends_with("_test.rs")
 }
 
-fn is_pure_comment_line(trimmed: &str) -> bool {
-    trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with('#')
+fn is_pure_comment_line(trimmed: &str, ext: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*/") {
+        return true;
+    }
+    // Only treat `*` as a block-comment continuation line (never Rust/Solana pointer derefs like `**acct.try_borrow_mut_lamports()? = 0`)
+    if trimmed == "*" || trimmed.starts_with("* ") || trimmed.starts_with("*\t") {
+        return true;
+    }
+    // `#` is only a comment in Python/Vyper/TOML/YAML/Shell — NEVER in Rust/Cairo where `#[l1_handler]` / `#[account]` are attributes!
+    let hash_comment_lang = matches!(ext, "py" | "vy" | "toml" | "yaml" | "yml" | "sh");
+    hash_comment_lang && trimmed.starts_with('#')
 }
 
 async fn exec_web3_security_scan(
@@ -964,7 +972,7 @@ async fn exec_web3_security_scan(
             let lines_vec: Vec<&str> = content.lines().collect();
             for (idx, line) in lines_vec.iter().enumerate() {
                 let trimmed = line.trim();
-                if trimmed.is_empty() || is_pure_comment_line(trimmed) {
+                if trimmed.is_empty() || is_pure_comment_line(trimmed, ext) {
                     continue;
                 }
                 let prev_line = idx.checked_sub(1).and_then(|p| lines_vec.get(p).copied()).unwrap_or("");
@@ -1550,8 +1558,22 @@ fn scan_workspace_anchor_metadata(ws_root: &Path) -> (Vec<String>, Vec<(u32, Str
             let body = &after_enum[b_open + 1..close_idx];
             let mut variant_idx = 0u32;
             for raw_line in body.lines() {
-                let t = raw_line.trim();
-                if t.is_empty() || t.starts_with("//") || t.starts_with("#[") {
+                let mut t = raw_line.trim();
+                if t.is_empty() || t.starts_with("//") {
+                    continue;
+                }
+                // Handle single-line attributes before variants, e.g. `#[msg("Insufficient funds")] InsufficientFunds,`
+                while t.starts_with("#[") {
+                    if let Some(attr_end) = t.find(")]") {
+                        t = t[attr_end + 2..].trim();
+                    } else if let Some(attr_end) = t.find(']') {
+                        t = t[attr_end + 1..].trim();
+                    } else {
+                        t = "";
+                        break;
+                    }
+                }
+                if t.is_empty() || t.starts_with("//") {
                     continue;
                 }
                 let vname = t

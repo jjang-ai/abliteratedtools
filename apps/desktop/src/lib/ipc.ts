@@ -333,6 +333,19 @@ export type AgentStreamEvent =
       interceptEnabled: boolean;
     }
   | {
+      kind: "scopeRulesUpdated";
+      runId: string;
+      threadId: string;
+      rules: ScopeRule[];
+    }
+  | {
+      kind: "workbenchControlRequested";
+      runId: string;
+      threadId: string;
+      action: string;
+      payload: Record<string, unknown>;
+    }
+  | {
       kind: "auditSurfaceRadarUpdated";
       runId: string;
       threadId: string;
@@ -389,6 +402,9 @@ export interface McpServerConfig {
   command: string;
   args: string[];
   enabled: boolean;
+  env?: Record<string, string>;
+  startupTimeoutSecs?: number | null;
+  callTimeoutSecs?: number | null;
 }
 
 export interface McpToolInfo {
@@ -662,7 +678,7 @@ export const ipc = {
     return tauriInvoke("open_user_confirmed_url", { url: clean });
   },
 
-  async checkAppUpdate(): Promise<AppUpdateCheckResult> {
+  async checkAppUpdate(includePrereleases = false): Promise<AppUpdateCheckResult> {
     if (!isTauriRuntime()) {
       return {
         currentVersion: APP_VERSION,
@@ -675,10 +691,12 @@ export const ipc = {
         sha256: null,
         source: "offline",
         checkedAt: new Date().toISOString(),
+        isPrerelease: false,
+        channel: includePrereleases ? "beta" : "stable",
         error: "Update checks require the desktop runtime",
       };
     }
-    return tauriInvoke<AppUpdateCheckResult>("check_app_update");
+    return tauriInvoke<AppUpdateCheckResult>("check_app_update", { includePrereleases });
   },
 
   async searchWorkspace(
@@ -1201,7 +1219,7 @@ export const ipc = {
     reasoningEffort: string;
     thinkingTokenBudget: number | null;
     maxTokens: number;
-    temperature: number;
+    temperature: number | null;
     testToolCall: boolean;
     prompt: string | null;
     chatTemplateKwargsJson: string | null;
@@ -1617,16 +1635,21 @@ export const ipc = {
     return typeof chosen === "string" && chosen.trim() ? chosen : null;
   },
 
-  async discoverMcpServer(cfg: McpServerConfig): Promise<McpDiscoveryResult> {
+  async discoverMcpServer(cfg: McpServerConfig, workspaceRoot?: string | null): Promise<McpDiscoveryResult> {
     if (!isTauriRuntime()) {
       return { ok: false, serverId: cfg.id, tools: [], error: "Launch in Tauri desktop to connect stdio MCP servers." };
     }
-    return tauriInvoke("discover_mcp_server", { cfg });
+    return tauriInvoke("discover_mcp_server", { cfg, workspaceRoot: workspaceRoot ?? null });
   },
 
   async listMcpServers(): Promise<McpServerConfig[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("list_mcp_servers");
+  },
+
+  async setMcpServerEnabled(id: string, enabled: boolean): Promise<McpServerConfig[]> {
+    if (!isTauriRuntime()) return [];
+    return tauriInvoke("set_mcp_server_enabled", { id, enabled });
   },
 
   async removeMcpServer(id: string): Promise<void> {

@@ -350,7 +350,9 @@ export const App: React.FC = () => {
           .getGitSummary(targetRoot)
           .then((summary) => {
             if (!cancelled && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
-              useWorkbenchStore.getState().setGitSummary(summary);
+              const st = useWorkbenchStore.getState();
+              st.setGitSummary(summary);
+              st.bumpGitRefresh();
             }
           })
           .catch(() => {});
@@ -392,34 +394,66 @@ export const App: React.FC = () => {
     };
   }, [workspaceRoot]);
 
-  // Debounced auto-persistence to local SQLite WAL via store subscription (avoids 60fps App re-renders during streaming)
+  // Smart throttled auto-persistence to local SQLite WAL via store subscription:
+  // - 500ms debounce on non-streaming structural/UI edits
+  // - 8s throttle while agent text/reasoning tokens are actively streaming (eliminates 60fps JSON.stringify stalls)
+  // - Immediate flush as soon as an active stream finishes
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const schedulePersist = () => {
+    let streamThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushNow = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (streamThrottleTimer) {
+        clearTimeout(streamThrottleTimer);
+        streamThrottleTimer = null;
+      }
+      void useWorkbenchStore.getState().persistToSqlite();
+    };
+    const scheduleDebounced = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
         void useWorkbenchStore.getState().persistToSqlite();
-      }, 900);
+      }, 500);
     };
-    schedulePersist();
+    const scheduleStreamingThrottle = () => {
+      if (streamThrottleTimer) return;
+      streamThrottleTimer = setTimeout(() => {
+        streamThrottleTimer = null;
+        void useWorkbenchStore.getState().persistToSqlite();
+      }, 8000);
+    };
+    scheduleDebounced();
     const unsub = useWorkbenchStore.subscribe((next, prev) => {
-      if (
+      const prevStreaming = Object.values(prev.activeRunIdsByThread).some(Boolean);
+      const nextStreaming = Object.values(next.activeRunIdsByThread).some(Boolean);
+      if (prevStreaming && !nextStreaming) {
+        flushNow();
+        return;
+      }
+      const nonThreadChanged =
         next.workspaceRoot !== prev.workspaceRoot ||
         next.engagementName !== prev.engagementName ||
         next.scopeRules !== prev.scopeRules ||
         next.findings !== prev.findings ||
-        next.threads !== prev.threads ||
         next.httpRecords !== prev.httpRecords ||
         next.intentNodes !== prev.intentNodes ||
-        next.swarmSessions !== prev.swarmSessions
-      ) {
-        schedulePersist();
+        next.swarmSessions !== prev.swarmSessions;
+      const threadsChanged = next.threads !== prev.threads;
+      if (!nonThreadChanged && !threadsChanged) return;
+      if (nextStreaming && !nonThreadChanged && next.threads.length === prev.threads.length) {
+        scheduleStreamingThrottle();
+      } else {
+        scheduleDebounced();
       }
     });
     return () => {
       unsub();
       if (timer) clearTimeout(timer);
+      if (streamThrottleTimer) clearTimeout(streamThrottleTimer);
     };
   }, []);
 
@@ -521,17 +555,31 @@ export const App: React.FC = () => {
                     document.elementFromPoint(pos.x, pos.y))
                 : null;
             const droppedOverAgent = Boolean(
-              el?.closest(".agent-dock, .pure-harness-shell, .composer-card")
+              el?.closest(".agent-dock, .pure-harness-shell, .agent-composer-card")
             );
             const st = useWorkbenchStore.getState();
             const pathsToHandle = rawPaths.slice(0, 6);
             if (droppedOverAgent) {
               void (async () => {
                 let attached = 0;
+                const imgExtRe = /\.(png|jpe?g|gif|webp|bmp)$/i;
                 for (const filePath of pathsToHandle) {
                   try {
-                    const content = await ipc.readFileText(filePath);
                     const rel = st.workspaceRoot ? relativeToRoot(st.workspaceRoot, filePath) : pathBasename(filePath);
+                    if (imgExtRe.test(filePath) && st.workspaceRoot) {
+                      const dataUrl = await ipc.readWorkspaceImageDataUrl(st.workspaceRoot, filePath);
+                      st.attachContextChip({
+                        id: `img:${filePath}`,
+                        kind: "image",
+                        label: `IMG ${pathBasename(filePath)}`,
+                        detail: rel,
+                        imageDataUrl: dataUrl,
+                        payload: `[Dropped image: ${rel}]`,
+                      });
+                      attached += 1;
+                      continue;
+                    }
+                    const content = await ipc.readFileText(filePath);
                     const bounded =
                       content.length > 24000
                         ? `${content.slice(0, 24000)}\n...[truncated ${content.length - 24000} chars]`
@@ -545,15 +593,15 @@ export const App: React.FC = () => {
                     });
                     attached += 1;
                   } catch {
-                    // skip directories or unreadable binary files silently
+                    // skip directories or unreadable/oversized binary files silently
                   }
                 }
                 if (attached > 0) {
-                  st.pushToast("info", `Attached ${attached} dropped file${attached === 1 ? "" : "s"} to agent context`);
+                  st.pushToast("info", `Attached ${attached} dropped item${attached === 1 ? "" : "s"} to agent context`);
                 } else {
                   st.pushToast(
                     "warning",
-                    "Dropped item(s) could not be attached as text context (directory, binary, or unreadable file)."
+                    "Dropped item(s) could not be attached (directory, outside workspace image, or unreadable binary)."
                   );
                 }
               })();
@@ -1150,28 +1198,33 @@ export const App: React.FC = () => {
     clampAllPanesToViewport();
   }, [leftOpen, rightOpen, bottomOpen, settings.uiZoom]);
 
-  // Smooth Pane Splitters with Smart Yield-on-Drag (never lock in tight windows) & bullet-proof unlock guards
+  // Smooth Pane Splitters with Smart Yield-on-Drag (never lock in tight windows) & rAF coalescing
   useEffect(() => {
+    let dragRafId: number | null = null;
+    let pendingClientX = 0;
+    let pendingClientY = 0;
     const onUp = () => {
+      if (dragRafId !== null) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
       if (!dragRef.current) return;
       dragRef.current = null;
       setDraggingPane(null);
       document.body.style.cursor = "";
       document.body.classList.remove("resizing-pane");
     };
-    const onMove = (e: MouseEvent) => {
+    const applyDragFrame = () => {
+      dragRafId = null;
       if (!dragRef.current) return;
-      // Auto-unlock if mouseup happened outside the webview / over native macOS chrome
-      if (e.buttons === 0) {
-        onUp();
-        return;
-      }
+      const clientX = pendingClientX;
+      const clientY = pendingClientY;
       const state = useWorkbenchStore.getState();
       const vw = window.innerWidth;
       const rw = getRailW(state.settings.uiZoom ?? 100);
       const minRight = getMinRightW(vw);
       if (dragRef.current === "left") {
-        const desired = e.clientX - rw;
+        const desired = clientX - rw;
         const maxWithCurrentRight = vw - rw - RESIZER_RESERVE - (state.rightOpen ? state.rightWidth : 0) - MIN_CENTER_W;
         if (state.rightOpen && desired > maxWithCurrentRight && state.rightWidth > minRight) {
           const absMaxLeft = Math.max(MIN_LEFT_W, Math.min(520, vw - rw - RESIZER_RESERVE - minRight - MIN_CENTER_W));
@@ -1185,7 +1238,7 @@ export const App: React.FC = () => {
           setLeftWidth(clampLeftWidth(desired));
         }
       } else if (dragRef.current === "right") {
-        const desired = vw - e.clientX;
+        const desired = vw - clientX;
         const maxWithCurrentLeft = vw - rw - RESIZER_RESERVE - (state.leftOpen ? state.leftWidth : 0) - MIN_CENTER_W;
         if (state.leftOpen && desired > maxWithCurrentLeft && state.leftWidth > MIN_LEFT_W) {
           const absMaxRight = Math.max(minRight, Math.min(680, vw - rw - RESIZER_RESERVE - MIN_LEFT_W - MIN_CENTER_W));
@@ -1200,7 +1253,20 @@ export const App: React.FC = () => {
         }
       } else if (dragRef.current === "bottom") {
         const statusH = Math.round(22 * ((state.settings.uiZoom ?? 100) / 100));
-        setBottomHeight(clampBottomHeight(window.innerHeight - statusH - e.clientY));
+        setBottomHeight(clampBottomHeight(window.innerHeight - statusH - clientY));
+      }
+    };
+    const onMove = (e: MouseEvent) => {
+      if (!dragRef.current) return;
+      // Auto-unlock if mouseup happened outside the webview / over native macOS chrome
+      if (e.buttons === 0) {
+        onUp();
+        return;
+      }
+      pendingClientX = e.clientX;
+      pendingClientY = e.clientY;
+      if (dragRafId === null) {
+        dragRafId = requestAnimationFrame(applyDragFrame);
       }
     };
     const onKey = (e: KeyboardEvent) => {
@@ -1222,6 +1288,7 @@ export const App: React.FC = () => {
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("resize", onResize);
     return () => {
+      onUp();
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("pointerup", onUp);

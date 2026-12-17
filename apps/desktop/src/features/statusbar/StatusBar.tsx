@@ -39,6 +39,7 @@ export const StatusBar: React.FC = () => {
     compactingCount,
     pendingApprovalCount,
     firstPendingApprovalThreadId,
+    activeRuntimeProbes,
     runningBgCount,
     proxyRunning,
     activeProxyAddr,
@@ -118,6 +119,7 @@ export const StatusBar: React.FC = () => {
         compactingCount: Object.keys(s.compactingThreads).length,
         pendingApprovalCount: pendingApprovals,
         firstPendingApprovalThreadId: firstApprovalTid,
+        activeRuntimeProbes: s.agentActivity.activeRuntimeProbes,
         runningBgCount: s.bgProcesses.filter((p) => p.status === "running").length,
         proxyRunning: s.proxyRunning,
         activeProxyAddr: s.activeProxyAddr,
@@ -269,12 +271,16 @@ export const StatusBar: React.FC = () => {
   const showEditorStatus = shellMode === "ide" || harnessPeekOpen;
   const dirtyCount = openTabs.filter((t) => t.kind === "editor" && t.dirty).length;
 
+  const openFindings = findings.filter((f) => f.status !== "patched");
   const critCount =
-    findings.filter((f) => f.severity === "critical").length +
+    openFindings.filter((f) => f.severity === "critical").length +
     sastDiagnostics.filter((d) => d.severity === "critical").length;
   const highCount =
-    findings.filter((f) => f.severity === "high").length +
+    openFindings.filter((f) => f.severity === "high").length +
     sastDiagnostics.filter((d) => d.severity === "high").length;
+  const activeFindingsSevereCount = openFindings.filter(
+    (f) => f.severity === "critical" || f.severity === "high"
+  ).length;
   const kb = settings.keybindingOverrides;
   const zoomInKey = formatChordForDisplay(resolveChord("zoomIn", kb));
   const zoomOutKey = formatChordForDisplay(resolveChord("zoomOut", kb));
@@ -377,8 +383,15 @@ export const StatusBar: React.FC = () => {
             className="status-item"
             onClick={() => {
               if (shellMode === "harness") {
-                focusHarnessInspectorTab("swarm");
+                if (activeFindingsSevereCount > 0) {
+                  focusHarnessInspectorTab("swarm");
+                } else {
+                  setShellMode("ide");
+                  setBottomOpen(true);
+                  setActiveBottomTab("problems");
+                }
               } else {
+                setBottomOpen(true);
                 setActiveBottomTab("problems");
               }
             }}
@@ -434,9 +447,11 @@ export const StatusBar: React.FC = () => {
         )}
 
         {proxyPoolSnapshot.strategy !== "off" && proxyPoolSnapshot.enabledCount > 0 && (() => {
+          const enabledEntries = proxyPoolSnapshot.entries.filter((e) => e.enabled);
           const allDead =
             proxyPoolSnapshot.healthyCount === 0 &&
-            proxyPoolSnapshot.entries.some((e) => e.enabled && e.healthy === false);
+            enabledEntries.length > 0 &&
+            enabledEntries.every((e) => e.healthy === false);
           const poolTooltip = allDead
             ? `Proxy Pool (${proxyPoolSnapshot.strategy}): 0/${proxyPoolSnapshot.enabledCount} healthy — check proxies in Settings`
             : `Proxy Pool (${proxyPoolSnapshot.strategy}): ${proxyPoolSnapshot.healthyCount || proxyPoolSnapshot.enabledCount}/${proxyPoolSnapshot.enabledCount} ready`;
@@ -478,6 +493,27 @@ export const StatusBar: React.FC = () => {
             <span>{pendingApprovalCount} approval{pendingApprovalCount === 1 ? "" : "s"}</span>
           </button>
         )}
+
+        {(() => {
+          const probeParts: string[] = [];
+          if (activeRuntimeProbes.sandbox > 0) probeParts.push(`SBX×${activeRuntimeProbes.sandbox}`);
+          if (activeRuntimeProbes.browser > 0) probeParts.push(`CDP×${activeRuntimeProbes.browser}`);
+          if (activeRuntimeProbes.mcp > 0) probeParts.push(`MCP×${activeRuntimeProbes.mcp}`);
+          if (activeRuntimeProbes.proxyPool > 0) probeParts.push(`PX×${activeRuntimeProbes.proxyPool}`);
+          if (probeParts.length === 0) return null;
+          return (
+            <span
+              className="status-item mono"
+              role="status"
+              aria-live="polite"
+              title={`Active runtime tool probes: ${probeParts.join(", ")}`}
+              style={{ color: "var(--accent-gold)", cursor: "default", fontWeight: 600 }}
+            >
+              <Loader2 size={10} className="spin" aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>{probeParts.join(" · ")}</span>
+            </span>
+          );
+        })()}
 
         {compactingCount > 0 && (
           <span

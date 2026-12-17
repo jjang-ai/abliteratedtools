@@ -69,7 +69,16 @@ test("repository release surface excludes private docs, signing secrets, interna
   const pypiInit = fs.readFileSync(path.join(repoRoot, "pypi/src/abliterated_tools/__init__.py"), "utf8");
 
   const expectedVersion = rootPkg.version;
-  assert.match(expectedVersion, /^\d+\.\d+\.\d+$/);
+  assert.match(expectedVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  const semverToPep440 = (v: string): string => {
+    const m = /^(\d+\.\d+\.\d+)(?:-(alpha|a|beta|b|rc)\.?(\d+))?$/i.exec(v);
+    if (!m) return v;
+    if (!m[2]) return m[1];
+    const kind = m[2].toLowerCase();
+    const tag = kind === "alpha" || kind === "a" ? "a" : kind === "beta" || kind === "b" ? "b" : "rc";
+    return `${m[1]}${tag}${m[3]}`;
+  };
+  const expectedPypiVersion = semverToPep440(expectedVersion);
   assert.equal(desktopPkg.version, expectedVersion, "apps/desktop/package.json version must match root");
   assert.equal(tauriConf.version, expectedVersion, "tauri.conf.json version must match root");
   assert.ok(
@@ -81,12 +90,12 @@ test("repository release surface excludes private docs, signing secrets, interna
     "src-tauri/Cargo.toml version must match root"
   );
   assert.ok(
-    pypiToml.includes(`version = "${expectedVersion}"`),
-    "pypi/pyproject.toml version must match root"
+    pypiToml.includes(`version = "${expectedPypiVersion}"`),
+    `pypi/pyproject.toml version must match PEP 440 (${expectedPypiVersion}) for ${expectedVersion}`
   );
   assert.ok(
-    pypiInit.includes(`__version__ = "${expectedVersion}"`),
-    "pypi/src/abliterated_tools/__init__.py version must match root"
+    pypiInit.includes(`__version__ = "${expectedPypiVersion}"`),
+    `pypi/src/abliterated_tools/__init__.py version must match PEP 440 (${expectedPypiVersion}) for ${expectedVersion}`
   );
 
   // Ensure tauri.conf.json never embeds Apple signing identity, Team ID, or providerShortName

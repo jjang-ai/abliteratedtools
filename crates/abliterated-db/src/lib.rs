@@ -1099,156 +1099,165 @@ impl Database {
     }
 
     pub fn list_workspace_snapshots(&self) -> Result<Vec<WorkspaceSessionSummary>, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT workspace_root,
-                        engagement_name,
-                        COALESCE(CASE WHEN json_valid(scope_rules_json) AND json_type(scope_rules_json) = 'array' THEN json_array_length(scope_rules_json) ELSE 0 END, 0),
-                        COALESCE(CASE WHEN json_valid(findings_json) AND json_type(findings_json) = 'array' THEN json_array_length(findings_json) ELSE 0 END, 0),
-                        COALESCE(CASE WHEN json_valid(threads_json) AND json_type(threads_json) = 'array' THEN json_array_length(threads_json) ELSE 0 END, 0),
-                        updated_at,
-                        threads_json,
-                        swarm_sessions_json
-                 FROM workspace_state ORDER BY updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                let workspace_root: String = row.get(0)?;
-                let engagement_name: String = row.get(1)?;
-                let scope_rule_count: i64 = row.get(2)?;
-                let finding_count: i64 = row.get(3)?;
-                let thread_count: i64 = row.get(4)?;
-                let updated_at: String = row.get(5)?;
-                let threads_json: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
-                let swarms_json: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
-
-                let threads: Vec<WorkspaceThreadSummary> =
-                    serde_json::from_str::<Vec<serde_json::Value>>(&threads_json)
-                        .ok()
-                        .map(|arr| {
-                            arr.into_iter()
-                                .take(64)
-                                .filter_map(|v| {
-                                    let id = v.get("id")?.as_str()?.trim().to_string();
-                                    if id.is_empty() {
-                                        return None;
-                                    }
-                                    let title = v
-                                        .get("title")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("Session")
-                                        .trim()
-                                        .to_string();
-                                    let pinned = v.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false);
-                                    let swarm_id = v
-                                        .get("swarmId")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(String::from);
-                                    let swarm_lane_id = v
-                                        .get("swarmLaneId")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(String::from);
-                                    let swarm_lane_role = v
-                                        .get("swarmLaneRole")
-                                        .and_then(|x| x.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(String::from);
-                                    let message_count = v
-                                        .get("messages")
-                                        .and_then(|x| x.as_array())
-                                        .map(|a| a.len())
-                                        .unwrap_or(0);
-                                    let created_at = v
-                                        .get("createdAt")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    Some(WorkspaceThreadSummary {
-                                        id,
-                                        title: if title.is_empty() { "Session".into() } else { title },
-                                        pinned,
-                                        swarm_id,
-                                        swarm_lane_id,
-                                        swarm_lane_role,
-                                        message_count,
-                                        created_at,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                let swarms: Vec<WorkspaceSwarmSummary> =
-                    serde_json::from_str::<Vec<serde_json::Value>>(&swarms_json)
-                        .ok()
-                        .map(|arr| {
-                            arr.into_iter()
-                                .take(32)
-                                .filter_map(|v| {
-                                    let id = v.get("id")?.as_str()?.trim().to_string();
-                                    if id.is_empty() {
-                                        return None;
-                                    }
-                                    let title = v
-                                        .get("title")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("Swarm")
-                                        .trim()
-                                        .to_string();
-                                    let status = v
-                                        .get("status")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("stopped")
-                                        .to_string();
-                                    let coordinator_thread_id = v
-                                        .get("coordinatorThreadId")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let lane_count = v
-                                        .get("lanes")
-                                        .and_then(|x| x.as_array())
-                                        .map(|a| a.len())
-                                        .unwrap_or(0);
-                                    Some(WorkspaceSwarmSummary {
-                                        id,
-                                        title: if title.is_empty() { "Swarm".into() } else { title },
-                                        status,
-                                        coordinator_thread_id,
-                                        lane_count,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                Ok(WorkspaceSessionSummary {
-                    workspace_root,
-                    engagement_name,
-                    updated_at,
-                    thread_count: thread_count.max(0) as usize,
-                    finding_count: finding_count.max(0) as usize,
-                    scope_rule_count: scope_rule_count.max(0) as usize,
-                    exists_on_disk: true,
-                    threads,
-                    swarms,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for r in rows.flatten() {
-            out.push(r);
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawThreadSummary {
+            #[serde(default)]
+            id: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            pinned: bool,
+            #[serde(default)]
+            swarm_id: Option<String>,
+            #[serde(default)]
+            swarm_lane_id: Option<String>,
+            #[serde(default)]
+            swarm_lane_role: Option<String>,
+            #[serde(default)]
+            messages: Vec<serde::de::IgnoredAny>,
+            #[serde(default)]
+            created_at: String,
         }
-        // Drop the SQLite mutex BEFORE running disk stat syscalls so hung network/FUSE mounts never stall DB access
-        drop(stmt);
-        drop(conn);
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawSwarmSummary {
+            #[serde(default)]
+            id: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            coordinator_thread_id: String,
+            #[serde(default)]
+            lanes: Vec<serde::de::IgnoredAny>,
+        }
+
+        struct RawSnapshotRow {
+            workspace_root: String,
+            engagement_name: String,
+            scope_rule_count: i64,
+            finding_count: i64,
+            thread_count: i64,
+            updated_at: String,
+            threads_json: String,
+            swarms_json: String,
+        }
+
+        let raw_rows: Vec<RawSnapshotRow> = {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_root,
+                            engagement_name,
+                            COALESCE(CASE WHEN json_valid(scope_rules_json) AND json_type(scope_rules_json) = 'array' THEN json_array_length(scope_rules_json) ELSE 0 END, 0),
+                            COALESCE(CASE WHEN json_valid(findings_json) AND json_type(findings_json) = 'array' THEN json_array_length(findings_json) ELSE 0 END, 0),
+                            COALESCE(CASE WHEN json_valid(threads_json) AND json_type(threads_json) = 'array' THEN json_array_length(threads_json) ELSE 0 END, 0),
+                            updated_at,
+                            threads_json,
+                            swarm_sessions_json
+                     FROM workspace_state ORDER BY updated_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(RawSnapshotRow {
+                        workspace_root: row.get::<_, String>(0)?,
+                        engagement_name: row.get::<_, String>(1)?,
+                        scope_rule_count: row.get::<_, i64>(2)?,
+                        finding_count: row.get::<_, i64>(3)?,
+                        thread_count: row.get::<_, i64>(4)?,
+                        updated_at: row.get::<_, String>(5)?,
+                        threads_json: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        swarms_json: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        // SQLite mutex is already dropped BEFORE JSON parsing and disk stat syscalls!
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for RawSnapshotRow {
+            workspace_root,
+            engagement_name,
+            scope_rule_count,
+            finding_count,
+            thread_count,
+            updated_at,
+            threads_json,
+            swarms_json,
+        } in raw_rows
+        {
+            let threads: Vec<WorkspaceThreadSummary> =
+                serde_json::from_str::<Vec<RawThreadSummary>>(&threads_json)
+                    .ok()
+                    .map(|arr| {
+                        arr.into_iter()
+                            .take(64)
+                            .filter_map(|v| {
+                                let id = v.id.trim().to_string();
+                                if id.is_empty() {
+                                    return None;
+                                }
+                                let title = v.title.trim().to_string();
+                                Some(WorkspaceThreadSummary {
+                                    id,
+                                    title: if title.is_empty() { "Session".into() } else { title },
+                                    pinned: v.pinned,
+                                    swarm_id: v.swarm_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                                    swarm_lane_id: v.swarm_lane_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                                    swarm_lane_role: v.swarm_lane_role.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                                    message_count: v.messages.len(),
+                                    created_at: v.created_at,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+            let swarms: Vec<WorkspaceSwarmSummary> =
+                serde_json::from_str::<Vec<RawSwarmSummary>>(&swarms_json)
+                    .ok()
+                    .map(|arr| {
+                        arr.into_iter()
+                            .take(32)
+                            .filter_map(|v| {
+                                let id = v.id.trim().to_string();
+                                if id.is_empty() {
+                                    return None;
+                                }
+                                let title = v.title.trim().to_string();
+                                let status = if v.status.trim().is_empty() {
+                                    "stopped".into()
+                                } else {
+                                    v.status
+                                };
+                                Some(WorkspaceSwarmSummary {
+                                    id,
+                                    title: if title.is_empty() { "Swarm".into() } else { title },
+                                    status,
+                                    coordinator_thread_id: v.coordinator_thread_id,
+                                    lane_count: v.lanes.len(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+            out.push(WorkspaceSessionSummary {
+                workspace_root,
+                engagement_name,
+                updated_at,
+                thread_count: thread_count.max(0) as usize,
+                finding_count: finding_count.max(0) as usize,
+                scope_rule_count: scope_rule_count.max(0) as usize,
+                exists_on_disk: true,
+                threads,
+                swarms,
+            });
+        }
         for item in &mut out {
             item.exists_on_disk = Path::new(&item.workspace_root).is_dir();
         }

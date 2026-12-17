@@ -396,8 +396,10 @@ fn is_allowed_external_url(raw: &str) -> bool {
 }
 
 #[tauri::command]
-async fn check_app_update() -> abliterated_agent::update_check::AppUpdateCheckResult {
-    abliterated_agent::update_check::check_for_app_update().await
+async fn check_app_update(
+    include_prereleases: Option<bool>,
+) -> abliterated_agent::update_check::AppUpdateCheckResult {
+    abliterated_agent::update_check::check_for_app_update(include_prereleases.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1633,13 +1635,26 @@ async fn generate_local_ca(
 async fn discover_mcp_server(
     state: State<'_, AppState>,
     cfg: McpServerConfig,
+    workspace_root: Option<String>,
 ) -> Result<McpDiscoveryResult, String> {
-    Ok(state.mcp.discover_tools(cfg).await)
+    Ok(state
+        .mcp
+        .discover_tools_in_dir(cfg, workspace_root.as_deref())
+        .await)
 }
 
 #[tauri::command]
 fn list_mcp_servers(state: State<'_, AppState>) -> Vec<McpServerConfig> {
     state.mcp.list_servers()
+}
+
+#[tauri::command]
+fn set_mcp_server_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Vec<McpServerConfig> {
+    state.mcp.set_server_enabled(&id, enabled)
 }
 
 #[tauri::command]
@@ -1856,8 +1871,40 @@ async fn start_agent_turn(
     // steer_agent_run call fired immediately after start_agent_turn is never wiped on startup.
     let pre_steer_guard = registry.begin_thread_run_guard(&req.thread_id);
 
+    let thread_id_for_guard = req.thread_id.clone();
     tauri::async_runtime::spawn(async move {
+        struct RunTurnFinishGuard {
+            app: tauri::AppHandle,
+            registry: Arc<abliterated_agent::runtime::AgentRunRegistry>,
+            run_id: String,
+            thread_id: String,
+            completed: bool,
+        }
+        impl Drop for RunTurnFinishGuard {
+            fn drop(&mut self) {
+                self.registry.unregister(&self.run_id);
+                if !self.completed {
+                    let _ = self.app.emit(
+                        "agent:event",
+                        abliterated_agent::runtime::AgentStreamEvent::Error {
+                            run_id: self.run_id.clone(),
+                            thread_id: self.thread_id.clone(),
+                            message_id: String::new(),
+                            message: "Agent turn terminated unexpectedly; stream state recovered.".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
         let _pre_steer_guard = pre_steer_guard;
+        let mut finish_guard = RunTurnFinishGuard {
+            app: app.clone(),
+            registry: Arc::clone(&registry),
+            run_id: run_id_for_task.clone(),
+            thread_id: thread_id_for_guard,
+            completed: false,
+        };
         let app_handle = app.clone();
         let reg_for_run = Arc::clone(&registry);
         run_agent_turn(
@@ -1872,7 +1919,7 @@ async fn start_agent_turn(
             },
         )
         .await;
-        registry.unregister(&run_id_for_task);
+        finish_guard.completed = true;
     });
 
     Ok(run_id)
@@ -3071,6 +3118,8 @@ pub fn run() {
     let proxy = Arc::new(ProxyManager::new());
     let agent_runs = Arc::new(AgentRunRegistry::new());
     agent_runs.attach_host_services(Some(Arc::clone(&pty)), Some(Arc::clone(&proxy)));
+    let mcp_store_path = std::path::PathBuf::from(&abliterated_platform::platform_info().app_data_dir)
+        .join("mcp_servers.json");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
@@ -3079,7 +3128,7 @@ pub fn run() {
             agent_runs,
             db,
             proxy,
-            mcp: Arc::new(McpRegistry::new()),
+            mcp: Arc::new(McpRegistry::with_persistence(mcp_store_path)),
             watcher: Arc::new(WorkspaceWatcher::new()),
             native_menu_checks: Mutex::new(HashMap::new()),
         })
@@ -3097,6 +3146,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 QUIT_GUARD_READY.store(false, Ordering::SeqCst);
+                let state = window.state::<AppState>();
+                state.mcp.shutdown_all_sessions();
             }
         })
         .on_menu_event(|app, event| {
@@ -3225,6 +3276,7 @@ pub fn run() {
             export_local_ca_cert,
             discover_mcp_server,
             list_mcp_servers,
+            set_mcp_server_enabled,
             remove_mcp_server,
             set_provider_api_key,
             import_lyber_local_env,
@@ -3302,6 +3354,7 @@ pub fn run() {
                 state.proxy.stop();
                 state.pty.kill_all();
                 state.bg_processes.kill_all();
+                state.mcp.shutdown_all_sessions();
                 abliterated_platform::kill_all_active_child_processes();
                 if let Some(db) = state.db.as_ref() {
                     db.checkpoint_on_exit();

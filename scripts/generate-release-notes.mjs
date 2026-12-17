@@ -56,7 +56,7 @@ function collectCategorizedCommits(version) {
   const curTag = `v${version}`;
   let prevTag = "";
   try {
-    const tags = execFileSync("git", ["tag", "--merged", "HEAD", "--sort=-v:refname"], {
+    const tags = execFileSync("git", ["-c", "versionsort.suffix=-", "tag", "--merged", "HEAD", "--sort=-v:refname"], {
       encoding: "utf8",
     })
       .split("\n")
@@ -140,24 +140,42 @@ function main() {
   const commitsSection = collectCategorizedCommits(args.version);
   if (commitsSection) parts.push(commitsSection);
 
+  const isPrerelease = args.version.includes("-");
   const installLines = [
     "### Install & Verify (macOS Apple Silicon)",
     "Signed with Apple Developer ID, Apple Notarized, and Gatekeeper-verified (`source=Notarized Developer ID`).",
+    ...(isPrerelease
+      ? [
+          "",
+          "> **Beta Prerelease:** Stable users remain on the latest GA release unless they opt into **Include beta / prerelease builds** in **Settings → Advanced & Diagnostics** or install this signed beta DMG directly.",
+        ]
+      : []),
     "",
     "**Direct Signed DMG:**",
     `- https://abliterated.tools/downloads/${dmgName}`,
     "",
-    "**Homebrew Cask:**",
-    "```bash",
-    "brew install --cask jjang-ai/abliterated/abliterated-tools",
-    "```",
-    "",
-    "**Python CLI Installer & Launcher (PyPI):**",
-    "```bash",
-    "pip install abliterated-tools",
-    "abliterated-tools install",
-    "abliterated-tools .",
-    "```",
+    ...(isPrerelease
+      ? [
+          "**Python CLI Installer & Launcher (Beta Channel):**",
+          "```bash",
+          "pip install --pre abliterated-tools",
+          "abliterated-tools install --beta",
+          "abliterated-tools .",
+          "```",
+        ]
+      : [
+          "**Homebrew Cask:**",
+          "```bash",
+          "brew install --cask jjang-ai/abliterated/abliterated-tools",
+          "```",
+          "",
+          "**Python CLI Installer & Launcher (PyPI):**",
+          "```bash",
+          "pip install abliterated-tools",
+          "abliterated-tools install",
+          "abliterated-tools .",
+          "```",
+        ]),
   ];
   if (args.sha256) {
     installLines.push("", "**SHA-256 Checksum:**", "```text", `${args.sha256.toLowerCase()}  ${dmgName}`, "```");

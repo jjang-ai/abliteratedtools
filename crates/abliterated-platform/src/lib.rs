@@ -75,8 +75,83 @@ pub fn unregister_active_container_name(container_name: &str) {
     reg.containers.remove(name);
 }
 
+#[cfg(unix)]
+fn is_live_unix_socket(sock: &Path) -> bool {
+    if !sock.exists() {
+        return false;
+    }
+    std::os::unix::net::UnixStream::connect(sock).is_ok()
+}
+
+#[cfg(unix)]
+fn extract_json_string_field(json_text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut cursor = 0usize;
+    while let Some(rel) = json_text[cursor..].find(&needle) {
+        let after_key = cursor + rel + needle.len();
+        let rest = json_text[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let trimmed_val = after_colon.trim_start();
+            if let Some(after_quote) = trimmed_val.strip_prefix('"') {
+                let mut out = String::new();
+                let mut escaped = false;
+                for ch in after_quote.chars() {
+                    if escaped {
+                        out.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        return Some(out);
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                return None;
+            }
+        }
+        cursor = after_key;
+    }
+    None
+}
+
+#[cfg(unix)]
+fn detect_docker_context_socket(home: &Path) -> Option<PathBuf> {
+    let config_dir = std::env::var("DOCKER_CONFIG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".docker"));
+    let active_ctx = std::env::var("DOCKER_CONTEXT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let cfg_raw = std::fs::read_to_string(config_dir.join("config.json")).ok()?;
+            extract_json_string_field(&cfg_raw, "currentContext")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "default")
+        })?;
+    let meta_root = config_dir.join("contexts").join("meta");
+    let entries = std::fs::read_dir(meta_root).ok()?;
+    for entry in entries.flatten() {
+        let meta_path = entry.path().join("meta.json");
+        let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        if extract_json_string_field(&raw, "Name").as_deref() == Some(active_ctx.as_str()) {
+            if let Some(host) = extract_json_string_field(&raw, "Host") {
+                if let Some(sock_path) = host.strip_prefix("unix://") {
+                    return Some(PathBuf::from(sock_path));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Detects the container runtime Unix socket URI (`unix:///...`) for Docker Desktop, OrbStack,
-/// Colima, Rancher Desktop, or rootless Podman when `DOCKER_HOST` is not explicitly set.
+/// Colima, Lima, Rancher Desktop, or rootless Podman when `DOCKER_HOST` is not explicitly set.
+/// Probes socket liveness so stale leftover socket files never shadow a running daemon.
 pub fn detect_container_socket_host(runtime_bin: &str) -> Option<String> {
     let bin_lower = Path::new(runtime_bin)
         .file_name()
@@ -84,15 +159,13 @@ pub fn detect_container_socket_host(runtime_bin: &str) -> Option<String> {
         .unwrap_or(runtime_bin)
         .to_ascii_lowercase();
     let is_podman = bin_lower.contains("podman");
-    let primary_env = if is_podman { "CONTAINER_HOST" } else { "DOCKER_HOST" };
-    if let Ok(v) = std::env::var(primary_env) {
-        let t = v.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
-    if is_podman {
-        if let Ok(v) = std::env::var("DOCKER_HOST") {
+    let env_order: &[&str] = if is_podman {
+        &["CONTAINER_HOST", "PODMAN_HOST", "DOCKER_HOST"]
+    } else {
+        &["DOCKER_HOST"]
+    };
+    for var in env_order {
+        if let Ok(v) = std::env::var(var) {
             let t = v.trim();
             if !t.is_empty() {
                 return Some(t.to_string());
@@ -108,19 +181,56 @@ pub fn detect_container_socket_host(runtime_bin: &str) -> Option<String> {
                 candidates.push(PathBuf::from(xdg).join("podman/podman.sock"));
             }
             candidates.push(home.join(".local/share/containers/podman/machine/podman.sock"));
+            if let Ok(entries) = std::fs::read_dir(home.join(".local/share/containers/podman/machine")) {
+                for e in entries.flatten() {
+                    let s = e.path().join("podman.sock");
+                    if s.exists() {
+                        candidates.push(s);
+                    }
+                }
+            }
             candidates.push(PathBuf::from("/var/run/podman/podman.sock"));
         } else {
+            if let Some(ctx_sock) = detect_docker_context_socket(&home) {
+                candidates.push(ctx_sock);
+            }
             candidates.push(PathBuf::from("/var/run/docker.sock"));
             candidates.push(home.join(".orbstack/run/docker.sock"));
             candidates.push(home.join(".colima/default/docker.sock"));
             candidates.push(home.join(".config/colima/default/docker.sock"));
+            for colima_root in [home.join(".colima"), home.join(".config/colima")] {
+                if let Ok(entries) = std::fs::read_dir(colima_root) {
+                    for e in entries.flatten() {
+                        let s = e.path().join("docker.sock");
+                        if s.exists() {
+                            candidates.push(s);
+                        }
+                    }
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(home.join(".lima")) {
+                for e in entries.flatten() {
+                    let s = e.path().join("sock/docker.sock");
+                    if s.exists() {
+                        candidates.push(s);
+                    }
+                }
+            }
             candidates.push(home.join(".rd/docker.sock"));
             candidates.push(home.join(".docker/run/docker.sock"));
         }
+        // Pass 1: prefer a live socket that accepts connections (avoids dead Colima/OrbStack remnants)
+        let mut first_existing: Option<PathBuf> = None;
         for sock in candidates {
-            if sock.exists() {
+            if is_live_unix_socket(&sock) {
                 return Some(format!("unix://{}", sock.to_string_lossy()));
             }
+            if first_existing.is_none() && sock.exists() {
+                first_existing = Some(sock);
+            }
+        }
+        if let Some(sock) = first_existing {
+            return Some(format!("unix://{}", sock.to_string_lossy()));
         }
     }
     None
@@ -355,8 +465,15 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
         ("PYENV_ROOT", Some("shims")),
         ("ASDF_DATA_DIR", Some("shims")),
         ("MISE_DATA_DIR", Some("shims")),
+        ("NODENV_ROOT", Some("shims")),
         ("FOUNDRY_DIR", Some("bin")),
         ("JAVA_HOME", Some("bin")),
+        ("VIRTUAL_ENV", Some("bin")),
+        ("CONDA_PREFIX", Some("bin")),
+        ("MAMBA_ROOT_PREFIX", Some("condabin")),
+        ("POETRY_HOME", Some("bin")),
+        ("UV_TOOL_BIN_DIR", None),
+        ("XDG_BIN_HOME", None),
     ] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
@@ -398,6 +515,8 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                     ".local/share/pnpm",
                     ".npm-global/bin",
                     ".yarn/bin",
+                    ".config/yarn/global/node_modules/.bin",
+                    ".nodenv/shims",
                     ".pyenv/shims",
                     ".rbenv/shims",
                     ".asdf/shims",
@@ -406,6 +525,7 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                     ".rye/shims",
                     ".pixi/bin",
                     ".poetry/bin",
+                    "Library/Application Support/pypoetry/venv/bin",
                     "miniconda3/bin",
                     "anaconda3/bin",
                     "miniforge3/bin",
@@ -431,9 +551,25 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                     let mut picked_nvm: Option<PathBuf> = None;
                     if let Ok(default_raw) = std::fs::read_to_string(nvm_root.join("alias/default"))
                     {
-                        let want = default_raw.trim();
+                        let mut want = default_raw.trim().to_string();
+                        // Follow 1-hop NVM aliases such as `lts/*` -> `alias/lts/*` -> `lts/jod` -> `v22.x.y`
+                        for _ in 0..3 {
+                            if want.starts_with("lts/") {
+                                let lts_name = want.trim_start_matches("lts/");
+                                if !lts_name.contains("..") && !lts_name.contains('\\') {
+                                    if let Ok(next_raw) = std::fs::read_to_string(nvm_root.join("alias/lts").join(lts_name)) {
+                                        let next = next_raw.trim();
+                                        if !next.is_empty() {
+                                            want = next.to_string();
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         if !want.is_empty() && !want.contains(['/', '\\', '\0']) {
-                            let direct = nvm_versions.join(want).join("bin");
+                            let direct = nvm_versions.join(&want).join("bin");
                             if direct.is_dir() {
                                 picked_nvm = Some(direct);
                             } else {
@@ -441,6 +577,23 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                                 let prefixed = nvm_versions.join(&v_pref).join("bin");
                                 if prefixed.is_dir() {
                                     picked_nvm = Some(prefixed);
+                                } else if let Ok(want_major) = want.trim_start_matches(['v', 'V']).parse::<u64>() {
+                                    // Major-only alias like `20` or `22`: pick highest installed v<major>.*
+                                    if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+                                        let mut matches: Vec<((u64, u64, u64), PathBuf)> = entries
+                                            .flatten()
+                                            .filter_map(|e| {
+                                                let bin = e.path().join("bin");
+                                                if !bin.is_dir() {
+                                                    return None;
+                                                }
+                                                let ver = parse_numeric_version_tuple(&e.file_name().to_string_lossy())?;
+                                                (ver.0 == want_major).then_some((ver, bin))
+                                            })
+                                            .collect();
+                                        matches.sort_by_key(|(ver, _)| *ver);
+                                        picked_nvm = matches.pop().map(|(_, p)| p);
+                                    }
                                 }
                             }
                         }
@@ -534,9 +687,25 @@ pub fn augmented_safe_path_dirs() -> Vec<PathBuf> {
                     "go\\bin",
                     ".foundry\\bin",
                     ".local\\bin",
+                    ".bun\\bin",
+                    ".deno\\bin",
+                    ".volta\\bin",
                     "scoop\\shims",
                 ] {
                     push_unique(home.join(rel));
+                }
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            if !local_app.trim().is_empty() {
+                let la = PathBuf::from(&local_app);
+                push_unique(la.join("pnpm"));
+                push_unique(la.join("Microsoft").join("WinGet").join("Links"));
+                if let Ok(py_dirs) = std::fs::read_dir(la.join("Programs").join("Python")) {
+                    for entry in py_dirs.flatten() {
+                        push_unique(entry.path());
+                        push_unique(entry.path().join("Scripts"));
+                    }
                 }
             }
         }
@@ -830,7 +999,9 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "CONDA_EXE",
         "MAMBA_ROOT_PREFIX",
         "CARGO_HOME",
+        "CARGO_TARGET_DIR",
         "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
         "GOPATH",
         "GOBIN",
         "GOMODCACHE",
@@ -840,14 +1011,20 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
         "PYENV_ROOT",
         "VOLTA_HOME",
         "NVM_DIR",
+        "NODENV_ROOT",
         "FNM_DIR",
         "PNPM_HOME",
+        "COREPACK_HOME",
         "BUN_INSTALL",
         "DENO_INSTALL",
         "ASDF_DATA_DIR",
         "MISE_DATA_DIR",
         "FOUNDRY_DIR",
+        "POETRY_HOME",
+        "XDG_BIN_HOME",
         "UV_CACHE_DIR",
+        "UV_TOOL_BIN_DIR",
+        "UV_PYTHON_INSTALL_DIR",
         "SDKMAN_DIR",
         "ANDROID_HOME",
         "ANDROID_SDK_ROOT",
@@ -903,6 +1080,17 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
     let hydrated_path = augmented_safe_path();
     if !hydrated_path.is_empty() {
         env.insert("PATH".to_string(), hydrated_path);
+    }
+    // Hydrate container runtime socket centrally so Colima/OrbStack/Lima/Podman work from Finder-launched shells too
+    if !env.contains_key("DOCKER_HOST") {
+        if let Some(sock_uri) = detect_container_socket_host("docker") {
+            env.insert("DOCKER_HOST".to_string(), sock_uri);
+        }
+    }
+    if !env.contains_key("CONTAINER_HOST") && !env.contains_key("PODMAN_HOST") {
+        if let Some(pod_uri) = detect_container_socket_host("podman") {
+            env.insert("CONTAINER_HOST".to_string(), pod_uri);
+        }
     }
     // macOS Finder/LaunchServices omits LANG, causing Python Click/Semgrep/Slither/sed UTF-8 crashes
     #[cfg(unix)]
@@ -1350,7 +1538,8 @@ pub fn safe_truncate_prefix(s: &str, max_chars: usize) -> String {
 
 /// Codex / DeepSeek-Harness style UTF-8 safe Head + Tail truncation.
 /// Preserves ~35% beginning context AND ~65% ending context (where compiler errors,
-/// failing test summaries, and stack traces actually live) with an explicit omission marker.
+/// failing test summaries, and stack traces actually live) with an explicit omission marker,
+/// snapping cuts to nearby newline boundaries when available so lines aren't sheared mid-token.
 pub fn safe_truncate_head_tail(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
     if total <= max_chars {
@@ -1361,11 +1550,59 @@ pub fn safe_truncate_head_tail(s: &str, max_chars: usize) -> String {
     }
     let marker_reserve = 48usize;
     let budget = max_chars.saturating_sub(marker_reserve);
-    let head_len = (budget * 35) / 100;
-    let tail_len = budget.saturating_sub(head_len);
-    let head: String = s.chars().take(head_len).collect();
-    let tail: String = s.chars().skip(total.saturating_sub(tail_len)).collect();
-    let omitted = total.saturating_sub(head_len + tail_len);
+    let target_head = (budget * 35) / 100;
+    let target_tail = budget.saturating_sub(target_head);
+
+    let char_offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    let mut head_chars = target_head.min(total);
+    // Snap head cut backward to nearest newline within 120 chars if we still keep at least half the head.
+    let head_min = target_head / 2;
+    let head_search_start = head_chars.saturating_sub(120).max(head_min);
+    if head_chars > head_search_start {
+        let head_slice = &s[char_offsets[head_search_start]..char_offsets[head_chars]];
+        if let Some(rel_nl) = head_slice.rfind('\n') {
+            let abs_byte = char_offsets[head_search_start] + rel_nl;
+            if let Ok(idx) = char_offsets.binary_search(&abs_byte) {
+                head_chars = idx;
+            }
+        }
+    }
+
+    let mut tail_start_char = total.saturating_sub(target_tail);
+    // Snap tail start forward to the line right after a newline within 120 chars if we keep at least half the tail.
+    let tail_max_start = total.saturating_sub(target_tail / 2);
+    let tail_search_end = (tail_start_char + 120).min(tail_max_start).min(total);
+    if tail_search_end > tail_start_char {
+        let end_byte = if tail_search_end < total {
+            char_offsets[tail_search_end]
+        } else {
+            s.len()
+        };
+        let tail_slice = &s[char_offsets[tail_start_char]..end_byte];
+        if let Some(rel_nl) = tail_slice.find('\n') {
+            let abs_byte = char_offsets[tail_start_char] + rel_nl + 1;
+            if abs_byte < s.len() {
+                if let Ok(idx) = char_offsets.binary_search(&abs_byte) {
+                    if idx > head_chars {
+                        tail_start_char = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    let head = if head_chars < total {
+        &s[..char_offsets[head_chars]]
+    } else {
+        s
+    };
+    let tail = if tail_start_char < total {
+        &s[char_offsets[tail_start_char]..]
+    } else {
+        ""
+    };
+    let tail_chars = total.saturating_sub(tail_start_char);
+    let omitted = total.saturating_sub(head_chars + tail_chars);
     format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
 }
 

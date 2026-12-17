@@ -676,6 +676,32 @@ const RepeaterAndDecoderView: React.FC = () => {
       );
       if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       setRepeaterTabResponse(targetTabId, res);
+      if (!res.blockedByScope) {
+        try {
+          const parsedU = new URL(reqUrl.trim());
+          useWorkbenchStore.getState().addCapturedHttpRecord({
+            id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            method: reqMethod,
+            url: reqUrl.trim(),
+            host: parsedU.host,
+            path: `${parsedU.pathname}${parsedU.search}`,
+            status: res.status || 0,
+            length: res.sizeBytes || 0,
+            durationMs: res.durationMs || 0,
+            tags: ["repeater", ...(res.status >= 500 ? ["5XX"] : res.status >= 400 ? [String(res.status)] : [])],
+            timestamp: new Date().toTimeString().slice(0, 8),
+            reqHeaders: headers,
+            reqBody,
+            resHeaders: res.headers ?? {},
+            resBody: res.body ?? "",
+          });
+        } catch {
+          // ignore malformed URL capture
+        }
+      }
+      if (useWorkbenchStore.getState().proxyPoolSnapshot.strategy !== "off") {
+        void useWorkbenchStore.getState().refreshProxyPool();
+      }
       addAuditLog({
         kind: "http",
         verdict: res.blockedByScope ? "blocked" : res.ok ? "allowed" : "info",
@@ -1004,9 +1030,11 @@ const RepeaterAndDecoderView: React.FC = () => {
         />
 
         {proxyPoolSnapshot.strategy !== "off" && proxyPoolSnapshot.enabledCount > 0 && (() => {
+          const enabledEntries = proxyPoolSnapshot.entries.filter((e) => e.enabled);
           const allDead =
             proxyPoolSnapshot.healthyCount === 0 &&
-            proxyPoolSnapshot.entries.some((e) => e.enabled && e.healthy === false);
+            enabledEntries.length > 0 &&
+            enabledEntries.every((e) => e.healthy === false);
           const poolLabel = allDead
             ? `Upstream Proxy Pool (${proxyPoolSnapshot.strategy}): 0/${proxyPoolSnapshot.enabledCount} healthy — check proxies in Settings`
             : `Upstream Proxy Pool active (${proxyPoolSnapshot.strategy} · ${proxyPoolSnapshot.healthyCount || proxyPoolSnapshot.enabledCount}/${proxyPoolSnapshot.enabledCount} ready). Click to configure.`;
@@ -1281,7 +1309,7 @@ const RepeaterAndDecoderView: React.FC = () => {
                           .filter(Boolean)
                           .join("\n\n"),
                       });
-                      openSpecialTab("finding", `special:finding:${created.id}`, created.id.toUpperCase(), {
+                      openSpecialTab("finding", `finding:${created.id}`, created.id.toUpperCase(), {
                         findingId: created.id,
                         subtitle: "Finding & PoC",
                       });
@@ -1558,6 +1586,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
     workspaceRoot,
     intentNodes,
     findings,
+    threads,
     activeRunId,
     openSpecialTab,
     attachContextChip,
@@ -1579,6 +1608,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
       workspaceRoot: s.workspaceRoot,
       intentNodes: s.intentNodes,
       findings: s.findings,
+      threads: s.threads,
       activeRunId: s.activeRunId,
       openSpecialTab: s.openSpecialTab,
       attachContextChip: s.attachContextChip,
@@ -1920,6 +1950,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
         selected.detail,
       ],
     });
+    updateIntentNode(selected.id, { linkedFindingId: item.id });
     const msg = `Promoted graph node to Finding ${item.id.toUpperCase()}`;
     pushToast("success", msg);
     announce(msg, "verbose");
@@ -2161,7 +2192,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
               aria-label="Zoom in graph"
               title="Zoom In Graph"
               onClick={() => {
-                const next = Math.min(1.45, Number((zoom + 0.1).toFixed(2)));
+                const next = Math.min(2, Number((zoom + 0.1).toFixed(2)));
                 setZoom(next);
                 announce(`Graph zoom ${Math.round(next * 100)}%`, "verbose");
               }}
@@ -2223,9 +2254,34 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
         style={{
           flex: 1,
           minHeight: 72,
-          overflow: "auto",
+          overflow: "hidden",
           position: "relative",
+          backgroundColor: "var(--bg-surface)",
           cursor: draggingNodeId || isPanning ? "grabbing" : "grab",
+        }}
+        onWheel={(e) => {
+          if (intentNodes.length === 0) return;
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const mx = e.clientX - rect.left;
+            const my = e.clientY - rect.top;
+            const factor = e.deltaY < 0 ? 1.1 : 0.9;
+            const prevZoom = zoomRef.current;
+            const nextZoom = Math.min(2, Math.max(0.45, Number((prevZoom * factor).toFixed(3))));
+            const scaleRatio = nextZoom / prevZoom;
+            setZoom(nextZoom);
+            setPan((p) => ({
+              x: Math.round(mx - (mx - p.x) * scaleRatio),
+              y: Math.round(my - (my - p.y) * scaleRatio),
+            }));
+          } else {
+            e.preventDefault();
+            setPan((p) => ({
+              x: Math.round(p.x - e.deltaX),
+              y: Math.round(p.y - e.deltaY),
+            }));
+          }
         }}
         onMouseDown={(e) => {
           if (e.button !== 0) return;
@@ -2371,10 +2427,13 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                   const endX = node.x;
                   const endY = node.y + GRAPH_NODE_H / 2;
                   const forwardSpan = endX - startX;
+                  const childAbove = node.y + GRAPH_NODE_H < parent.y;
                   const d =
                     forwardSpan >= 16
                       ? `M ${startX} ${startY} C ${startX + Math.min(90, forwardSpan * 0.55)} ${startY}, ${endX - Math.min(90, forwardSpan * 0.55)} ${endY}, ${endX} ${endY}`
-                      : `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y}`;
+                      : childAbove
+                        ? `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y + GRAPH_NODE_H}`
+                        : `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y}`;
                   const isBlocked = node.status === "blocked";
                   return (
                     <path
@@ -2615,7 +2674,9 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
               </div>
 
               <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}>
-                {selected.linkedThreadId && onInspectLaneThread && (
+                {selected.linkedThreadId &&
+                  onInspectLaneThread &&
+                  threads.some((t) => t.id === selected.linkedThreadId) && (
                   <button
                     type="button"
                     className="pill-btn gold"
@@ -2659,7 +2720,9 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                       kind: "target",
                       label: `@intent:${selected.id}`,
                       detail: selected.label,
+                      payload: `Intent DAG Node [${selected.role}/${selected.status}]: ${selected.label}\n${selected.detail || ""}`.trim(),
                     });
+                    useWorkbenchStore.getState().focusAgentStage();
                     pushToast("info", `Attached @intent:${selected.id} to Agent context`);
                     announce(`Attached node ${selected.label} to Agent context`, "verbose");
                   }}
@@ -2667,39 +2730,49 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                   <Paperclip size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span>Steer in Agent</span>
                 </button>
-                {selected.role !== "finding" && (
-                  <button
-                    type="button"
-                    className="pill-btn gold-outline"
-                    onClick={handlePromoteNodeToFinding}
-                  >
-                    <Plus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span>Promote Finding</span>
-                  </button>
-                )}
-                {selected.role === "finding" && (() => {
-                  const matched = findings.find(
-                    (f) =>
-                      selected.label.toLowerCase().includes(f.id.toLowerCase()) ||
-                      selected.id.toLowerCase().includes(f.id.toLowerCase())
-                  );
-                  if (!matched) return null;
-                  return (
-                    <button
-                      type="button"
-                      className="pill-btn gold"
-                      onClick={() => {
-                        openSpecialTab(
-                          "finding",
-                          `finding:${matched.id}`,
-                          `${matched.id.toUpperCase()} · ${matched.title.slice(0, 22)}`,
-                          { findingId: matched.id }
-                        );
-                      }}
-                    >
-                      Open Finding
-                    </button>
-                  );
+                {(() => {
+                  const matched =
+                    (selected.linkedFindingId
+                      ? findings.find((f) => f.id === selected.linkedFindingId)
+                      : undefined) ??
+                    (selected.role === "finding"
+                      ? findings.find(
+                          (f) =>
+                            selected.label.toLowerCase().includes(f.id.toLowerCase()) ||
+                            selected.id.toLowerCase().includes(f.id.toLowerCase())
+                        )
+                      : undefined);
+                  if (matched) {
+                    return (
+                      <button
+                        type="button"
+                        className="pill-btn gold"
+                        onClick={() => {
+                          openSpecialTab(
+                            "finding",
+                            `finding:${matched.id}`,
+                            `${matched.id.toUpperCase()} · ${matched.title.slice(0, 22)}`,
+                            { findingId: matched.id }
+                          );
+                        }}
+                      >
+                        Open Finding
+                      </button>
+                    );
+                  }
+                  if (selected.role !== "finding") {
+                    return (
+                      <button
+                        type="button"
+                        className="pill-btn gold-outline"
+                        onClick={handlePromoteNodeToFinding}
+                      >
+                        <Plus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <span>Promote Finding</span>
+                      </button>
+                    );
+                  }
+                  return null;
                 })()}
                 <button
                   ref={deleteNodeBtnRef}

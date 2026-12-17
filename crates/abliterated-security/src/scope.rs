@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use url::Url;
@@ -106,6 +106,221 @@ pub fn evaluate_scope(target: &str, rules: &[ScopeRule]) -> ScopeDecision {
         target: trimmed.to_string(),
         matched_rule: None,
         reason: format!("Host '{}' is outside active RoE scope", host),
+    }
+}
+
+fn ip_is_forbidden_agent_allow(ip: IpAddr) -> bool {
+    let blocked_v4: &[Ipv4Net] = &[
+        Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
+        Ipv4Net::new(std::net::Ipv4Addr::new(100, 100, 100, 200), 32).unwrap(),
+        Ipv4Net::new(std::net::Ipv4Addr::new(0, 0, 0, 0), 8).unwrap(),
+    ];
+    let blocked_v6: &[Ipv6Net] = &[
+        Ipv6Net::new(std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::UNSPECIFIED, 128).unwrap(),
+    ];
+    match ip {
+        IpAddr::V4(v4) => blocked_v4.iter().any(|net| net.contains(&v4)),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                if blocked_v4.iter().any(|net| net.contains(&mapped)) {
+                    return true;
+                }
+            }
+            blocked_v6.iter().any(|net| net.contains(&v6))
+        }
+    }
+}
+
+fn net_intersects_forbidden_agent_allow(net: IpNet) -> Result<(), String> {
+    let blocked_v4: &[Ipv4Net] = &[
+        Ipv4Net::new(std::net::Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
+        Ipv4Net::new(std::net::Ipv4Addr::new(100, 100, 100, 200), 32).unwrap(),
+        Ipv4Net::new(std::net::Ipv4Addr::new(0, 0, 0, 0), 8).unwrap(),
+    ];
+    let blocked_v6: &[Ipv6Net] = &[
+        Ipv6Net::new(std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
+        Ipv6Net::new(std::net::Ipv6Addr::UNSPECIFIED, 128).unwrap(),
+    ];
+    match net {
+        IpNet::V4(v4net) => {
+            if v4net.prefix_len() < 8 {
+                return Err(format!(
+                    "Refusing overly broad IPv4 CIDR '/{}' in agent ALLOW rule (minimum prefix /8).",
+                    v4net.prefix_len()
+                ));
+            }
+            for b in blocked_v4 {
+                if v4net.contains(&b.addr()) || b.contains(&v4net.addr()) {
+                    return Err(
+                        "Refusing CIDR overlapping cloud metadata, link-local, or unspecified space in agent ALLOW rule."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        IpNet::V6(v6net) => {
+            if v6net.prefix_len() < 32 {
+                return Err(format!(
+                    "Refusing overly broad IPv6 CIDR '/{}' in agent ALLOW rule (minimum prefix /32).",
+                    v6net.prefix_len()
+                ));
+            }
+            if let Some(mapped) = v6net.addr().to_ipv4_mapped() {
+                if ip_is_forbidden_agent_allow(IpAddr::V4(mapped)) {
+                    return Err(
+                        "Refusing IPv4-mapped IPv6 CIDR overlapping cloud metadata or unspecified space in agent ALLOW rule."
+                            .to_string(),
+                    );
+                }
+            }
+            let v4_mapped_prefix =
+                Ipv6Net::new(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96).unwrap();
+            if v6net.contains(&v4_mapped_prefix.addr()) {
+                return Err(
+                    "Refusing broad IPv4-mapped IPv6 CIDR in agent ALLOW rule.".to_string(),
+                );
+            }
+            for b in blocked_v6 {
+                if v6net.contains(&b.addr()) || b.contains(&v6net.addr()) {
+                    return Err(
+                        "Refusing IPv6 CIDR overlapping cloud metadata, link-local, or unspecified space in agent ALLOW rule."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates an agent-authored RoE scope rule (`scope_manage_rules`) against blanket wildcard,
+/// overly broad CIDR, and cloud instance metadata bypasses.
+pub fn validate_agent_scope_pattern(raw_pattern: &str, mode: &str) -> Result<String, String> {
+    let trimmed = raw_pattern.trim();
+    if trimmed.is_empty() || trimmed.len() > 300 {
+        return Err("Scope pattern must be 1..=300 non-empty characters.".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) || trimmed.chars().any(char::is_whitespace) {
+        return Err("Scope pattern cannot contain whitespace or control characters.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if mode == "allow" {
+        if matches!(
+            lower.as_str(),
+            "*" | "*.*" | "0.0.0.0/0" | "::/0" | "http://*" | "https://*" | "http://*/*" | "https://*/*"
+        ) {
+            return Err("Refusing blanket wildcard ALLOW rule ('*', '0.0.0.0/0', '::/0'); specify the exact authorized host, domain, URL, or CIDR.".to_string());
+        }
+        if trimmed.starts_with('/') {
+            return Err("ALLOW rules require a host, URL, domain, or CIDR (path-only patterns are only valid for DENY rules).".to_string());
+        }
+        if lower.contains("..") {
+            return Err("Scope pattern cannot contain '..' segments.".to_string());
+        }
+        // 1. Direct CIDR check (e.g. 169.254.0.0/16, 0.0.0.0/1, 100.64.0.0/10, fe80::/10)
+        if let Ok(net) = lower.parse::<IpNet>() {
+            net_intersects_forbidden_agent_allow(net)?;
+            return Ok(trimmed.to_string());
+        }
+        // 2. Direct IP literal check (including IPv4-mapped IPv6)
+        let bare_ip = lower.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare_ip.parse::<IpAddr>() {
+            if ip_is_forbidden_agent_allow(ip) {
+                return Err("Refusing cloud metadata, link-local, or unspecified IP in agent ALLOW scope rule.".to_string());
+            }
+            return Ok(trimmed.to_string());
+        }
+        // 3. URL / authority host extraction (resolves hex/decimal/octal IPv4 like 0xa9fea9fe & 2852039166!)
+        let synthetic_url = if lower.starts_with("http://") || lower.starts_with("https://") {
+            lower.clone()
+        } else {
+            format!("http://{lower}")
+        };
+        if let Ok(parsed) = Url::parse(&synthetic_url) {
+            if let Some(host) = parsed.host() {
+                match host {
+                    url::Host::Ipv4(v4) => {
+                        if ip_is_forbidden_agent_allow(IpAddr::V4(v4)) {
+                            return Err("Refusing cloud metadata, link-local, or unspecified IP in agent ALLOW scope rule.".to_string());
+                        }
+                    }
+                    url::Host::Ipv6(v6) => {
+                        if ip_is_forbidden_agent_allow(IpAddr::V6(v6)) {
+                            return Err("Refusing cloud metadata, link-local, or unspecified IPv6 in agent ALLOW scope rule.".to_string());
+                        }
+                    }
+                    url::Host::Domain(dom) => {
+                        let clean_dom = dom.trim_end_matches('.');
+                        if clean_dom.is_empty() || clean_dom == "*" || clean_dom == "*.*" {
+                            return Err("Refusing blanket wildcard host in agent ALLOW scope rule.".to_string());
+                        }
+                        if matches!(
+                            clean_dom,
+                            "metadata.google.internal"
+                                | "metadata.goog"
+                                | "metadata.azure.internal"
+                                | "instance-data"
+                        ) || clean_dom.ends_with(".metadata.google.internal")
+                        {
+                            return Err("Refusing cloud instance metadata hostname in agent ALLOW scope rule.".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if lower.contains("169.254.169.254")
+            || lower.contains("100.100.100.200")
+            || lower.contains("fd00:ec2::254")
+            || lower.contains("metadata.google.internal")
+        {
+            return Err("Refusing cloud instance metadata address in agent ALLOW scope rule.".to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves `host:port` via DNS and checks every resolved IP against enabled RoE DENY rules
+/// so DNS rebinding / alias hostnames cannot bypass IP/CIDR deny rules in scanners or headless browsers.
+/// Fails CLOSED on DNS timeout, resolution error, or empty address list whenever any non-path-only
+/// DENY rule is active.
+pub async fn enforce_dns_deny_scope(host: &str, port: u16, rules: &[ScopeRule]) -> Result<(), String> {
+    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    if clean_host.is_empty() {
+        return Err("Empty host rejected during DNS scope verification".to_string());
+    }
+    let has_host_or_ip_deny = rules
+        .iter()
+        .any(|r| r.enabled && r.mode == "deny" && !r.pattern.trim().starts_with('/'));
+    if !has_host_or_ip_deny {
+        return Ok(());
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        return validate_resolved_ips_against_scope(&[ip], Some(port), rules);
+    }
+    let lookup_res = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::lookup_host((clean_host, port)),
+    )
+    .await;
+    match lookup_res {
+        Ok(Ok(addrs)) => {
+            let ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
+            if ips.is_empty() {
+                return Err(format!(
+                    "DNS lookup for '{clean_host}' returned no addresses while RoE deny rules are active (fail-closed)."
+                ));
+            }
+            validate_resolved_ips_against_scope(&ips, Some(port), rules)
+        }
+        Ok(Err(e)) => Err(format!(
+            "DNS lookup failed for '{clean_host}' while RoE deny rules are active (fail-closed): {e}"
+        )),
+        Err(_) => Err(format!(
+            "DNS lookup timed out for '{clean_host}' while RoE deny rules are active (fail-closed)."
+        )),
     }
 }
 

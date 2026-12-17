@@ -912,6 +912,10 @@ html[data-reduced-motion="true"] .tab-pin-hover {
   border-left: none;
 }
 
+.agent-stream-scroll {
+  overflow-anchor: none;
+}
+
 .agent-dock--harness-stage .agent-stream-scroll > * {
   width: 100%;
   max-width: min(calc(860px * var(--ui-zoom, 1)), 100%);
@@ -943,7 +947,8 @@ html[data-reduced-motion="true"] .tab-pin-hover {
   padding: 9px 11px 7px;
 }
 
-.agent-composer-card:focus-within {
+.agent-composer-card:focus-within,
+.agent-composer-card.drag-over {
   border-color: var(--accent-gold);
   box-shadow: 0 0 0 2px var(--accent-gold-wash);
 }
@@ -1036,6 +1041,12 @@ html[data-focus-rings="true"] .agent-composer-card:focus-within {
   background: color-mix(in srgb, var(--accent-gold) 18%, var(--bg-elevated));
   color: var(--ink-primary);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-gold) 52%, transparent);
+}
+
+html[data-theme="carbon-polar"] .mode-segmented-btn.active {
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1), inset 0 0 0 1px var(--border-strong);
 }
 
 @keyframes harnessSurfaceIn {
@@ -1854,6 +1865,12 @@ html[data-focus-rings="true"] .field-textarea[aria-invalid="true"]:focus {
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   color: var(--accent-gold);
+}
+
+html[data-theme="carbon-polar"] .inline-code {
+  background: color-mix(in srgb, var(--bg-elevated) 85%, #cbd5e1);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
 }
 
 .md-blockquote {
@@ -2909,7 +2926,7 @@ html[data-reduced-motion="true"] .runtime-pill-active {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
-  opacity: 0.25;
+  opacity: 0;
   transition: opacity 120ms ease;
 }
 

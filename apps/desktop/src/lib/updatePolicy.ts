@@ -72,6 +72,12 @@ export function normalizeSemver(raw: unknown): string | null {
   return p.pre ? `${core}-${p.pre.join(".")}` : core;
 }
 
+export function isPrereleaseSemver(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const p = parseSemver(raw);
+  return Boolean(p && p.pre && p.pre.length > 0);
+}
+
 export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
   const pa = parseSemver(a);
   const pb = parseSemver(b);

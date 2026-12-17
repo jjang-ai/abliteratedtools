@@ -128,11 +128,18 @@ pub fn validate_network_scanner_target(raw: &str) -> Result<(Url, String), Strin
     let default_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
         ""
     } else {
-        let host_part = lower
-            .trim_start_matches('[')
-            .split([']', ':', '/'])
-            .next()
-            .unwrap_or("");
+        let is_bare_v6_loopback = target_clean
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        let host_part = if is_bare_v6_loopback || lower.starts_with("[::1]") {
+            "::1"
+        } else {
+            lower
+                .trim_start_matches('[')
+                .split([']', ':', '/'])
+                .next()
+                .unwrap_or("")
+        };
         let is_local = matches!(host_part, "localhost" | "127.0.0.1" | "::1")
             || host_part.ends_with(".local")
             || host_part.ends_with(".localhost");
@@ -299,6 +306,19 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 error: Some(format!("Out of RoE scope: {}", decision.reason)),
             };
         }
+        let probe_port = parsed.port_or_known_default().unwrap_or(80);
+        if let Err(dns_err) = crate::scope::enforce_dns_deny_scope(&host, probe_port, &req.scope_rules).await {
+            return ScannerRunResult {
+                ok: false,
+                blocked_by_scope: true,
+                tool_id: req.tool_id,
+                command_preview: format!("BLOCKED by DNS RoE Scope Check ({dns_err})"),
+                duration_ms: started.elapsed().as_millis() as u64,
+                rows: Vec::new(),
+                raw_summary: dns_err.clone(),
+                error: Some(format!("Out of RoE scope: {dns_err}")),
+            };
+        }
         validated_url = Some(parsed);
         validated_host = Some(host);
     }
@@ -437,6 +457,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     for (k, v) in scrubbed_worker_env(req.scrub_env) {
         cmd.env(k, v);
     }
+    cmd.env("NO_COLOR", "1");
+    cmd.env("CLICOLOR", "0");
+    cmd.env("TERM", "dumb");
+    cmd.env("CI", "true");
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -513,8 +537,8 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         }
     };
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    let stdout = abliterated_platform::strip_ansi_escape_sequences(&String::from_utf8_lossy(&stdout_bytes));
+    let stderr = abliterated_platform::strip_ansi_escape_sequences(&String::from_utf8_lossy(&stderr_bytes));
 
     let rows = match req.tool_id.as_str() {
         "semgrep" => parse_semgrep_json(&stdout),
@@ -857,7 +881,7 @@ mod tests {
         assert_eq!(h_up, "127.0.0.1");
         let (u_v6, h_v6) = validate_network_scanner_target("::1").unwrap();
         assert_eq!(h_v6, "::1");
-        assert_eq!(u_v6.as_str(), "https://[::1]/");
+        assert_eq!(u_v6.as_str(), "http://[::1]/");
 
         let flood: String = (0..1200)
             .map(|i| format!(r#"{{"template-id":"t-{i}","info":{{"name":"N","severity":"low"}},"matched-at":"https://127.0.0.1/{i}"}}"#))
@@ -964,7 +988,7 @@ mod tests {
         assert!(!marker.exists(), "CWD decoy scanner binary must NEVER be executed");
         if find_binary("semgrep").is_none() {
             assert!(!res.ok);
-            assert!(res.error.unwrap_or_default().contains("trusted absolute PATH"));
+            assert!(res.error.unwrap_or_default().contains("trusted PATH"));
         }
         let _ = std::fs::remove_dir_all(&dir);
 

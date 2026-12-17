@@ -130,6 +130,7 @@ const EXPLICIT_REASONING_TAG_PAIRS: &[(&str, &str)] = &[
     ("<|channel>thought\n", "<channel|>"),
     ("<|channel>thought\r\n", "<channel|>"),
     ("<|channel>thought", "<channel|>"),
+    ("<|channel|>analysis<|message|>", "<|end|>"),
     ("<seed:think>", "</seed:think>"),
     ("<reasoning>", "</reasoning>"),
     ("<｜begin▁of▁thought｜>", "<｜end▁of▁thought｜>"),
@@ -151,6 +152,23 @@ const PREFILLED_REASONING_TAG_PAIRS: &[(&str, &str)] = &[
     ("<|begin_of_thought|>", "<|end_of_thought|>"),
 ];
 
+/// Strips gateway-leaked namespace prefixes (`functions.`, `function.`, `default_api:`, `call:`,
+/// `tools.`) and trailing call-index suffixes (`:0`, `:1`) from raw tool names.
+fn strip_tool_name_namespace(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in ["functions.", "function.", "default_api:", "call:", "tools."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    if let Some((head, tail)) = s.rsplit_once(':') {
+        if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            s = head.trim();
+        }
+    }
+    s
+}
+
 /// Maps common open-weight / RL-prior tool-name aliases (e.g. `bash`, `read_file`, `str_replace`,
 /// `grep`, `glob`, `ls`, `todo_write`) onto canonical `abliterated.tools` tool names whenever the
 /// canonical target exists in `known_tools`. Never unlocks a disabled or read-only-forbidden tool.
@@ -162,7 +180,14 @@ pub fn resolve_tool_alias(raw_name: &str, known_tools: &HashSet<String>) -> Opti
     if known_tools.contains(trimmed) {
         return Some(trimmed.to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let normalized = strip_tool_name_namespace(trimmed);
+    if normalized.is_empty() {
+        return None;
+    }
+    if known_tools.contains(normalized) {
+        return Some(normalized.to_string());
+    }
+    let lower = normalized.to_ascii_lowercase();
     if known_tools.contains(&lower) {
         return Some(lower);
     }
@@ -185,6 +210,9 @@ pub fn resolve_tool_alias(raw_name: &str, known_tools: &HashSet<String>) -> Opti
         "mkdir" | "create_dir" | "make_dir" => Some("fs_create_dir"),
         "mv" | "move_file" | "rename_file" => Some("fs_move_file"),
         "rm" | "remove_file" | "delete_file" => Some("fs_delete_file"),
+        "symbols" | "outline" | "code_symbols" | "document_symbols" => Some("workspace_symbols"),
+        "references" | "find_refs" => Some("find_references"),
+        "git_history" => Some("git_log"),
         "todo_write" | "todowrite" | "write_todos" | "update_plan" | "todo_plan" | "todo" => {
             Some("agent_todo_plan")
         }
@@ -203,26 +231,49 @@ pub fn resolve_tool_alias(raw_name: &str, known_tools: &HashSet<String>) -> Opti
         .map(String::from)
 }
 
+/// Shared canonical table of strict open-weight inline tool-call openers used by BOTH
+/// `has_unrecovered_inline_tool_markup` and `strip_unclosed_inline_tool_markup` so recovery
+/// detection and visible-chat scrubbing never diverge.
+const UNCLOSED_TOOL_MARKUP_MARKERS: &[&str] = &[
+    "<tool_call>",
+    "<tool_calls>",
+    "<seed:tool_call>",
+    "<function_call>",
+    "<minimax:tool_call>",
+    "<minimax:tool_calls>",
+    "<｜DSML｜tool_calls>",
+    "<|DSML|tool_calls>",
+    "<||DSML||tool_calls>",
+    "<｜DSML｜function_calls>",
+    "<|DSML|function_calls>",
+    "<||DSML||function_calls>",
+    "<｜DSML｜invoke ",
+    "<|DSML|invoke ",
+    "<||DSML||invoke ",
+    "<|tool_calls_section_begin|>",
+    "<｜tool_calls_section_begin｜>",
+    "<｜tool▁calls▁section▁begin｜>",
+    "<|tool_call_begin|>",
+    "<｜tool_call_begin｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁calls▁begin｜>",
+    "<|tool_calls_begin|>",
+    "<|call:",
+    "<|channel|>commentary",
+    "[TOOL_CALLS]",
+    "[TOOL_CALL]",
+    "<|python_tag|>",
+    "<|tool_call|>",
+    "<function=",
+    "<invoke name=",
+];
+
 /// Strips unclosed/truncated inline open-weight tool-call markup from visible text when a turn
-/// hits `finish_reason: "length"` / `max_tokens` mid-tool-call.
+/// hits `finish_reason: "length"` / `max_tokens` mid-tool-call or during syntax recovery.
 pub fn strip_unclosed_inline_tool_markup(text: &str) -> String {
     let code_ranges = compute_code_ranges(text);
-    const TOOL_OPENERS: &[&str] = &[
-        "<tool_call>",
-        "<|tool_calls_section_begin|>",
-        "<|tool_call_begin|>",
-        "<｜DSML｜function_calls>",
-        "<|DSML|function_calls>",
-        "<||DSML||function_calls>",
-        "<minimax:tool_call>",
-        "[TOOL_CALLS]",
-        "<|call:default_api:",
-        "<|call>",
-        "<function=",
-        "<function_call>",
-    ];
     let mut earliest: Option<usize> = None;
-    for opener in TOOL_OPENERS {
+    for opener in UNCLOSED_TOOL_MARKUP_MARKERS {
         let mut scan = 0usize;
         while let Some(rel) = text[scan..].find(opener) {
             let abs = scan + rel;
@@ -287,8 +338,9 @@ pub fn normalize_open_weight_output_with_schemas(
     };
 
     if known_tools.is_empty() {
+        let scrubbed = strip_harmony_and_leaked_eos_tokens(&after_think);
         return NormalizedOpenWeightOutput {
-            cleaned_text: after_think,
+            cleaned_text: scrubbed,
             extracted_reasoning,
             recovered_calls: Vec::new(),
             parser_used: None,
@@ -297,13 +349,27 @@ pub fn normalize_open_weight_output_with_schemas(
 
     let code_ranges = compute_code_ranges(&after_think);
 
+    // 0. GPT-OSS Harmony (`<|channel|>commentary to=functions.NAME ...<|message|>{...}<|call|>`)
+    if let Some((cleaned, calls)) =
+        try_extract_harmony_calls(&after_think, &code_ranges, known_tools)
+    {
+        if !calls.is_empty() {
+            return NormalizedOpenWeightOutput {
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
+                extracted_reasoning,
+                recovered_calls: calls,
+                parser_used: Some("harmony"),
+            };
+        }
+    }
+
     // 1. DeepSeek V3.2 / V4 DSML (`<｜DSML｜tool_calls>...` or standalone `<｜DSML｜invoke ...>`)
     if let Some((cleaned, calls)) =
         try_extract_dsml_calls(&after_think, &code_ranges, known_tools, param_schemas)
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("dsml"),
@@ -317,7 +383,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("kimi"),
@@ -331,7 +397,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("deepseek-v3"),
@@ -345,7 +411,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("minimax"),
@@ -359,7 +425,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("qwen-xml"),
@@ -373,7 +439,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("glm"),
@@ -387,7 +453,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("mistral"),
@@ -401,7 +467,7 @@ pub fn normalize_open_weight_output_with_schemas(
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("llama-python-tag"),
@@ -409,13 +475,13 @@ pub fn normalize_open_weight_output_with_schemas(
         }
     }
 
-    // 9. Gemma 4 native `<|call:default_api:tool_name{k:<|"|>v<|"|>}|>` / `<|call:tool_name{...}|>`
+    // 9. Gemma 4 native `<|call:default_api:tool_name{k:<|"|>v<|"|>}<call|>` / `<|call:tool_name{...}|>`
     if let Some((cleaned, calls)) =
         try_extract_gemma4_calls(&after_think, &code_ranges, known_tools)
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("gemma4"),
@@ -423,13 +489,13 @@ pub fn normalize_open_weight_output_with_schemas(
         }
     }
 
-    // 10. Qwen2.5 / Qwen3 JSON / Hermes / Seed / MiMo / Nemotron (`<tool_call>{...}</tool_call>`)
+    // 10. Qwen2.5 / Qwen3 JSON / Hermes / Seed / Ling / MiMo / Nemotron (`<tool_call>`, `<seed:tool_call>`, `<function_call>`)
     if let Some((cleaned, calls)) =
         try_extract_xml_json_tool_calls(&after_think, &code_ranges, known_tools)
     {
         if !calls.is_empty() {
             return NormalizedOpenWeightOutput {
-                cleaned_text: cleaned,
+                cleaned_text: strip_harmony_and_leaked_eos_tokens(&cleaned),
                 extracted_reasoning,
                 recovered_calls: calls,
                 parser_used: Some("xml-tool-call"),
@@ -438,7 +504,7 @@ pub fn normalize_open_weight_output_with_schemas(
     }
 
     NormalizedOpenWeightOutput {
-        cleaned_text: after_think,
+        cleaned_text: strip_harmony_and_leaked_eos_tokens(&after_think),
         extracted_reasoning,
         recovered_calls: Vec::new(),
         parser_used: None,
@@ -448,6 +514,8 @@ pub fn normalize_open_weight_output_with_schemas(
 const INLINE_TOOL_OPEN_MARKERS: &[&str] = &[
     "<tool_call>",
     "<tool_calls>",
+    "<seed:tool_call>",
+    "<function_call>",
     "<minimax:tool_call>",
     "<minimax:tool_calls>",
     "<｜DSML｜tool_calls>",
@@ -468,6 +536,7 @@ const INLINE_TOOL_OPEN_MARKERS: &[&str] = &[
     "<｜tool▁calls▁begin｜>",
     "<|tool_calls_begin|>",
     "<|call:",
+    "<|channel|>commentary",
     "[TOOL_CALLS]",
     "[TOOL_CALL]",
     "<|python_tag|>",
@@ -481,38 +550,8 @@ const INLINE_TOOL_OPEN_MARKERS: &[&str] = &[
 /// Used by the autonomous harness to trigger a clean self-repair round instead of exiting with
 /// broken raw XML/token markup dumped into the chat.
 pub fn has_unrecovered_inline_tool_markup(raw_text: &str) -> bool {
-    const STRICT_MARKERS: &[&str] = &[
-        "<tool_call>",
-        "<tool_calls>",
-        "<minimax:tool_call>",
-        "<minimax:tool_calls>",
-        "<｜DSML｜tool_calls>",
-        "<|DSML|tool_calls>",
-        "<||DSML||tool_calls>",
-        "<｜DSML｜function_calls>",
-        "<|DSML|function_calls>",
-        "<||DSML||function_calls>",
-        "<｜DSML｜invoke ",
-        "<|DSML|invoke ",
-        "<||DSML||invoke ",
-        "<|tool_calls_section_begin|>",
-        "<｜tool_calls_section_begin｜>",
-        "<｜tool▁calls▁section▁begin｜>",
-        "<|tool_call_begin|>",
-        "<｜tool_call_begin｜>",
-        "<｜tool▁call▁begin｜>",
-        "<｜tool▁calls▁begin｜>",
-        "<|tool_calls_begin|>",
-        "<|call:",
-        "[TOOL_CALLS]",
-        "[TOOL_CALL]",
-        "<|python_tag|>",
-        "<|tool_call|>",
-        "<function=",
-        "<invoke name=",
-    ];
     let code_ranges = compute_code_ranges(raw_text);
-    for &marker in STRICT_MARKERS {
+    for &marker in UNCLOSED_TOOL_MARKUP_MARKERS {
         let mut scan = 0usize;
         while let Some(rel) = raw_text[scan..].find(marker) {
             let abs = scan + rel;
@@ -575,7 +614,10 @@ fn compute_inline_tool_envelope_ranges(
         (&["<minimax:tool_calls>"], &["</minimax:tool_calls>"]),
         (&["<tool_calls>"], &["</tool_calls>"]),
         (&["<tool_call>"], &["</tool_call>"]),
+        (&["<seed:tool_call>"], &["</seed:tool_call>"]),
+        (&["<function_call>"], &["</function_call>"]),
         (&["<|tool_call|>"], &["<|tool_call_end|>", "</|tool_call|>"]),
+        (&["<|channel|>commentary"], &["<|call|>", "<|end|>"]),
         (&["[TOOL_CALL]"], &["[/TOOL_CALL]"]),
         (&["<function="], &["</function>"]),
         (&["<invoke "], &["</invoke>"]),
@@ -603,7 +645,7 @@ fn compute_inline_tool_envelope_ranges(
             }
         }
     }
-    // Gemma 4 `<|call:tool{...}|>` spans require string-aware scanning because `<|"|>` ends with `|>`.
+    // Gemma 4 `<|call:tool{...}<call|>` / `<|call:tool{...}|>` spans require string-aware scanning because `<|"|>` ends with `|>`.
     {
         let mut cursor = 0usize;
         while cursor < text.len() {
@@ -618,17 +660,27 @@ fn compute_inline_tool_envelope_ranges(
             }
             if let Some(rel_brace) = text[body_start..].find('{') {
                 let brace_pos = body_start + rel_brace;
-                if let Some((_, after_obj)) = parse_gemma4_object(text, brace_pos, 0) {
-                    let close_pos = skip_ws_idx(text, after_obj);
-                    if text[close_pos..].starts_with("|>") {
-                        let end = close_pos + 2;
-                        spans.push((start, end));
-                        cursor = end;
-                        continue;
+                let header = &text[body_start..brace_pos];
+                if is_valid_gemma4_tool_header(header) {
+                    if let Some((_, after_obj)) = parse_gemma4_object(text, brace_pos, 0) {
+                        let close_pos = skip_ws_idx(text, after_obj);
+                        let close_len = if text[close_pos..].starts_with("<call|>") {
+                            Some("<call|>".len())
+                        } else if text[close_pos..].starts_with("|>") {
+                            Some("|>".len())
+                        } else {
+                            None
+                        };
+                        if let Some(clen) = close_len {
+                            let end = close_pos + clen;
+                            spans.push((start, end));
+                            cursor = end;
+                            continue;
+                        }
                     }
                 }
             }
-            // Fallback for truncated or unclosed Gemma 4 call: skip paired `<|"|>` literals until closing `|>` or EOF.
+            // Fallback for truncated or unclosed Gemma 4 call: skip paired `<|"|>` literals until `<call|>`/`|>` or EOF.
             let mut i = body_start;
             let mut in_gemma_str = false;
             let mut found_end = None;
@@ -638,9 +690,15 @@ fn compute_inline_tool_envelope_ranges(
                     i += GEMMA4_STR_DELIM.len();
                     continue;
                 }
-                if !in_gemma_str && text[i..].starts_with("|>") {
-                    found_end = Some(i + 2);
-                    break;
+                if !in_gemma_str {
+                    if text[i..].starts_with("<call|>") {
+                        found_end = Some(i + "<call|>".len());
+                        break;
+                    }
+                    if text[i..].starts_with("|>") {
+                        found_end = Some(i + 2);
+                        break;
+                    }
                 }
                 let ch = text[i..].chars().next().unwrap();
                 i += ch.len_utf8();
@@ -694,19 +752,72 @@ fn ranges_intersect(ranges: &[(usize, usize)], span_start: usize, span_end: usiz
     ranges[idx - 1].1 > span_start
 }
 
+fn find_unquoted_close_tag(haystack: &str, close_tag: &str) -> Option<usize> {
+    let code_ranges = compute_code_ranges(haystack);
+    let mut scan = 0usize;
+    while let Some(rel) = haystack[scan..].find(close_tag) {
+        let abs = scan + rel;
+        if !is_in_ranges(&code_ranges, abs) && !is_immediately_quoted(haystack, abs, close_tag.len()) {
+            return Some(abs);
+        }
+        scan = abs + close_tag.len();
+    }
+    None
+}
+
+fn find_earliest_unquoted_tool_opener(haystack: &str) -> Option<usize> {
+    let code_ranges = compute_code_ranges(haystack);
+    let mut earliest: Option<usize> = None;
+    for &marker in INLINE_TOOL_OPEN_MARKERS {
+        let mut scan = 0usize;
+        while let Some(rel) = haystack[scan..].find(marker) {
+            let abs = scan + rel;
+            if !is_in_ranges(&code_ranges, abs) && !is_immediately_quoted(haystack, abs, marker.len()) {
+                if earliest.is_none_or(|best| abs < best) {
+                    earliest = Some(abs);
+                }
+                break;
+            }
+            scan = abs + marker.len();
+        }
+    }
+    earliest
+}
+
+/// Guards Case 2 pre-filled `</think>` detection against amputating ordinary prose that mentions
+/// an unbackticked closing tag mid-sentence (e.g., `"Check the closing </think> tag in the parser"`).
+fn is_mid_sentence_prose_mention(prefix: &str, after_close: &str) -> bool {
+    let line_before = prefix.rsplit('\n').next().unwrap_or(prefix);
+    let line_after = after_close.split('\n').next().unwrap_or(after_close);
+    let has_inline_prose_before = !line_before.trim().is_empty()
+        && line_before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c == ' ' || c == '\t');
+    let after_trimmed = line_after.trim_start();
+    let followed_by_inline_prose = after_trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && !INLINE_TOOL_OPEN_MARKERS
+            .iter()
+            .any(|m| after_trimmed.starts_with(m));
+    has_inline_prose_before && followed_by_inline_prose
+}
+
 fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
     let mut current = raw;
     let mut collected_parts: Vec<String> = Vec::new();
 
     // Case 1: One or more explicit leading `<think>...</think>`, `<thought>...</thought>`,
-    // `<seed:think>...</seed:think>`, `<reasoning>...</reasoning>`, etc.
+    // `<|channel|>analysis<|message|>...<|end|>`, `<seed:think>...</seed:think>`, etc.
     let mut stripped_prefix = false;
     loop {
         let trimmed = current.trim_start();
         let mut matched_pair = None;
         for &(open_tag, close_tag) in EXPLICIT_REASONING_TAG_PAIRS {
             if let Some(after_open) = trimmed.strip_prefix(open_tag) {
-                if let Some(close_idx) = after_open.find(close_tag) {
+                if let Some(close_idx) = find_unquoted_close_tag(after_open, close_tag) {
                     let piece = after_open[..close_idx].trim();
                     if !piece.is_empty() {
                         collected_parts.push(piece.to_string());
@@ -717,13 +828,22 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
                     matched_pair = Some(());
                     break;
                 } else {
-                    // Unclosed leading reasoning tag (e.g. hit `max_tokens` mid-thought): extract
-                    // to EOF into reasoning trace instead of leaking raw `<think>...` into chat!
-                    let piece = after_open.trim();
-                    if !piece.is_empty() {
-                        collected_parts.push(piece.to_string());
+                    // Unclosed leading reasoning tag (e.g. hit `max_tokens` mid-thought or model
+                    // forgot `</think>` before emitting a tool call): stop before the earliest
+                    // unquoted inline tool opener so tool calls are never swallowed!
+                    if let Some(tool_pos) = find_earliest_unquoted_tool_opener(after_open) {
+                        let piece = after_open[..tool_pos].trim();
+                        if !piece.is_empty() {
+                            collected_parts.push(piece.to_string());
+                        }
+                        current = &after_open[tool_pos..];
+                    } else {
+                        let piece = after_open.trim();
+                        if !piece.is_empty() {
+                            collected_parts.push(piece.to_string());
+                        }
+                        current = "";
                     }
-                    current = "";
                     stripped_prefix = true;
                     matched_pair = Some(());
                     break;
@@ -740,7 +860,8 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
 
     // Case 2: Pre-filled `<think>` completion quirk (`minimax_m2_append_think`, Qwen3/4,
     // Kimi K2.5/3, GLM-4.7/5, DeepSeek R1/V4 chat templates ending prompt with `<think>\n`).
-    // Strictly rejected if any inline tool-call block already opened before `close_pos` (`OWP-H2`).
+    // Strictly rejected if any inline tool-call block already opened before `close_pos` (`OWP-H2`)
+    // or if `close_tag` is mentioned inline mid-sentence in regular prose.
     if collected_parts.is_empty() && !stripped_prefix {
         let mut earliest: Option<(usize, &str, &str)> = None;
         for &(open_tag, close_tag) in PREFILLED_REASONING_TAG_PAIRS {
@@ -758,6 +879,7 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
                 && !is_in_ranges(&tool_ranges, close_pos)
                 && !has_unquoted_tool_open_before(current, close_pos, &code_ranges)
                 && !is_immediately_quoted(current, close_pos, close_tag.len())
+                && !is_mid_sentence_prose_mention(prefix, after_close)
             {
                 let piece = prefix.trim();
                 if !piece.is_empty() {
@@ -772,7 +894,7 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
     }
 
     // Case 3: Interleaved non-fenced `<think>...</think>`, `<thought>...</thought>`,
-    // `<reasoning>...</reasoning>`, or `<seed:think>...</seed:think>`
+    // `<|channel|>analysis<|message|>...<|end|>`, `<reasoning>...</reasoning>`, or `<seed:think>`
     // emitted mid-turn outside code fences and outside inline tool envelopes (`OWP-H2`).
     let mut removed_interleaved: Vec<(usize, usize)> = Vec::new();
     let mut scan = 0usize;
@@ -786,6 +908,7 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
             ("<reasoning>", "</reasoning>"),
             ("<|thought|>", "<|/thought|>"),
             ("<|channel>thought", "<channel|>"),
+            ("<|channel|>analysis<|message|>", "<|end|>"),
             ("<seed:think>", "</seed:think>"),
             ("<｜begin▁of▁thought｜>", "<｜end▁of▁thought｜>"),
             ("<|begin_of_thought|>", "<|end_of_thought|>"),
@@ -808,7 +931,20 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
             scan = body_start;
             continue;
         }
-        let Some(rel_close) = current[body_start..].find(close_tag) else {
+        // Advance past any close_tag occurrences inside code spans or quotes.
+        let mut close_search = body_start;
+        let mut matched_body_end: Option<usize> = None;
+        while let Some(rel_close) = current[close_search..].find(close_tag) {
+            let cand = close_search + rel_close;
+            if !is_in_ranges(&code_ranges, cand)
+                && !is_immediately_quoted(current, cand, close_tag.len())
+            {
+                matched_body_end = Some(cand);
+                break;
+            }
+            close_search = cand + close_tag.len();
+        }
+        let Some(body_end) = matched_body_end else {
             // Unclosed mid-turn reasoning block (e.g. truncated at `max_tokens` mid-thought):
             // only strip to EOF if no inline tool envelope sits after it.
             if !ranges_intersect(&tool_ranges, open_pos, current.len()) {
@@ -822,9 +958,8 @@ fn extract_inline_reasoning_blocks(raw: &str) -> (String, Option<String>) {
             scan = body_start;
             continue;
         };
-        let body_end = body_start + rel_close;
         let close_end = body_end + close_tag.len();
-        if is_in_ranges(&code_ranges, body_end) || ranges_intersect(&tool_ranges, open_pos, close_end) {
+        if ranges_intersect(&tool_ranges, open_pos, close_end) {
             scan = body_start;
             continue;
         }
@@ -1575,11 +1710,49 @@ fn try_extract_deepseek_v3_token_calls(
     code_ranges: &[(usize, usize)],
     known_tools: &HashSet<String>,
 ) -> Option<(String, Vec<RecoveredInlineToolCall>)> {
-    const V3_OPEN: &[&str] = &["<｜tool▁calls▁begin｜>", "<|tool_calls_begin|>"];
-    const V3_CLOSE: &[&str] = &["<｜tool▁calls▁end｜>", "<|tool_calls_end|>"];
-    const V3_CALL_OPEN: &[&str] = &["<｜tool▁call▁begin｜>", "<|tool_call_begin|>"];
-    const V3_CALL_CLOSE: &[&str] = &["<｜tool▁call▁end｜>", "<|tool_call_end|>"];
-    const V3_SEP: &[&str] = &["<｜tool▁sep｜>", "<|tool_sep|>"];
+    const V3_OPEN: &[&str] = &["<｜tool▁calls▁begin｜>", "<｜tool_calls_begin｜>", "<|tool_calls_begin|>"];
+    const V3_CLOSE: &[&str] = &["<｜tool▁calls▁end｜>", "<｜tool_calls_end｜>", "<|tool_calls_end|>"];
+    const V3_CALL_OPEN: &[&str] = &["<｜tool▁call▁begin｜>", "<｜tool_call_begin｜>", "<|tool_call_begin|>"];
+    const V3_CALL_CLOSE: &[&str] = &["<｜tool▁call▁end｜>", "<｜tool_call_end｜>", "<|tool_call_end|>"];
+    const V3_SEP: &[&str] = &["<｜tool▁sep｜>", "<｜tool_sep｜>", "<|tool_sep|>"];
+
+    let parse_single_v3_call = |call_body: &str| -> Option<RecoveredInlineToolCall> {
+        // DeepSeek V3.1 format: `<｜tool▁call▁begin｜>TOOL_NAME<｜tool▁sep｜>{JSON}<｜tool▁call▁end｜>`
+        // DeepSeek V3.0 format: `<｜tool▁call▁begin｜>function<｜tool▁sep｜>TOOL_NAME\n{JSON}<｜tool▁call▁end｜>`
+        let (resolved_name, raw_json_region) =
+            if let Some((sep_pos, sep_tag)) = find_first_any(call_body, V3_SEP) {
+                let before_sep = call_body[..sep_pos].trim();
+                let after_sep = call_body[sep_pos + sep_tag.len()..].trim();
+                if let Some(resolved) = resolve_tool_alias(before_sep, known_tools) {
+                    (resolved, after_sep)
+                } else {
+                    let first_line = after_sep.lines().next()?;
+                    let resolved = resolve_tool_alias(first_line.trim(), known_tools)?;
+                    (resolved, after_sep[first_line.len()..].trim())
+                }
+            } else {
+                let trimmed = call_body.trim();
+                let first_line = trimmed.lines().next()?;
+                let resolved = resolve_tool_alias(first_line.trim(), known_tools)?;
+                (resolved, trimmed[first_line.len()..].trim())
+            };
+
+        let json_str = strip_optional_json_code_fence(raw_json_region);
+        let parsed_obj = if json_str.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str::<Value>(json_str)
+                .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(json_str)))
+            {
+                Ok(v) if v.is_object() => v,
+                _ => return None,
+            }
+        };
+        Some(RecoveredInlineToolCall {
+            name: resolved_name,
+            arguments_json: parsed_obj.to_string(),
+        })
+    };
 
     let mut calls = Vec::new();
     let mut removed_spans: Vec<(usize, usize)> = Vec::new();
@@ -1615,54 +1788,39 @@ fn try_extract_deepseek_v3_token_calls(
             };
             let call_body = &inner[call_body_start..call_body_end];
             cursor = next_cursor;
-
-            // DeepSeek V3.1 format: `<｜tool▁call▁begin｜>TOOL_NAME<｜tool▁sep｜>{JSON}<｜tool▁call▁end｜>`
-            // DeepSeek V3.0 format: `<｜tool▁call▁begin｜>function<｜tool▁sep｜>TOOL_NAME\n{JSON}<｜tool▁call▁end｜>`
-            let (resolved_name, raw_json_region) =
-                if let Some((sep_pos, sep_tag)) = find_first_any(call_body, V3_SEP) {
-                    let before_sep = call_body[..sep_pos].trim();
-                    let after_sep = call_body[sep_pos + sep_tag.len()..].trim();
-                    if let Some(resolved) = resolve_tool_alias(before_sep, known_tools) {
-                        (resolved, after_sep)
-                    } else {
-                        let Some(first_line) = after_sep.lines().next() else {
-                            continue;
-                        };
-                        let Some(resolved) = resolve_tool_alias(first_line.trim(), known_tools) else {
-                            continue;
-                        };
-                        (resolved, after_sep[first_line.len()..].trim())
-                    }
-                } else {
-                    let trimmed = call_body.trim();
-                    let Some(first_line) = trimmed.lines().next() else {
-                        continue;
-                    };
-                    let Some(resolved) = resolve_tool_alias(first_line.trim(), known_tools) else {
-                        continue;
-                    };
-                    (resolved, trimmed[first_line.len()..].trim())
-                };
-
-            let json_str = strip_optional_json_code_fence(raw_json_region);
-            let parsed_obj = if json_str.is_empty() {
-                json!({})
-            } else {
-                match serde_json::from_str::<Value>(json_str)
-                    .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(json_str)))
-                {
-                    Ok(v) if v.is_object() => v,
-                    _ => continue,
-                }
-            };
-            calls.push(RecoveredInlineToolCall {
-                name: resolved_name,
-                arguments_json: parsed_obj.to_string(),
-            });
-            block_had_call = true;
+            if let Some(call) = parse_single_v3_call(call_body) {
+                calls.push(call);
+                block_had_call = true;
+            }
         }
         if block_had_call {
             removed_spans.push((b_start, b_end));
+        }
+    }
+
+    // Fallback: standalone `<｜tool▁call▁begin｜>...<｜tool▁call▁end｜>` when gateway stripped the outer wrapper.
+    if calls.is_empty() {
+        let mut cursor = 0usize;
+        while cursor < text.len() && calls.len() < MAX_RECOVERED_CALLS_PER_ROUND {
+            let Some((rel_co, co_tag)) = find_first_any(&text[cursor..], V3_CALL_OPEN) else {
+                break;
+            };
+            let call_start = cursor + rel_co;
+            let call_body_start = call_start + co_tag.len();
+            if is_in_ranges(code_ranges, call_start) {
+                cursor = call_body_start;
+                continue;
+            }
+            let Some((call_body_end, call_end)) =
+                find_matching_block_end(text, call_body_start, V3_CALL_OPEN, V3_CALL_CLOSE)
+            else {
+                break;
+            };
+            cursor = call_end;
+            if let Some(call) = parse_single_v3_call(&text[call_body_start..call_body_end]) {
+                calls.push(call);
+                removed_spans.push((call_start, call_end));
+            }
         }
     }
 
@@ -1938,17 +2096,23 @@ fn try_extract_qwen_xml_calls(
     let mut calls = Vec::new();
     let mut removed_spans: Vec<(usize, usize)> = Vec::new();
 
-    // Variant A: Wrapped inside `<tool_call>...</tool_call>`
-    if text.contains("<tool_call>") {
-        let open_slice = ["<tool_call>"];
-        let close_slice = ["</tool_call>"];
+    // Variant A: Wrapped inside `<tool_call>...</tool_call>` or `<seed:tool_call>...</seed:tool_call>`
+    for &(open_tag, close_tag) in &[
+        ("<tool_call>", "</tool_call>"),
+        ("<seed:tool_call>", "</seed:tool_call>"),
+    ] {
+        if !text.contains(open_tag) {
+            continue;
+        }
+        let open_slice = [open_tag];
+        let close_slice = [close_tag];
         let mut cursor = 0usize;
         while cursor < text.len() && calls.len() < MAX_RECOVERED_CALLS_PER_ROUND {
-            let Some(rel_open) = text[cursor..].find("<tool_call>") else {
+            let Some(rel_open) = text[cursor..].find(open_tag) else {
                 break;
             };
             let b_start = cursor + rel_open;
-            let body_start = b_start + "<tool_call>".len();
+            let body_start = b_start + open_tag.len();
             if is_in_ranges(code_ranges, b_start) {
                 cursor = body_start;
                 continue;
@@ -1973,7 +2137,7 @@ fn try_extract_qwen_xml_calls(
         }
     }
 
-    // Variant B: Standalone `<function=NAME>...</function>` without outer `<tool_call>`
+    // Variant B: Standalone `<function=NAME>...</function>` or self-closing `<function=NAME/>` without outer wrapper
     if calls.is_empty() {
         let mut cursor = 0usize;
         while cursor < text.len() && calls.len() < MAX_RECOVERED_CALLS_PER_ROUND {
@@ -1989,11 +2153,26 @@ fn try_extract_qwen_xml_calls(
             let Some(rel_gt) = text[name_start..].find('>') else {
                 break;
             };
-            let raw_name = text[name_start..name_start + rel_gt]
+            let header_raw = &text[name_start..name_start + rel_gt];
+            let self_closing = header_raw.trim_end().ends_with('/');
+            let raw_name = header_raw
+                .trim()
+                .trim_end_matches('/')
                 .trim()
                 .trim_matches('"')
                 .trim_matches('\'');
             let body_start = name_start + rel_gt + 1;
+            if self_closing {
+                cursor = body_start;
+                if let Some(resolved_name) = resolve_tool_alias(raw_name, known_tools) {
+                    calls.push(RecoveredInlineToolCall {
+                        name: resolved_name,
+                        arguments_json: "{}".to_string(),
+                    });
+                    removed_spans.push((fn_start, body_start));
+                }
+                continue;
+            }
             let Some((body_end, fn_end)) =
                 find_matching_block_end(text, body_start, &["<function="], &["</function>"])
             else {
@@ -2037,11 +2216,25 @@ fn parse_qwen_functions_in_slice(
         let Some(rel_gt) = inner[name_start..].find('>') else {
             break;
         };
-        let raw_name = inner[name_start..name_start + rel_gt]
+        let header_raw = &inner[name_start..name_start + rel_gt];
+        let self_closing = header_raw.trim_end().ends_with('/');
+        let raw_name = header_raw
+            .trim()
+            .trim_end_matches('/')
             .trim()
             .trim_matches('"')
             .trim_matches('\'');
         let body_start = name_start + rel_gt + 1;
+        if self_closing {
+            cursor = body_start;
+            if let Some(resolved_name) = resolve_tool_alias(raw_name, known_tools) {
+                out.push(RecoveredInlineToolCall {
+                    name: resolved_name,
+                    arguments_json: "{}".to_string(),
+                });
+            }
+            continue;
+        }
         let Some((body_end, next_cursor)) =
             find_matching_block_end(inner, body_start, &["<function="], &["</function>"])
         else {
@@ -2231,18 +2424,23 @@ fn try_extract_mistral_calls(
         let ws_len = rest.len() - rest.trim_start().len();
         let trimmed_rest = &rest[ws_len..];
 
-        // Variant B: `[TOOL_CALLS] [{"name": "read_file", "arguments": {...}}]`
-        if trimmed_rest.starts_with('[') && !trimmed_rest.starts_with("[ARGS]") && !trimmed_rest.starts_with("[CALL_ID]") {
-            if let Some(arr_byte_len) = find_balanced_json_span(trimmed_rest, '[', ']') {
-                let arr_slice = &trimmed_rest[..arr_byte_len];
-                let end_pos = after_marker + ws_len + arr_byte_len;
-                let arr_calls = parse_json_tool_objects_or_lines(
-                    arr_slice,
+        // Variant B: `[TOOL_CALLS] [{"name": "read_file", "arguments": {...}}]` or single object `[TOOL_CALLS] {"name": ...}`
+        if (trimmed_rest.starts_with('[')
+            && !trimmed_rest.starts_with("[ARGS]")
+            && !trimmed_rest.starts_with("[CALL_ID]"))
+            || trimmed_rest.starts_with('{')
+        {
+            let (open_c, close_c) = if trimmed_rest.starts_with('[') { ('[', ']') } else { ('{', '}') };
+            if let Some(span_byte_len) = find_balanced_json_span(trimmed_rest, open_c, close_c) {
+                let slice = &trimmed_rest[..span_byte_len];
+                let end_pos = after_marker + ws_len + span_byte_len;
+                let parsed_calls = parse_json_tool_objects_or_lines(
+                    slice,
                     known_tools,
                     MAX_RECOVERED_CALLS_PER_ROUND - calls.len(),
                 );
-                if !arr_calls.is_empty() {
-                    calls.extend(arr_calls);
+                if !parsed_calls.is_empty() {
+                    calls.extend(parsed_calls);
                     removed_spans.push((marker_pos, end_pos));
                     cursor = end_pos;
                     continue;
@@ -2250,10 +2448,12 @@ fn try_extract_mistral_calls(
             }
         }
 
-        // Variant A (Devstral / Tekken): `[TOOL_CALLS]name[ARGS]{...}` or `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}`
+        // Variant A (Devstral / Tekken): `[TOOL_CALLS]name[ARGS]{...}`, `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}`,
+        // or compact Tekken `[TOOL_CALLS]name{...}` without `[ARGS]`.
         let next_marker_bound = rest.find(MISTRAL_MARKER).unwrap_or(rest.len());
-        if let Some(args_rel) = rest[..next_marker_bound].find("[ARGS]") {
-            let raw_header = rest[..args_rel].trim();
+        let region = &rest[..next_marker_bound];
+        if let Some(args_rel) = region.find("[ARGS]") {
+            let raw_header = region[..args_rel].trim();
             let raw_tool_name = raw_header
                 .split_once("[CALL_ID]")
                 .map(|(n, _)| n.trim())
@@ -2277,6 +2477,37 @@ fn try_extract_mistral_calls(
                             removed_spans.push((marker_pos, end_pos));
                             cursor = end_pos;
                             continue;
+                        }
+                    }
+                }
+            }
+        } else if let Some(brace_rel) = region.find('{') {
+            let raw_header = region[..brace_rel].trim();
+            let raw_tool_name = raw_header
+                .split_once("[CALL_ID]")
+                .map(|(n, _)| n.trim())
+                .unwrap_or(raw_header);
+            if !raw_tool_name.is_empty()
+                && !raw_tool_name.contains('\n')
+                && raw_tool_name.len() <= 128
+            {
+                if let Some(resolved_name) = resolve_tool_alias(raw_tool_name, known_tools) {
+                    let json_start_slice = &text[after_marker + brace_rel..];
+                    if let Some(obj_len) = find_balanced_json_span(json_start_slice, '{', '}') {
+                        let obj_str = &json_start_slice[..obj_len];
+                        if let Ok(parsed_obj) = serde_json::from_str::<Value>(obj_str)
+                            .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(obj_str)))
+                        {
+                            if parsed_obj.is_object() {
+                                let end_pos = after_marker + brace_rel + obj_len;
+                                calls.push(RecoveredInlineToolCall {
+                                    name: resolved_name,
+                                    arguments_json: parsed_obj.to_string(),
+                                });
+                                removed_spans.push((marker_pos, end_pos));
+                                cursor = end_pos;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2423,7 +2654,11 @@ fn parse_llama_pythonic_calls(
             break;
         };
         let fn_name = rest[..open_paren_rel].trim();
-        if fn_name.is_empty() || !fn_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if fn_name.is_empty()
+            || !fn_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
             break;
         }
         let paren_slice = &rest[open_paren_rel..];
@@ -2563,10 +2798,90 @@ fn parse_pythonic_value(v: &str, schema_ty: Option<&str>) -> Option<Value> {
     if let Ok(parsed) = serde_json::from_str::<Value>(v) {
         return Some(parsed);
     }
+    // Support nested Python literal dicts/lists (`{'a': True, 'b': ['x', None]}`)
+    if (v.starts_with('[') && v.ends_with(']')) || (v.starts_with('{') && v.ends_with('}')) {
+        if let Some(converted) = convert_python_literal_to_json(v) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&converted)
+                .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(&converted)))
+            {
+                return Some(parsed);
+            }
+        }
+    }
     if schema_ty == Some("string") {
         return Some(Value::String(v.to_string()));
     }
     None
+}
+
+/// Converts Python-literal syntax (`'single'`, `True`, `False`, `None`) into valid JSON while
+/// preserving string contents faithfully.
+fn convert_python_literal_to_json(src: &str) -> Option<String> {
+    let mut out = String::with_capacity(src.len() + 16);
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            out.push('"');
+            i += 1;
+            let mut esc = false;
+            while i < chars.len() {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    break;
+                }
+            }
+        } else if ch == '\'' {
+            i += 1;
+            let mut raw_inner = String::new();
+            let mut esc = false;
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                i += 1;
+                if esc {
+                    raw_inner.push('\\');
+                    raw_inner.push(c);
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '\'' {
+                    closed = true;
+                    break;
+                } else {
+                    raw_inner.push(c);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            let unescaped = unescape_single_quoted_python_str(&raw_inner);
+            out.push_str(&serde_json::to_string(&unescaped).ok()?);
+        } else if ch.is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            match ident.as_str() {
+                "True" => out.push_str("true"),
+                "False" => out.push_str("false"),
+                "None" => out.push_str("null"),
+                _ => out.push_str(&ident),
+            }
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 fn unescape_single_quoted_python_str(inner: &str) -> String {
@@ -2605,6 +2920,8 @@ fn try_extract_xml_json_tool_calls(
 ) -> Option<(String, Vec<RecoveredInlineToolCall>)> {
     const WRAPPERS: &[(&str, &str)] = &[
         ("<tool_call>", "</tool_call>"),
+        ("<seed:tool_call>", "</seed:tool_call>"),
+        ("<function_call>", "</function_call>"),
         ("<|tool_call|>", "<|tool_call_end|>"),
         ("<|tool_call|>", "</|tool_call|>"),
         ("[TOOL_CALL]", "[/TOOL_CALL]"),
@@ -2779,10 +3096,21 @@ fn collect_tool_calls_from_json_value(
 }
 
 // ============================================================================
-// 9. Gemma 4 Native (`<|call:default_api:tool_name{k:<|"|>v<|"|>}|>`)
+// 9. Gemma 4 Native (`<|call:default_api:tool_name{k:<|"|>v<|"|>}<call|>` / `|>`)
 // ============================================================================
 
 const GEMMA4_STR_DELIM: &str = "<|\"|>";
+
+fn is_valid_gemma4_tool_header(header: &str) -> bool {
+    let trimmed = header.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '-'))
+}
 
 fn try_extract_gemma4_calls(
     text: &str,
@@ -2811,6 +3139,10 @@ fn try_extract_gemma4_calls(
         };
         let brace_pos = name_start + rel_brace;
         let raw_header = text[name_start..brace_pos].trim();
+        if !is_valid_gemma4_tool_header(raw_header) {
+            cursor = name_start;
+            continue;
+        }
         let clean_name = raw_header
             .rsplit(':')
             .next()
@@ -2827,7 +3159,10 @@ fn try_extract_gemma4_calls(
         let rest_after = &text[after_obj..];
         let trimmed_ws_len = rest_after.len() - rest_after.trim_start().len();
         let close_pos = after_obj + trimmed_ws_len;
-        let Some(after_close) = text[close_pos..].strip_prefix("|>") else {
+        let Some(after_close) = text[close_pos..]
+            .strip_prefix("<call|>")
+            .or_else(|| text[close_pos..].strip_prefix("|>"))
+        else {
             cursor = after_obj;
             continue;
         };
@@ -2848,6 +3183,412 @@ fn try_extract_gemma4_calls(
         return None;
     }
     Some((splice_out_spans(text, &removed_spans), calls))
+}
+
+// ============================================================================
+// 10. GPT-OSS Harmony (`<|channel|>commentary to=functions.NAME ...<|message|>{...}<|call|>`)
+// ============================================================================
+
+fn try_extract_harmony_calls(
+    text: &str,
+    code_ranges: &[(usize, usize)],
+    known_tools: &HashSet<String>,
+) -> Option<(String, Vec<RecoveredInlineToolCall>)> {
+    const MARKER: &str = "<|channel|>commentary";
+    if !text.contains(MARKER) {
+        return None;
+    }
+    let mut calls = Vec::new();
+    let mut removed_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() && calls.len() < MAX_RECOVERED_CALLS_PER_ROUND {
+        let Some(rel_open) = text[cursor..].find(MARKER) else {
+            break;
+        };
+        let mut call_start = cursor + rel_open;
+        let after_marker = call_start + MARKER.len();
+        if is_in_ranges(code_ranges, call_start) {
+            cursor = after_marker;
+            continue;
+        }
+        // Include an immediately preceding `<|start|>assistant` prefix in the splice span if present.
+        if let Some(prefix_start) = text[..call_start].rfind("<|start|>assistant") {
+            if text[prefix_start + "<|start|>assistant".len()..call_start].trim().is_empty() {
+                call_start = prefix_start;
+            }
+        }
+        let Some(rel_msg) = text[after_marker..].find("<|message|>") else {
+            break;
+        };
+        let header = &text[after_marker..after_marker + rel_msg];
+        let msg_start = after_marker + rel_msg + "<|message|>".len();
+        let Some((rel_close, close_tag)) =
+            find_first_any(&text[msg_start..], &["<|call|>", "<|end|>", "<|return|>"])
+        else {
+            break;
+        };
+        let msg_end = msg_start + rel_close;
+        let call_end = msg_end + close_tag.len();
+        cursor = call_end;
+
+        let raw_target = header
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("to="))
+            .unwrap_or("")
+            .trim();
+        let Some(resolved_name) = resolve_tool_alias(raw_target, known_tools) else {
+            continue;
+        };
+        let body = strip_optional_json_code_fence(text[msg_start..msg_end].trim());
+        let parsed_obj = if body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str::<Value>(body)
+                .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(body)))
+            {
+                Ok(v) if v.is_object() => v,
+                _ => continue,
+            }
+        };
+        calls.push(RecoveredInlineToolCall {
+            name: resolved_name,
+            arguments_json: parsed_obj.to_string(),
+        });
+        removed_spans.push((call_start, call_end));
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    Some((splice_out_spans(text, &removed_spans), calls))
+}
+
+/// Scrubs Harmony channel headers (`<|start|>assistant`, `<|channel|>final<|message|>`) and
+/// leaked trailing EOS/turn control tokens (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, etc.)
+/// emitted by local vLLM/Ollama/llama.cpp templates outside Markdown code fences.
+pub fn strip_harmony_and_leaked_eos_tokens(text: &str) -> String {
+    const HARMONY_LEADERS: &[&str] = &[
+        "<|start|>assistant<|channel|>final<|message|>",
+        "<|channel|>final<|message|>",
+        "<|start|>assistant",
+    ];
+    const TRAILING_EOS_TOKENS: &[&str] = &[
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<|eom_id|>",
+        "<end_of_turn>",
+        "<turn|>",
+        "<｜end▁of▁sentence｜>",
+        "<|endoftext|>",
+        "<|return|>",
+        "<|end|>",
+        "</s>",
+    ];
+
+    let mut working = text.to_string();
+    // Strip Harmony channel headers outside code fences.
+    for &leader in HARMONY_LEADERS {
+        if !working.contains(leader) {
+            continue;
+        }
+        let code_ranges = compute_code_ranges(&working);
+        let mut spans = Vec::new();
+        let mut scan = 0usize;
+        while let Some(rel) = working[scan..].find(leader) {
+            let abs = scan + rel;
+            if !is_in_ranges(&code_ranges, abs) {
+                spans.push((abs, abs + leader.len()));
+            }
+            scan = abs + leader.len();
+        }
+        if !spans.is_empty() {
+            working = splice_out_spans_preserving_edges(&working, &spans);
+        }
+    }
+
+    // Strip leaked trailing EOS / turn-end special tokens (only outside code fences).
+    loop {
+        let trimmed_end = working.trim_end();
+        let code_ranges = compute_code_ranges(trimmed_end);
+        let mut stripped_any = false;
+        for &tok in TRAILING_EOS_TOKENS {
+            if let Some(prefix) = trimmed_end.strip_suffix(tok) {
+                let tok_start = prefix.len();
+                if !is_in_ranges(&code_ranges, tok_start)
+                    && !is_immediately_quoted(trimmed_end, tok_start, tok.len())
+                {
+                    working = prefix.trim_end().to_string();
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    working
+}
+
+/// Live stateful SSE tag filter for open-weight gateways (Ollama, vLLM, Custom) that stream
+/// raw `<think>...</think>`, `<thought>...</thought>`, `<seed:think>`, `<|channel>thought`,
+/// `<|channel|>analysis<|message|>`, or inline tool-call envelopes inside `delta.content`.
+/// Routes reasoning live into `ReasoningDelta` (accurate thinking timer, zero raw markup flash!)
+/// and suppresses inline tool markup from live `TextDelta` while `assistant_text` still captures
+/// the full raw output for exact round-end normalization.
+pub struct InlineStreamTagFilter {
+    pending: String,
+    active_reasoning_close: Option<&'static str>,
+    suppress_tool_markup: bool,
+    emitted_live_reasoning: bool,
+}
+
+impl Default for InlineStreamTagFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineStreamTagFilter {
+    pub fn new() -> Self {
+        Self {
+            pending: String::new(),
+            active_reasoning_close: None,
+            suppress_tool_markup: false,
+            emitted_live_reasoning: false,
+        }
+    }
+
+    pub fn emitted_live_reasoning(&self) -> bool {
+        self.emitted_live_reasoning
+    }
+
+    /// Consumes a raw streaming text chunk and returns `(visible_text_delta, reasoning_delta)`.
+    pub fn push(&mut self, chunk: &str) -> (String, String) {
+        if self.suppress_tool_markup {
+            return (String::new(), String::new());
+        }
+        self.pending.push_str(chunk);
+        let mut out_text = String::new();
+        let mut out_reasoning = String::new();
+
+        const LIVE_REASONING_PAIRS: &[(&str, &str)] = &[
+            ("<think>", "</think>"),
+            ("<thinking>", "</thinking>"),
+            ("[THINK]", "[/THINK]"),
+            ("<thought>", "</thought>"),
+            ("<|thought|>", "<|/thought|>"),
+            ("<|channel>thought\n", "<channel|>"),
+            ("<|channel>thought\r\n", "<channel|>"),
+            ("<|channel>thought", "<channel|>"),
+            ("<|channel|>analysis<|message|>", "<|end|>"),
+            ("<seed:think>", "</seed:think>"),
+            ("<reasoning>", "</reasoning>"),
+            ("<｜begin▁of▁thought｜>", "<｜end▁of▁thought｜>"),
+            ("<|begin_of_thought|>", "<|end_of_thought|>"),
+        ];
+        const LIVE_SUPPRESS_PREFIXES: &[&str] = &[
+            "<tool_call>",
+            "<tool_calls>",
+            "<seed:tool_call>",
+            "<function_call>",
+            "<minimax:tool_call>",
+            "<minimax:tool_calls>",
+            "<｜DSML｜tool_calls>",
+            "<|DSML|tool_calls>",
+            "<||DSML||tool_calls>",
+            "<｜DSML｜function_calls>",
+            "<|DSML|function_calls>",
+            "<||DSML||function_calls>",
+            "<｜DSML｜invoke ",
+            "<|DSML|invoke ",
+            "<||DSML||invoke ",
+            "<|tool_calls_section_begin|>",
+            "<｜tool_calls_section_begin｜>",
+            "<｜tool▁calls▁section▁begin｜>",
+            "<｜tool▁calls▁begin｜>",
+            "<|tool_calls_begin|>",
+            "<|call:",
+            "<|channel|>commentary",
+            "[TOOL_CALLS]",
+            "<|python_tag|>",
+        ];
+
+        loop {
+            if let Some(close_tag) = self.active_reasoning_close {
+                if let Some(pos) = self.pending.find(close_tag) {
+                    if pos > 0 {
+                        out_reasoning.push_str(&self.pending[..pos]);
+                        self.emitted_live_reasoning = true;
+                    }
+                    let rest = self.pending[pos + close_tag.len()..]
+                        .trim_start_matches(['\r', '\n'])
+                        .to_string();
+                    self.pending = rest;
+                    self.active_reasoning_close = None;
+                    continue;
+                }
+                // Keep up to `close_tag.len() - 1` trailing bytes that could start `close_tag`.
+                let hold = trailing_partial_prefix_len(&self.pending, &[close_tag]);
+                let emit_end = self.pending.len().saturating_sub(hold);
+                if emit_end > 0 {
+                    out_reasoning.push_str(&self.pending[..emit_end]);
+                    self.emitted_live_reasoning = true;
+                    self.pending.drain(..emit_end);
+                }
+                break;
+            }
+
+            // Find earliest Harmony final leader, reasoning opener, OR tool suppression opener
+            // in `self.pending` and dispatch strictly by minimum byte offset so coalesced
+            // `<|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>`
+            // chunks route analysis to `out_reasoning` rather than leaking into `out_text`.
+            let mut earliest_leader: Option<(usize, &'static str)> = None;
+            for leader in [
+                "<|start|>assistant<|channel|>final<|message|>",
+                "<|channel|>final<|message|>",
+            ] {
+                if let Some(pos) = self.pending.find(leader) {
+                    if earliest_leader.is_none_or(|(best, _)| pos < best) {
+                        earliest_leader = Some((pos, leader));
+                    }
+                }
+            }
+            let mut earliest_reason: Option<(usize, &'static str, &'static str)> = None;
+            for &(o, c) in LIVE_REASONING_PAIRS {
+                if let Some(pos) = self.pending.find(o) {
+                    if earliest_reason.is_none_or(|(best, _, _)| pos < best) {
+                        earliest_reason = Some((pos, o, c));
+                    }
+                }
+            }
+            let mut earliest_tool: Option<usize> = None;
+            for &m in LIVE_SUPPRESS_PREFIXES {
+                if let Some(pos) = self.pending.find(m) {
+                    if earliest_tool.is_none_or(|best| pos < best) {
+                        earliest_tool = Some(pos);
+                    }
+                }
+            }
+
+            let l_pos = earliest_leader.map(|(p, _)| p).unwrap_or(usize::MAX);
+            let r_pos = earliest_reason.map(|(p, _, _)| p).unwrap_or(usize::MAX);
+            let t_pos = earliest_tool.unwrap_or(usize::MAX);
+
+            if l_pos < usize::MAX && l_pos <= r_pos && l_pos <= t_pos {
+                let (pos, leader) = earliest_leader.unwrap();
+                if pos > 0 {
+                    out_text.push_str(&self.pending[..pos]);
+                }
+                self.pending.drain(..pos + leader.len());
+                continue;
+            }
+            if r_pos < usize::MAX && r_pos <= t_pos {
+                let (pos, o_tag, c_tag) = earliest_reason.unwrap();
+                if pos > 0 {
+                    out_text.push_str(&self.pending[..pos]);
+                }
+                self.pending.drain(..pos + o_tag.len());
+                self.active_reasoning_close = Some(c_tag);
+                continue;
+            }
+            if t_pos < usize::MAX {
+                if t_pos > 0 {
+                    out_text.push_str(&self.pending[..t_pos]);
+                }
+                self.pending.clear();
+                self.suppress_tool_markup = true;
+                break;
+            }
+            {
+                let mut hold = trailing_partial_prefix_len(
+                    &self.pending,
+                    &[
+                        "<think>",
+                        "<thinking>",
+                        "[THINK]",
+                        "<thought>",
+                        "<|thought|>",
+                        "<|channel>thought",
+                        "<|channel|>analysis<|message|>",
+                        "<|channel|>final<|message|>",
+                        "<|channel|>commentary",
+                        "<|start|>assistant<|channel|>final<|message|>",
+                        "<seed:think>",
+                        "<seed:tool_call>",
+                        "<reasoning>",
+                        "<｜begin▁of▁thought｜>",
+                        "<|begin_of_thought|>",
+                        "<tool_call>",
+                        "<tool_calls>",
+                        "<function_call>",
+                        "<minimax:tool_call>",
+                            "<minimax:tool_calls>",
+                            "<｜DSML｜tool_calls>",
+                            "<|DSML|tool_calls>",
+                            "<||DSML||tool_calls>",
+                            "<｜DSML｜function_calls>",
+                            "<|DSML|function_calls>",
+                            "<||DSML||function_calls>",
+                            "<｜DSML｜invoke ",
+                            "<|DSML|invoke ",
+                            "<||DSML||invoke ",
+                            "<|tool_calls_section_begin|>",
+                            "<｜tool_calls_section_begin｜>",
+                            "<｜tool▁calls▁section▁begin｜>",
+                            "<｜tool▁calls▁begin｜>",
+                            "<|tool_calls_begin|>",
+                            "<|call:",
+                            "[TOOL_CALLS]",
+                            "<|python_tag|>",
+                        ],
+                    );
+                    if hold > self.pending.len() {
+                        hold = self.pending.len();
+                    }
+                    let emit_end = self.pending.len().saturating_sub(hold);
+                    if emit_end > 0 {
+                        out_text.push_str(&self.pending[..emit_end]);
+                        self.pending.drain(..emit_end);
+                    }
+                    break;
+                }
+        }
+        (out_text, out_reasoning)
+    }
+
+    /// Flushes any buffered trailing bytes at end-of-stream.
+    pub fn finish(&mut self) -> (String, String) {
+        if self.suppress_tool_markup || self.pending.is_empty() {
+            self.pending.clear();
+            return (String::new(), String::new());
+        }
+        let rem = std::mem::take(&mut self.pending);
+        if self.active_reasoning_close.is_some() {
+            self.emitted_live_reasoning = true;
+            (String::new(), rem)
+        } else {
+            (rem, String::new())
+        }
+    }
+}
+
+fn trailing_partial_prefix_len(buf: &str, markers: &[&str]) -> usize {
+    let mut best = 0usize;
+    let buf_bytes = buf.as_bytes();
+    for &marker in markers {
+        let m_bytes = marker.as_bytes();
+        let max_len = buf_bytes.len().min(m_bytes.len().saturating_sub(1));
+        for k in (best + 1..=max_len).rev() {
+            if buf_bytes[buf_bytes.len() - k..] == m_bytes[..k] {
+                // Ensure cut index lies on a UTF-8 char boundary
+                if buf.is_char_boundary(buf.len() - k) {
+                    best = k;
+                    break;
+                }
+            }
+        }
+    }
+    best
 }
 
 fn skip_ws_idx(s: &str, mut i: usize) -> usize {
@@ -3237,6 +3978,19 @@ fn normalize_tool_args_aliases(tool_name: &str, map: &mut serde_json::Map<String
             copy_alias(map, "pattern", &["glob", "query", "name", "file_pattern"]);
             copy_alias(map, "path", &["dir", "directory", "folder"]);
         }
+        "workspace_symbols" => {
+            copy_alias(map, "query", &["symbol", "name", "pattern"]);
+        }
+        "find_references" => {
+            copy_alias(map, "symbol", &["query", "name", "identifier"]);
+        }
+        "git_diff" | "git_log" => {
+            copy_alias(map, "path", &["file", "file_path", "filepath"]);
+        }
+        "git_show" => {
+            copy_alias(map, "hash", &["commit", "sha", "rev", "ref"]);
+            copy_alias(map, "path", &["file", "file_path", "filepath"]);
+        }
         "agent_todo_plan" => {
             copy_alias(map, "items", &["todos", "plan", "tasks", "steps"]);
             if let Some(Value::Array(items)) = map.get_mut("items") {
@@ -3275,6 +4029,10 @@ fn allows_null_zero_args(tool_name: &str) -> bool {
             | "audit_surface_radar"
             | "fs_list_dir"
             | "proxy_query_traffic"
+            | "read_terminal_output"
+            | "intent_dag_query"
+            | "engagement_query_findings"
+            | "engagement_list_checkpoints"
     )
 }
 
@@ -3817,5 +4575,18 @@ mod tests {
         assert_eq!(tc_res.recovered_calls[0].name, "read_file");
         let parsed: Value = serde_json::from_str(&tc_res.recovered_calls[0].arguments_json).unwrap();
         assert_eq!(parsed["path"], json!("src/lib.rs"));
+    }
+
+    #[test]
+    fn inline_filter_routes_coalesced_harmony_analysis_before_final_leader() {
+        let mut f = InlineStreamTagFilter::default();
+        let (t1, r1) = f.push(
+            "<|channel|>analysis<|message|>secret plan<|end|><|start|>assistant<|channel|>final<|message|>Visible answer",
+        );
+        let (t2, r2) = f.finish();
+        let text = format!("{t1}{t2}");
+        let reasoning = format!("{r1}{r2}");
+        assert_eq!(text, "Visible answer", "analysis must never leak into visible text");
+        assert_eq!(reasoning, "secret plan");
     }
 }

@@ -226,7 +226,7 @@ test("clampFinite preserves default fallbacks for null, empty string, booleans, 
     { createDefaultConfig: makeDefaultAgentConfig }
   );
   const cfg = res.threads![0].config;
-  assert.equal(cfg.maxTokens, 16384);
+  assert.equal(cfg.maxTokens, null);
   assert.equal(cfg.temperature, 0.2);
   assert.equal(cfg.topP, 0.95);
   assert.equal(cfg.autoCompactThresholdPct, 85);

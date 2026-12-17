@@ -879,6 +879,14 @@ async fn exec_sandbox_tool(
         .trim()
         .to_ascii_lowercase();
     let policy_runtime = extras.default_sandbox_runtime.unwrap_or("auto");
+    if policy_runtime.eq_ignore_ascii_case("none") || policy_runtime.eq_ignore_ascii_case("off") {
+        return err_res(
+            "Sandbox isolation is OFF by default (Settings → Security & Scope → Sandbox Mode). Run commands directly with pty_exec, or enable macOS Seatbelt / Container sandbox in Settings.".into(),
+            true,
+            "local",
+            started,
+        );
+    }
     let req_runtime = if policy_runtime == "container" {
         match req_runtime_raw.as_str() {
             "auto" | "container" => "container".to_string(),
@@ -1199,14 +1207,17 @@ async fn exec_sandbox_tool(
 
                 let mut cmd = Command::new("/usr/bin/sandbox-exec");
                 cmd.env_clear();
-                for (k, v) in abliterated_platform::scrubbed_non_tty_worker_env(true) {
+                let mut sbx_env = abliterated_platform::scrubbed_non_tty_worker_env(true);
+                abliterated_platform::append_workspace_local_bins_to_env(&mut sbx_env, Path::new(&effective_host_cwd));
+                abliterated_platform::append_workspace_local_bins_to_env(&mut sbx_env, Path::new(workspace_root));
+                for (k, v) in sbx_env {
                     cmd.env(k, v);
                 }
                 let sbx_home = scratch_tmp.join("home");
                 let sbx_cache = scratch_tmp.join("cache");
                 let _ = fs::create_dir_all(&sbx_home);
                 let _ = fs::create_dir_all(&sbx_cache);
-                // Preserve read-only host toolchain roots so rustup/cargo/pyenv/volta/nvm/go/foundry
+                // Preserve read-only host toolchain roots so rustup/cargo/pyenv/volta/nvm/go/foundry/bun/deno/mise
                 // still locate installed runtimes even though HOME is isolated to scratch_tmp/home.
                 // Seatbelt continues to deny all writes outside workspace/scratch_tmp and all credential reads.
                 let real_home = resolve_home_dir();
@@ -1218,6 +1229,12 @@ async fn exec_sandbox_tool(
                         ("PYENV_ROOT", ".pyenv"),
                         ("VOLTA_HOME", ".volta"),
                         ("NVM_DIR", ".nvm"),
+                        ("FNM_DIR", ".fnm"),
+                        ("BUN_INSTALL", ".bun"),
+                        ("DENO_INSTALL", ".deno"),
+                        ("ASDF_DATA_DIR", ".asdf"),
+                        ("MISE_DATA_DIR", ".local/share/mise"),
+                        ("PNPM_HOME", "Library/pnpm"),
                         ("GOPATH", "go"),
                         ("FOUNDRY_DIR", ".foundry"),
                     ] {
@@ -1844,15 +1861,45 @@ impl CdpSession {
                             }
                         }
                     }
-                    if self.network_log.len() < 40
-                        && (url.starts_with("http://") || url.starts_with("https://"))
-                    {
-                        self.network_log.push(json!({
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        let is_high_priority = matches!(
+                            rtype,
+                            "XHR" | "Fetch" | "Document" | "WebSocket" | "EventSource"
+                        );
+                        let entry = json!({
                             "type": rtype,
                             "status": status,
                             "mime": safe_truncate_prefix(mime, 48),
                             "url": safe_truncate_prefix(url, 240),
-                        }));
+                        });
+                        if self.network_log.len() < 40 {
+                            self.network_log.push(entry);
+                        } else if is_high_priority {
+                            // Evict a low-signal static asset so API/XHR/Fetch/Document traffic is never crowded out
+                            if let Some(evict_idx) = self.network_log.iter().position(|it| {
+                                matches!(
+                                    it.get("type").and_then(Value::as_str),
+                                    Some("Image" | "Font" | "Stylesheet" | "Media" | "Manifest" | "Other")
+                                )
+                            }) {
+                                self.network_log.remove(evict_idx);
+                                self.network_log.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+            "Log.entryAdded" => {
+                if self.console_errors.len() < 20 {
+                    if let Some(entry) = params.get("entry") {
+                        let level = entry.get("level").and_then(Value::as_str).unwrap_or("");
+                        if matches!(level, "error" | "warning") {
+                            let txt = entry.get("text").and_then(Value::as_str).unwrap_or("");
+                            if !txt.is_empty() {
+                                self.console_errors
+                                    .push(format!("[log:{level}] {}", safe_truncate_prefix(txt, 220)));
+                            }
+                        }
                     }
                 }
             }
@@ -1875,9 +1922,18 @@ impl CdpSession {
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|a| {
-                                    a.get("value")
+                                    if let Some(v) = a.get("value") {
+                                        if let Some(s) = v.as_str() {
+                                            return Some(s.to_string());
+                                        }
+                                        if !v.is_null() {
+                                            return Some(v.to_string());
+                                        }
+                                    }
+                                    a.get("description")
                                         .and_then(Value::as_str)
-                                        .or_else(|| a.get("description").and_then(Value::as_str))
+                                        .or_else(|| a.get("unserializableValue").and_then(Value::as_str))
+                                        .map(String::from)
                                 })
                                 .collect::<Vec<_>>()
                                 .join(" ")
@@ -2279,6 +2335,7 @@ async fn spawn_chromium_cdp(
     let mut session = CdpSession::connect(&page_ws, scope_rules, mandatory_scope_attestation).await?;
     let _ = session.call("Page.enable", json!({})).await;
     let _ = session.call("Runtime.enable", json!({})).await;
+    let _ = session.call("Log.enable", json!({})).await;
     let _ = session.call("Network.enable", json!({})).await;
     // SBX-H1 & SBX-R2: Fail closed if per-request CDP Fetch interception cannot be armed!
     session
@@ -2559,6 +2616,22 @@ async fn exec_headless_browser_tool(
         let mut step_results: Vec<Value> = Vec::new();
 
         if let Some(ref url) = initial_url {
+            if proxy_url.is_none() {
+                if let Ok(parsed_u) = url::Url::parse(url) {
+                    if let Some(h) = parsed_u.host_str() {
+                        let p = parsed_u.port_or_known_default().unwrap_or(80);
+                        if let Err(dns_err) =
+                            abliterated_security::scope::enforce_dns_deny_scope(h, p, scope_rules).await
+                        {
+                            return Err((
+                                format!("BLOCKED headless_browser {url} — {dns_err}"),
+                                true,
+                                "out-of-scope",
+                            ));
+                        }
+                    }
+                }
+            }
             enforce_http_rate_limit(extras.max_agent_rps).await;
             cdp.call("Page.navigate", json!({ "url": url }))
                 .await
@@ -2604,6 +2677,27 @@ async fn exec_headless_browser_tool(
                             scope_rules,
                             extras.mandatory_scope_attestation,
                         )?;
+                        if proxy_url.is_none() {
+                            if let Ok(parsed_u) = url::Url::parse(&safe_u) {
+                                if let Some(h) = parsed_u.host_str() {
+                                    let p = parsed_u.port_or_known_default().unwrap_or(80);
+                                    if let Err(dns_err) =
+                                        abliterated_security::scope::enforce_dns_deny_scope(
+                                            h,
+                                            p,
+                                            scope_rules,
+                                        )
+                                        .await
+                                    {
+                                        return Err((
+                                            format!("BLOCKED headless_browser goto {safe_u} — {dns_err}"),
+                                            true,
+                                            "out-of-scope",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         enforce_http_rate_limit(extras.max_agent_rps).await;
                         cdp.call("Page.navigate", json!({ "url": safe_u }))
                             .await
@@ -2834,6 +2928,19 @@ async fn exec_headless_browser_tool(
         };
         let last_safe_shot = safe_shots.last().cloned();
 
+        let capped_cookies = match safe_cookies {
+            Value::Array(arr) => {
+                let total = arr.len();
+                let mut trimmed: Vec<Value> = arr.into_iter().take(40).collect();
+                if total > 40 {
+                    trimmed.push(json!({ "note": format!("... +{} additional cookies omitted", total - 40) }));
+                }
+                Value::Array(trimmed)
+            }
+            other => other,
+        };
+
+        // Place high-signal navigation/network/step outputs BEFORE capped cookies so output truncation never loses them.
         let report = json!({
             "browser": browser_name,
             "headless": headless,
@@ -2842,13 +2949,13 @@ async fn exec_headless_browser_tool(
             "proxiedVia": proxy_label,
             "httpStatus": cdp.last_doc_status,
             "responseHeaders": cdp.last_doc_headers,
-            "dom": safe_dom,
-            "cookies": safe_cookies,
+            "steps": safe_steps,
+            "screenshots": safe_shots,
+            "networkLog": cdp.network_log,
             "consoleErrors": cdp.console_errors,
             "blockedOutOfScopeRequests": cdp.blocked_requests,
-            "networkLog": cdp.network_log,
-            "screenshots": safe_shots,
-            "steps": safe_steps,
+            "dom": safe_dom,
+            "cookies": capped_cookies,
         });
         if keep_open {
             // Release Fetch interception before disconnecting CDP so the visible browser window stays interactive

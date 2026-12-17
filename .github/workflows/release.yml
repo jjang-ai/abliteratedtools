@@ -80,27 +80,41 @@ jobs:
           node -e '
             const fs = require("fs");
             const expected = process.argv[1];
+            const semverToPep440 = (v) => {
+              const m = /^(\d+\.\d+\.\d+)(?:-(alpha|a|beta|b|rc)\.?(\d+))?$/i.exec(v);
+              if (!m) return v;
+              if (!m[2]) return m[1];
+              const k = m[2].toLowerCase();
+              const tag = k === "alpha" || k === "a" ? "a" : k === "beta" || k === "b" ? "b" : "rc";
+              return `${m[1]}${tag}${m[3]}`;
+            };
+            const expectedPypi = semverToPep440(expected);
             const checks = [
-              ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version],
-              ["apps/desktop/package.json", JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8")).version],
-              ["apps/desktop/src-tauri/tauri.conf.json", JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version],
-              ["Cargo.toml", (fs.readFileSync("Cargo.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1]],
+              ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version, expected],
+              ["apps/desktop/package.json", JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8")).version, expected],
+              ["apps/desktop/src-tauri/tauri.conf.json", JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version, expected],
+              ["Cargo.toml", (fs.readFileSync("Cargo.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1], expected],
               ["apps/desktop/src-tauri/Cargo.toml", (() => {
                 const raw = fs.readFileSync("apps/desktop/src-tauri/Cargo.toml", "utf8");
                 return /version\.workspace\s*=\s*true/.test(raw) ? expected : (raw.match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1];
-              })()],
-              ["pypi/pyproject.toml", (fs.readFileSync("pypi/pyproject.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1]],
-              ["pypi/src/abliterated_tools/__init__.py", (fs.readFileSync("pypi/src/abliterated_tools/__init__.py", "utf8").match(/__version__\s*=\s*"([^"]+)"/) || [])[1]],
+              })(), expected],
+              ["pypi/pyproject.toml", (fs.readFileSync("pypi/pyproject.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1], expectedPypi],
+              ["pypi/src/abliterated_tools/__init__.py", (fs.readFileSync("pypi/src/abliterated_tools/__init__.py", "utf8").match(/__version__\s*=\s*"([^"]+)"/) || [])[1], expectedPypi],
             ];
-            for (const [file, actual] of checks) {
-              if (actual !== expected) {
-                console.error(`ERROR: release version (${expected}) does not match ${file} (${actual})`);
+            for (const [file, actual, want] of checks) {
+              if (actual !== want) {
+                console.error(`ERROR: release version (${want}) does not match ${file} (${actual})`);
                 process.exit(1);
               }
             }
           ' "$VER"
+          IS_PRE="false"
+          if [[ "$VER" == *-* ]]; then
+            IS_PRE="true"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
           echo "dmg_name=abliterated.tools-${VER}-arm64.dmg" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js 20
@@ -262,6 +276,7 @@ jobs:
         env:
           VER: ${{ steps.meta.outputs.version }}
           DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           SHA256: ${{ steps.build.outputs.sha256 }}
           DMG_BYTES: ${{ steps.build.outputs.dmg_bytes }}
           OUT_DIR: ${{ steps.build.outputs.out_dir }}
@@ -300,13 +315,16 @@ jobs:
                 if (bullets.length) changelogSummary = bullets.join(" · ").slice(0, 420);
               }
             }
+            const isPre = process.env.IS_PRERELEASE === "true";
             const manifest = {
               version: ver,
               publishedAt: new Date().toISOString().slice(0, 10),
               releaseUrl: "https://abliterated.tools/#platforms",
               downloadUrl: `https://abliterated.tools/downloads/${dmg}`,
               macosDmgUrl: `https://abliterated.tools/downloads/${dmg}`,
-              checksumUrl: "https://abliterated.tools/downloads/SHA256SUMS.txt",
+              checksumUrl: isPre
+                ? "https://abliterated.tools/downloads/SHA256SUMS-beta.txt"
+                : "https://abliterated.tools/downloads/SHA256SUMS.txt",
               dmgSizeBytes: bytes,
               sha256: sha,
               homebrew: "brew install --cask jjang-ai/abliterated/abliterated-tools",
@@ -319,17 +337,23 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           OUT_DIR: ${{ steps.build.outputs.out_dir }}
           DMG_PATH: ${{ steps.build.outputs.dmg_path }}
         run: |
           set -euo pipefail
+          PRE_FLAG=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRE_FLAG=(--prerelease)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DMG_PATH" "$OUT_DIR/SHA256SUMS.txt" --clobber
-            gh release edit "$TAG" --title "abliterated.tools ${TAG}" --notes-file "$OUT_DIR/RELEASE-NOTES.md"
+            gh release edit "$TAG" --title "abliterated.tools ${TAG}" --notes-file "$OUT_DIR/RELEASE-NOTES.md" "${PRE_FLAG[@]}"
           else
             gh release create "$TAG" "$DMG_PATH" "$OUT_DIR/SHA256SUMS.txt" \
               --title "abliterated.tools ${TAG}" \
-              --notes-file "$OUT_DIR/RELEASE-NOTES.md"
+              --notes-file "$OUT_DIR/RELEASE-NOTES.md" \
+              "${PRE_FLAG[@]}"
           fi
 
       - name: Host signed DMG & version.json on abliterated.tools + purge Cloudflare cache
@@ -338,6 +362,7 @@ jobs:
           OUT_DIR: ${{ steps.build.outputs.out_dir }}
           DMG_PATH: ${{ steps.build.outputs.dmg_path }}
           DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -361,20 +386,44 @@ jobs:
 
           STAMP="$$"
           ssh "${SSH_OPTS[@]}" "${SSH_USER}@${VPS_HOST}" "mkdir -p /var/www/abliterated.tools/downloads"
-          # Upload to temporary files first, then atomically swap DMG -> symlink -> SHA256SUMS -> version.json
+          # Upload to temporary files first, then atomically swap (protecting stable GA channel on prereleases)
           scp "${SSH_OPTS[@]}" "$DMG_PATH" "${SSH_USER}@${VPS_HOST}:/var/www/abliterated.tools/downloads/.${DMG_NAME}.tmp.${STAMP}"
           scp "${SSH_OPTS[@]}" "$OUT_DIR/SHA256SUMS.txt" "${SSH_USER}@${VPS_HOST}:/var/www/abliterated.tools/downloads/.SHA256SUMS.txt.tmp.${STAMP}"
           scp "${SSH_OPTS[@]}" "$OUT_DIR/version.json" "${SSH_USER}@${VPS_HOST}:/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
-          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${VPS_HOST}" bash -s -- "$DMG_NAME" "$STAMP" <<'REMOTE_EOF'
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${VPS_HOST}" bash -s -- "$DMG_NAME" "$STAMP" "$IS_PRERELEASE" <<'REMOTE_EOF'
           set -euo pipefail
           DMG_NAME="$1"
           STAMP="$2"
+          IS_PRE="$3"
           DL_DIR="/var/www/abliterated.tools/downloads"
           chmod 0644 "${DL_DIR}/.${DMG_NAME}.tmp.${STAMP}" "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
           mv -f "${DL_DIR}/.${DMG_NAME}.tmp.${STAMP}" "${DL_DIR}/${DMG_NAME}"
-          ln -sfn "${DL_DIR}/${DMG_NAME}" "${DL_DIR}/abliterated.tools-latest-arm64.dmg"
-          mv -f "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "${DL_DIR}/SHA256SUMS.txt"
-          mv -f "/var/www/abliterated.tools/.version.json.tmp.${STAMP}" "/var/www/abliterated.tools/version.json"
+          if [[ "$IS_PRE" == "true" ]]; then
+            ln -sfn "${DL_DIR}/${DMG_NAME}" "${DL_DIR}/abliterated.tools-beta-arm64.dmg"
+            mv -f "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "${DL_DIR}/SHA256SUMS-beta.txt"
+            python3 - <<'PY' /var/www/abliterated.tools/version.json "/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
+          import json, sys, os
+          live_path, new_path = sys.argv[1], sys.argv[2]
+          with open(new_path, "r", encoding="utf-8") as f:
+              beta_manifest = json.load(f)
+          if not os.path.exists(live_path):
+              raise SystemExit(
+                  f"ERROR: refusing prerelease deploy because stable {live_path} does not exist (would promote beta to stable)."
+              )
+          with open(live_path, "r", encoding="utf-8") as f:
+              live = json.load(f)
+          live["beta"] = beta_manifest
+          with open(new_path, "w", encoding="utf-8") as f:
+              json.dump(live, f, indent=2)
+              f.write("\n")
+          PY
+            chmod 0644 "/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
+            mv -f "/var/www/abliterated.tools/.version.json.tmp.${STAMP}" "/var/www/abliterated.tools/version.json"
+          else
+            ln -sfn "${DL_DIR}/${DMG_NAME}" "${DL_DIR}/abliterated.tools-latest-arm64.dmg"
+            mv -f "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "${DL_DIR}/SHA256SUMS.txt"
+            mv -f "/var/www/abliterated.tools/.version.json.tmp.${STAMP}" "/var/www/abliterated.tools/version.json"
+          fi
           chown -R nginx:nginx "${DL_DIR}" /var/www/abliterated.tools/version.json 2>/dev/null || true
           restorecon -Rv "${DL_DIR}" /var/www/abliterated.tools/version.json 2>/dev/null || true
           REMOTE_EOF
@@ -388,7 +437,7 @@ jobs:
           fi
 
       - name: Auto-update Homebrew Cask tap (jjang-ai/homebrew-abliterated)
-        if: ${{ inputs.publish_homebrew != false && secrets.HOMEBREW_TAP_TOKEN != '' }}
+        if: ${{ steps.meta.outputs.is_prerelease != 'true' && inputs.publish_homebrew != false && secrets.HOMEBREW_TAP_TOKEN != '' }}
         env:
           VER: ${{ steps.meta.outputs.version }}
           SHA256: ${{ steps.build.outputs.sha256 }}

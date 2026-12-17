@@ -1294,14 +1294,15 @@ pub fn sync_thread_todo_projection_from_request(
 
 pub fn format_todo_projection_for_system_prompt(
     thread_id: &str,
-    quarantine_target_data: bool,
+    _quarantine_target_data: bool,
 ) -> Option<String> {
     let proj = get_thread_todo_projection(thread_id)?;
     if proj.items.is_empty() && proj.notes.is_none() {
         return None;
     }
-    let md = format_todo_projection_markdown(&proj);
-    Some(wrap_quarantine("agent_todo_plan", &md, quarantine_target_data))
+    let md = format_todo_projection_markdown(&proj)
+        .replace("</mission_todo_plan", "&lt;/mission_todo_plan");
+    Some(format!("<mission_todo_plan>\n{md}\n</mission_todo_plan>"))
 }
 
 pub fn get_thread_todo_projection(thread_id: &str) -> Option<ThreadTodoProjection> {
@@ -1359,10 +1360,9 @@ pub fn format_unfinished_todo_continuation_prompt(proj: &ThreadTodoProjection) -
         return None;
     }
     Some(format!(
-        "[Harness Autonomous Continuation — Unfinished Mission Plan ({}/{} completed)]\nYou paused tool execution while your `agent_todo_plan` still has {} unresolved step(s):\n{}\n\nExecute the next unresolved step with tools now and verify the result before moving on. Update `agent_todo_plan` to mark each item `completed` as you finish it. Do NOT mark items `blocked` merely to stop early — only use `blocked` if a concrete external credential, missing network target, or RoE scope boundary prevents execution. Write your final wrap-up only once every planned step is genuinely verified.",
+        "<mission_state status=\"open_steps\" done=\"{}/{}\">\n{}\n</mission_state>\nProceed with the next open item and mark it completed (or blocked if externally blocked).",
         proj.completed_count,
         proj.items.len(),
-        remaining.len(),
         remaining.join("\n")
     ))
 }
@@ -1660,7 +1660,7 @@ pub fn push_autonomous_tool_definitions(
             "type": "function",
             "function": {
                 "name": "spawn_subagent_task",
-                "description": "Spawn a live, inspectable, steerable sub-agent with its own context window (nested under this thread in the UI). Omit model_id to use your current model, or pass any ready model ID listed in Available Ready Models to delegate to a specialist model. Defaults to read_only=true; set read_only=false only when delegating an explicit code-edit or active probe sub-task.",
+                "description": "OPTIONAL — do NOT call for routine single-target tasks, normal code edits, or focused audits (work directly in the main thread instead). Only spawn a sub-agent when the operator explicitly asks to delegate/parallelize/use another model, OR when a massive engagement genuinely splits into 3+ completely independent subsystems/targets. Defaults to read_only=true; set read_only=false only when delegating an explicit edit or active probe sub-task.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2353,9 +2353,16 @@ pub fn format_workspace_memory_projection(
     if entries.is_empty() {
         return None;
     }
-    let mut lines = vec![format!("### Durable Workspace Memory ({} note(s))", entries.len())];
-    for e in entries.iter().take(24) {
-        lines.push(format!("- **{}**: {}", e.key, safe_truncate_prefix(&e.content, 300)));
+    let total = entries.len();
+    let shown = total.min(12);
+    let header = if total > shown {
+        format!("### Durable Workspace Memory (showing {shown} of {total}; call `agent_memory` to inspect all)")
+    } else {
+        format!("### Durable Workspace Memory ({total} note(s))")
+    };
+    let mut lines = vec![header];
+    for e in entries.iter().take(12) {
+        lines.push(format!("- **{}**: {}", e.key, safe_truncate_prefix(&e.content, 200)));
     }
     let joined = lines.join("\n");
     Some(wrap_quarantine("agent_memory", &joined, quarantine_target_data))
@@ -5409,9 +5416,10 @@ mod tests {
         assert_eq!(seeded.completed_count, 1);
         assert_eq!(seeded.unresolved_count, 1);
         let sys_todo =
-            format_todo_projection_for_system_prompt(sync_tid, true).expect("quarantined todo block");
-        assert!(sys_todo.contains("<untrusted_target_data source=\"agent_todo_plan\""));
-        assert!(sys_todo.contains("&lt;/untrusted_target_data>"));
+            format_todo_projection_for_system_prompt(sync_tid, true).expect("mission todo block");
+        assert!(sys_todo.contains("<mission_todo_plan>"));
+        assert!(sys_todo.contains("</mission_todo_plan>"));
+        assert!(!sys_todo.contains("<untrusted_target_data"));
 
         // Operator checks off s2 in UI -> next turn sync updates unresolved_count to 0 without bumping revision
         sync_thread_todo_projection_from_request(

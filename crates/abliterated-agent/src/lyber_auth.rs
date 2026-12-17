@@ -234,7 +234,7 @@ fn build_lyber_http_client(timeout_secs: u64) -> Result<reqwest::Client, String>
     reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("abliterated.tools/0.1.0")
+        .user_agent(concat!("abliterated.tools/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Failed initializing Lyber HTTPS client: {e}"))
 }

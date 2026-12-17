@@ -672,7 +672,7 @@ fn render_sarif(req: &ExportReportRequest) -> Result<String, String> {
             "tool": {
                 "driver": {
                     "name": "abliterated.tools",
-                    "version": "0.1.0",
+                    "version": env!("CARGO_PKG_VERSION"),
                     "informationUri": "https://abliterated.tools",
                     "rules": rules
                 }

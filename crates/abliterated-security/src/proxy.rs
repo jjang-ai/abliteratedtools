@@ -2732,7 +2732,13 @@ where
                         })
                         .or_insert_with(|| safe_val.clone());
                 } else {
-                    res_headers.insert(key_str, safe_val.clone());
+                    res_headers
+                        .entry(key_str)
+                        .and_modify(|existing: &mut String| {
+                            existing.push_str(", ");
+                            existing.push_str(&safe_val);
+                        })
+                        .or_insert_with(|| safe_val.clone());
                 }
                 // Strip RFC 9110 hop-by-hop, content-length, and content-encoding headers before emitting
                 // controlled decompressed framing.
@@ -3014,18 +3020,37 @@ pub fn run_passive_workflows(
     if lower_path.contains("auth") || lower_path.contains("login") || lower_path.contains("token") {
         tags.push("AUTH".into());
     }
-    if req_headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.to_lowercase().contains("bearer "))
-        || res_body.contains("eyJ")
-    {
+    let has_bearer_jwt = req_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("authorization")
+            && v.to_ascii_lowercase().contains("bearer ")
+            && v.split('.').count() >= 3
+    });
+    let has_body_jwt = res_body.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.').any(|tok| {
+        if !tok.starts_with("eyJ") {
+            return false;
+        }
+        let mut parts = tok.split('.');
+        matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), Some(c), None) if a.len() >= 10 && b.len() >= 10 && c.len() >= 10 && b.starts_with("eyJ")
+        )
+    });
+    if has_bearer_jwt || has_body_jwt {
         tags.push("JWT".into());
     }
-    if res_headers
+    let acao_val = res_headers
         .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("access-control-allow-origin") && v.trim() == "*")
-    {
+        .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+        .map(|(_, v)| v.trim());
+    let acac_true = res_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("access-control-allow-credentials")
+            && v.trim().eq_ignore_ascii_case("true")
+    });
+    if acao_val == Some("*") {
         tags.push("CORS*".into());
+    }
+    if acac_true && acao_val.is_some_and(|v| v == "*" || v.eq_ignore_ascii_case("null") || !v.is_empty()) {
+        tags.push("CORS-CREDS".into());
     }
     if res_headers
         .iter()

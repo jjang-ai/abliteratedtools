@@ -1100,12 +1100,30 @@ pub fn scan_workspace_sast_filtered(
                     || trimmed_line.starts_with("//")
                     || trimmed_line.starts_with("/*")
                     || trimmed_line.starts_with('*');
+                let is_pure_block_comment_line = if let Some(rest) = trimmed_line.strip_prefix("/*") {
+                    match rest.find("*/") {
+                        Some(end_idx) => rest[end_idx + 2..].trim().is_empty(),
+                        None => true,
+                    }
+                } else {
+                    false
+                };
+                let is_code_comment = trimmed_line.starts_with("//")
+                    || is_pure_block_comment_line
+                    || trimmed_line.starts_with("* ")
+                    || trimmed_line == "*"
+                    || trimmed_line.starts_with("*/")
+                    || (trimmed_line.starts_with("<!--") && trimmed_line.ends_with("-->"));
                 for (rule, re) in &active_rules {
+                    let is_secret_rule = rule.cwe == "CWE-798";
                     if rule.file_scope == RuleFileScope::TerraformOrHcl {
                         if is_hcl_comment {
                             continue;
                         }
                     } else if is_hash_comment && rule.file_scope != RuleFileScope::All {
+                        continue;
+                    } else if !is_secret_rule && is_code_comment {
+                        // Skip non-secret code-sink rules on pure comment lines (still catch leaked secrets in comments!)
                         continue;
                     }
                     if let Some(m) = re.find(line) {

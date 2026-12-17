@@ -749,6 +749,53 @@ pub fn git_commit_diff(root_path: &str) -> Result<String, String> {
     git_file_diff(root_path, ".")
 }
 
+/// Flexible diff helper for agent `git_diff` supporting `scope` ("all" | "staged" | "unstaged")
+/// and `stat_only`, automatically excluding giant lockfiles on workspace-wide diffs.
+pub fn git_diff_with_options(
+    root_path: &str,
+    relative_path: Option<&str>,
+    scope: &str,
+    stat_only: bool,
+) -> Result<String, String> {
+    let mut args: Vec<String> = vec!["diff".into(), "--no-ext-diff".into(), "--no-textconv".into()];
+    match scope {
+        "staged" | "cached" => args.push("--cached".into()),
+        "all" => args.push("HEAD".into()),
+        _ => {} // "unstaged"
+    }
+    if stat_only {
+        args.push("--stat".into());
+    }
+    args.push("--".into());
+    if let Some(rel) = relative_path {
+        let clean = validate_relative_git_path(rel)?;
+        args.push(clean);
+    } else {
+        args.push(".".into());
+        for lock in [
+            ":(exclude)package-lock.json",
+            ":(exclude)Cargo.lock",
+            ":(exclude)yarn.lock",
+            ":(exclude)pnpm-lock.yaml",
+            ":(exclude)bun.lockb",
+            ":(exclude)poetry.lock",
+        ] {
+            args.push(lock.into());
+        }
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (ok, text) = run_git_stdout_capped(root_path, &arg_refs, MAX_GIT_DIFF_BYTES)?;
+    if !ok && scope == "all" {
+        // Repo with no HEAD commit yet: fall back to staged, then unstaged, preserving path & stat_only
+        let staged = git_diff_with_options(root_path, relative_path, "staged", stat_only)?;
+        if !staged.trim().is_empty() {
+            return Ok(staged);
+        }
+        return git_diff_with_options(root_path, relative_path, "unstaged", stat_only);
+    }
+    Ok(text)
+}
+
 /// Returns the HEAD version of a tracked file for side-by-side Monaco DiffEditor.
 /// Returns empty string for untracked/new files or non-blob objects (trees/submodules).
 pub fn git_show_head_file(root_path: &str, relative_path: &str) -> Result<String, String> {

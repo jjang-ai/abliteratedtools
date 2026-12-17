@@ -368,7 +368,13 @@ export const PureHarnessWorkspace: React.FC = () => {
         if (lOpen && nextL !== lUsed) setHarnessLeftWidth(nextL);
       }
     };
+    let harnessDragRaf: number | null = null;
+    let pendingHarnessX = 0;
     const onUp = () => {
+      if (harnessDragRaf !== null) {
+        cancelAnimationFrame(harnessDragRaf);
+        harnessDragRaf = null;
+      }
       if (!harnessDragRef.current) return;
       harnessDragRef.current = null;
       setDraggingHarnessPane(null);
@@ -381,10 +387,17 @@ export const PureHarnessWorkspace: React.FC = () => {
         onUp();
         return;
       }
-      if (harnessDragRef.current === "left") {
-        setHarnessLeftClamped(e.clientX);
-      } else {
-        setHarnessRightClamped(window.innerWidth - e.clientX);
+      pendingHarnessX = e.clientX;
+      if (harnessDragRaf === null) {
+        harnessDragRaf = requestAnimationFrame(() => {
+          harnessDragRaf = null;
+          if (!harnessDragRef.current) return;
+          if (harnessDragRef.current === "left") {
+            setHarnessLeftClamped(pendingHarnessX);
+          } else {
+            setHarnessRightClamped(window.innerWidth - pendingHarnessX);
+          }
+        });
       }
     };
     const onKey = (e: KeyboardEvent) => {
@@ -403,6 +416,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("resize", clampSides);
     return () => {
+      onUp();
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("pointerup", onUp);

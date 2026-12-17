@@ -7,7 +7,6 @@ import {
   Check,
   ChevronDown,
   Code2,
-  Cpu,
   FolderOpen,
   FolderPlus,
   Minimize2,
@@ -19,6 +18,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
@@ -48,9 +48,9 @@ export const Titlebar: React.FC = () => {
     proxyMitmEnabled,
     proxyPoolSnapshot,
     interceptQueue,
-    bgProcesses,
     pendingApprovalCount,
     firstApprovalThreadId,
+    activeSwarmCount,
     shellMode,
     agentActivity,
     settings,
@@ -64,9 +64,8 @@ export const Titlebar: React.FC = () => {
     addWorkspaceFolders,
     refreshWorkspaceCatalog,
     setActiveBottomTab,
-    focusHarnessInspectorTab,
     openSettingsAtSection,
-    refreshBgProcesses,
+    stopAllActiveSwarms,
     pushToast,
     announce,
   } = useWorkbenchStore(
@@ -87,7 +86,6 @@ export const Titlebar: React.FC = () => {
       proxyMitmEnabled: s.proxyMitmEnabled,
       proxyPoolSnapshot: s.proxyPoolSnapshot,
       interceptQueue: s.interceptQueue,
-      bgProcesses: s.bgProcesses,
       pendingApprovalCount: s.threads.reduce(
         (acc, thr) =>
           acc +
@@ -102,6 +100,9 @@ export const Titlebar: React.FC = () => {
         s.threads.find((thr) =>
           thr.messages.some((msg) => msg.toolCalls?.some((tc) => tc.status === "awaiting-approval"))
         )?.id ?? null,
+      activeSwarmCount: s.swarmSessions.filter(
+        (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
+      ).length,
       shellMode: s.shellMode,
       agentActivity: s.agentActivity,
       settings: s.settings,
@@ -115,9 +116,8 @@ export const Titlebar: React.FC = () => {
       addWorkspaceFolders: s.addWorkspaceFolders,
       refreshWorkspaceCatalog: s.refreshWorkspaceCatalog,
       setActiveBottomTab: s.setActiveBottomTab,
-      focusHarnessInspectorTab: s.focusHarnessInspectorTab,
       openSettingsAtSection: s.openSettingsAtSection,
-      refreshBgProcesses: s.refreshBgProcesses,
+      stopAllActiveSwarms: s.stopAllActiveSwarms,
       pushToast: s.pushToast,
       announce: s.announce,
     }))
@@ -268,7 +268,6 @@ export const Titlebar: React.FC = () => {
   const settingsKey = formatChordForDisplay(resolveChord("openSettings", kb));
   const modeToggleKey = formatChordForDisplay(resolveChord("toggleHarnessMode", kb));
 
-  const runningProcs = bgProcesses.filter((p) => p.status === "running");
   const isSettingsActive = activeTabId === "special:settings" && (shellMode === "ide" || harnessPeekOpen);
   const runningAddr = proxyRunning && activeProxyAddr ? activeProxyAddr : null;
   const livePortLabel = runningAddr
@@ -565,61 +564,43 @@ export const Titlebar: React.FC = () => {
         className="titlebar-nodrag"
         style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
       >
-        {/* Contextual Proxy Pill — hidden completely when idle */}
-        {(proxyRunning || interceptQueue.length > 0) && (
+        {/* Contextual Proxy Intercept Pill — only shown when intercept is armed or requests are held (ambient MITM lives in StatusBar) */}
+        {(interceptQueue.length > 0 || (proxyRunning && proxyIntercepting)) && (
           <button
             type="button"
-            className={`pill-btn ${interceptQueue.length > 0 || proxyIntercepting ? "sev-high" : "gold-outline"}`}
+            className="pill-btn sev-high"
             onClick={() => {
-              if (interceptQueue.length > 0 || proxyIntercepting) {
-                if (shellMode === "harness") setShellMode("ide");
-                setBottomOpen(true);
-                setActiveBottomTab("proxy-stream");
-              } else {
-                openSettingsAtSection("proxy");
-              }
+              if (shellMode === "harness") setShellMode("ide");
+              setBottomOpen(true);
+              setActiveBottomTab("proxy-stream");
             }}
             aria-label={
               interceptQueue.length > 0
                 ? `${interceptQueue.length} held proxy requests. Click to review`
-                : proxyIntercepting
-                  ? `HTTP Proxy intercept armed on ${livePortLabel}. Click to inspect or disarm`
-                  : `${proxyMitmEnabled ? "HTTPS MITM" : "HTTP"} Proxy active on ${livePortLabel}. Click to manage in Settings`
+                : `HTTP Proxy intercept armed on ${livePortLabel}. Click to inspect or disarm`
             }
             title={
               interceptQueue.length > 0
                 ? `${interceptQueue.length} intercepted request(s) held — click to review`
-                : proxyIntercepting
-                  ? `Intercept Queue ARMED on ${livePortLabel} — requests pause until forwarded/dropped`
-                  : `${proxyMitmEnabled ? "HTTPS MITM" : "HTTP"} Proxy listening on ${livePortLabel} — click to configure`
+                : `Intercept Queue ARMED on ${livePortLabel} — requests pause until forwarded/dropped`
             }
           >
             <Radio size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>{proxyMitmEnabled ? `MITM ${livePortLabel}` : livePortLabel}</span>
             {interceptQueue.length > 0 ? (
               <span className="mono">{interceptQueue.length} HELD</span>
-            ) : proxyIntercepting ? (
-              <span className="mono">INTERCEPT</span>
             ) : (
-              <span
-                aria-hidden="true"
-                style={{
-                  width: 5,
-                  height: 5,
-                  borderRadius: "50%",
-                  background: "var(--sev-ok)",
-                  flexShrink: 0,
-                }}
-              />
+              <span className="mono">INTERCEPT</span>
             )}
           </button>
         )}
 
-        {/* Contextual Dead Proxy Pool Warning — only shown when rotation active and all probed proxies are down */}
+        {/* Contextual Dead Proxy Pool Warning — only shown when rotation active and ALL enabled proxies failed health probes */}
         {proxyPoolSnapshot.strategy !== "off" &&
           proxyPoolSnapshot.enabledCount > 0 &&
           proxyPoolSnapshot.healthyCount === 0 &&
-          proxyPoolSnapshot.entries.some((e) => e.enabled && e.healthy === false) && (
+          proxyPoolSnapshot.entries.filter((e) => e.enabled).length > 0 &&
+          proxyPoolSnapshot.entries.filter((e) => e.enabled).every((e) => e.healthy === false) && (
             <button
               type="button"
               className="pill-btn sev-high"
@@ -630,6 +611,23 @@ export const Titlebar: React.FC = () => {
               <span className="mono">Pool 0/{proxyPoolSnapshot.enabledCount}</span>
             </button>
           )}
+
+        {/* Contextual 1-Click Stop Swarm Pill — always visible in both Harness & IDE whenever any swarm is active */}
+        {activeSwarmCount > 0 && (
+          <button
+            type="button"
+            className="pill-btn danger"
+            onClick={() => {
+              stopAllActiveSwarms();
+              restoreFocusSafe(() => rightPaneToggleBtnRef.current, { onlyIfDropped: true });
+            }}
+            aria-label={`Stop ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
+            title={`Stop all active swarm lanes immediately (${activeSwarmCount} active)`}
+          >
+            <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>{t("agent.stopSwarm")}</span>
+          </button>
+        )}
 
         {/* Contextual Tool Approval Pill — hidden completely when 0 pending */}
         {pendingApprovalCount > 0 && (
@@ -649,27 +647,7 @@ export const Titlebar: React.FC = () => {
           </button>
         )}
 
-        {/* Contextual Background Processes Pill — hidden completely when 0 running */}
-        {runningProcs.length > 0 && (
-          <button
-            type="button"
-            className="pill-btn sev-ok"
-            onClick={() => {
-              if (shellMode === "harness") {
-                focusHarnessInspectorTab("changes");
-              } else {
-                setBottomOpen(true);
-                setActiveBottomTab("processes");
-              }
-              void refreshBgProcesses();
-            }}
-            aria-label={`${runningProcs.length} running background process${runningProcs.length === 1 ? "" : "es"}. Click to inspect`}
-            title={`${runningProcs.length} running background service(s) — click to inspect`}
-          >
-            <Cpu size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span style={{ fontVariantNumeric: "tabular-nums" }}>{runningProcs.length}</span>
-          </button>
-        )}
+        {/* Ambient running BG process count lives in StatusBar to keep Titlebar uncluttered */}
 
         {/* Seamless 1-Click Dual-Mode Switcher: IDE <-> Harness */}
         <div

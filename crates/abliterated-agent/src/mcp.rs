@@ -2,18 +2,18 @@
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
 use abliterated_platform::{
-    is_protected_credential_path, normalize_path_for_compare, safe_truncate_prefix,
-    scrubbed_worker_env,
+    append_workspace_local_bins_to_env, ensure_private_dir, is_protected_credential_path,
+    normalize_path_for_compare, safe_truncate_prefix, scrubbed_non_tty_worker_env,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MCP_TOTAL_STDOUT_BYTES: usize = 16 * 1024 * 1024;
@@ -151,6 +151,302 @@ pub struct McpServerConfig {
     pub command: String,
     pub args: Vec<String>,
     pub enabled: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub call_timeout_secs: Option<u64>,
+}
+
+fn sanitize_mcp_env(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut clean = BTreeMap::new();
+    for (k, v) in raw {
+        let kt = k.trim();
+        if kt.is_empty()
+            || kt.contains('=')
+            || kt.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || v.contains('\0')
+        {
+            continue;
+        }
+        clean.insert(kt.to_string(), v.clone());
+    }
+    clean
+}
+
+fn config_fingerprint(cfg: &McpServerConfig) -> String {
+    serde_json::to_string(&(&cfg.command, &cfg.args, &cfg.env)).unwrap_or_default()
+}
+
+struct PooledMcpSession {
+    child: Child,
+    pg_guard: ProcessGroupGuard,
+    stdin: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    stderr_buf: Arc<Mutex<VecDeque<u8>>>,
+    next_id: i64,
+    last_used: Instant,
+    fingerprint: String,
+}
+
+impl PooledMcpSession {
+    fn stderr_snippet(&self) -> Option<String> {
+        let guard = self.stderr_buf.lock().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+        let bytes: Vec<u8> = guard.iter().copied().collect();
+        let s = String::from_utf8_lossy(&bytes).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    async fn spawn(cfg: &McpServerConfig, work_dir: &Path) -> Result<Self, String> {
+        validate_mcp_command_and_args(&cfg.command, &cfg.args)?;
+        let cmd_str = cfg.command.clone();
+        let resolved_cmd = tokio::task::spawn_blocking(move || resolve_mcp_command(&cmd_str))
+            .await
+            .map_err(|e| format!("Failed resolving MCP command: {e}"))??;
+
+        let mut cmd = Command::new(&resolved_cmd);
+        cmd.args(&cfg.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        if work_dir.is_dir() {
+            cmd.current_dir(work_dir);
+        }
+
+        cmd.env_clear();
+        let mut env = scrubbed_non_tty_worker_env(true);
+        if work_dir.is_dir() {
+            append_workspace_local_bins_to_env(&mut env, work_dir);
+        }
+        for (k, v) in sanitize_mcp_env(&cfg.env) {
+            env.insert(k, v);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn MCP server '{}': {e}", cfg.command))?;
+        let pg_guard = ProcessGroupGuard::new(child.id());
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to acquire MCP stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to acquire MCP stdout".to_string())?;
+        let stderr_buf = Arc::new(Mutex::new(VecDeque::<u8>::new()));
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let buf_ref = Arc::clone(&stderr_buf);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut tmp = [0u8; 1024];
+                while let Ok(n) = err_pipe.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = buf_ref.lock() {
+                        for &b in &tmp[..n] {
+                            if guard.len() >= 4096 {
+                                guard.pop_front();
+                            }
+                            guard.push_back(b);
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut reader = BufReader::new(stdout);
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "abliterated.tools", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let initialized_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let startup_secs = cfg.startup_timeout_secs.unwrap_or(20).clamp(5, 120);
+        let init_timed = tokio::time::timeout(Duration::from_secs(startup_secs), async {
+            stdin
+                .write_all(format!("{init_req}\n").as_bytes())
+                .await
+                .map_err(|e| format!("MCP initialize write error: {e}"))?;
+            let _ = stdin.flush().await;
+            let mut skipped = 0usize;
+            let mut total_bytes = 0usize;
+            loop {
+                let remaining = MAX_MCP_TOTAL_STDOUT_BYTES.saturating_sub(total_bytes);
+                if remaining == 0 {
+                    return Err("MCP server exceeded cumulative stdout cap during initialize".to_string());
+                }
+                let Some(line) = read_line_capped(&mut reader, MAX_MCP_LINE_BYTES.min(remaining)).await? else {
+                    return Err("MCP server exited before completing initialize handshake".to_string());
+                };
+                total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        if is_jsonrpc_response(&v, 1) || is_null_id_error(&v) {
+                            if let Some(err) = v.get("error") {
+                                return Err(format!(
+                                    "MCP initialize failed: {}",
+                                    safe_truncate_prefix(&err.to_string(), MAX_MCP_ERROR_CHARS)
+                                ));
+                            }
+                            break;
+                        }
+                        if v.get("method").and_then(Value::as_str).is_some()
+                            && v.get("id").is_some_and(|id| !id.is_null())
+                        {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "error": { "code": -32601, "message": "Method not found" }
+                            });
+                            let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = stdin.flush().await;
+                        }
+                    }
+                }
+                skipped += 1;
+                if skipped > MAX_MCP_SKIPPED_LINES {
+                    return Err(format!("MCP server exceeded {MAX_MCP_SKIPPED_LINES} lines during initialize"));
+                }
+            }
+            stdin
+                .write_all(format!("{initialized_notif}\n").as_bytes())
+                .await
+                .map_err(|e| format!("MCP notifications/initialized write error: {e}"))?;
+            let _ = stdin.flush().await;
+            Ok::<(), String>(())
+        })
+        .await;
+
+        let mut sess = Self {
+            child,
+            pg_guard,
+            stdin,
+            reader,
+            stderr_buf,
+            next_id: 2,
+            last_used: Instant::now(),
+            fingerprint: config_fingerprint(cfg),
+        };
+        match init_timed {
+            Ok(Ok(())) => Ok(sess),
+            Ok(Err(e)) => {
+                let err_tail = sess.stderr_snippet();
+                sess.pg_guard.kill_now();
+                let _ = sess.child.kill().await;
+                Err(match err_tail {
+                    Some(s) => format!("{e} — stderr: {}", safe_truncate_prefix(&s, 600)),
+                    None => e,
+                })
+            }
+            Err(_) => {
+                let err_tail = sess.stderr_snippet();
+                sess.pg_guard.kill_now();
+                let _ = sess.child.kill().await;
+                let msg = format!("MCP initialize timed out after {startup_secs}s");
+                Err(match err_tail {
+                    Some(s) => format!("{msg} — stderr: {}", safe_truncate_prefix(&s, 600)),
+                    None => msg,
+                })
+            }
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn request(&mut self, method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {
+        let req_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params
+        });
+        let timed = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+            self.stdin
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .map_err(|e| format!("MCP request write error (eof): {e}"))?;
+            let _ = self.stdin.flush().await;
+            let mut skipped = 0usize;
+            let mut total_bytes = 0usize;
+            loop {
+                let remaining = MAX_MCP_TOTAL_STDOUT_BYTES.saturating_sub(total_bytes);
+                if remaining == 0 {
+                    return Err("MCP server exceeded cumulative stdout cap".to_string());
+                }
+                let Some(line) = read_line_capped(&mut self.reader, MAX_MCP_LINE_BYTES.min(remaining)).await? else {
+                    return Err("MCP server exited before returning JSON-RPC response (eof)".to_string());
+                };
+                total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        if is_jsonrpc_response(&v, req_id) || is_null_id_error(&v) {
+                            return Ok(v);
+                        }
+                        if v.get("method").and_then(Value::as_str).is_some()
+                            && v.get("id").is_some_and(|id| !id.is_null())
+                        {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "error": { "code": -32601, "message": "Method not found" }
+                            });
+                            let _ = self.stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = self.stdin.flush().await;
+                        }
+                    }
+                }
+                skipped += 1;
+                if skipped > MAX_MCP_SKIPPED_LINES {
+                    return Err(format!("MCP server exceeded {MAX_MCP_SKIPPED_LINES} non-response lines"));
+                }
+            }
+        })
+        .await;
+        self.last_used = Instant::now();
+        match timed {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(match self.stderr_snippet() {
+                Some(s) => format!("{e} — stderr: {}", safe_truncate_prefix(&s, 600)),
+                None => e,
+            }),
+            Err(_) => Err(match self.stderr_snippet() {
+                Some(s) => format!("MCP request timed out after {timeout_secs}s — stderr: {}", safe_truncate_prefix(&s, 600)),
+                None => format!("MCP request timed out after {timeout_secs}s"),
+            }),
+        }
+    }
+}
+
+impl Drop for PooledMcpSession {
+    fn drop(&mut self) {
+        self.pg_guard.kill_now();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,11 +473,95 @@ struct McpRegistryInner {
     cached_tools: HashMap<String, Vec<McpToolInfo>>,
     exposed_to_raw: HashMap<(String, String), String>,
     generations: HashMap<String, u64>,
+    persist_path: Option<PathBuf>,
 }
+
+type SessionPoolMap = HashMap<(String, PathBuf), Arc<tokio::sync::Mutex<PooledMcpSession>>>;
 
 #[derive(Default)]
 pub struct McpRegistry {
     inner: Mutex<McpRegistryInner>,
+    pool: Mutex<SessionPoolMap>,
+}
+
+fn save_mcp_servers_atomic(path: &Path, servers: &[McpServerConfig]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if ensure_private_dir(parent, "MCP config directory").is_err() {
+        return;
+    }
+    // Fail closed if destination exists and is a symlink or non-regular file (e.g., FIFO/dir)
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let Ok(payload) = serde_json::to_string_pretty(servers) else {
+        return;
+    };
+    let tmp = parent.join(format!(".mcp_servers.{}.tmp", uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // Re-check destination right before atomic replace
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let bak = parent.join(format!(".mcp_servers.{}.bak", uuid::Uuid::new_v4()));
+        let had_dest = path.exists();
+        if had_dest && std::fs::rename(path, &bak).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if had_dest {
+                let _ = std::fs::rename(&bak, path);
+            }
+            return;
+        }
+        if had_dest {
+            let _ = std::fs::remove_file(&bak);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 impl McpRegistry {
@@ -189,25 +569,103 @@ impl McpRegistry {
         Self::default()
     }
 
+    pub fn with_persistence(path: PathBuf) -> Self {
+        const MAX_MCP_PERSIST_BYTES: u64 = 1024 * 1024;
+        let reg = Self::default();
+        if let Ok(mut inner) = reg.inner.lock() {
+            inner.persist_path = Some(path.clone());
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                    }
+                    if let Ok(file) = opts.open(&path) {
+                        let mut raw = Vec::new();
+                        use std::io::Read;
+                        if file.take(MAX_MCP_PERSIST_BYTES + 1).read_to_end(&mut raw).is_ok()
+                            && (raw.len() as u64) <= MAX_MCP_PERSIST_BYTES
+                        {
+                            if let Ok(list) = serde_json::from_slice::<Vec<McpServerConfig>>(&raw) {
+                                for mut cfg in list {
+                                    cfg.id = sanitize_server_id(&cfg.id);
+                                    cfg.command = cfg.command.trim().to_string();
+                                    cfg.env = sanitize_mcp_env(&cfg.env);
+                                    if validate_mcp_command_and_args(&cfg.command, &cfg.args).is_ok() {
+                                        inner.servers.insert(cfg.id.clone(), cfg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        reg
+    }
+
+    fn persist_snapshot_from_inner(inner: &McpRegistryInner) {
+        if let Some(ref p) = inner.persist_path {
+            let mut list: Vec<McpServerConfig> = inner.servers.values().cloned().collect();
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+            save_mcp_servers_atomic(p, &list);
+        }
+    }
+
+    fn evict_server_sessions(&self, server_id: &str) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.retain(|(sid, _), _| sid != server_id);
+        }
+    }
+
+    pub fn shutdown_all_sessions(&self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear();
+        }
+    }
+
     pub fn upsert_server(&self, mut cfg: McpServerConfig) {
         cfg.id = sanitize_server_id(&cfg.id);
         cfg.command = cfg.command.trim().to_string();
+        cfg.env = sanitize_mcp_env(&cfg.env);
         if validate_mcp_command_and_args(&cfg.command, &cfg.args).is_err() {
             return;
         }
+        let mut should_evict = false;
         if let Ok(mut inner) = self.inner.lock() {
             let gen = inner.generations.entry(cfg.id.clone()).or_insert(0);
             *gen = gen.wrapping_add(1);
-            let prev_changed = inner
-                .servers
-                .get(&cfg.id)
-                .is_some_and(|prev| prev.command != cfg.command || prev.args != cfg.args);
+            let prev_changed = inner.servers.get(&cfg.id).is_some_and(|prev| {
+                prev.command != cfg.command || prev.args != cfg.args || prev.env != cfg.env
+            });
+            should_evict = prev_changed || !cfg.enabled;
             inner.servers.insert(cfg.id.clone(), cfg.clone());
             if prev_changed {
                 inner.cached_tools.remove(&cfg.id);
                 inner.exposed_to_raw.retain(|(sid, _), _| sid != &cfg.id);
             }
+            Self::persist_snapshot_from_inner(&inner);
         }
+        if should_evict {
+            self.evict_server_sessions(&cfg.id);
+        }
+    }
+
+    pub fn set_server_enabled(&self, id: &str, enabled: bool) -> Vec<McpServerConfig> {
+        let sanitized = sanitize_server_id(id);
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(srv) = inner.servers.get_mut(&sanitized) {
+                srv.enabled = enabled;
+                Self::persist_snapshot_from_inner(&inner);
+            }
+        }
+        if !enabled {
+            self.evict_server_sessions(&sanitized);
+        }
+        self.list_servers()
     }
 
     pub fn remove_server(&self, id: &str) {
@@ -226,7 +684,9 @@ impl McpRegistry {
             inner
                 .exposed_to_raw
                 .retain(|(sid, _), _| sid != id && sid != &sanitized);
+            Self::persist_snapshot_from_inner(&inner);
         }
+        self.evict_server_sessions(&sanitized);
     }
 
     pub fn list_servers(&self) -> Vec<McpServerConfig> {
@@ -322,9 +782,18 @@ impl McpRegistry {
             .unwrap_or(false)
     }
 
-    pub async fn discover_tools(&self, mut cfg: McpServerConfig) -> McpDiscoveryResult {
+    pub async fn discover_tools(&self, cfg: McpServerConfig) -> McpDiscoveryResult {
+        self.discover_tools_in_dir(cfg, None).await
+    }
+
+    pub async fn discover_tools_in_dir(
+        &self,
+        mut cfg: McpServerConfig,
+        cwd: Option<&str>,
+    ) -> McpDiscoveryResult {
         cfg.id = sanitize_server_id(&cfg.id);
         cfg.command = cfg.command.trim().to_string();
+        cfg.env = sanitize_mcp_env(&cfg.env);
         if let Err(err) = validate_mcp_command_and_args(&cfg.command, &cfg.args) {
             return McpDiscoveryResult {
                 ok: false,
@@ -347,7 +816,7 @@ impl McpRegistry {
                 };
             }
         };
-        match run_stdio_mcp_request(&cfg, "tools/list", json!({}), None).await {
+        match run_stdio_mcp_request(&cfg, "tools/list", json!({}), cwd).await {
             Ok(resp) => {
                 if let Some(err) = resp.get("error") {
                     return McpDiscoveryResult {
@@ -418,6 +887,7 @@ impl McpRegistry {
                                 .insert((cfg.id.clone(), suffix), t.name.clone());
                         }
                         inner.cached_tools.insert(cfg.id.clone(), tools.clone());
+                        Self::persist_snapshot_from_inner(&inner);
                     }
                     Err(_) => {
                         return McpDiscoveryResult {
@@ -462,7 +932,7 @@ impl McpRegistry {
         cwd: Option<&str>,
     ) -> Result<String, String> {
         let sid = sanitize_server_id(server_id);
-        let (cfg, resolved_name) = {
+        let (cfg, resolved_name, pre_gen) = {
             let inner = self
                 .inner
                 .lock()
@@ -486,19 +956,88 @@ impl McpRegistry {
                         cfg.id
                     )
                 })?;
-            (cfg, resolved_name)
+            let pre_gen = inner.generations.get(&cfg.id).copied().unwrap_or(0);
+            (cfg, resolved_name, pre_gen)
         };
 
-        let resp = run_stdio_mcp_request(
-            &cfg,
-            "tools/call",
-            json!({
-                "name": resolved_name,
-                "arguments": arguments
-            }),
-            cwd,
-        )
-        .await?;
+        let work_dir = {
+            let cwd_owned = cwd.map(str::to_string);
+            tokio::task::spawn_blocking(move || resolve_mcp_cwd(cwd_owned.as_deref()))
+                .await
+                .map_err(|e| format!("Failed resolving MCP working directory: {e}"))??
+        };
+        let call_params = json!({
+            "name": resolved_name,
+            "arguments": arguments
+        });
+        let call_timeout = cfg.call_timeout_secs.unwrap_or(60).clamp(5, 300);
+        let fp = config_fingerprint(&cfg);
+        let pool_key = (cfg.id.clone(), work_dir.clone());
+
+        // Reap idle pooled sessions (>120s) before checking out or spawning
+        let existing_handle = if let Ok(mut pool) = self.pool.lock() {
+            pool.retain(|_, arc| {
+                if let Ok(mut guard) = arc.try_lock() {
+                    guard.last_used.elapsed() < Duration::from_secs(120) && guard.is_alive()
+                } else {
+                    true
+                }
+            });
+            pool.get(&pool_key).cloned()
+        } else {
+            None
+        };
+
+        let mut resp_opt: Option<Value> = None;
+        if let Some(handle) = existing_handle {
+            let mut guard = handle.lock().await;
+            if guard.fingerprint == fp && guard.is_alive() {
+                match guard.request("tools/call", call_params.clone(), call_timeout).await {
+                    Ok(v) => resp_opt = Some(v),
+                    Err(e) if e.contains("(eof)") || e.to_ascii_lowercase().contains("broken pipe") => {
+                        drop(guard);
+                        if let Ok(mut pool) = self.pool.lock() {
+                            pool.remove(&pool_key);
+                        }
+                    }
+                    Err(e) => {
+                        // Always evict poisoned/timed-out sessions so subsequent calls never read desynchronized JSON-RPC frames
+                        drop(guard);
+                        if let Ok(mut pool) = self.pool.lock() {
+                            pool.remove(&pool_key);
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                drop(guard);
+                if let Ok(mut pool) = self.pool.lock() {
+                    pool.remove(&pool_key);
+                }
+            }
+        }
+
+        let resp = if let Some(v) = resp_opt {
+            v
+        } else {
+            let mut sess = PooledMcpSession::spawn(&cfg, &work_dir).await?;
+            let v = sess.request("tools/call", call_params, call_timeout).await?;
+            // Re-verify server is still registered, enabled, and at the same generation before pooling
+            let still_valid = self
+                .inner
+                .lock()
+                .ok()
+                .is_some_and(|inner| {
+                    inner.servers.get(&cfg.id).is_some_and(|s| s.enabled)
+                        && inner.generations.get(&cfg.id).copied().unwrap_or(0) == pre_gen
+                });
+            if still_valid {
+                if let Ok(mut pool) = self.pool.lock() {
+                    pool.insert(pool_key, Arc::new(tokio::sync::Mutex::new(sess)));
+                }
+            }
+            v
+        };
 
         if let Some(err) = resp.get("error") {
             return Err(format!(
@@ -507,13 +1046,21 @@ impl McpRegistry {
             ));
         }
 
-        let compact = serde_json::to_string(resp.get("result").unwrap_or(&resp)).unwrap_or_default();
-        if compact.chars().count() > MAX_MCP_CALL_OUTPUT_CHARS {
+        let result_val = resp.get("result").unwrap_or(&resp);
+        let compact = serde_json::to_string(result_val).unwrap_or_default();
+        let bounded = if compact.chars().count() > MAX_MCP_CALL_OUTPUT_CHARS {
             let head = safe_truncate_prefix(&compact, MAX_MCP_CALL_OUTPUT_CHARS);
-            Ok(format!("{head}\n[truncated from {} bytes]", compact.len()))
+            format!("{head}\n[truncated from {} bytes]", compact.len())
         } else {
-            Ok(compact)
+            compact
+        };
+        if result_val.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(format!(
+                "MCP tool returned isError=true: {}",
+                safe_truncate_prefix(&bounded, MAX_MCP_ERROR_CHARS)
+            ));
         }
+        Ok(bounded)
     }
 }
 
@@ -669,7 +1216,14 @@ async fn run_stdio_mcp_request(
 
     // Scrub unrelated LLM API keys before spawning third-party MCP servers
     cmd.env_clear();
-    for (k, v) in scrubbed_worker_env(true) {
+    let mut env = scrubbed_non_tty_worker_env(true);
+    if work_dir.is_dir() {
+        append_workspace_local_bins_to_env(&mut env, &work_dir);
+    }
+    for (k, v) in sanitize_mcp_env(&cfg.env) {
+        env.insert(k, v);
+    }
+    for (k, v) in env {
         cmd.env(k, v);
     }
 
@@ -689,18 +1243,38 @@ async fn run_stdio_mcp_request(
     let stderr_handle = child.stderr.take().map(|mut err_pipe| {
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
-            let mut out = Vec::new();
+            let mut head = Vec::new();
+            let mut tail = VecDeque::new();
             let mut buf = [0u8; 1024];
+            let mut total = 0usize;
             while let Ok(n) = err_pipe.read(&mut buf).await {
                 if n == 0 {
                     break;
                 }
-                let rem = 2048usize.saturating_sub(out.len());
-                if rem > 0 {
-                    out.extend_from_slice(&buf[..n.min(rem)]);
+                total = total.saturating_add(n);
+                let head_rem = 2048usize.saturating_sub(head.len());
+                if head_rem > 0 {
+                    head.extend_from_slice(&buf[..n.min(head_rem)]);
+                }
+                if total > 2048 {
+                    for &b in &buf[..n] {
+                        if tail.len() >= 2048 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(b);
+                    }
                 }
             }
-            String::from_utf8_lossy(&out).trim().to_string()
+            if tail.is_empty() {
+                String::from_utf8_lossy(&head).trim().to_string()
+            } else {
+                let tail_bytes: Vec<u8> = tail.into_iter().collect();
+                format!(
+                    "{}\n...\n{}",
+                    String::from_utf8_lossy(&head).trim(),
+                    String::from_utf8_lossy(&tail_bytes).trim()
+                )
+            }
         })
     });
 
@@ -711,7 +1285,7 @@ async fn run_stdio_mcp_request(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "abliterated.tools", "version": "0.1.0" }
+            "clientInfo": { "name": "abliterated.tools", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     let initialized_notif = json!({
@@ -727,7 +1301,12 @@ async fn run_stdio_mcp_request(
 
     // Proper MCP stdio lifecycle (entire handshake + request bounded by timeout):
     let mut reader = BufReader::new(stdout);
-    let timed = tokio::time::timeout(Duration::from_secs(15), async {
+    let req_timeout_secs = if method == "tools/call" {
+        cfg.call_timeout_secs.unwrap_or(60).clamp(5, 300)
+    } else {
+        cfg.startup_timeout_secs.unwrap_or(20).clamp(5, 120)
+    };
+    let timed = tokio::time::timeout(Duration::from_secs(req_timeout_secs), async {
         // 1. Send initialize (id=1) and keep stdin open until server replies to id=1
         stdin
             .write_all(format!("{init_req}\n").as_bytes())
@@ -897,7 +1476,7 @@ async fn run_stdio_mcp_request(
     match timed {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(with_stderr(e)),
-        Err(_) => Err(with_stderr("MCP request timed out after 15s".to_string())),
+        Err(_) => Err(with_stderr(format!("MCP request timed out after {req_timeout_secs}s"))),
     }
 }
 
@@ -931,6 +1510,9 @@ mod tests {
             command: "echo".into(),
             args: vec![],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         });
         assert_eq!(reg.list_servers().len(), 1);
         assert_eq!(reg.list_servers()[0].id, "my_server-1");
@@ -947,6 +1529,9 @@ mod tests {
             command: "echo".into(),
             args: vec![],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         });
         let raw_a = "ns.run scan:very/long/tool/name/exceeding/sixty/four/characters/limit";
         let raw_b = "ns run scan?very/long/tool/name/exceeding/sixty/four/characters/limit";
@@ -1027,6 +1612,9 @@ mod tests {
             command: "node".into(),
             args: vec!["server.js".into()],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         });
         assert!(
             reg.cached_openai_tools_filtered(None).is_empty(),
@@ -1075,6 +1663,9 @@ mod tests {
             command: "/bin/sh".into(),
             args: vec!["-c".into(), script],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         };
         let cwd_str = dir.to_string_lossy().to_string();
 
@@ -1120,6 +1711,9 @@ mod tests {
             command: "/bin/echo".into(),
             args: vec![],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         });
         // Seed stale mapping that is no longer in cached_tools
         {
@@ -1168,6 +1762,9 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ghost_tool","descrip
             command: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         };
         reg.upsert_server(cfg.clone());
 
@@ -1202,6 +1799,9 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"updated_tool","descr
             command: "/bin/echo".into(),
             args: vec!["old".into()],
             enabled: false,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         });
         let edited_cfg = McpServerConfig {
             id: "editable".into(),
@@ -1209,6 +1809,9 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"updated_tool","descr
             command: "/bin/sh".into(),
             args: vec!["-c".into(), script_ok.into()],
             enabled: true,
+            env: BTreeMap::new(),
+            startup_timeout_secs: None,
+            call_timeout_secs: None,
         };
         let disc = reg.discover_tools(edited_cfg).await;
         assert!(disc.ok, "re-discovery should succeed: {:?}", disc.error);

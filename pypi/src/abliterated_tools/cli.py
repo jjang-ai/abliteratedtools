@@ -153,7 +153,7 @@ def _parse_semver(raw: str) -> tuple[int, int, int, tuple[tuple[int, int | str],
         if ident.isdigit():
             pre_parts.append((0, int(ident)))
         else:
-            pre_parts.append((1, ident))
+            pre_parts.append((1, ident.lower()))
     return (major, minor, patch, tuple(pre_parts))
 
 
@@ -235,7 +235,7 @@ def verify_app_bundle_identity(app_path: Path) -> None:
         )
 
 
-def install_macos(target_dir: Path, force: bool = False) -> Path:
+def install_macos(target_dir: Path, force: bool = False, beta: bool = False) -> Path:
     if platform.system() != "Darwin":
         raise RuntimeError(
             "Native macOS .dmg installation is supported on macOS Apple Silicon. "
@@ -245,9 +245,15 @@ def install_macos(target_dir: Path, force: bool = False) -> Path:
         raise RuntimeError("abliterated.tools currently targets Apple Silicon (arm64) Macs.")
 
     manifest = fetch_manifest()
-    ver = str(manifest["version"]).lstrip("v")
-    dl_url = str(manifest.get("macosDmgUrl") or manifest.get("downloadUrl") or "")
-    expected_sha = str(manifest.get("sha256") or "")
+    entry = manifest
+    if beta:
+        beta_entry = manifest.get("beta")
+        if isinstance(beta_entry, dict) and isinstance(beta_entry.get("version"), str) and SEMVER_RE.match(beta_entry["version"].strip()):
+            if compare_semver(beta_entry["version"], manifest["version"]) > 0:
+                entry = beta_entry
+    ver = str(entry["version"]).strip().lstrip("v")
+    dl_url = str(entry.get("macosDmgUrl") or entry.get("downloadUrl") or "")
+    expected_sha = str(entry.get("sha256") or "")
 
     dest_app = target_dir / APP_BUNDLE_NAME
     if dest_app.is_symlink():
@@ -345,20 +351,32 @@ def install_macos(target_dir: Path, force: bool = False) -> Path:
     return dest_app
 
 
-def cmd_check() -> int:
+def cmd_check(include_beta: bool = False) -> int:
     manifest = fetch_manifest()
-    ver = str(manifest["version"]).lstrip("v")
+    ver = str(manifest["version"]).strip().lstrip("v")
     published = manifest.get("publishedAt") or ""
     dl = manifest.get("macosDmgUrl") or manifest.get("downloadUrl") or "https://abliterated.tools/#platforms"
+    beta_entry = manifest.get("beta")
+    beta_ver = (
+        str(beta_entry["version"]).strip().lstrip("v")
+        if isinstance(beta_entry, dict)
+        and isinstance(beta_entry.get("version"), str)
+        and SEMVER_RE.match(beta_entry["version"].strip())
+        else None
+    )
     installed_app = find_installed_app() if platform.system() == "Darwin" else None
     installed_ver = read_installed_app_version(installed_app) if installed_app is not None else None
     print(f"Latest release: v{ver}" + (f" ({published})" if published else ""))
+    if beta_ver and compare_semver(beta_ver, ver) > 0:
+        beta_pub = beta_entry.get("publishedAt") or ""
+        print(f"Latest beta:    v{beta_ver}" + (f" ({beta_pub})" if beta_pub else "") + " (install with `--beta`)")
+    target_ver = beta_ver if (include_beta and beta_ver and compare_semver(beta_ver, ver) > 0) else ver
     if installed_app is not None and installed_ver is not None:
-        status = (
-            "up to date"
-            if compare_semver(installed_ver, ver) >= 0
-            else f"update available -> v{ver} (run `abliterated-tools install`)"
-        )
+        if compare_semver(installed_ver, target_ver) >= 0:
+            status = "up to date"
+        else:
+            flag = " --beta" if target_ver == beta_ver and target_ver != ver else ""
+            status = f"update available -> v{target_ver} (run `abliterated-tools install{flag}`)"
         print(f"Installed:      v{installed_ver} at {installed_app} ({status})")
     elif installed_app is not None:
         print(f"Installed:      {installed_app}")
@@ -418,8 +436,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Destination Applications directory (default: ~/Applications)",
     )
     p_install.add_argument("--force", action="store_true", help="Reinstall even if already installed")
+    p_install.add_argument("--beta", action="store_true", help="Install latest signed beta prerelease if newer than stable")
 
-    sub.add_parser("check", help="Check latest signed release version from abliterated.tools")
+    p_check = sub.add_parser("check", help="Check latest signed release version from abliterated.tools")
+    p_check.add_argument("--beta", action="store_true", help="Compare installed version against beta channel when newer")
 
     p_open = sub.add_parser("open", help="Launch abliterated.tools (optionally with a workspace path)")
     p_open.add_argument("workspace", nargs="?", default=None)
@@ -431,10 +451,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ns = parser.parse_args(raw_argv)
     try:
         if ns.command == "install":
-            install_macos(Path(ns.dir).expanduser(), force=bool(ns.force))
+            install_macos(Path(ns.dir).expanduser(), force=bool(ns.force), beta=bool(ns.beta))
             return 0
         if ns.command == "check":
-            return cmd_check()
+            return cmd_check(include_beta=bool(ns.beta))
         if ns.command == "open":
             return cmd_launch(ns.workspace)
         return cmd_launch(None)
