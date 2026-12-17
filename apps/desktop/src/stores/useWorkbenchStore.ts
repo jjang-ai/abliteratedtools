@@ -603,6 +603,8 @@ function redactHttpCaptureHeaders(hdrs: Record<string, string>): Record<string, 
 
 function redactHttpCaptureUrl(rawUrl: string): { url: string; path: string; host: string } {
   const parsed = new URL(rawUrl);
+  if (parsed.username) parsed.username = "[REDACTED]";
+  if (parsed.password) parsed.password = "[REDACTED]";
   for (const key of Array.from(parsed.searchParams.keys())) {
     if (SENSITIVE_HTTP_QUERY_PARAM_RE.test(key)) {
       parsed.searchParams.set(key, "[REDACTED]");
@@ -4452,11 +4454,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ? s.activeTabId
         : remaining[0]?.id ?? null;
       const nextSplitId = s.splitTabId && remainingIds.has(s.splitTabId) ? s.splitTabId : null;
-      const pcc = s.pendingCloseConfirm;
-      const keepPcc =
-        pcc &&
-        (!pcc.keepId || remainingIds.has(pcc.keepId)) &&
-        pcc.tabIds.every((tid) => remainingIds.has(tid));
+      const nextPending = prunePendingCloseConfirm(s.pendingCloseConfirm, remaining);
       const keepSel =
         s.activeEditorSelection &&
         remaining.some(
@@ -4472,9 +4470,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         focusedEditorPane: nextSplitId ? s.focusedEditorPane : "primary",
         activeEditorSelection: keepSel ? s.activeEditorSelection : null,
         closedTabsHistory: nextHist,
-        pendingCloseConfirm: keepPcc ? pcc : null,
+        pendingCloseConfirm: nextPending,
         agentActivity: pruneTouchedTabs(s.agentActivity, remaining),
-        ...(remaining.length === 0 && !s.newFilePromptOpen ? { harnessPeekOpen: false } : {}),
+        ...normalizePeekOpen(s, remaining, nextPending),
       };
     }),
 
@@ -4548,20 +4546,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   resolvePendingInterceptsAndContinue: async (action) => {
     const queue = [...get().interceptQueue];
+    const resolvedIds = new Set(queue.map((item) => item.id));
     for (const item of queue) {
       await ipc
         .resolveProxyIntercept(item.id, { action })
         .catch(() => {});
     }
     set((s) => {
+      const remainingQueue = s.interceptQueue.filter((item) => !resolvedIds.has(item.id));
       const updatedPending = s.pendingCloseConfirm
         ? prunePendingCloseConfirm(
-            { ...s.pendingCloseConfirm, heldInterceptCount: 0 },
+            { ...s.pendingCloseConfirm, heldInterceptCount: remainingQueue.length },
             s.openTabs
           )
         : null;
       return {
-        interceptQueue: [],
+        interceptQueue: remainingQueue,
         pendingCloseConfirm: updatedPending,
         ...normalizePeekOpen(s, s.openTabs, updatedPending),
       };
@@ -5397,14 +5397,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const nextActive = remaining.some((t) => t.id === s.activeTabId)
         ? s.activeTabId
         : remaining[0]?.id ?? null;
-      let nextPending = s.pendingCloseConfirm;
-      if (nextPending) {
-        const remainingPending = nextPending.tabIds.filter((id) => !closedIds.has(id));
-        nextPending =
-          remainingPending.length > 0 && (!nextPending.keepId || !closedIds.has(nextPending.keepId))
-            ? { ...nextPending, tabIds: remainingPending }
-            : null;
-      }
+      const nextPending = prunePendingCloseConfirm(s.pendingCloseConfirm, remaining);
       const activeEditorSelection =
         s.activeEditorSelection &&
         matches(s.activeEditorSelection.filePath) &&
@@ -5685,7 +5678,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         closedTabsHistory: nextHist,
         pendingCloseConfirm: clearPending,
         agentActivity: pruneTouchedTabs(s.agentActivity, next),
-        ...(next.length === 0 && !s.newFilePromptOpen ? { harnessPeekOpen: false } : {}),
+        ...normalizePeekOpen(s, next, clearPending),
       };
     });
   },
@@ -8958,8 +8951,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   revertCheckpointById: async (checkpointId, opts) => {
     const silent = Boolean(opts?.silent);
-    if (!opts?.allowDuringBatch && get().revertingCheckpoints) {
-      const msg = "Wait for active turn revert to finish";
+    if (!opts?.allowDuringBatch && (get().revertingCheckpoints || checkpointRedoInFlight)) {
+      const msg = "Wait for active checkpoint operation to finish";
       if (!silent) {
         get().pushToast("info", msg);
         get().announce(msg);
@@ -9246,13 +9239,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (checkpointIdsLifo.length === 0) {
       return { revertedCount: 0, totalAttempted: 0, abortedByRun: false, stale: false };
     }
-    if (get().revertingCheckpoints) {
+    if (get().revertingCheckpoints || checkpointRedoInFlight) {
       return {
         revertedCount: 0,
         totalAttempted: checkpointIdsLifo.length,
         abortedByRun: false,
         stale: false,
-        error: "A checkpoint rollback is already in progress",
+        error: "A checkpoint rollback or redo is already in progress",
       };
     }
     if (Object.keys(get().activeRunIdsByThread).length > 0) {
@@ -11520,6 +11513,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           }
         }, 150);
       }
+      // Refresh interrupted turn checkpoints from SQLite so the 1-click Resume banner surfaces live on errors.
+      void get().refreshTurnCheckpoints();
       // Surface actionable recovery banner/toast on 401/402/403/429/5xx provider errors
       const errMsgLower = (ev.message || "").toLowerCase();
       const isCreditError =
@@ -11959,6 +11954,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         };
       });
       get().persistToSqlite();
+      // Reconcile interrupted/safety-cap/cancelled turn checkpoints from SQLite so 1-click Resume surfaces live.
+      void get().refreshTurnCheckpoints();
       if (!ev.cancelled) {
         const latestNow = get();
         void syncPeerDirectoryToBackend(latestNow);
@@ -12053,9 +12050,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     const thread = state.threads.find((t) => t.id === targetThreadId);
     if (!thread) return false;
-    if (state.revertingCheckpoints) {
-      state.pushToast("info", "Wait for active checkpoint revert to finish before sending a turn");
-      state.announce("Wait for active checkpoint revert to finish before sending a turn");
+    if (state.revertingCheckpoints || checkpointRedoInFlight) {
+      state.pushToast("info", "Wait for active checkpoint operation to finish before sending a turn");
+      state.announce("Wait for active checkpoint operation to finish before sending a turn");
       return false;
     }
     const lockedSwarm = findBudgetLockedSwarm(state.swarmSessions, targetThreadId, state.threads);
@@ -14732,6 +14729,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   runLyberSecurityReviewInStore: async (focus) => {
     const startEpoch = workspaceLifecycleSeq;
     const startRoot = get().workspaceRoot;
+    if (get().lyberWorkflowRunning) return null;
+    set({ lyberWorkflowRunning: true, lyberWorkflowError: null });
     let st = get();
     let lyberModels = (st.remoteModelsByProvider.lyber ?? []).filter((m) => m.ready);
     if (lyberModels.length === 0) {
@@ -14757,7 +14756,6 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return null;
     }
     const baseUrl = resolveProviderBaseUrl(st.providerBaseUrls, "lyber");
-    set({ lyberWorkflowRunning: true, lyberWorkflowError: null });
     try {
       const diff = startRoot ? await ipc.getGitDiff(startRoot, ".").catch(() => "") : "";
       const repoSummary = diff || `Workspace: ${startRoot || "(none)"}`;

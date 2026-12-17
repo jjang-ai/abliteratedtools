@@ -549,14 +549,15 @@ pub async fn send_repeater_request_with_redirects(
         ));
         if next_origin != initial_origin {
             let is_sensitive = |k: &str| {
-                k.eq_ignore_ascii_case("authorization")
-                    || k.eq_ignore_ascii_case("proxy-authorization")
-                    || k.eq_ignore_ascii_case("cookie")
-                    || k.eq_ignore_ascii_case("x-api-key")
-                    || k.eq_ignore_ascii_case("x-auth-token")
-                    || k.eq_ignore_ascii_case("x-csrf-token")
-                    || k.eq_ignore_ascii_case("x-xsrf-token")
-                    || k.eq_ignore_ascii_case("host")
+                let kt = k.trim();
+                kt.eq_ignore_ascii_case("authorization")
+                    || kt.eq_ignore_ascii_case("proxy-authorization")
+                    || kt.eq_ignore_ascii_case("cookie")
+                    || kt.eq_ignore_ascii_case("x-api-key")
+                    || kt.eq_ignore_ascii_case("x-auth-token")
+                    || kt.eq_ignore_ascii_case("x-csrf-token")
+                    || kt.eq_ignore_ascii_case("x-xsrf-token")
+                    || kt.eq_ignore_ascii_case("host")
             };
             req.headers.retain(|k, _| !is_sensitive(k));
             req.ordered_headers.retain(|(k, _)| !is_sensitive(k));
@@ -566,7 +567,8 @@ pub async fn send_repeater_request_with_redirects(
             req.body = None;
             req.body_base64 = None;
             let is_body_hdr = |k: &str| {
-                k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-length")
+                let kt = k.trim();
+                kt.eq_ignore_ascii_case("content-type") || kt.eq_ignore_ascii_case("content-length")
             };
             req.headers.retain(|k, _| !is_body_hdr(k));
             req.ordered_headers.retain(|(k, _)| !is_body_hdr(k));
@@ -763,7 +765,7 @@ pub async fn send_repeater_request_with_pool(
     }
 
     let has_custom_host_header = effective_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("host")
+        k.trim().eq_ignore_ascii_case("host")
             && !v.trim().is_empty()
             && !v.trim().eq_ignore_ascii_case(&url_host_header)
             && !v.trim().eq_ignore_ascii_case(clean_target_host)
@@ -1172,9 +1174,12 @@ fn extract_raw_request_target(raw_url: &str) -> Result<String, String> {
         return Err("Missing URL scheme for raw-wire request".to_string());
     };
     let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
-    // Find the EARLIEST delimiter among '/' and '?' so `https://host?x=/admin` resolves to `/?x=/admin`
-    // (matching RFC 3986 / url::Url / RoE scope evaluation) rather than `/admin`.
-    let target: String = match no_frag.find(['/', '?']) {
+    // Find the EARLIEST delimiter among '/', '?', and '\\' so `https://host?x=/admin` resolves to `/?x=/admin`
+    // and `https://host\public/admin` fails closed (preventing WHATWG '\' vs raw-wire '/' RoE desync).
+    let target: String = match no_frag.find(['/', '?', '\\']) {
+        Some(idx) if no_frag.as_bytes()[idx] == b'\\' => {
+            return Err("Raw-wire URL authority cannot contain '\\' delimiter".to_string());
+        }
         Some(idx) if no_frag.as_bytes()[idx] == b'?' => format!("/{}", &no_frag[idx..]),
         Some(idx) => no_frag[idx..].to_string(),
         None => "/".to_string(),
@@ -1938,10 +1943,14 @@ mod tests {
         assert!(parsed.ordered_headers.is_empty());
         assert!(parsed.headers.is_empty());
 
-        // C3: '?' before '/' in authority must not let query string become request path
+        // C3: '?' or '\' before '/' in authority must not let query/backslash bypass RoE path DENY
         assert_eq!(
             extract_raw_request_target("https://api.target.com?x=/admin/delete").unwrap(),
             "/?x=/admin/delete"
+        );
+        assert!(
+            extract_raw_request_target(r"https://api.target.com\public/admin").is_err(),
+            "backslash before '/' in authority must fail closed"
         );
 
         // M2: 100 Continue + keep-alive server (does not close socket) returns immediately on Content-Length

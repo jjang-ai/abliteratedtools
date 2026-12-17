@@ -5268,7 +5268,18 @@ pub async fn execute_tool(
                             .join("powershell.exe")
                     });
                 let wrapped_ps_cmd = if let Some(ref cwd_file) = cwd_state_guard.0 {
-                    let ps_path = cwd_file.to_string_lossy().replace('\'', "''");
+                    // Escape ASCII and Unicode PowerShell single-quote delimiters (U+2018..U+201B).
+                    let ps_path: String = cwd_file
+                        .to_string_lossy()
+                        .chars()
+                        .flat_map(|c| {
+                            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                                vec![c, c]
+                            } else {
+                                vec![c]
+                            }
+                        })
+                        .collect();
                     format!(
                         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; try {{\n{command_str}\n}} finally {{ try {{ [System.IO.File]::WriteAllText('{ps_path}', (Get-Location).Path, (New-Object System.Text.UTF8Encoding($false))) }} catch {{}} }}"
                     )
@@ -7618,6 +7629,44 @@ pub async fn execute_tool(
                             && !is_persisted_session_header(k)
                     });
                 }
+                let mut hop_ordered = if hops.is_empty() { ordered_headers.clone() } else { Vec::new() };
+                if !hop_ordered.is_empty() {
+                    // Seed hop_headers with explicit ordered_headers Cookie/auth/persisted-session headers BEFORE
+                    // apply_http_session_jar so caller-wins cookie merging AND session-jar recording see them!
+                    let mut explicit_cookies: Vec<String> = Vec::new();
+                    for (ok, ov) in &hop_ordered {
+                        let kt = ok.trim();
+                        if kt.eq_ignore_ascii_case("cookie") {
+                            let vt = ov.trim();
+                            if !vt.is_empty() {
+                                explicit_cookies.push(vt.to_string());
+                            }
+                        } else if (kt.eq_ignore_ascii_case("authorization")
+                            || kt.eq_ignore_ascii_case("proxy-authorization")
+                            || is_persisted_session_header(kt))
+                            && !hop_headers.keys().any(|k| k.eq_ignore_ascii_case(kt))
+                        {
+                            hop_headers.insert(kt.to_string(), ov.clone());
+                        }
+                    }
+                    if !explicit_cookies.is_empty() {
+                        let joined = explicit_cookies.join("; ");
+                        if let Some(existing_key) = hop_headers
+                            .keys()
+                            .find(|k| k.eq_ignore_ascii_case("cookie"))
+                            .cloned()
+                        {
+                            if let Some(cur_val) = hop_headers.get_mut(&existing_key) {
+                                if !cur_val.trim().is_empty() {
+                                    cur_val.push_str("; ");
+                                }
+                                cur_val.push_str(&joined);
+                            }
+                        } else {
+                            hop_headers.insert("Cookie".to_string(), joined);
+                        }
+                    }
+                }
                 if let Some(ref sname) = session_name {
                     let applied = apply_http_session_jar(workspace_root, thread_id, sname, &cur_url, &mut hop_headers);
                     if !applied && hops.is_empty() && on_initial_origin && empty_session_warn.is_none() {
@@ -7628,26 +7677,33 @@ pub async fn execute_tool(
                 }
                 last_req_headers = hop_headers.clone();
                 last_req_body = cur_body.clone().unwrap_or_default();
-                let mut hop_ordered = if hops.is_empty() { ordered_headers.clone() } else { Vec::new() };
                 if !hop_ordered.is_empty() && session_name.is_some() {
-                    // Merge session-jar Cookie / auth headers into ordered_headers so combining
-                    // `session_name` with `ordered_headers` never drops session credentials.
+                    // Reflect the caller-wins merged Cookie and any jar-injected auth headers back into hop_ordered.
                     for (sk, sv) in &hop_headers {
                         let is_cookie = sk.eq_ignore_ascii_case("cookie");
                         let is_session_auth = sk.eq_ignore_ascii_case("authorization")
                             || sk.eq_ignore_ascii_case("proxy-authorization")
                             || is_persisted_session_header(sk);
                         if is_cookie {
-                            if let Some((_, existing_val)) = hop_ordered
-                                .iter_mut()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-                            {
-                                *existing_val = sv.clone();
-                            } else {
+                            let mut replaced = false;
+                            hop_ordered.retain_mut(|(k, v)| {
+                                if k.trim().eq_ignore_ascii_case("cookie") {
+                                    if !replaced {
+                                        *v = sv.clone();
+                                        replaced = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    true
+                                }
+                            });
+                            if !replaced {
                                 hop_ordered.push((sk.clone(), sv.clone()));
                             }
                         } else if is_session_auth
-                            && !hop_ordered.iter().any(|(k, _)| k.eq_ignore_ascii_case(sk))
+                            && !hop_ordered.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case(sk))
                         {
                             hop_ordered.push((sk.clone(), sv.clone()));
                         }

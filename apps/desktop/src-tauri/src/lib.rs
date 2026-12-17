@@ -3499,24 +3499,27 @@ async fn revert_checkpoint(
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         return Err("SQLite database unavailable".into());
     };
+    let Some(ws_clean) = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err("Refusing unscoped checkpoint revert without an active workspace root".into());
+    };
     let force_overwrite = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let mounted: Vec<String> = workspace_root
-            .as_deref()
-            .map(|ws| {
-                abliterated_agent::tools::list_mounted_workspace_folders(ws)
-                    .into_iter()
-                    .map(|m| m.path.to_string_lossy().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let Some(chk) = db.get_checkpoint_for_workspace(&id, workspace_root.as_deref(), &mounted)? else {
+        let mounted: Vec<String> = abliterated_agent::tools::list_mounted_workspace_folders(&ws_clean)
+            .into_iter()
+            .map(|m| m.path.to_string_lossy().to_string())
+            .collect();
+        let Some(chk) = db.get_checkpoint_for_workspace(&id, Some(&ws_clean), &mounted)? else {
             return Err(format!("Checkpoint '{id}' not found"));
         };
         if chk.reverted {
             return Err("Checkpoint was already reverted".into());
         }
-        let primary_target = validate_checkpoint_revert_target(&chk.file_path, workspace_root.as_deref())?;
+        let primary_target = validate_checkpoint_revert_target(&chk.file_path, Some(&ws_clean))?;
 
         // If this checkpoint belongs to an atomic `fs_move_file` pair, revert BOTH halves together
         // (restoring the source file BEFORE deleting/reverting the destination). NEVER fall through
@@ -3524,7 +3527,7 @@ async fn revert_checkpoint(
         // without restoring the source!).
         if let Some(ref linked_id) = chk.linked_checkpoint_id {
             let Some(linked_chk) =
-                db.get_checkpoint_for_workspace(linked_id, workspace_root.as_deref(), &mounted)?
+                db.get_checkpoint_for_workspace(linked_id, Some(&ws_clean), &mounted)?
             else {
                 return Err(format!(
                     "Cannot safely revert move checkpoint '{id}': linked partner checkpoint '{linked_id}' is missing from history."
@@ -3534,7 +3537,7 @@ async fn revert_checkpoint(
                 return Err("Linked move checkpoint was already reverted".into());
             }
             let linked_target =
-                validate_checkpoint_revert_target(&linked_chk.file_path, workspace_root.as_deref())?;
+                validate_checkpoint_revert_target(&linked_chk.file_path, Some(&ws_clean))?;
             let is_move_src = |c: &CheckpointRecord, partner: &CheckpointRecord| -> bool {
                 if c.tool_name == "fs_move_file_src" {
                     return true;
@@ -3687,7 +3690,7 @@ async fn revert_checkpoint(
                     };
                     let _ = db.record_checkpoint_in_workspace(
                         &chk.thread_id,
-                        workspace_root.as_deref().unwrap_or(""),
+                        &ws_clean,
                         &chk.file_path,
                         shadow_tool,
                         Some(&cur_disk),
@@ -3732,18 +3735,21 @@ async fn reapply_checkpoint(
     let Some(db) = state.db.as_ref().map(Arc::clone) else {
         return Err("SQLite database unavailable".into());
     };
+    let Some(ws_clean) = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err("Refusing unscoped checkpoint redo without an active workspace root".into());
+    };
     let force_overwrite = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let mounted: Vec<String> = workspace_root
-            .as_deref()
-            .map(|ws| {
-                abliterated_agent::tools::list_mounted_workspace_folders(ws)
-                    .into_iter()
-                    .map(|m| m.path.to_string_lossy().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let Some(chk) = db.get_checkpoint_for_workspace(&id, workspace_root.as_deref(), &mounted)? else {
+        let mounted: Vec<String> = abliterated_agent::tools::list_mounted_workspace_folders(&ws_clean)
+            .into_iter()
+            .map(|m| m.path.to_string_lossy().to_string())
+            .collect();
+        let Some(chk) = db.get_checkpoint_for_workspace(&id, Some(&ws_clean), &mounted)? else {
             return Err(format!("Checkpoint '{id}' not found"));
         };
         if !chk.reverted {
@@ -3753,7 +3759,7 @@ async fn reapply_checkpoint(
             return Err("Redo for linked move/rename checkpoints is not supported; re-run or edit manually.".into());
         }
         let primary_target =
-            validate_checkpoint_revert_target(&chk.file_path, workspace_root.as_deref())?;
+            validate_checkpoint_revert_target(&chk.file_path, Some(&ws_clean))?;
         if !force_overwrite {
             let target_str = primary_target.to_string_lossy().to_string();
             match chk.before_content.as_deref() {

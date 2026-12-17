@@ -4073,7 +4073,9 @@ export const BottomDrawer: React.FC = () => {
                   <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: 8 }}>
                     {sastDiagnostics.length === 0 && findings.length === 0
                       ? 'No problems detected yet. Click "Run SAST" to analyze workspace source files for static security and code-quality issues.'
-                      : "No diagnostics match the active severity or text filter."}
+                      : sastDiagnostics.length === 0 && visibleFindingsPool.length === 0 && patchedFindingsCount > 0
+                        ? `All ${patchedFindingsCount} finding${patchedFindingsCount === 1 ? " is" : "s are"} marked patched. Click "Show Patched (${patchedFindingsCount})" to review them.`
+                        : "No diagnostics match the active severity or text filter."}
                   </div>
                 ) : (
                   <>

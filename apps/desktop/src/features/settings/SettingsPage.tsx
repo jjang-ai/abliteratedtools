@@ -617,6 +617,10 @@ export const SettingsPage: React.FC = () => {
     setPruneAllWorkspaces(false);
   }, [workspaceRoot]);
 
+  useEffect(() => {
+    setPruneAllWorkspaces(false);
+  }, [pendingHygieneAction]);
+
   const restoreFocusSafe = React.useCallback(
     (
       target: () => HTMLElement | null | undefined,

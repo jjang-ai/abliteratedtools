@@ -4087,15 +4087,19 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
           </button>
           {(() => {
             const rawTarget = (finding.target ?? "").trim();
+            const looksLikeSourceFile =
+              /\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|sol|vy|move|cairo|c|h|cc|cpp|hpp|java|kt|rb|php|cs|swift|sh|bash|zsh|ps1|yaml|yml|toml|json|md|txt|xml|html|css|scss|sql|env|lock|cfg|ini|conf)(?::\d+(?::\d+)?)?$/i.test(
+                rawTarget
+              );
             const isRepeaterUrlTarget =
               rawTarget.length > 0 &&
               (/^https?:\/\//i.test(rawTarget) ||
                 (!finding.filePath &&
+                  !looksLikeSourceFile &&
                   !rawTarget.startsWith("/") &&
                   !rawTarget.startsWith("./") &&
                   !rawTarget.startsWith("../") &&
                   !/^[A-Za-z]:[\\/]/.test(rawTarget) &&
-                  !/\.[a-z0-9]{1,8}:\d+$/i.test(rawTarget) &&
                   /^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d{1,5})?(?:\/.*)?$/i.test(
                     rawTarget
                   )));

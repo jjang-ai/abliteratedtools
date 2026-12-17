@@ -599,9 +599,11 @@ export const PureHarnessWorkspace: React.FC = () => {
   }, [workspaceRoot, activeThreadId]);
 
   useEffect(() => {
+    setConfirmDeleteSwarmId(null);
     setConfirmStopSwarmId(null);
     setConfirmDeleteScopeRuleId(null);
     setConfirmDeleteMemKey(null);
+    setConfirmRevertChkId(null);
     setConfirmClearBlackboard(false);
   }, [inspectorTab]);
 

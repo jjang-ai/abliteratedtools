@@ -1763,7 +1763,8 @@ export const App: React.FC = () => {
                       .getState()
                       .resolvePendingInterceptsAndContinue("forward")
                       .then(() => {
-                        setCloseGuardPrompt((prev) => (prev ? { ...prev, heldInterceptCount: 0 } : null));
+                        const rem = useWorkbenchStore.getState().interceptQueue.length;
+                        setCloseGuardPrompt((prev) => (prev ? { ...prev, heldInterceptCount: rem } : null));
                       });
                   }}
                 >
@@ -1778,7 +1779,8 @@ export const App: React.FC = () => {
                       .getState()
                       .resolvePendingInterceptsAndContinue("drop")
                       .then(() => {
-                        setCloseGuardPrompt((prev) => (prev ? { ...prev, heldInterceptCount: 0 } : null));
+                        const rem = useWorkbenchStore.getState().interceptQueue.length;
+                        setCloseGuardPrompt((prev) => (prev ? { ...prev, heldInterceptCount: rem } : null));
                       });
                   }}
                 >
