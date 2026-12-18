@@ -234,7 +234,7 @@ async fn handle_lyber_pairing_conn(
     const MAX_REQ_BYTES: usize = 32_768;
     const MAX_BODY_BYTES: usize = 4096;
 
-    // Read bounded HTTP/1.1 request (hard cap 8 KiB, 5s timeout, cancel-interruptible)
+    // Read bounded HTTP/1.1 request (hard cap 32 KiB, 5s timeout, cancel-interruptible)
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let mut header_end: Option<usize> = None;

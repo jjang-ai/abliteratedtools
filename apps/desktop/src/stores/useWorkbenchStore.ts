@@ -2356,6 +2356,7 @@ export interface WorkbenchState {
   // Settings & SR
   lyberAccountStatus: LyberAccountStatus | null;
   signingInLyber: boolean;
+  reopeningLyber: boolean;
   refreshLyberAccountStatus: () => Promise<LyberAccountStatus | null>;
   signInWithLyberAccount: () => Promise<boolean>;
   reopenLyberSignInAccount: () => Promise<void>;
@@ -2838,6 +2839,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   decoderChain: [],
   lyberAccountStatus: null,
   signingInLyber: false,
+  reopeningLyber: false,
 
   sbomInventory: null,
   auditRadarBatches: [],
@@ -16229,6 +16231,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       } catch {
         // ignore storage errors
       }
+      if (lyberSignInSeq === seq) {
+        set({ signingInLyber: false });
+      }
       if (outcome.account) {
         set({ lyberAccountStatus: outcome.account });
       } else {
@@ -16252,21 +16257,33 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   reopenLyberSignInAccount: async () => {
+    if (!get().signingInLyber || get().reopeningLyber) return;
+    const beforeSeq = lyberSignInSeq;
+    set({ reopeningLyber: true });
+    let shouldRestart = false;
     try {
       const reopened = await ipc.reopenLyberSignIn();
       if (reopened) {
-        get().pushToast(
-          "info",
-          "Re-opened Lyber.ai approval page in your browser — click Connect to finish."
-        );
-        get().announce("Re-opened Lyber.ai approval page in browser", "verbose");
+        if (get().signingInLyber && lyberSignInSeq === beforeSeq) {
+          get().pushToast(
+            "info",
+            "Re-opened Lyber.ai approval page in your browser — click Connect to finish."
+          );
+          get().announce("Re-opened Lyber.ai approval page in browser", "verbose");
+        }
         return;
+      }
+      if (get().signingInLyber && lyberSignInSeq === beforeSeq) {
+        shouldRestart = true;
       }
     } catch (e) {
       get().pushToast("error", `Failed re-opening Lyber.ai approval page: ${String(e)}`);
       return;
+    } finally {
+      set({ reopeningLyber: false });
     }
-    // Active pairing session expired or was not running; start a fresh one cleanly.
+    if (!shouldRestart || !get().signingInLyber || lyberSignInSeq !== beforeSeq) return;
+    // Active pairing session expired right as the user clicked; start a fresh one cleanly.
     await get().cancelLyberSignInAccount();
     await get().signInWithLyberAccount();
   },

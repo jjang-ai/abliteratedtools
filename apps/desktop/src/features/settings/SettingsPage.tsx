@@ -224,6 +224,7 @@ export const SettingsPage: React.FC = () => {
     restartProxyOnConfiguredPort,
     lyberAccountStatus,
     signingInLyber,
+    reopeningLyber,
     refreshLyberAccountStatus,
     signInWithLyberAccount,
     reopenLyberSignInAccount,
@@ -304,6 +305,7 @@ export const SettingsPage: React.FC = () => {
       restartProxyOnConfiguredPort: s.restartProxyOnConfiguredPort,
       lyberAccountStatus: s.lyberAccountStatus,
       signingInLyber: s.signingInLyber,
+      reopeningLyber: s.reopeningLyber,
       refreshLyberAccountStatus: s.refreshLyberAccountStatus,
       signInWithLyberAccount: s.signInWithLyberAccount,
       reopenLyberSignInAccount: s.reopenLyberSignInAccount,
@@ -3681,7 +3683,16 @@ export const SettingsPage: React.FC = () => {
                     <button
                       type="button"
                       className="pill-btn"
-                      onClick={() => void reopenLyberSignInAccount()}
+                      disabled={reopeningLyber}
+                      onClick={() => {
+                        void reopenLyberSignInAccount().finally(() => {
+                          if (mountedRef.current) {
+                            restoreFocusSafe(() => lyberSignInBtnRef.current, () => searchInputRef.current, {
+                              onlyIfDropped: true,
+                            });
+                          }
+                        });
+                      }}
                       title="Already signed into Lyber.ai via Google/Email and saw 'link expired'? Re-open the active approval page."
                     >
                       <span className="pill-btn-label">Re-open Approval</span>
@@ -3689,7 +3700,15 @@ export const SettingsPage: React.FC = () => {
                     <button
                       type="button"
                       className="pill-btn"
-                      onClick={() => void cancelLyberSignInAccount()}
+                      onClick={() => {
+                        void cancelLyberSignInAccount().finally(() => {
+                          if (mountedRef.current) {
+                            restoreFocusSafe(() => lyberSignInBtnRef.current, () => searchInputRef.current, {
+                              onlyIfDropped: true,
+                            });
+                          }
+                        });
+                      }}
                     >
                       <span className="pill-btn-label">Cancel Sign-In</span>
                     </button>

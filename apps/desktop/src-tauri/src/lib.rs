@@ -2377,14 +2377,20 @@ async fn sign_in_with_lyber(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let mut guard = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(slot) = guard.as_mut() {
-                if slot.seq == seq {
-                    slot.pairing_url = Some(pairing_url.clone());
-                    slot.expires_at = now.saturating_add(300);
+            let mut still_active = false;
+            {
+                let mut guard = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(slot) = guard.as_mut() {
+                    if slot.seq == seq {
+                        slot.pairing_url = Some(pairing_url.clone());
+                        slot.expires_at = now.saturating_add(300);
+                        still_active = true;
+                    }
                 }
             }
-            drop(guard);
+            if !still_active {
+                return Ok(());
+            }
             launch_system_url_sync(&pairing_url)
         },
         cancel_rx,
@@ -4831,12 +4837,14 @@ pub fn run() {
                             let _ = auth_win.close();
                         }
                         let state = window.state::<AppState>();
-                        let mut guard = state
-                            .lyber_signin_cancel
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if let Some(slot) = guard.take() {
-                            let _ = slot.cancel_tx.send(true);
+                        {
+                            let mut guard = state
+                                .lyber_signin_cancel
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if let Some(slot) = guard.take() {
+                                let _ = slot.cancel_tx.send(true);
+                            }
                         }
                         state.mcp.shutdown_all_sessions();
                     }

@@ -553,6 +553,7 @@ export const AgentDock: React.FC<{
     agentActivity,
     lyberAccountStatus,
     signingInLyber,
+    reopeningLyber,
     signInWithLyberAccount,
     reopenLyberSignInAccount,
     cancelLyberSignInAccount,
@@ -659,6 +660,7 @@ export const AgentDock: React.FC<{
       agentActivity: s.agentActivity,
       lyberAccountStatus: s.lyberAccountStatus,
       signingInLyber: s.signingInLyber,
+      reopeningLyber: s.reopeningLyber,
       signInWithLyberAccount: s.signInWithLyberAccount,
       reopenLyberSignInAccount: s.reopenLyberSignInAccount,
       cancelLyberSignInAccount: s.cancelLyberSignInAccount,
@@ -3505,7 +3507,15 @@ export const AgentDock: React.FC<{
                   <button
                     type="button"
                     className="pill-btn"
-                    onClick={() => void reopenLyberSignInAccount()}
+                    disabled={reopeningLyber}
+                    onClick={() => {
+                      void reopenLyberSignInAccount().finally(() => {
+                        restoreFocusRaf(() => composerRef.current, undefined, {
+                          onlyIfDropped: true,
+                          preventScroll: true,
+                        });
+                      });
+                    }}
                     title="Already signed into Lyber.ai via Google/Email and saw 'link expired'? Re-open the active approval page."
                   >
                     Re-open Approval
@@ -3513,7 +3523,14 @@ export const AgentDock: React.FC<{
                   <button
                     type="button"
                     className="pill-btn"
-                    onClick={() => void cancelLyberSignInAccount()}
+                    onClick={() => {
+                      void cancelLyberSignInAccount().finally(() => {
+                        restoreFocusRaf(() => composerRef.current, undefined, {
+                          onlyIfDropped: true,
+                          preventScroll: true,
+                        });
+                      });
+                    }}
                   >
                     Cancel
                   </button>
@@ -3573,7 +3590,15 @@ export const AgentDock: React.FC<{
                       <button
                         type="button"
                         className="code-action-btn"
-                        onClick={() => void reopenLyberSignInAccount()}
+                        disabled={reopeningLyber}
+                        onClick={() => {
+                          void reopenLyberSignInAccount().finally(() => {
+                            restoreFocusRaf(() => composerRef.current, undefined, {
+                              onlyIfDropped: true,
+                              preventScroll: true,
+                            });
+                          });
+                        }}
                         title="Already signed into Lyber.ai via Google/Email and saw 'link expired'? Re-open the active approval page."
                       >
                         Re-open Approval
@@ -3581,7 +3606,14 @@ export const AgentDock: React.FC<{
                       <button
                         type="button"
                         className="code-action-btn"
-                        onClick={() => void cancelLyberSignInAccount()}
+                        onClick={() => {
+                          void cancelLyberSignInAccount().finally(() => {
+                            restoreFocusRaf(() => composerRef.current, undefined, {
+                              onlyIfDropped: true,
+                              preventScroll: true,
+                            });
+                          });
+                        }}
                       >
                         Cancel
                       </button>
