@@ -81,7 +81,7 @@ Every LLM turn runs directly over **pure HTTP/SSE APIs** (`https://api.lyber.ai/
     </td>
     <td width="50%" align="center">
       <strong>Attack-Surface Radar, SAST &amp; CVSS v3.1 Findings</strong><br /><br />
-      <img src="apps/desktop/screenshots/sast-audit-radar.png" alt="Attack-Surface Radar, SAST Findings & CVSS 9.1 Editor" width="100%" />
+      <img src="apps/desktop/screenshots/sast-audit-radar.png" alt="Attack-Surface Radar, SAST Findings & CVSS 3.1 Editor" width="100%" />
     </td>
   </tr>
   <tr>
