@@ -57,6 +57,7 @@ export const App: React.FC = () => {
     osLocale,
     srAnnouncement,
     workspaceRoot,
+    mountedFoldersSignature,
     setOsLocale,
     setLeftWidth,
     setBottomHeight,
@@ -95,6 +96,10 @@ export const App: React.FC = () => {
       osLocale: s.osLocale,
       srAnnouncement: s.srAnnouncement,
       workspaceRoot: s.workspaceRoot,
+      mountedFoldersSignature: s.mountedFolders
+        .map((m) => m.path)
+        .sort()
+        .join("\0"),
       setOsLocale: s.setOsLocale,
       setLeftWidth: s.setLeftWidth,
       setBottomHeight: s.setBottomHeight,
@@ -388,6 +393,17 @@ export const App: React.FC = () => {
       if (cancelled) fn();
       else unlistenIntercept = fn;
     });
+    if (isTauriRuntime()) {
+      void ipc
+        .listPendingIntercepts()
+        .then((pending) => {
+          if (cancelled || !Array.isArray(pending)) return;
+          for (const req of pending) {
+            addInterceptedRequest(req);
+          }
+        })
+        .catch(() => {});
+    }
     ipc.onProxyInterceptResolved(removeInterceptedRequest).then((fn) => {
       if (cancelled) fn();
       else unlistenInterceptResolved = fn;
@@ -509,7 +525,7 @@ export const App: React.FC = () => {
     refreshCheckpoints,
   ]);
 
-  // Keep live OS filesystem watcher attached to active workspace root (StrictMode & switch safe via seq)
+  // Keep live OS filesystem watcher attached to active workspace root & mounted folders (StrictMode & switch safe via seq)
   useEffect(() => {
     if (!workspaceRoot) return;
     const seq = ++watchSeqRef.current;
@@ -517,7 +533,7 @@ export const App: React.FC = () => {
     return () => {
       ipc.stopWorkspaceWatcher(seq).catch(() => {});
     };
-  }, [workspaceRoot]);
+  }, [workspaceRoot, mountedFoldersSignature]);
 
   // Smart throttled auto-persistence to local SQLite WAL via store subscription:
   // - 500ms debounce on non-streaming structural/UI edits

@@ -1366,6 +1366,22 @@ export const ipc = {
     return tauriInvoke("list_remote_provider_models", { providerId, baseUrl });
   },
 
+  async confirmDialog(message: string, title = "abliterated.tools"): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      return typeof window !== "undefined" && typeof window.confirm === "function"
+        ? window.confirm(message)
+        : false;
+    }
+    try {
+      const { confirm } = await import("@tauri-apps/plugin-dialog");
+      return await confirm(message, { title, kind: "warning" });
+    } catch {
+      return typeof window !== "undefined" && typeof window.confirm === "function"
+        ? window.confirm(message)
+        : false;
+    }
+  },
+
   async runProviderDiagnostic(req: {
     providerId: string;
     baseUrl: string;
@@ -1378,6 +1394,8 @@ export const ipc = {
     testToolCall: boolean;
     prompt: string | null;
     chatTemplateKwargsJson: string | null;
+    reasoningEffortOptions?: string[];
+    reasoningEffortAliases?: Record<string, string>;
   }): Promise<ProviderDiagnosticResult> {
     if (!isTauriRuntime()) {
       return {
@@ -1738,7 +1756,14 @@ export const ipc = {
     diagnostics: SastDiagnostic[]
   ): Promise<SastDiagnostic[]> {
     if (!isTauriRuntime() || !rootPath.trim() || diagnostics.length === 0) return diagnostics;
-    return tauriInvoke("filter_diagnostics_by_ignore", { rootPath, diagnostics });
+    const normalized = diagnostics.map((d) => ({
+      ...d,
+      cwe: d.cwe ?? "",
+      column: typeof d.column === "number" ? d.column : 1,
+      snippet: d.snippet ?? "",
+      remediation: d.remediation ?? "",
+    }));
+    return tauriInvoke("filter_diagnostics_by_ignore", { rootPath, diagnostics: normalized });
   },
 
   async exportReport(req: Record<string, unknown>): Promise<string> {
@@ -1864,6 +1889,11 @@ export const ipc = {
   async setActiveProxyWorkspace(workspaceRoot: string | null): Promise<void> {
     if (!isTauriRuntime()) return;
     return tauriInvoke("set_active_proxy_workspace", { workspaceRoot });
+  },
+
+  async listPendingIntercepts(): Promise<InterceptedRequest[]> {
+    if (!isTauriRuntime()) return [];
+    return tauriInvoke("list_pending_intercepts");
   },
 
   async resolveProxyIntercept(id: string, resolution: InterceptResolution): Promise<boolean> {

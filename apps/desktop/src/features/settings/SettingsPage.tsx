@@ -2002,6 +2002,9 @@ export const SettingsPage: React.FC = () => {
         modelToRun = pref.id;
         setLabModel(pref.id);
       }
+      const selectedLabDesc = (remoteModelsByProvider[labProvider] ?? []).find(
+        (m) => m.id === modelToRun
+      );
       const res = await ipc.runProviderDiagnostic({
         providerId: labProvider,
         baseUrl: resolveProviderBaseUrl(providerBaseUrls, labProvider),
@@ -2014,6 +2017,8 @@ export const SettingsPage: React.FC = () => {
         testToolCall: labTestTool,
         prompt: labPrompt.trim() || null,
         chatTemplateKwargsJson: labKwargs.trim() || null,
+        reasoningEffortOptions: selectedLabDesc?.reasoningEffortOptions ?? [],
+        reasoningEffortAliases: selectedLabDesc?.reasoningEffortAliases ?? {},
       });
       if (mountedRef.current) {
         setLabResults((prev) => [res, ...prev.slice(0, 29)]);
@@ -2094,6 +2099,7 @@ export const SettingsPage: React.FC = () => {
       for (let i = 0; i < matrix.length; i++) {
         if (matrixAbortRef.current || !mountedRef.current) break;
         const item = matrix[i];
+        const itemDesc = discovered.find((m) => m.id === item.model);
         setMatrixProgress(`Running ${i + 1}/${matrix.length}: ${item.model} (${item.effort}${item.tool ? " · tool" : ""})…`);
         const res = await ipc.runProviderDiagnostic({
           providerId: labProvider,
@@ -2107,6 +2113,8 @@ export const SettingsPage: React.FC = () => {
           testToolCall: item.tool,
           prompt: item.tool ? null : "Reply with exactly: ABLITERATED_OK",
           chatTemplateKwargsJson: null,
+          reasoningEffortOptions: itemDesc?.reasoningEffortOptions ?? [],
+          reasoningEffortAliases: itemDesc?.reasoningEffortAliases ?? {},
         });
         if (!mountedRef.current) break;
         setLabResults((prev) => [res, ...prev.slice(0, 29)]);
@@ -2179,6 +2187,8 @@ export const SettingsPage: React.FC = () => {
           testToolCall: labTestTool,
           prompt: labTestTool ? null : labPrompt.trim() || "Reply with exactly: ABLITERATED_OK",
           chatTemplateKwargsJson: labKwargs.trim() || null,
+          reasoningEffortOptions: model.reasoningEffortOptions ?? [],
+          reasoningEffortAliases: model.reasoningEffortAliases ?? {},
         });
         if (!mountedRef.current) break;
         setLabResults((prev) => [res, ...prev.slice(0, 29)]);
@@ -7812,6 +7822,8 @@ export const SettingsPage: React.FC = () => {
                           useWorkbenchStore.setState({
                             sqliteCorruptColumns: [],
                             pendingEditorDrafts: [],
+                            checkpoints: [],
+                            turnCheckpointsByThread: {},
                             hydratedWorkspaceRoot: st.workspaceRoot || null,
                           });
                           await st.refreshDbHealth();

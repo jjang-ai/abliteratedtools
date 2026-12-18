@@ -2606,8 +2606,13 @@ export const AgentDock: React.FC<{
         };
         const target = polMap[lowerArg];
         if (target) {
-          updateActiveAgentConfig({ policy: target });
-          pushToast("success", `Execution policy set to ${target}`);
+          if (target === "full-auto-lab") {
+            setMaxRoundsDraft("0");
+          }
+          void setExecutionPolicyEverywhere(target, {
+            unlimitedTurns: target === "full-auto-lab",
+            notify: true,
+          });
         } else {
           pushToast("info", "Usage: /policy ask | auto-in-scope | full-auto-lab");
         }

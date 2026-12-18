@@ -326,11 +326,14 @@ const SinglePtyView: React.FC<{
               .pushToast("warning", `Blocked non-HTTP(S) terminal hyperlink (${parsed.protocol})`);
             return;
           }
-          if (window.confirm(`Open external URL from terminal output?\n\n${parsed.href}`)) {
-            void ipc.openUserConfirmedUrl(parsed.href).catch(() => {
-              useWorkbenchStore.getState().pushToast("error", "Failed to open external URL");
+          void ipc
+            .confirmDialog(`Open external URL from terminal output?\n\n${parsed.href}`, "Open External URL")
+            .then((confirmed) => {
+              if (!confirmed) return;
+              void ipc.openUserConfirmedUrl(parsed.href).catch(() => {
+                useWorkbenchStore.getState().pushToast("error", "Failed to open external URL");
+              });
             });
-          }
         },
       },
     });

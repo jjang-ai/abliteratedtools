@@ -2528,6 +2528,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const removed = await ipc.unmountFolder(root, targetPath ?? null);
       workspaceFileIndexCache = null;
       await get().refreshMountedFolders();
+      get().bumpExplorerRefresh();
       if (removed > 0) {
         get().pushToast(
           "info",
@@ -2564,6 +2565,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       workspaceFileIndexCache = null;
       await get().refreshMountedFolders();
+      get().bumpExplorerRefresh();
       get().pushToast(
         "success",
         `Mounted "${pathBasename(mounted.path) || mounted.path}" (${mounted.writable ? "read-write" : "read-only"})`
@@ -9509,10 +9511,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           const detail = firstMsg.replace(/^.*?EXTERNAL_MODIFICATION:\s*/, "");
           const confirmed =
             !silent &&
-            typeof window !== "undefined" &&
-            window.confirm(
-              `${detail}\n\nOverwrite these external disk modifications and revert to the pre-edit checkpoint anyway?`
-            );
+            (await ipc.confirmDialog(
+              `${detail}\n\nOverwrite these external disk modifications and revert to the pre-edit checkpoint anyway?`,
+              "Overwrite External Disk Edits"
+            ));
           if (!confirmed) {
             const msg = `Revert paused: ${detail}`;
             if (!silent) {
@@ -9636,10 +9638,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           const detail = firstMsg.replace(/^.*?EXTERNAL_MODIFICATION:\s*/, "");
           const confirmed =
             !silent &&
-            typeof window !== "undefined" &&
-            window.confirm(
-              `${detail}\n\nOverwrite current disk edits and re-apply checkpoint ${checkpointId}?`
-            );
+            (await ipc.confirmDialog(
+              `${detail}\n\nOverwrite current disk edits and re-apply checkpoint ${checkpointId}?`,
+              "Overwrite External Disk Edits"
+            ));
           if (!confirmed) {
             const msg = `Redo paused: ${detail}`;
             if (!silent) get().pushToast("warning", msg);
@@ -11373,7 +11375,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         case "mount_folder": {
           const mountedPath = typeof p.path === "string" ? p.path.trim() : "";
           const modeLabel = p.writable ? "read-write" : "read-only";
-          void get().refreshMountedFolders();
+          workspaceFileIndexCache = null;
+          void get().refreshMountedFolders().then(() => {
+            get().bumpExplorerRefresh();
+          });
           if (mountedPath) {
             const base = mountedPath.split(/[\\/]/).filter(Boolean).pop() || mountedPath;
             get().pushToast("info", `Mounted external folder "${base}" (${modeLabel}) for agent access.`);
@@ -11382,7 +11387,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         case "unmount_folder": {
           const removed = typeof p.removedCount === "number" ? p.removedCount : 0;
-          void get().refreshMountedFolders();
+          workspaceFileIndexCache = null;
+          void get().refreshMountedFolders().then(() => {
+            get().bumpExplorerRefresh();
+          });
           if (removed > 0) {
             get().pushToast("info", `Unmounted ${removed} external folder${removed === 1 ? "" : "s"}.`);
           }
@@ -15260,7 +15268,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const filtered = await ipc.filterDiagnosticsByIgnore(startRoot, diags).catch(() => diags);
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
       set((s) => {
-        const nonWeb3 = s.sastDiagnostics.filter((d) => d.scanner !== "web3-security-scan");
+        const nonWeb3 = s.sastDiagnostics.filter(
+          (d) => d.scanner !== "abliterated-web3" && d.scanner !== "web3-security-scan"
+        );
         return { sastDiagnostics: [...filtered, ...nonWeb3], web3ScanRunning: false };
       });
       return filtered;
