@@ -1485,7 +1485,7 @@ export const AgentDock: React.FC<{
 
   // Model-aware reasoning options (dynamically preserves discovered efforts like "minimal" and active config)
   const allowedEfforts: ReasoningEffort[] =
-    liveModelMeta && liveModelMeta.reasoningEffortOptions.length > 0
+    liveModelMeta && Array.isArray(liveModelMeta.reasoningEffortOptions) && liveModelMeta.reasoningEffortOptions.length > 0
       ? (["default", ...liveModelMeta.reasoningEffortOptions] as ReasoningEffort[])
       : ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
   const effortLabelLookup = new Map<string, string>(

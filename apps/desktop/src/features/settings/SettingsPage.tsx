@@ -3888,7 +3888,7 @@ export const SettingsPage: React.FC = () => {
                           <td style={{ color: "var(--ink-secondary)", whiteSpace: "normal", overflowWrap: "anywhere", maxWidth: "calc(240px * var(--ui-zoom, 1))" }}>
                             {m.recommendedWireFormat ?? preset.wireFormat} · {m.reasoningParser ?? "auto"} · {m.toolParser ?? "auto"}
                           </td>
-                          <td style={{ color: "var(--accent-gold)" }}>{m.reasoningEffortOptions.join(", ") || "default"}</td>
+                          <td style={{ color: "var(--accent-gold)" }}>{(m.reasoningEffortOptions ?? []).join(", ") || "default"}</td>
                           <td style={{ whiteSpace: "nowrap" }}>
                             <button
                               type="button"

@@ -3805,7 +3805,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       const curModel = inspectedThread.config.customModelOverride.trim() || inspectedThread.config.modelId;
                       const liveMeta = laneModels.find((m) => m.id === curModel);
                       const allowedBase: ReasoningEffort[] =
-                        liveMeta && liveMeta.reasoningEffortOptions.length > 0
+                        liveMeta && Array.isArray(liveMeta.reasoningEffortOptions) && liveMeta.reasoningEffortOptions.length > 0
                           ? (["default", ...liveMeta.reasoningEffortOptions] as ReasoningEffort[])
                           : ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
                       const effortLabelMap = new Map<string, string>(

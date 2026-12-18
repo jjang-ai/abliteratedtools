@@ -2000,4 +2000,39 @@ mod tests {
         let _ = tx.send(true);
         let _ = srv.await;
     }
+
+    /// Manual / Playwright E2E harness exercising the real compiled loopback pairing server.
+    /// Run with: `cargo test -p abliterated-agent --lib live_lyber_pairing_loopback_e2e -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_lyber_pairing_loopback_e2e() {
+        use std::io::Write as _;
+        let nonce = generate_lyber_pairing_nonce_b64url().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let expires = now + 120;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let model = pick_ready_lyber_catalog_model().await;
+        let url = build_lyber_browser_pairing_url(port, &nonce, &model, expires);
+        println!("E2E_PAIRING_MODEL={model}");
+        println!("E2E_PAIRING_PORT={port}");
+        println!("E2E_PAIRING_URL={url}");
+        let _ = std::io::stdout().flush();
+
+        let (_tx, rx) = watch::channel(false);
+        let paired = serve_lyber_pairing_once(listener, nonce, expires, rx)
+            .await
+            .expect("loopback pairing server errored")
+            .expect("loopback pairing server returned None");
+        assert!(
+            is_valid_lyber_prepaid_key(&paired.0),
+            "received key must be a valid 78-char lyber_prepaid key"
+        );
+        assert_eq!(paired.1, model, "paired model should roundtrip cleanly");
+        let tail = safe_ascii_key_tail4(&paired.0).unwrap_or("????");
+        println!("E2E_RUST_PAIRED_OK model={} key_hint=...{}", paired.1, tail);
+    }
 }
