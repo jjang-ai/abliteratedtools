@@ -45,14 +45,18 @@ fn compiled_rules() -> &'static [(&'static StaticRule, Regex)] {
 pub struct SastDiagnostic {
     pub id: String,
     pub rule_id: String,
+    #[serde(default)]
     pub cwe: String,
     pub title: String,
     pub severity: String, // "critical" | "high" | "medium" | "low" | "info"
     pub file_path: String,
     pub relative_path: String,
     pub line_number: usize,
+    #[serde(default)]
     pub column: usize,
+    #[serde(default)]
     pub snippet: String,
+    #[serde(default)]
     pub remediation: String,
     pub scanner: String,
 }

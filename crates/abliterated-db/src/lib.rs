@@ -1138,6 +1138,28 @@ impl Database {
                     conn.execute("DELETE FROM checkpoints WHERE rowid = ?1", params![rid])
                         .map_err(|e| format!("Failed clearing stale workspace checkpoint: {e}"))?;
                 }
+                // Also clear stale pre-import turn checkpoints and editor drafts for this workspace
+                for tbl in ["turn_checkpoints", "editor_drafts"] {
+                    let existing_ws: Vec<String> = {
+                        let mut stmt = conn
+                            .prepare(&format!("SELECT DISTINCT workspace_root FROM {tbl}"))
+                            .map_err(|e| e.to_string())?;
+                        let rows: Vec<String> = stmt
+                            .query_map([], |r| r.get::<_, String>(0))
+                            .map_err(|e| e.to_string())?
+                            .flatten()
+                            .filter(|k| workspace_root_matches_variants(k, &target_variants))
+                            .collect();
+                        rows
+                    };
+                    for ws_key in existing_ws {
+                        conn.execute(
+                            &format!("DELETE FROM {tbl} WHERE workspace_root = ?1"),
+                            params![ws_key],
+                        )
+                        .map_err(|e| format!("Failed clearing stale {tbl}: {e}"))?;
+                    }
+                }
             }
             let existing_keys: Vec<String> = {
                 let mut stmt = conn
@@ -1168,6 +1190,10 @@ impl Database {
                         params![alias],
                     )
                     .map_err(|e| format!("Failed removing duplicate workspace alias: {e}"))?;
+                    let _ = conn.execute(
+                        "DELETE FROM abliterated_fts WHERE workspace_root = ?1",
+                        params![alias],
+                    );
                 }
             }
             let mut acked_finding_ids: Vec<String> = Vec::new();
@@ -1502,6 +1528,28 @@ impl Database {
                 .map_err(|e| format!("Failed inserting workspace finding row: {e}"))?;
                 trimmed_root.to_string()
             };
+            // Keep FTS5 finding index synchronized with Rust-side finding upserts
+            let _ = conn.execute(
+                "DELETE FROM abliterated_fts WHERE workspace_root = ?1 AND entity_kind = 'finding'",
+                params![&committed_key],
+            );
+            if let Ok(mut fts_stmt) = conn.prepare(
+                "INSERT INTO abliterated_fts (workspace_root, entity_kind, entity_id, title, body)
+                 VALUES (?1, 'finding', ?2, ?3, ?4)",
+            ) {
+                for f in findings.iter().take(500) {
+                    let Some(fid) = f.get("id").and_then(|v| v.as_str()) else { continue };
+                    let title = f.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let target = f.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                    let cwe = f.get("cwe").and_then(|v| v.as_str()).unwrap_or("");
+                    let body = abliterated_platform::safe_truncate_prefix(
+                        &format!("{target} {cwe} {desc}"),
+                        2000,
+                    );
+                    let _ = fts_stmt.execute(params![&committed_key, fid, title, body]);
+                }
+            }
             Ok(UpsertCommitInfo {
                 updated: updated_existing,
                 total: findings.len(),
@@ -1904,10 +1952,11 @@ impl Database {
             .map_err(|e| format!("Failed starting delete workspace transaction: {e}"))?;
 
         let tx_res: Result<usize, String> = (|| {
-            // Delete exact and canonical/normalized variant rows in workspace_state
-            let mut matching_ws_keys: Vec<String> = {
+            // Delete exact and canonical/normalized variant rows across primary and secondary tables
+            let mut matching_ws_keys: Vec<String> = Vec::new();
+            for tbl in ["workspace_state", "turn_checkpoints", "editor_drafts", "abliterated_fts"] {
                 let mut stmt = conn
-                    .prepare("SELECT workspace_root FROM workspace_state")
+                    .prepare(&format!("SELECT DISTINCT workspace_root FROM {tbl}"))
                     .map_err(|e| e.to_string())?;
                 let keys: Vec<String> = stmt
                     .query_map([], |r| r.get::<_, String>(0))
@@ -1915,8 +1964,12 @@ impl Database {
                     .flatten()
                     .filter(|k| workspace_root_matches_variants(k, &target_variants))
                     .collect();
-                keys
-            };
+                for k in keys {
+                    if !matching_ws_keys.iter().any(|existing| existing == &k) {
+                        matching_ws_keys.push(k);
+                    }
+                }
+            }
             if !matching_ws_keys.iter().any(|k| k == trimmed_root) {
                 matching_ws_keys.push(trimmed_root.to_string());
             }
@@ -2073,10 +2126,35 @@ impl Database {
                     .map_err(|e| format!("Failed deleting checkpoints for thread '{tid}': {e}"))?
                 };
                 total = total.saturating_add(affected);
-                let _ = conn.execute(
-                    "DELETE FROM turn_checkpoints WHERE thread_id = ?1 OR (thread_id >= ?2 AND thread_id < ?3)",
-                    params![tid, format!("{tid}-sub-"), format!("{tid}-sub.")],
-                );
+                if let Some(ref variants) = ws_variants {
+                    let matching_tc_keys: Vec<String> = {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT DISTINCT workspace_root FROM turn_checkpoints
+                                 WHERE thread_id = ?1 OR (thread_id >= ?2 AND thread_id < ?3)",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let rows: Vec<String> = stmt
+                            .query_map(params![tid, sub_lo, sub_hi], |r| r.get::<_, String>(0))
+                            .map_err(|e| e.to_string())?
+                            .flatten()
+                            .filter(|row_ws| workspace_root_matches_variants(row_ws, variants))
+                            .collect();
+                        rows
+                    };
+                    for ws_key in matching_tc_keys {
+                        let _ = conn.execute(
+                            "DELETE FROM turn_checkpoints
+                             WHERE workspace_root = ?1 AND (thread_id = ?2 OR (thread_id >= ?3 AND thread_id < ?4))",
+                            params![ws_key, tid, sub_lo, sub_hi],
+                        );
+                    }
+                } else {
+                    let _ = conn.execute(
+                        "DELETE FROM turn_checkpoints WHERE thread_id = ?1 OR (thread_id >= ?2 AND thread_id < ?3)",
+                        params![tid, sub_lo, sub_hi],
+                    );
+                }
             }
             Ok(total)
         })();
@@ -3347,7 +3425,27 @@ impl Database {
         } else {
             payload_json.to_string()
         };
+        let variants = workspace_root_variants(ws);
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        // Remove any prior alias rows for this (workspace_variants, thread_id) so duplicates cannot accumulate
+        let prior_aliases: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT workspace_root FROM turn_checkpoints WHERE thread_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<String> = stmt
+                .query_map(params![tid], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .filter(|k| k != ws && workspace_root_matches_variants(k, &variants))
+                .collect();
+            rows
+        };
+        for alias in prior_aliases {
+            let _ = conn.execute(
+                "DELETE FROM turn_checkpoints WHERE workspace_root = ?1 AND thread_id = ?2",
+                params![alias, tid],
+            );
+        }
         conn.execute(
             "INSERT INTO turn_checkpoints (workspace_root, thread_id, round_idx, reason, payload_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -3368,16 +3466,35 @@ impl Database {
         if tid.is_empty() {
             return Ok(());
         }
+        let variants = if ws.is_empty() {
+            Vec::new()
+        } else {
+            workspace_root_variants(ws)
+        };
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         if ws.is_empty() {
             conn.execute("DELETE FROM turn_checkpoints WHERE thread_id = ?1", params![tid])
                 .map_err(|e| e.to_string())?;
         } else {
-            conn.execute(
-                "DELETE FROM turn_checkpoints WHERE workspace_root = ?1 AND thread_id = ?2",
-                params![ws, tid],
-            )
-            .map_err(|e| e.to_string())?;
+            let matching_keys: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT workspace_root FROM turn_checkpoints WHERE thread_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows: Vec<String> = stmt
+                    .query_map(params![tid], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .filter(|k| workspace_root_matches_variants(k, &variants))
+                    .collect();
+                rows
+            };
+            for k in matching_keys {
+                conn.execute(
+                    "DELETE FROM turn_checkpoints WHERE workspace_root = ?1 AND thread_id = ?2",
+                    params![k, tid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -3530,47 +3647,101 @@ impl Database {
         let kind_clean = kind_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT workspace_root, entity_kind, entity_id, title,
-                        snippet(abliterated_fts, 4, '[', ']', '…', 18)
-                 FROM abliterated_fts
-                 WHERE abliterated_fts MATCH ?1
-                 ORDER BY bm25(abliterated_fts)
-                 LIMIT ?2",
-            )
-            .map_err(|e| format!("FTS5 search query failed: {e}"))?;
-        let fetch_limit = if ws_variants.is_some() || kind_clean.is_some() {
-            capped.saturating_mul(4).min(400)
-        } else {
-            capped
-        };
-        let rows = stmt
-            .query_map(params![fts_query, fetch_limit], |r| {
-                Ok(GlobalSearchHit {
-                    workspace_root: r.get(0)?,
-                    entity_kind: r.get(1)?,
-                    entity_id: r.get(2)?,
-                    title: r.get(3)?,
-                    snippet: r.get(4)?,
-                })
-            })
-            .map_err(|e| format!("FTS5 search failed: {e}"))?;
         let mut out = Vec::new();
-        for hit in rows.flatten() {
-            if let Some(ref variants) = ws_variants {
-                if !workspace_root_matches_variants(&hit.workspace_root, variants) {
-                    continue;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<GlobalSearchHit> {
+            Ok(GlobalSearchHit {
+                workspace_root: r.get(0)?,
+                entity_kind: r.get(1)?,
+                entity_id: r.get(2)?,
+                title: r.get(3)?,
+                snippet: r.get(4)?,
+            })
+        };
+        // Push `entity_kind` into SQL and stream without premature global `LIMIT 400` truncation
+        // when workspace filtering is active (so common tokens in other workspaces never starve hits).
+        if let Some(kf) = kind_clean {
+            if ws_variants.is_some() {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT workspace_root, entity_kind, entity_id, title,
+                                snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                         FROM abliterated_fts
+                         WHERE abliterated_fts MATCH ?1 AND entity_kind = ?2
+                         ORDER BY bm25(abliterated_fts)",
+                    )
+                    .map_err(|e| format!("FTS5 search query failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![fts_query, kf], map_row)
+                    .map_err(|e| format!("FTS5 search failed: {e}"))?;
+                for hit in rows.flatten() {
+                    if let Some(ref variants) = ws_variants {
+                        if !workspace_root_matches_variants(&hit.workspace_root, variants) {
+                            continue;
+                        }
+                    }
+                    out.push(hit);
+                    if out.len() >= capped as usize {
+                        break;
+                    }
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT workspace_root, entity_kind, entity_id, title,
+                                snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                         FROM abliterated_fts
+                         WHERE abliterated_fts MATCH ?1 AND entity_kind = ?2
+                         ORDER BY bm25(abliterated_fts)
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| format!("FTS5 search query failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![fts_query, kf, capped], map_row)
+                    .map_err(|e| format!("FTS5 search failed: {e}"))?;
+                for hit in rows.flatten() {
+                    out.push(hit);
                 }
             }
-            if let Some(kf) = kind_clean {
-                if hit.entity_kind != kf {
-                    continue;
+        } else if ws_variants.is_some() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_root, entity_kind, entity_id, title,
+                            snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                     FROM abliterated_fts
+                     WHERE abliterated_fts MATCH ?1
+                     ORDER BY bm25(abliterated_fts)",
+                )
+                .map_err(|e| format!("FTS5 search query failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![fts_query], map_row)
+                .map_err(|e| format!("FTS5 search failed: {e}"))?;
+            for hit in rows.flatten() {
+                if let Some(ref variants) = ws_variants {
+                    if !workspace_root_matches_variants(&hit.workspace_root, variants) {
+                        continue;
+                    }
+                }
+                out.push(hit);
+                if out.len() >= capped as usize {
+                    break;
                 }
             }
-            out.push(hit);
-            if out.len() >= capped as usize {
-                break;
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_root, entity_kind, entity_id, title,
+                            snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                     FROM abliterated_fts
+                     WHERE abliterated_fts MATCH ?1
+                     ORDER BY bm25(abliterated_fts)
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("FTS5 search query failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![fts_query, capped], map_row)
+                .map_err(|e| format!("FTS5 search failed: {e}"))?;
+            for hit in rows.flatten() {
+                out.push(hit);
             }
         }
         Ok(out)
@@ -3727,164 +3898,214 @@ impl Database {
             .to_string();
         let old_variants = workspace_root_variants(old_trimmed);
         let new_variants = workspace_root_variants(&canon_new);
-        if old_variants.iter().any(|ov| new_variants.iter().any(|nv| ov == nv)) {
+        if old_variants.iter().any(|ov| workspace_root_matches_variants(ov, &new_variants)) {
             return Ok(false);
         }
 
         let rewrite_path_prefix = |fp: &str| -> Option<String> {
             let trimmed_fp = fp.trim();
+            let fp_path = Path::new(trimmed_fp);
             for ov in &old_variants {
                 let base = ov.trim_end_matches(['/', '\\']);
                 if base.is_empty() {
                     continue;
                 }
-                #[cfg(windows)]
-                if trimmed_fp.eq_ignore_ascii_case(base) {
+                let base_path = Path::new(base);
+                if abliterated_platform::paths_equal_platform(fp_path, base_path) {
                     return Some(canon_new.clone());
                 }
-                #[cfg(not(windows))]
-                if trimmed_fp == base {
-                    return Some(canon_new.clone());
-                }
-                #[cfg(windows)]
-                let matches_prefix = trimmed_fp.len() > base.len()
-                    && trimmed_fp.is_char_boundary(base.len())
-                    && trimmed_fp[..base.len()].eq_ignore_ascii_case(base)
-                    && matches!(trimmed_fp.as_bytes()[base.len()], b'/' | b'\\');
-                #[cfg(not(windows))]
-                let matches_prefix = trimmed_fp.len() > base.len()
-                    && trimmed_fp.starts_with(base)
-                    && matches!(trimmed_fp.as_bytes()[base.len()], b'/' | b'\\');
-                if matches_prefix {
-                    let rest = &trimmed_fp[base.len()..];
-                    let clean_new = canon_new.trim_end_matches(['/', '\\']);
-                    return Some(format!("{clean_new}{rest}"));
+                if let Some(rel) = abliterated_platform::strip_prefix_platform(fp_path, base_path) {
+                    if !rel.as_os_str().is_empty() {
+                        return Some(Path::new(&canon_new).join(rel).to_string_lossy().to_string());
+                    }
                 }
             }
             None
         };
 
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        // Ensure destination doesn't already hold a distinct workspace snapshot, checkpoint, or draft
-        for nv in &new_variants {
-            let ws_exists: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM workspace_state WHERE workspace_root = ?1",
-                    params![nv],
-                    |r| r.get(0),
-                )
-                .map_err(|e| format!("Failed checking destination workspace_state: {e}"))?;
-            if ws_exists > 0 {
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed starting workspace relocation tx: {e}"))?;
+        let tx_res: Result<usize, String> = (|| {
+            // Check destination existence INSIDE the transaction using platform-aware variant matching
+            let existing_ws_rows: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT workspace_root FROM workspace_state ORDER BY updated_at DESC")
+                    .map_err(|e| format!("Failed checking destination workspace_state: {e}"))?;
+                let rows: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("Failed reading workspace_state rows: {e}"))?
+                    .flatten()
+                    .collect();
+                rows
+            };
+            if existing_ws_rows
+                .iter()
+                .any(|k| workspace_root_matches_variants(k, &new_variants))
+            {
                 return Err(format!(
                     "A saved engagement already exists for target folder {canon_new}."
                 ));
             }
-        }
 
-        conn.execute_batch("BEGIN IMMEDIATE")
-            .map_err(|e| format!("Failed starting workspace relocation tx: {e}"))?;
-        let tx_res: Result<usize, String> = (|| {
-            // Clear any orphaned destination rows in secondary tables before moving to prevent
-            // UNIQUE(workspace_root, thread_id/file_path) collisions when no workspace_state exists there.
-            for nv in &new_variants {
-                conn.execute(
-                    "DELETE FROM turn_checkpoints WHERE workspace_root = ?1",
-                    params![nv],
-                )
-                .map_err(|e| format!("Failed clearing orphaned destination turn_checkpoints: {e}"))?;
-                conn.execute(
-                    "DELETE FROM editor_drafts WHERE workspace_root = ?1",
-                    params![nv],
-                )
-                .map_err(|e| format!("Failed clearing orphaned destination editor_drafts: {e}"))?;
+            // Clear any orphaned destination rows in secondary tables (including FTS5) before moving
+            for tbl in ["turn_checkpoints", "editor_drafts", "abliterated_fts"] {
+                let orphan_keys: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(&format!("SELECT DISTINCT workspace_root FROM {tbl}"))
+                        .map_err(|e| format!("Failed scanning destination {tbl}: {e}"))?;
+                    let rows: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| format!("Failed reading destination {tbl}: {e}"))?
+                        .flatten()
+                        .filter(|k| workspace_root_matches_variants(k, &new_variants))
+                        .collect();
+                    rows
+                };
+                for k in orphan_keys {
+                    conn.execute(
+                        &format!("DELETE FROM {tbl} WHERE workspace_root = ?1"),
+                        params![k],
+                    )
+                    .map_err(|e| format!("Failed clearing orphaned destination {tbl}: {e}"))?;
+                }
             }
 
+            // Pick newest matching old `workspace_state` row and delete any stale duplicate alias rows
+            // before updating to `canon_new` so UNIQUE(workspace_root) cannot fail.
+            let old_ws_matches: Vec<String> = existing_ws_rows
+                .into_iter()
+                .filter(|k| workspace_root_matches_variants(k, &old_variants))
+                .collect();
             let mut moved_ws = 0usize;
-            for ov in &old_variants {
-                moved_ws += conn
+            if let Some((newest, duplicates)) = old_ws_matches.split_first() {
+                for dup in duplicates {
+                    conn.execute(
+                        "DELETE FROM workspace_state WHERE workspace_root = ?1",
+                        params![dup],
+                    )
+                    .map_err(|e| format!("Failed removing duplicate old workspace alias: {e}"))?;
+                    let _ = conn.execute(
+                        "DELETE FROM abliterated_fts WHERE workspace_root = ?1",
+                        params![dup],
+                    );
+                }
+                moved_ws = conn
                     .execute(
                         "UPDATE workspace_state SET workspace_root = ?1, updated_at = ?2 WHERE workspace_root = ?3",
-                        params![&canon_new, Utc::now().to_rfc3339(), ov],
+                        params![&canon_new, Utc::now().to_rfc3339(), newest],
                     )
                     .map_err(|e| format!("Failed updating workspace_state: {e}"))?;
+            }
 
-                // Rewrite `checkpoints` workspace_root AND file_path prefix
-                let chk_rows: Vec<(String, String)> = {
-                    let mut stmt = conn
-                        .prepare("SELECT id, file_path FROM checkpoints WHERE workspace_root = ?1")
-                        .map_err(|e| format!("Failed querying checkpoints for relocation: {e}"))?;
-                    let mapped = stmt
-                        .query_map(params![ov], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                        .map_err(|e| format!("Failed reading checkpoints for relocation: {e}"))?;
-                    let mut v = Vec::new();
-                    for r in mapped {
-                        v.push(r.map_err(|e| format!("Failed decoding checkpoint row: {e}"))?);
+            // Migrate both scoped and legacy unscoped (`workspace_root = ''`) checkpoints under old_variants
+            let chk_rows: Vec<(String, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, workspace_root, file_path FROM checkpoints")
+                    .map_err(|e| format!("Failed querying checkpoints for relocation: {e}"))?;
+                let mapped = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Failed reading checkpoints for relocation: {e}"))?;
+                let mut v = Vec::new();
+                for r in mapped {
+                    let (id, row_ws, fp) =
+                        r.map_err(|e| format!("Failed decoding checkpoint row: {e}"))?;
+                    let hit = if !row_ws.trim().is_empty() {
+                        workspace_root_matches_variants(&row_ws, &old_variants)
+                    } else {
+                        is_path_under_workspace_variants(&fp, &old_variants)
+                    };
+                    if hit {
+                        v.push((id, fp));
                     }
-                    v
-                };
-                for (chk_id, old_fp) in chk_rows {
-                    let next_fp = rewrite_path_prefix(&old_fp).unwrap_or(old_fp);
-                    conn.execute(
-                        "UPDATE checkpoints SET workspace_root = ?1, file_path = ?2 WHERE id = ?3",
-                        params![&canon_new, &next_fp, &chk_id],
-                    )
-                    .map_err(|e| format!("Failed updating checkpoints: {e}"))?;
                 }
-
-                // Rewrite `turn_checkpoints` using OR REPLACE in case multiple old aliases had rows
+                v
+            };
+            for (chk_id, old_fp) in chk_rows {
+                let next_fp = rewrite_path_prefix(&old_fp).unwrap_or(old_fp);
                 conn.execute(
-                    "UPDATE OR REPLACE turn_checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
-                    params![&canon_new, ov],
+                    "UPDATE checkpoints SET workspace_root = ?1, file_path = ?2 WHERE id = ?3",
+                    params![&canon_new, &next_fp, &chk_id],
                 )
-                .map_err(|e| format!("Failed updating turn_checkpoints: {e}"))?;
+                .map_err(|e| format!("Failed updating checkpoints: {e}"))?;
+            }
 
-                // Rewrite `editor_drafts` workspace_root AND file_path prefix
-                let draft_rows: Vec<(String, String, String)> = {
+            // Migrate turn_checkpoints, editor_drafts, and abliterated_fts for all matching old keys
+            for tbl in ["turn_checkpoints", "editor_drafts", "abliterated_fts"] {
+                let old_keys: Vec<String> = {
                     let mut stmt = conn
-                        .prepare(
-                            "SELECT file_path, content, saved_at FROM editor_drafts WHERE workspace_root = ?1",
-                        )
-                        .map_err(|e| format!("Failed querying editor_drafts for relocation: {e}"))?;
-                    let mapped = stmt
-                        .query_map(params![ov], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                            ))
-                        })
-                        .map_err(|e| format!("Failed reading editor_drafts for relocation: {e}"))?;
-                    let mut v = Vec::new();
-                    for r in mapped {
-                        v.push(r.map_err(|e| format!("Failed decoding editor_draft row: {e}"))?);
-                    }
-                    v
+                        .prepare(&format!("SELECT DISTINCT workspace_root FROM {tbl}"))
+                        .map_err(|e| format!("Failed scanning {tbl} for relocation: {e}"))?;
+                    let rows: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| format!("Failed reading {tbl} keys for relocation: {e}"))?
+                        .flatten()
+                        .filter(|k| workspace_root_matches_variants(k, &old_variants))
+                        .collect();
+                    rows
                 };
-                if !draft_rows.is_empty() {
-                    conn.execute(
-                        "DELETE FROM editor_drafts WHERE workspace_root = ?1",
-                        params![ov],
-                    )
-                    .map_err(|e| format!("Failed migrating editor_drafts: {e}"))?;
-                    for (old_fp, content, saved_at) in draft_rows {
-                        let next_fp = rewrite_path_prefix(&old_fp).unwrap_or(old_fp);
+                for ov in old_keys {
+                    if tbl == "turn_checkpoints" {
                         conn.execute(
-                            "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(workspace_root, file_path) DO UPDATE SET
-                               content = CASE WHEN excluded.saved_at >= editor_drafts.saved_at THEN excluded.content ELSE editor_drafts.content END,
-                               saved_at = CASE WHEN excluded.saved_at >= editor_drafts.saved_at THEN excluded.saved_at ELSE editor_drafts.saved_at END",
-                            params![&canon_new, &next_fp, &content, &saved_at],
+                            "UPDATE OR REPLACE turn_checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
+                            params![&canon_new, &ov],
                         )
-                        .map_err(|e| format!("Failed inserting relocated editor_draft: {e}"))?;
+                        .map_err(|e| format!("Failed updating turn_checkpoints: {e}"))?;
+                    } else if tbl == "abliterated_fts" {
+                        conn.execute(
+                            "UPDATE abliterated_fts SET workspace_root = ?1 WHERE workspace_root = ?2",
+                            params![&canon_new, &ov],
+                        )
+                        .map_err(|e| format!("Failed updating abliterated_fts: {e}"))?;
+                    } else {
+                        let draft_rows: Vec<(String, String, String)> = {
+                            let mut stmt = conn
+                                .prepare(
+                                    "SELECT file_path, content, saved_at FROM editor_drafts WHERE workspace_root = ?1",
+                                )
+                                .map_err(|e| format!("Failed querying editor_drafts for relocation: {e}"))?;
+                            let mapped = stmt
+                                .query_map(params![&ov], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                    ))
+                                })
+                                .map_err(|e| format!("Failed reading editor_drafts for relocation: {e}"))?;
+                            let mut v = Vec::new();
+                            for r in mapped {
+                                v.push(r.map_err(|e| format!("Failed decoding editor_draft row: {e}"))?);
+                            }
+                            v
+                        };
+                        if !draft_rows.is_empty() {
+                            conn.execute(
+                                "DELETE FROM editor_drafts WHERE workspace_root = ?1",
+                                params![&ov],
+                            )
+                            .map_err(|e| format!("Failed migrating editor_drafts: {e}"))?;
+                            for (old_fp, content, saved_at) in draft_rows {
+                                let next_fp = rewrite_path_prefix(&old_fp).unwrap_or(old_fp);
+                                conn.execute(
+                                    "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
+                                     VALUES (?1, ?2, ?3, ?4)
+                                     ON CONFLICT(workspace_root, file_path) DO UPDATE SET
+                                       content = CASE WHEN excluded.saved_at >= editor_drafts.saved_at THEN excluded.content ELSE editor_drafts.content END,
+                                       saved_at = CASE WHEN excluded.saved_at >= editor_drafts.saved_at THEN excluded.saved_at ELSE editor_drafts.saved_at END",
+                                    params![&canon_new, &next_fp, &content, &saved_at],
+                                )
+                                .map_err(|e| format!("Failed inserting relocated editor_draft: {e}"))?;
+                            }
+                        }
                     }
                 }
-
-                conn.execute(
-                    "UPDATE abliterated_fts SET workspace_root = ?1 WHERE workspace_root = ?2",
-                    params![&canon_new, ov],
-                )
-                .map_err(|e| format!("Failed updating abliterated_fts: {e}"))?;
             }
             Ok(moved_ws)
         })();
@@ -3893,6 +4114,9 @@ impl Database {
             Ok(moved) => {
                 conn.execute_batch("COMMIT")
                     .map_err(|e| format!("Failed committing workspace relocation: {e}"))?;
+                if let Ok(mut cache) = self.recent_agent_findings.lock() {
+                    cache.retain(|k, _| !workspace_root_matches_variants(k, &old_variants));
+                }
                 Ok(moved > 0)
             }
             Err(e) => {
@@ -3909,14 +4133,23 @@ impl Database {
         if abliterated_platform::is_protected_credential_path(dest_path) {
             return Err("Refusing to write database backup into a protected credential directory.".into());
         }
-        let norm_live = fs::canonicalize(&self.db_path)
-            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
-            .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(&self.db_path));
-        let norm_dest = fs::canonicalize(dest_path)
-            .map(|p| abliterated_platform::normalize_path_for_compare(&p))
-            .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(dest_path));
-        if norm_dest == norm_live {
-            return Err("Backup destination cannot be the active live database file.".into());
+        let norm_path = |p: &Path| -> PathBuf {
+            fs::canonicalize(p)
+                .map(|c| abliterated_platform::normalize_path_for_compare(&c))
+                .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(p))
+        };
+        let norm_dest = norm_path(dest_path);
+        let forbidden_live = [
+            norm_path(&self.db_path),
+            norm_path(&sidecar_path(&self.db_path, "-wal")),
+            norm_path(&sidecar_path(&self.db_path, "-shm")),
+            norm_path(&sidecar_path(&self.db_path, "-journal")),
+        ];
+        if forbidden_live
+            .iter()
+            .any(|live| abliterated_platform::paths_equal_platform(&norm_dest, live))
+        {
+            return Err("Backup destination cannot be the active live database or its WAL/SHM/journal sidecar.".into());
         }
         if let Ok(meta) = fs::symlink_metadata(dest_path) {
             if meta.file_type().is_symlink() {

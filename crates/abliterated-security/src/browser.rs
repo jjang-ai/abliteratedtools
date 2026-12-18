@@ -337,9 +337,16 @@ fn terminate_and_reap_tracked_browser(entry: TrackedLabBrowser) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .status();
+        let tk_bin = abliterated_platform::resolve_in_path("taskkill.exe")
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "taskkill".to_string());
+        let mut tk = std::process::Command::new(tk_bin);
+        tk.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        abliterated_platform::configure_no_window_std(&mut tk);
+        let _ = tk.status();
         let _ = child.kill();
         let _ = child.wait();
     }

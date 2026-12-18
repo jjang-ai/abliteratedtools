@@ -256,6 +256,42 @@ impl WorkspaceWatcher {
     }
 
     /// Starts (or switches) watching on `workspace_root` plus optional mounted external folders.
+    /// Rebinds mounted folders for an ALREADY-ACTIVE watcher on `workspace_root` without advancing
+    /// `highest_seq`, so frontend monotonic `watchSeqRef` workspace switches and cleanup calls stay synced.
+    pub fn refresh_mounts<F>(
+        &self,
+        workspace_root: &str,
+        extra_roots: &[PathBuf],
+        on_change: F,
+    ) -> Result<bool, String>
+    where
+        F: Fn(FsChangedEvent) + Send + 'static,
+    {
+        let trimmed = workspace_root.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Ok(canon_raw) = std::fs::canonicalize(trimmed) else {
+            return Ok(false);
+        };
+        let canon_root = normalize_path_for_compare(&canon_raw);
+        let active_seq = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active.as_ref().and_then(|existing| {
+                if abliterated_platform::paths_equal_platform(&existing.watched_root, &canon_root) {
+                    Some(existing.seq)
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(existing_seq) = active_seq else {
+            return Ok(false);
+        };
+        self.watch_with_mounts(trimmed, extra_roots, Some(existing_seq), on_change)?;
+        Ok(true)
+    }
+
     pub fn watch_with_mounts<F>(
         &self,
         workspace_root: &str,

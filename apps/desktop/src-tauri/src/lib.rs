@@ -1,10 +1,7 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-use abliterated_agent::lyber_auth::{
-    self, LyberAccountStatus, LyberSignInOutcome, LYBER_CALLBACK_HOST, LYBER_CALLBACK_PATH,
-    LYBER_LOGIN_WEB_URL,
-};
+use abliterated_agent::lyber_auth::{self, LyberAccountStatus, LyberSignInOutcome};
 use abliterated_agent::mcp::{McpDiscoveryResult, McpRegistry, McpServerConfig};
 use abliterated_agent::runtime::{
     compact_thread_history_cancellable_with_zdr, fetch_rich_provider_models,
@@ -416,10 +413,11 @@ fn save_main_window_state(window: &tauri::Window) {
         .and_then(|s| serde_json::from_str::<PersistedWindowState>(&s).ok());
     let scale_factor = window.scale_factor().ok();
     let state = if maximized {
-        // Preserve the pre-maximized normal bounds so un-maximizing on next launch restores properly!
+        // Preserve the pre-maximized normal bounds (and original monitor scale_factor!) so
+        // un-maximizing on next launch does not distort dimensions across 1x/2x DPI changes.
         if let Some(mut prev) = prior {
             prev.maximized = true;
-            if scale_factor.is_some() {
+            if prev.scale_factor.is_none() {
                 prev.scale_factor = scale_factor;
             }
             prev
@@ -599,7 +597,8 @@ async fn create_entry(path: String, is_dir: bool, workspace_root: String) -> Res
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&workspace_root)?;
         assert_not_protected_credential_path(&path)?;
-        fs_ops::create_entry(&path, is_dir, &workspace_root).map_err(|e| e.to_string())
+        let root = abliterated_agent::tools::effective_confining_root_for_path(&workspace_root, &path);
+        fs_ops::create_entry(&path, is_dir, &root).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Create entry task failed: {e}"))?
@@ -611,7 +610,17 @@ async fn rename_entry(old_path: String, new_path: String, workspace_root: String
         assert_not_protected_credential_path(&workspace_root)?;
         assert_not_protected_credential_path(&old_path)?;
         assert_not_protected_credential_path(&new_path)?;
-        fs_ops::rename_entry(&old_path, &new_path, &workspace_root)
+        let old_root =
+            abliterated_agent::tools::effective_confining_root_for_path(&workspace_root, &old_path);
+        let new_root =
+            abliterated_agent::tools::effective_confining_root_for_path(&workspace_root, &new_path);
+        if !abliterated_platform::paths_equal_platform(
+            std::path::Path::new(&old_root),
+            std::path::Path::new(&new_root),
+        ) {
+            return Err("Refusing to rename across distinct workspace/mount boundaries.".into());
+        }
+        fs_ops::rename_entry(&old_path, &new_path, &old_root)
     })
     .await
     .map_err(|e| format!("Rename entry task failed: {e}"))?
@@ -622,7 +631,9 @@ async fn delete_entry(target_path: String, workspace_root: String) -> Result<(),
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&workspace_root)?;
         assert_not_protected_credential_path(&target_path)?;
-        fs_ops::delete_entry(&target_path, &workspace_root)
+        let root =
+            abliterated_agent::tools::effective_confining_root_for_path(&workspace_root, &target_path);
+        fs_ops::delete_entry(&target_path, &root)
     })
     .await
     .map_err(|e| format!("Delete entry task failed: {e}"))?
@@ -633,7 +644,9 @@ async fn duplicate_entry(source_path: String, workspace_root: String) -> Result<
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&workspace_root)?;
         assert_not_protected_credential_path(&source_path)?;
-        fs_ops::duplicate_entry(&source_path, &workspace_root)
+        let root =
+            abliterated_agent::tools::effective_confining_root_for_path(&workspace_root, &source_path);
+        fs_ops::duplicate_entry(&source_path, &root)
     })
     .await
     .map_err(|e| format!("Duplicate entry task failed: {e}"))?
@@ -851,7 +864,33 @@ async fn find_symbol_references(
     let lim = limit.unwrap_or(80).clamp(1, 200);
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&root_path)?;
-        symbols::find_symbol_references(&root_path, &symbol, lim)
+        let mut results = symbols::find_symbol_references(&root_path, &symbol, lim)?;
+        if results.len() < lim {
+            for mount in abliterated_agent::tools::list_mounted_workspace_folders(&root_path) {
+                let remaining = lim.saturating_sub(results.len());
+                if remaining == 0 {
+                    break;
+                }
+                let mount_str = mount.path.to_string_lossy().to_string();
+                if assert_not_protected_credential_path(&mount_str).is_err() {
+                    continue;
+                }
+                if let Ok(extra) = symbols::find_symbol_references(&mount_str, &symbol, remaining) {
+                    for hit in extra {
+                        if !results
+                            .iter()
+                            .any(|r| r.file_path == hit.file_path && r.line_number == hit.line_number && r.column == hit.column)
+                        {
+                            results.push(hit);
+                            if results.len() >= lim {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
     })
     .await
     .map_err(|e| format!("Symbol references task failed: {e}"))?
@@ -861,7 +900,28 @@ async fn find_symbol_references(
 async fn replace_in_workspace(req: ReplaceRequest) -> Result<ReplaceResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&req.root_path)?;
-        search::replace_in_workspace(&req)
+        let mut combined = search::replace_in_workspace(&req)?;
+        for mount in abliterated_agent::tools::list_mounted_workspace_folders(&req.root_path) {
+            if !mount.writable {
+                continue;
+            }
+            let mount_str = mount.path.to_string_lossy().to_string();
+            if assert_not_protected_credential_path(&mount_str).is_err() {
+                continue;
+            }
+            let mut sub_req = req.clone();
+            sub_req.root_path = mount_str;
+            if let Ok(sub_res) = search::replace_in_workspace(&sub_req) {
+                combined.files_modified = combined.files_modified.saturating_add(sub_res.files_modified);
+                combined.replacements = combined.replacements.saturating_add(sub_res.replacements);
+                for p in sub_res.modified_paths {
+                    if !combined.modified_paths.contains(&p) {
+                        combined.modified_paths.push(p);
+                    }
+                }
+            }
+        }
+        Ok(combined)
     })
     .await
     .map_err(|e| format!("Workspace replace task failed: {e}"))?
@@ -1317,13 +1377,12 @@ async fn start_bg_process(
                 assert_not_protected_credential_path(ws)?;
             }
         }
-        mgr.start(
-            req,
-            workspace_root
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        )
+        let effective_root = workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ws| abliterated_agent::tools::effective_confining_root_for_read_path(ws, &req.cwd));
+        mgr.start(req, effective_root.as_deref())
     })
     .await
     .map_err(|e| format!("Start background process task failed: {e}"))?
@@ -2400,122 +2459,6 @@ async fn sign_in_with_lyber(
 }
 
 #[tauri::command]
-async fn sign_in_with_lyber_embedded(app: AppHandle) -> Result<LyberSignInOutcome, String> {
-    if let Some(existing) = app.get_webview_window("lyber-auth") {
-        let _ = existing.set_focus();
-        return Err(
-            "Lyber.ai sign-in window is already open — complete sign-in in that window."
-                .to_string(),
-        );
-    }
-
-    let nonce = lyber_auth::generate_lyber_nonce_hex()?;
-    let init_script = lyber_auth::build_lyber_auth_init_script(&nonce);
-    let login_url: tauri::Url = LYBER_LOGIN_WEB_URL
-        .parse()
-        .map_err(|e| format!("Invalid Lyber login URL: {e}"))?;
-
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
-    let tx_slot = Arc::new(std::sync::Mutex::new(Some(tx)));
-    let tx_nav = Arc::clone(&tx_slot);
-    let nonce_for_nav = nonce.clone();
-
-    let auth_win = tauri::WebviewWindowBuilder::new(
-        &app,
-        "lyber-auth",
-        tauri::WebviewUrl::External(login_url),
-    )
-    .title("Sign in to Lyber.ai — abliterated.tools")
-    .inner_size(480.0, 700.0)
-    .center()
-    .focused(true)
-    .incognito(true)
-    .initialization_script(&init_script)
-    .on_navigation(move |nav_url| {
-        let scheme = nav_url.scheme();
-        if scheme == "about" {
-            return true;
-        }
-        if scheme != "https" {
-            return false;
-        }
-        let host = nav_url.host_str().unwrap_or("").to_ascii_lowercase();
-        if host == LYBER_CALLBACK_HOST && nav_url.path() == LYBER_CALLBACK_PATH {
-            let res = lyber_auth::extract_callback_token_with_nonce(nav_url, &nonce_for_nav);
-            if let Ok(mut guard) = tx_nav.lock() {
-                if let Some(sender) = guard.take() {
-                    let _ = sender.send(res);
-                }
-            }
-            return false;
-        }
-        // Restrict Lyber OAuth window strictly to Lyber, Supabase, and standard OAuth/CAPTCHA IdPs
-        host == "lyber.ai"
-            || host.ends_with(".lyber.ai")
-            || host.ends_with(".supabase.co")
-            || host == "google.com"
-            || host == "accounts.google.com"
-            || host == "accounts.youtube.com"
-            || host.ends_with(".google.com")
-            || host.ends_with(".gstatic.com")
-            || host.ends_with(".googleapis.com")
-            || host == "github.com"
-            || host.ends_with(".github.com")
-            || host == "appleid.apple.com"
-            || host == "login.microsoftonline.com"
-            || host == "challenges.cloudflare.com"
-            || host.ends_with(".cloudflare.com")
-            || host.ends_with(".hcaptcha.com")
-    })
-    .build()
-    .map_err(|e| format!("Failed opening Lyber.ai sign-in window: {e}"))?;
-
-    let tx_destroy = Arc::clone(&tx_slot);
-    auth_win.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
-            if let Ok(mut guard) = tx_destroy.lock() {
-                if let Some(sender) = guard.take() {
-                    let _ = sender.send(Err("cancelled".to_string()));
-                }
-            }
-        }
-    });
-
-    let token_outcome = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
-    let _ = auth_win.close();
-
-    let access_token = match token_outcome {
-        Ok(Ok(Ok(token))) => token,
-        Ok(Ok(Err(msg))) if msg == "cancelled" => {
-            return Ok(LyberSignInOutcome {
-                status: "cancelled".to_string(),
-                email: None,
-                plan: None,
-                key_name: None,
-                message: "Lyber.ai sign-in cancelled.".to_string(),
-                account: None,
-            });
-        }
-        Ok(Ok(Err(err))) => return Err(err),
-        Ok(Err(_)) => {
-            return Ok(LyberSignInOutcome {
-                status: "cancelled".to_string(),
-                email: None,
-                plan: None,
-                key_name: None,
-                message: "Lyber.ai sign-in cancelled.".to_string(),
-                account: None,
-            });
-        }
-        Err(_) => {
-            return Err("Lyber.ai sign-in timed out after 5 minutes.".to_string());
-        }
-    };
-
-    lyber_auth::provision_lyber_from_supabase_token(&access_token).await
-}
-
-#[tauri::command]
 async fn list_remote_provider_models(
     provider_id: String,
     base_url: String,
@@ -2739,6 +2682,9 @@ async fn sync_peer_stream_directory(
 
 #[tauri::command]
 fn confirm_app_quit(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        save_main_window_state(&win.as_ref().window());
+    }
     ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -2967,7 +2913,7 @@ async fn mount_workspace_folder_ui(
                 .into_iter()
                 .map(|m| m.path)
                 .collect();
-        let _ = watcher.watch_with_mounts(&workspace_root, &all_mounts, None, move |ev| {
+        let _ = watcher.refresh_mounts(&workspace_root, &all_mounts, move |ev| {
             let _ = app.emit("fs:changed", ev);
         });
         Ok(serde_json::json!({
@@ -3073,7 +3019,7 @@ async fn unmount_folder(
                 .into_iter()
                 .map(|m| m.path)
                 .collect();
-        let _ = watcher.watch_with_mounts(&workspace_root, &remaining_mounts, None, move |ev| {
+        let _ = watcher.refresh_mounts(&workspace_root, &remaining_mounts, move |ev| {
             let _ = app.emit("fs:changed", ev);
         });
         Ok(removed)
@@ -3278,9 +3224,15 @@ async fn relocate_workspace(
     let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
-    tauri::async_runtime::spawn_blocking(move || db.relocate_workspace(&old_root, &new_root))
-        .await
-        .map_err(|e| format!("Relocate workspace task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let moved = db.relocate_workspace(&old_root, &new_root)?;
+        abliterated_agent::autonomous_tools::relocate_workspace_disk_artifacts(&old_root, &new_root);
+        abliterated_agent::tools::relocate_mounted_workspace_folders(&old_root, &new_root);
+        abliterated_agent::tools::relocate_workspace_http_sessions(&old_root, &new_root);
+        Ok(moved)
+    })
+    .await
+    .map_err(|e| format!("Relocate workspace task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4859,6 +4811,9 @@ pub fn run() {
                         .get_webview_window("main")
                         .is_some_and(|w| w.emit("window:request-quit", ()).is_ok());
                 if !dispatched {
+                    if let Some(win) = app.get_webview_window("main") {
+                        save_main_window_state(&win.as_ref().window());
+                    }
                     ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
                     app.exit(0);
                 }
@@ -5005,7 +4960,6 @@ pub fn run() {
             sign_in_with_lyber,
             reopen_lyber_sign_in,
             cancel_lyber_sign_in,
-            sign_in_with_lyber_embedded,
             list_provider_key_statuses,
             list_remote_provider_models,
             run_provider_diag,

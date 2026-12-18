@@ -2364,6 +2364,88 @@ pub fn cleanup_workspace_disk_artifacts(workspace_root: &str) {
     crate::tools::clear_workspace_http_sessions(workspace_root);
 }
 
+/// Migrates on-disk workspace memory, blackboard, and Dual-Graph DAG JSON sidecars when a
+/// workspace directory is relocated/renamed.
+pub fn relocate_workspace_disk_artifacts(old_root: &str, new_root: &str) {
+    let old_trimmed = old_root.trim();
+    let new_trimmed = new_root.trim();
+    if old_trimmed.is_empty() || new_trimmed.is_empty() {
+        return;
+    }
+    let mut old_variants: Vec<PathBuf> = vec![normalize_path_for_compare(Path::new(old_trimmed))];
+    if let Ok(canon) = fs::canonicalize(old_trimmed) {
+        let norm_canon = normalize_path_for_compare(&canon);
+        if !old_variants
+            .iter()
+            .any(|p| abliterated_platform::paths_equal_platform(p, &norm_canon))
+        {
+            old_variants.push(norm_canon);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = old_variants.clone();
+        for p in snapshot {
+            let s = p.to_string_lossy();
+            for (short_p, priv_p) in [
+                ("/tmp/", "/private/tmp/"),
+                ("/var/", "/private/var/"),
+                ("/etc/", "/private/etc/"),
+            ] {
+                let alt = if let Some(rest) = s.strip_prefix(short_p) {
+                    Some(PathBuf::from(format!("{priv_p}{rest}")))
+                } else {
+                    s.strip_prefix(priv_p)
+                        .map(|rest| PathBuf::from(format!("{short_p}{rest}")))
+                };
+                if let Some(a) = alt {
+                    let norm_a = normalize_path_for_compare(&a);
+                    if !old_variants
+                        .iter()
+                        .any(|v| abliterated_platform::paths_equal_platform(v, &norm_a))
+                    {
+                        old_variants.push(norm_a);
+                    }
+                }
+            }
+        }
+    }
+    let norm_new = fs::canonicalize(new_trimmed)
+        .map(|p| normalize_path_for_compare(&p))
+        .unwrap_or_else(|_| normalize_path_for_compare(Path::new(new_trimmed)));
+    let new_hash = hex::encode(Sha256::digest(norm_new.to_string_lossy().as_bytes()));
+    let app_dir = PathBuf::from(abliterated_platform::platform_info().app_data_dir);
+    let relocate_dir = |dir: PathBuf, lock: &Mutex<()>| {
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let dest = dir.join(format!("{new_hash}.json"));
+        let mut migrated = dest.exists();
+        for norm in &old_variants {
+            let old_hash = hex::encode(Sha256::digest(norm.to_string_lossy().as_bytes()));
+            if old_hash == new_hash {
+                continue;
+            }
+            let src = dir.join(format!("{old_hash}.json"));
+            let is_regular = fs::symlink_metadata(&src)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_regular {
+                continue;
+            }
+            if !migrated {
+                let _ = fs::create_dir_all(&dir);
+                if fs::rename(&src, &dest).is_ok() {
+                    migrated = true;
+                    continue;
+                }
+            }
+            let _ = fs::remove_file(&src);
+        }
+    };
+    relocate_dir(app_dir.join("workspace_memory"), workspace_memory_lock());
+    relocate_dir(app_dir.join("workspace_blackboard"), workspace_blackboard_lock());
+    relocate_dir(app_dir.join("workspace_dag"), workspace_dag_lock());
+}
+
 /// Exports workspace blackboard entries as a JSON array string for `WorkspaceBundle` export.
 pub fn export_workspace_blackboard_json(workspace_root: &str) -> Option<String> {
     let entries = list_workspace_blackboard(workspace_root, None, MAX_BLACKBOARD_ENTRIES).ok()?;

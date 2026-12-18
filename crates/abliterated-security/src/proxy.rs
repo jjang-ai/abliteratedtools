@@ -1933,6 +1933,22 @@ pub(crate) async fn connect_tcp_via_optional_pool(
     scope_rules: &[ScopeRule],
     allow_insecure_tls: bool,
 ) -> Result<UpstreamTunnelStream, String> {
+    connect_tcp_via_optional_pool_with_label(
+        target_authority,
+        bound_port,
+        scope_rules,
+        allow_insecure_tls,
+    )
+    .await
+    .map(|(stream, _label)| stream)
+}
+
+pub(crate) async fn connect_tcp_via_optional_pool_with_label(
+    target_authority: &str,
+    bound_port: u16,
+    scope_rules: &[ScopeRule],
+    allow_insecure_tls: bool,
+) -> Result<(UpstreamTunnelStream, Option<String>), String> {
     // Validate literal target IPs against DENY CIDR & IMDS SSRF guards BEFORE consulting any proxy pool!
     let (target_host_str, target_port_num) = split_authority_host_port(target_authority, 443)?;
     let clean_target_host = target_host_str
@@ -2118,7 +2134,7 @@ pub(crate) async fn connect_tcp_via_optional_pool(
                     Some(started.elapsed().as_millis() as u64),
                     None,
                 );
-                return Ok(stream);
+                return Ok((stream, Some(sel.masked_url.clone())));
             }
             Err(e) => {
                 let clean = sanitize_proxy_error(&e, &sel);
@@ -2156,7 +2172,7 @@ pub(crate) async fn connect_tcp_via_optional_pool(
     let mut last_conn_err: Option<String> = None;
     for addr in resolved.into_iter().take(6) {
         match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => return Ok(UpstreamTunnelStream::Plain(s)),
+            Ok(Ok(s)) => return Ok((UpstreamTunnelStream::Plain(s), None)),
             Ok(Err(e)) => last_conn_err = Some(format!("CONNECT failed to {target_authority}: {e}")),
             Err(_) => last_conn_err = Some(format!("CONNECT timeout to {target_authority}")),
         }
@@ -2254,14 +2270,42 @@ where
 
         // Dynamic HTTPS/TLS MITM Decryption when armed & Local CA signer is ready
         if let Some(signer) = maybe_signer {
-            let server_cfg = if let Some(cached) = signer.cached_server_config(&clean_target)? {
-                cached
-            } else {
-                let signer_bg = Arc::clone(&signer);
-                let target_bg = clean_target.clone();
-                tokio::task::spawn_blocking(move || signer_bg.server_config_for_host(&target_bg))
-                    .await
-                    .map_err(|e| format!("MITM cert signing task failed: {e}"))??
+            let server_cfg = match signer.cached_server_config(&clean_target) {
+                Ok(Some(cached)) => cached,
+                Ok(None) => {
+                    let signer_bg = Arc::clone(&signer);
+                    let target_bg = clean_target.clone();
+                    match tokio::task::spawn_blocking(move || signer_bg.server_config_for_host(&target_bg)).await {
+                        Ok(Ok(cfg)) => cfg,
+                        Ok(Err(e)) => {
+                            write_simple_http_error(
+                                &mut stream,
+                                "502 Bad Gateway",
+                                &format!("MITM certificate generation failed for {clean_target}: {e}"),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            write_simple_http_error(
+                                &mut stream,
+                                "502 Bad Gateway",
+                                &format!("MITM cert signing task failed: {e}"),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    write_simple_http_error(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        &format!("MITM certificate lookup failed for {clean_target}: {e}"),
+                    )
+                    .await;
+                    return Ok(());
+                }
             };
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -2323,13 +2367,25 @@ where
         }
 
         // Fallback: bounded transparent passthrough TCP tunnel (chaining Upstream Proxy Pool if active)
-        let mut upstream = connect_tcp_via_optional_pool(
+        let mut upstream = match connect_tcp_via_optional_pool(
             &clean_target,
             bound_port,
             &current_rules,
             allow_insecure_upstream_tls.load(Ordering::SeqCst),
         )
-        .await?;
+        .await
+        {
+            Ok(s) => s,
+            Err(msg) => {
+                let status = if msg.contains("RoE") || msg.contains("forbidden") || msg.contains("metadata") {
+                    "403 Forbidden"
+                } else {
+                    "502 Bad Gateway"
+                };
+                write_simple_http_error(&mut stream, status, &msg).await;
+                return Ok(());
+            }
+        };
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -2567,12 +2623,42 @@ where
         return Ok(false);
     }
 
-    // Enforce RoE Scope Broker on forwarded HTTP requests
-    let decision = evaluate_scope_with_policy(
-        &url,
-        &current_rules,
-        mandatory_scope_attestation.load(Ordering::SeqCst),
-    );
+    // Detect WebSocket upgrade BEFORE RoE evaluation so `ws://` and `wss://` ALLOW rules match!
+    let is_ws_upgrade_initial = req_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket"))
+        && req_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade"));
+
+    // Enforce RoE Scope Broker on forwarded HTTP & WebSocket requests
+    let mandatory_roe = mandatory_scope_attestation.load(Ordering::SeqCst);
+    let decision = if is_ws_upgrade_initial {
+        let ws_url = if let Some(rest) = url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            url.clone()
+        };
+        let ws_dec = evaluate_scope_with_policy(&ws_url, &current_rules, mandatory_roe);
+        let http_dec = evaluate_scope_with_policy(&url, &current_rules, mandatory_roe);
+        // Any explicit DENY rule on either ws(s):// or http(s):// MUST fail closed; otherwise allow if either matched an ALLOW rule.
+        let explicitly_denied = |d: &crate::scope::ScopeDecision| {
+            !d.allowed && (d.matched_rule.is_some() || d.reason.to_ascii_lowercase().contains("deny") || d.reason.to_ascii_lowercase().contains("blocked"))
+        };
+        if explicitly_denied(&ws_dec) {
+            ws_dec
+        } else if explicitly_denied(&http_dec) {
+            http_dec
+        } else if ws_dec.allowed {
+            ws_dec
+        } else {
+            http_dec
+        }
+    } else {
+        evaluate_scope_with_policy(&url, &current_rules, mandatory_roe)
+    };
     if !decision.allowed {
         let err_body = format!(
             "Blocked by abliterated.tools RoE Scope Broker: {}",

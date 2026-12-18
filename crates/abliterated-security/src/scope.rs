@@ -784,6 +784,71 @@ pub fn has_path_or_port_scoped_deny_for_host(host: &str, rules: &[ScopeRule]) ->
     false
 }
 
+/// Returns true if enabled ALLOW rules restrict `host` to specific path(s) or port(s) without also
+/// granting a full-host ALLOW rule, so broad automated crawlers/templates (`nuclei`, `katana`, `httpx`
+/// redirects) cannot escape a path/port-scoped ALLOW boundary across the rest of the host.
+pub fn has_path_or_port_restricted_allow_without_full_host_allow(
+    host: &str,
+    rules: &[ScopeRule],
+) -> bool {
+    let norm_host = normalize_host(host);
+    let mut saw_restricted_allow = false;
+    for rule in rules.iter().filter(|r| r.enabled && r.mode == "allow") {
+        let pat = rule.pattern.trim().to_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.starts_with('/') {
+            saw_restricted_allow = true;
+            continue;
+        }
+        if pat.parse::<IpNet>().is_ok() || pat.parse::<std::net::Ipv6Addr>().is_ok() {
+            if matches_pattern(&norm_host, None, None, "/", &pat, true) {
+                return false;
+            }
+            continue;
+        }
+        let body = pat
+            .strip_prefix("http://")
+            .or_else(|| pat.strip_prefix("https://"))
+            .or_else(|| pat.strip_prefix("ws://"))
+            .or_else(|| pat.strip_prefix("wss://"))
+            .unwrap_or(pat.as_str());
+        let (rule_auth, pat_path_opt) = split_rule_authority_and_path(body);
+        let pat_port = parse_explicit_authority_port(rule_auth);
+        let auth_no_userinfo = rule_auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(rule_auth);
+        let host_only = if auth_no_userinfo.starts_with('[') {
+            auth_no_userinfo
+                .split_once(']')
+                .map(|(b, _)| b.trim_start_matches('['))
+                .unwrap_or(auth_no_userinfo)
+        } else if pat_port.is_some() {
+            auth_no_userinfo
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(auth_no_userinfo)
+        } else {
+            auth_no_userinfo
+        };
+        if !matches_pattern(&norm_host, None, None, "/", host_only, true) {
+            continue;
+        }
+        let is_restricted_path = pat_path_opt
+            .map(|p| {
+                let pt = p.trim();
+                !pt.is_empty() && pt != "/" && pt != "/*" && pt != "/**"
+            })
+            .unwrap_or(false);
+        if is_restricted_path || pat_port.is_some() {
+            saw_restricted_allow = true;
+        } else {
+            // A full-host ALLOW rule exists for this host
+            return false;
+        }
+    }
+    saw_restricted_allow
+}
+
 pub(crate) fn is_valid_rfc1035_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;

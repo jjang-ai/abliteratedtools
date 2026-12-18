@@ -672,11 +672,51 @@ pub fn clear_mounted_workspace_folders(workspace_root: &str) {
     }
 }
 
+/// Migrates mounted folder bindings when a workspace directory is relocated/renamed.
+pub fn relocate_mounted_workspace_folders(old_root: &str, new_root: &str) {
+    let Some(old_key) = canonical_workspace_mount_key(old_root) else {
+        return;
+    };
+    let Some(new_key) = canonical_workspace_mount_key(new_root) else {
+        return;
+    };
+    if old_key == new_key {
+        return;
+    }
+    let map = mounted_folders_store();
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(old_mounts) = guard.remove(&old_key) {
+        let entry = guard.entry(new_key).or_default();
+        for m in old_mounts {
+            if !entry.iter().any(|e| paths_equal_platform(&e.path, &m.path)) {
+                entry.push(m);
+            }
+        }
+        persist_mounted_folders_locked(&guard);
+    }
+}
+
+fn normalize_target_for_mount_check(target: &str) -> PathBuf {
+    let p = Path::new(target.trim());
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return abliterated_platform::normalize_path_for_compare(&canon);
+    }
+    // For not-yet-created files (`create_entry` / `rename_entry` destination), canonicalize nearest existing ancestor
+    if let Some(parent) = p.parent() {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            if let Some(name) = p.file_name() {
+                return abliterated_platform::normalize_path_for_compare(&canon_parent.join(name));
+            }
+        }
+    }
+    abliterated_platform::normalize_path_for_compare(p)
+}
+
 /// Returns the confining root (`workspace_root` or the matched writable mount root) for a
 /// pre-validated target path so `fs_ops::{create_entry, rename_entry, delete_entry}` accept
 /// operations inside `read_write` mounted folders without relaxing `fs_ops` confinement.
-fn effective_confining_root_for_path(workspace_root: &str, resolved_target: &str) -> String {
-    let target_norm = abliterated_platform::normalize_path_for_compare(Path::new(resolved_target));
+pub fn effective_confining_root_for_path(workspace_root: &str, resolved_target: &str) -> String {
+    let target_norm = normalize_target_for_mount_check(resolved_target);
     if let Ok(canon_ws) = std::fs::canonicalize(workspace_root) {
         let norm_ws = abliterated_platform::normalize_path_for_compare(&canon_ws);
         if path_starts_with_platform(&target_norm, &norm_ws) {
@@ -693,11 +733,11 @@ fn effective_confining_root_for_path(workspace_root: &str, resolved_target: &str
 
 /// Returns the confining root (`workspace_root` or any matched read-only/read-write mounted folder)
 /// for a pre-validated read target so read/scan/symbol/git/bg-process tools support mounted folders seamlessly.
-pub(crate) fn effective_confining_root_for_read_path(
+pub fn effective_confining_root_for_read_path(
     workspace_root: &str,
     resolved_target: &str,
 ) -> String {
-    let target_norm = abliterated_platform::normalize_path_for_compare(Path::new(resolved_target));
+    let target_norm = normalize_target_for_mount_check(resolved_target);
     if let Ok(canon_ws) = std::fs::canonicalize(workspace_root) {
         let norm_ws = abliterated_platform::normalize_path_for_compare(&canon_ws);
         if path_starts_with_platform(&target_norm, &norm_ws) {
@@ -782,6 +822,27 @@ pub fn clear_workspace_http_sessions(workspace_root: &str) {
     if let Some(ws_key) = canonical_workspace_session_key(workspace_root) {
         if let Ok(mut g) = workspace_http_sessions().lock() {
             g.remove(&ws_key);
+        }
+    }
+}
+
+/// Migrates workspace-shared HTTP role session jars when a workspace folder is relocated.
+pub fn relocate_workspace_http_sessions(old_root: &str, new_root: &str) {
+    let Some(old_key) = canonical_workspace_session_key(old_root) else {
+        return;
+    };
+    let Some(new_key) = canonical_workspace_session_key(new_root) else {
+        return;
+    };
+    if old_key == new_key {
+        return;
+    }
+    if let Ok(mut g) = workspace_http_sessions().lock() {
+        if let Some(old_map) = g.remove(&old_key) {
+            let entry = g.entry(new_key).or_default();
+            for (role, jar) in old_map {
+                entry.entry(role).or_insert(jar);
+            }
         }
     }
 }

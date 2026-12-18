@@ -2,7 +2,7 @@
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
 use crate::proxy::{
-    build_upstream_tls_connector, connect_tcp_via_optional_pool, get_or_build_pinned_client,
+    build_upstream_tls_connector, connect_tcp_via_optional_pool_with_label, get_or_build_pinned_client,
 };
 use crate::proxy_pool::{
     global_proxy_pool, is_forbidden_proxy_ip, is_loopback_url, sanitize_proxy_error, SelectedProxy,
@@ -1559,7 +1559,9 @@ async fn send_raw_wire_http1(
     if !has_user_agent {
         raw_req.extend_from_slice(b"User-Agent: abliterated.tools/raw-wire\r\n");
     }
-    if !req_body_bytes.is_empty() {
+    if !req_body_bytes.is_empty()
+        || matches!(method_norm, "POST" | "PUT" | "PATCH")
+    {
         raw_req.extend_from_slice(format!("Content-Length: {}\r\n", req_body_bytes.len()).as_bytes());
     }
     raw_req.extend_from_slice(b"Connection: close\r\n\r\n");
@@ -1580,13 +1582,18 @@ async fn send_raw_wire_http1(
         Vec::new()
     };
 
-    let io_res = if use_proxy_pool
-        && global_proxy_pool()
-            .select_next_excluding_for_target(false, is_loopback_url(trimmed_url), &[])
-            .is_some()
-    {
-        match connect_tcp_via_optional_pool(&authority, 0, &scope_rules_for_connect, req.insecure_tls).await {
-            Ok(mut tunnel) => {
+    let mut used_via_proxy: Option<String> = None;
+    let io_res = if use_proxy_pool {
+        match connect_tcp_via_optional_pool_with_label(
+            &authority,
+            0,
+            &scope_rules_for_connect,
+            req.insecure_tls,
+        )
+        .await
+        {
+            Ok((mut tunnel, via_label)) => {
+                used_via_proxy = via_label;
                 if is_https {
                     match build_upstream_tls_connector(req.insecure_tls).and_then(|c| {
                         rustls_pki_types::ServerName::try_from(clean_target_host.to_string())
@@ -1754,7 +1761,7 @@ async fn send_raw_wire_http1(
                 duration_ms,
                 size_bytes,
                 error: None,
-                via_proxy: None,
+                via_proxy: used_via_proxy,
             }
         }
         Err(e) => err_resp(false, scope_reason, e),

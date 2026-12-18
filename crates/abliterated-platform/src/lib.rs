@@ -864,13 +864,55 @@ pub fn detect_workspace_local_bins(workspace_root: &Path) -> Vec<(String, PathBu
 /// `node_modules/.bin` directories to `env["PATH"]` so project-local tools (`pytest`, `ruff`,
 /// `uvicorn`, `tsc`, `vitest`, `hardhat`, `slither`) work directly without allowing untrusted
 /// workspaces to shadow trusted system/user executables (`sh`, `git`, `curl`, `ls`, `rm`).
+fn has_env_key_platform(env: &HashMap<String, String>, key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        env.keys().any(|k| k.eq_ignore_ascii_case(key))
+    }
+    #[cfg(not(windows))]
+    {
+        env.contains_key(key)
+    }
+}
+
+fn get_env_key_platform<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        env.get(key).map(String::as_str)
+    }
+}
+
+fn set_env_key_platform(env: &mut HashMap<String, String>, key: &str, value: String) {
+    #[cfg(windows)]
+    {
+        env.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    }
+    env.insert(key.to_string(), value);
+}
+
+fn remove_env_key_platform(env: &mut HashMap<String, String>, key: &str) {
+    #[cfg(windows)]
+    {
+        env.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    }
+    #[cfg(not(windows))]
+    {
+        env.remove(key);
+    }
+}
+
 pub fn append_workspace_local_bins_to_env(env: &mut HashMap<String, String>, workspace_root: &Path) {
     let ws_local_bins = detect_workspace_local_bins(workspace_root);
     if ws_local_bins.is_empty() {
         return;
     }
-    let mut path_entries: Vec<PathBuf> = env
-        .get("PATH")
+    let mut path_entries: Vec<PathBuf> = get_env_key_platform(env, "PATH")
         .map(|p| std::env::split_paths(p).collect())
         .unwrap_or_default();
     for (label, bin_dir) in &ws_local_bins {
@@ -880,16 +922,16 @@ pub fn append_workspace_local_bins_to_env(env: &mut HashMap<String, String>, wor
         {
             path_entries.push(bin_dir.clone());
         }
-        if !env.contains_key("VIRTUAL_ENV")
+        if !has_env_key_platform(env, "VIRTUAL_ENV")
             && (*label == ".venv/bin" || *label == "venv/bin" || *label == ".venv/Scripts" || *label == "venv/Scripts")
         {
             if let Some(venv_root) = bin_dir.parent() {
-                env.insert("VIRTUAL_ENV".to_string(), venv_root.to_string_lossy().to_string());
+                set_env_key_platform(env, "VIRTUAL_ENV", venv_root.to_string_lossy().to_string());
             }
         }
     }
     if let Ok(joined) = std::env::join_paths(&path_entries) {
-        env.insert("PATH".to_string(), joined.to_string_lossy().to_string());
+        set_env_key_platform(env, "PATH", joined.to_string_lossy().to_string());
     }
 }
 
@@ -1268,19 +1310,19 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
 
     let hydrated_path = augmented_safe_path();
     if !hydrated_path.is_empty() {
-        env.insert("PATH".to_string(), hydrated_path);
+        set_env_key_platform(&mut env, "PATH", hydrated_path);
     }
     // Hydrate container runtime socket only for non-scrubbed interactive user shells;
     // scrubbed agent workers never inherit host Docker/Podman daemon access (`sandbox_exec` hydrates explicitly).
     if !scrub_secrets {
-        if !env.contains_key("DOCKER_HOST") {
+        if !has_env_key_platform(&env, "DOCKER_HOST") {
             if let Some(sock_uri) = detect_container_socket_host("docker") {
-                env.insert("DOCKER_HOST".to_string(), sock_uri);
+                set_env_key_platform(&mut env, "DOCKER_HOST", sock_uri);
             }
         }
-        if !env.contains_key("CONTAINER_HOST") && !env.contains_key("PODMAN_HOST") {
+        if !has_env_key_platform(&env, "CONTAINER_HOST") && !has_env_key_platform(&env, "PODMAN_HOST") {
             if let Some(pod_uri) = detect_container_socket_host("podman") {
-                env.insert("CONTAINER_HOST".to_string(), pod_uri);
+                set_env_key_platform(&mut env, "CONTAINER_HOST", pod_uri);
             }
         }
     }
@@ -1289,11 +1331,13 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
     if !env.contains_key("LANG") && !env.contains_key("LC_ALL") {
         env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
     }
-    env.entry("TERM".to_string())
-        .or_insert_with(|| "xterm-256color".to_string());
-    env.entry("COLORTERM".to_string())
-        .or_insert_with(|| "truecolor".to_string());
-    env.insert("ABLITERATED_TOOLS_SHELL".to_string(), "1".to_string());
+    if !has_env_key_platform(&env, "TERM") {
+        set_env_key_platform(&mut env, "TERM", "xterm-256color".to_string());
+    }
+    if !has_env_key_platform(&env, "COLORTERM") {
+        set_env_key_platform(&mut env, "COLORTERM", "truecolor".to_string());
+    }
+    set_env_key_platform(&mut env, "ABLITERATED_TOOLS_SHELL", "1".to_string());
     env
 }
 
@@ -1301,28 +1345,28 @@ pub fn scrubbed_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
 /// that disables ANSI color noise and interactive pagers/prompts while keeping toolchain paths & UTF-8 intact.
 pub fn scrubbed_non_tty_worker_env(scrub_secrets: bool) -> HashMap<String, String> {
     let mut env = scrubbed_worker_env(scrub_secrets);
-    env.insert("TERM".to_string(), "dumb".to_string());
-    env.remove("COLORTERM");
-    env.insert("NO_COLOR".to_string(), "1".to_string());
-    env.insert("CLICOLOR".to_string(), "0".to_string());
-    env.insert("PAGER".to_string(), "cat".to_string());
-    env.insert("GIT_PAGER".to_string(), "cat".to_string());
-    env.insert("MANPAGER".to_string(), "cat".to_string());
-    env.insert("SYSTEMD_PAGER".to_string(), "cat".to_string());
-    env.insert("AWS_PAGER".to_string(), String::new());
-    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
-    env.insert("GCM_INTERACTIVE".to_string(), "never".to_string());
-    env.insert("GIT_ASKPASS".to_string(), String::new());
-    env.insert("SSH_ASKPASS".to_string(), String::new());
-    env.insert("CI".to_string(), "1".to_string());
-    env.insert("PIP_NO_INPUT".to_string(), "1".to_string());
-    env.insert("NPM_CONFIG_YES".to_string(), "true".to_string());
-    env.insert("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string());
-    env.insert("GH_PROMPT_DISABLED".to_string(), "1".to_string());
-    env.insert("HOMEBREW_NO_AUTO_UPDATE".to_string(), "1".to_string());
-    env.insert("COREPACK_ENABLE_DOWNLOAD_PROMPT".to_string(), "0".to_string());
-    env.insert("PYTHONUTF8".to_string(), "1".to_string());
-    env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
+    set_env_key_platform(&mut env, "TERM", "dumb".to_string());
+    remove_env_key_platform(&mut env, "COLORTERM");
+    set_env_key_platform(&mut env, "NO_COLOR", "1".to_string());
+    set_env_key_platform(&mut env, "CLICOLOR", "0".to_string());
+    set_env_key_platform(&mut env, "PAGER", "cat".to_string());
+    set_env_key_platform(&mut env, "GIT_PAGER", "cat".to_string());
+    set_env_key_platform(&mut env, "MANPAGER", "cat".to_string());
+    set_env_key_platform(&mut env, "SYSTEMD_PAGER", "cat".to_string());
+    set_env_key_platform(&mut env, "AWS_PAGER", String::new());
+    set_env_key_platform(&mut env, "GIT_TERMINAL_PROMPT", "0".to_string());
+    set_env_key_platform(&mut env, "GCM_INTERACTIVE", "never".to_string());
+    set_env_key_platform(&mut env, "GIT_ASKPASS", String::new());
+    set_env_key_platform(&mut env, "SSH_ASKPASS", String::new());
+    set_env_key_platform(&mut env, "CI", "1".to_string());
+    set_env_key_platform(&mut env, "PIP_NO_INPUT", "1".to_string());
+    set_env_key_platform(&mut env, "NPM_CONFIG_YES", "true".to_string());
+    set_env_key_platform(&mut env, "DEBIAN_FRONTEND", "noninteractive".to_string());
+    set_env_key_platform(&mut env, "GH_PROMPT_DISABLED", "1".to_string());
+    set_env_key_platform(&mut env, "HOMEBREW_NO_AUTO_UPDATE", "1".to_string());
+    set_env_key_platform(&mut env, "COREPACK_ENABLE_DOWNLOAD_PROMPT", "0".to_string());
+    set_env_key_platform(&mut env, "PYTHONUTF8", "1".to_string());
+    set_env_key_platform(&mut env, "PYTHONIOENCODING", "utf-8".to_string());
     env
 }
 
@@ -1741,17 +1785,30 @@ pub fn protected_credential_dirs() -> Vec<PathBuf> {
 fn compute_protected_credential_dirs() -> Vec<PathBuf> {
     let info = platform_info();
     let home = PathBuf::from(&info.home_dir);
-    [
+    let mut dirs = vec![
         PathBuf::from(&info.app_data_dir),
         home.join(".config").join("lyber"),
+        home.join(".config").join("opencode"),
+        home.join(".codex"),
+        home.join(".hermes"),
+        home.join(".claude"),
         home.join(".ssh"),
         home.join(".aws"),
+        home.join(".azure"),
         home.join(".gnupg"),
         home.join(".kube"),
-    ]
-    .into_iter()
-    .map(|p| resolve_path_for_security_check(&p))
-    .collect()
+    ];
+    for env_key in ["CODEX_HOME", "HERMES_HOME"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                dirs.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    dirs.into_iter()
+        .map(|p| resolve_path_for_security_check(&p))
+        .collect()
 }
 
 /// Checks whether `path` resolves inside any directory in `protected_dirs`.

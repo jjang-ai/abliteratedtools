@@ -749,8 +749,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         }
         "nuclei" => {
             let host = validated_host.unwrap_or_default();
-            if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules) {
-                let reason = "Nuclei scan blocked: active RoE defines path-scoped or port-scoped DENY rules for this host that automated templates could probe. Remove/narrow DENY scope or use targeted HTTP Repeater/Agent requests.";
+            if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
+                || crate::scope::has_path_or_port_restricted_allow_without_full_host_allow(&host, &req.scope_rules)
+            {
+                let reason = "Nuclei scan blocked: active RoE restricts this host by path or port (DENY or path/port-only ALLOW), which automated templates could escape. Use targeted HTTP Repeater/Agent requests or broaden host scope.";
                 return ScannerRunResult {
                     ok: false,
                     blocked_by_scope: true,
@@ -825,6 +827,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             ];
             if req.follow_redirects.unwrap_or(false)
                 && !crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
+                && !crate::scope::has_path_or_port_restricted_allow_without_full_host_allow(&host, &req.scope_rules)
             {
                 h_args.push("-follow-host-redirects".into());
                 h_args.push("-max-redirects".into());
@@ -861,8 +864,10 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         }
         "katana" => {
             let host = validated_host.unwrap_or_default();
-            if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules) {
-                let reason = "Katana crawl blocked: active RoE defines path/port-scoped DENY rules for this host.";
+            if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules)
+                || crate::scope::has_path_or_port_restricted_allow_without_full_host_allow(&host, &req.scope_rules)
+            {
+                let reason = "Katana crawl blocked: active RoE restricts this host by path or port (DENY or path/port-only ALLOW), which automated crawling could escape.";
                 return ScannerRunResult {
                     ok: false,
                     blocked_by_scope: true,
@@ -887,7 +892,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "-d".into(),
                 "2".into(),
             ];
-            if req.follow_redirects == Some(false) {
+            if !req.follow_redirects.unwrap_or(false) {
                 k_args.push("-dr".into());
             }
             for (hk, hv) in sanitize_scanner_headers(req.headers.as_ref()) {
@@ -1025,8 +1030,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
 
     let (exit_ok, exit_code_opt, timed_out) = match timed {
         Ok(Ok(status)) => {
-            #[cfg(unix)]
-            pg_guard.kill_now();
+            // Leader has already been reaped by `child.wait()`; disarm without `kill(-pid)` to avoid PID-reuse races.
             pg_guard.disarm();
             (status.success(), status.code(), false)
         }
@@ -1051,6 +1055,18 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             (false, None, true)
         }
     };
+    // Detect explicit operator cancellation (PID already drained by `cancel_active_scanners()`) or signal termination
+    let was_cancelled = if let Some(pid) = child_pid {
+        let mut g = match active_scanner_pids().lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        !g.remove(&pid)
+    } else {
+        false
+    };
+    let signal_terminated = !timed_out && !exit_ok && exit_code_opt.is_none();
+    let aborted = timed_out || was_cancelled || signal_terminated;
     let stdout_bytes = shared_out.lock().await.clone();
     let stderr_bytes = shared_err.lock().await.clone();
 
@@ -1086,6 +1102,12 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 bin,
                 eff_timeout_secs
             )
+        } else if was_cancelled || signal_terminated {
+            format!(
+                "Parsed {} partial finding(s) from {} before cancellation/termination",
+                rows.len(),
+                bin
+            )
         } else {
             format!("Parsed {} structured finding(s) from {}", rows.len(), bin)
         }
@@ -1095,6 +1117,8 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         safe_truncate_prefix(stderr.trim(), 400)
     } else if timed_out {
         format!("{bin} timed out after {eff_timeout_secs}s with 0 parsed findings")
+    } else if was_cancelled || signal_terminated {
+        format!("{bin} was cancelled/terminated with 0 parsed findings")
     } else {
         format!("{bin} completed with 0 findings")
     };
@@ -1106,6 +1130,11 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     let error_msg = if timed_out {
         Some(format!(
             "Scanner '{bin}' timed out after {eff_timeout_secs}s ({} partial finding(s) preserved)",
+            rows.len()
+        ))
+    } else if was_cancelled || signal_terminated {
+        Some(format!(
+            "Scanner '{bin}' was cancelled/terminated ({} partial finding(s) preserved)",
             rows.len()
         ))
     } else if !exit_ok && rows.is_empty() {
@@ -1126,7 +1155,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     };
 
     ScannerRunResult {
-        ok: (!timed_out && exit_ok) || !rows.is_empty(),
+        ok: !aborted && (exit_ok || !rows.is_empty()),
         blocked_by_scope: false,
         tool_id: req.tool_id,
         command_preview,
@@ -1134,7 +1163,7 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         rows,
         raw_summary: summary_text,
         error: error_msg,
-        partial: timed_out,
+        partial: aborted,
     }
 }
 
@@ -1510,9 +1539,43 @@ fn parse_trivy_json(raw: &str) -> Vec<ScannerFindingRow> {
     out
 }
 
+/// Extracts the top-level JSON object from CLI stdout even when compiler warnings containing `{`
+/// precede the JSON report (e.g. Slither / Forge Solidity warnings).
+fn parse_embedded_json_object(raw: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    // Prefer line-start `{` positions (typical for CLI JSON output after warning lines)
+    let bytes = raw.as_bytes();
+    let mut candidates: Vec<usize> = Vec::new();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'{' && (idx == 0 || bytes[idx - 1] == b'\n' || bytes[idx - 1] == b'\r') {
+            candidates.push(idx);
+        }
+    }
+    for &start in candidates.iter().rev() {
+        let mut de = serde_json::Deserializer::from_str(&raw[start..]).into_iter::<Value>();
+        if let Some(Ok(v)) = de.next() {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    // Fallback: scan up to 32 inline `{` positions
+    for (idx, _) in raw.match_indices('{').take(32) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw[idx..]) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 fn parse_slither_json(raw: &str) -> Vec<ScannerFindingRow> {
-    let json_start = raw.find('{').unwrap_or(0);
-    let Ok(val) = serde_json::from_str::<Value>(&raw[json_start..]) else {
+    let Some(val) = parse_embedded_json_object(raw) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1558,8 +1621,7 @@ fn parse_slither_json(raw: &str) -> Vec<ScannerFindingRow> {
 }
 
 fn parse_aderyn_json(raw: &str) -> Vec<ScannerFindingRow> {
-    let json_start = raw.find('{').unwrap_or(0);
-    let Ok(val) = serde_json::from_str::<Value>(&raw[json_start..]) else {
+    let Some(val) = parse_embedded_json_object(raw) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1605,8 +1667,7 @@ fn parse_aderyn_json(raw: &str) -> Vec<ScannerFindingRow> {
 }
 
 fn parse_forge_test_json(raw: &str) -> Vec<ScannerFindingRow> {
-    let json_start = raw.find('{').unwrap_or(0);
-    let Ok(val) = serde_json::from_str::<Value>(&raw[json_start..]) else {
+    let Some(val) = parse_embedded_json_object(raw) else {
         return Vec::new();
     };
     let mut out = Vec::new();
