@@ -771,6 +771,9 @@ fn build_macos_seatbelt_profile(
             ".gnupg",
             ".kube",
             ".codex",
+            ".claude",
+            ".hermes",
+            ".config/opencode",
             ".config/lyber",
             ".config/abliterated-release",
             ".config/gh",
@@ -791,6 +794,14 @@ fn build_macos_seatbelt_profile(
             ".docker/config.json",
         ] {
             push_dir(h.join(rel));
+        }
+    }
+    for env_key in ["CODEX_HOME", "HERMES_HOME"] {
+        if let Ok(custom_dir) = std::env::var(env_key) {
+            let trimmed = custom_dir.trim();
+            if !trimmed.is_empty() {
+                push_dir(PathBuf::from(trimmed));
+            }
         }
     }
     if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
@@ -1032,11 +1043,12 @@ async fn exec_sandbox_tool(
                 started,
             );
         }
-        let rel_inside = Path::new(&resolved)
-            .strip_prefix(Path::new(&confined_ws))
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        let rel_inside = abliterated_platform::strip_prefix_platform(
+            Path::new(&resolved),
+            Path::new(&confined_ws),
+        )
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
         let ctr_wd = if rel_inside.is_empty() {
             "/workspace".to_string()
         } else {

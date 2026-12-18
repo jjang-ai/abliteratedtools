@@ -952,15 +952,33 @@ pub(crate) fn should_emit_responses_reasoning(
     provider_id: &str,
     model_id: &str,
     effort: &str,
+    effort_options: &[String],
 ) -> (bool, bool) {
-    let norm = normalize_reasoning_effort_for_provider(provider_id, model_id, effort);
+    let trimmed = effort.trim();
+    let norm = match normalize_reasoning_effort_for_provider(provider_id, model_id, trimmed) {
+        Some(c) => Some(c),
+        None if provider_id == "ollama"
+            && !effort_options.is_empty()
+            && !trimmed.is_empty()
+            && trimmed != "default" =>
+        {
+            Some(match trimmed {
+                "minimal" => "low".to_string(),
+                "xhigh" => "high".to_string(),
+                "none" | "low" | "medium" | "high" | "max" => trimmed.to_string(),
+                _ => "medium".to_string(),
+            })
+        }
+        None => None,
+    };
+    let explicit_none_supported = norm.as_deref() == Some("none")
+        && ((provider_id == "openai" && openai_supported_reasoning_efforts(model_id).contains(&"none"))
+            || (provider_id == "lyber" && effort_options.iter().any(|o| o == "none")));
     let emit_reasoning = match norm.as_deref() {
-        Some("none") => provider_id == "openai" && openai_supported_reasoning_efforts(model_id).contains(&"none"),
+        Some("none") => explicit_none_supported,
         Some(_) => true,
         None => false,
     };
-    let explicit_none_supported =
-        norm.as_deref() == Some("none") && openai_supported_reasoning_efforts(model_id).contains(&"none");
     let omit_sampling = if explicit_none_supported || provider_id == "ollama" {
         false
     } else {
@@ -2562,6 +2580,10 @@ pub struct ProviderDiagnosticRequest {
     pub test_tool_call: bool,
     pub prompt: Option<String>,
     pub chat_template_kwargs_json: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort_options: Vec<String>,
+    #[serde(default)]
+    pub reasoning_effort_aliases: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4605,11 +4627,15 @@ fn build_system_prompt(
             });
         }
         if req.enabled_tools.scanners {
-            if include_web3 {
-                routing_lines.push("- Static & Web3 auditing: use `audit_surface_radar`, `run_sast_scan`, `run_scanner`, `workspace_sbom`, `web3_detect_stack`, `web3_security_scan`, `web3_crypto_toolkit`, `web3_invariant_scaffold`, and `web3_rpc_call`.");
-            } else {
-                routing_lines.push("- Static auditing: map surfaces and scan code via `audit_surface_radar`, `run_sast_scan`, `run_scanner`, and `workspace_sbom`.");
-            }
+            let line = match (include_web3, req.read_only_mode, req.enabled_tools.http_workbench) {
+                (true, false, true) => "- Static & Web3 auditing: use `audit_surface_radar`, `run_sast_scan`, `run_scanner`, `workspace_sbom`, `web3_detect_stack`, `web3_security_scan`, `web3_crypto_toolkit`, `web3_invariant_scaffold`, and `web3_rpc_call`.",
+                (true, false, false) => "- Static & Web3 auditing: use `audit_surface_radar`, `run_sast_scan`, `run_scanner`, `workspace_sbom`, `web3_detect_stack`, `web3_security_scan`, `web3_crypto_toolkit`, and `web3_invariant_scaffold`.",
+                (true, true, true) => "- Static & Web3 auditing: use `audit_surface_radar`, `run_sast_scan`, `workspace_sbom`, `web3_detect_stack`, `web3_security_scan`, `web3_crypto_toolkit`, `web3_invariant_scaffold`, and `web3_rpc_call`.",
+                (true, true, false) => "- Static & Web3 auditing: use `audit_surface_radar`, `run_sast_scan`, `workspace_sbom`, `web3_detect_stack`, `web3_security_scan`, `web3_crypto_toolkit`, and `web3_invariant_scaffold`.",
+                (false, false, _) => "- Static auditing: map surfaces and scan code via `audit_surface_radar`, `run_sast_scan`, `run_scanner`, and `workspace_sbom`.",
+                (false, true, _) => "- Static auditing: map surfaces and scan code via `audit_surface_radar`, `run_sast_scan`, and `workspace_sbom`.",
+            };
+            routing_lines.push(line);
         }
         if req.enabled_tools.engagement_db && !req.read_only_mode {
             routing_lines.push("- Findings: record confirmed vulnerabilities via `engagement_upsert_finding` with reproducible evidence.");
@@ -11490,6 +11516,7 @@ where
                         | "engagement_upsert_finding"
                         | "engagement_prove_goal"
                         | "http_fuzz_batch"
+                        | "run_scanner"
                 )
             {
                 let target_path = outcome.file_path.as_deref().or_else(|| {
@@ -11811,6 +11838,7 @@ async fn execute_subagent_delegation(
         run_id: String,
         thread_id: String,
         message_id: String,
+        registry: Arc<AgentRunRegistry>,
         emit: &'a F,
         flushed: bool,
     }
@@ -11818,6 +11846,7 @@ async fn execute_subagent_delegation(
         fn flush_now(&mut self) {
             if !self.flushed {
                 self.flushed = true;
+                let _ = self.registry.drain_steering_notes(&self.thread_id);
                 emit_undrained_peer_inbox_on_exit(
                     &self.run_id,
                     &self.thread_id,
@@ -11836,6 +11865,7 @@ async fn execute_subagent_delegation(
         run_id: sub_run_id.clone(),
         thread_id: sub_thread_id.clone(),
         message_id: sub_msg_id.clone(),
+        registry: Arc::clone(registry),
         emit: parent_emit,
         flushed: false,
     };
@@ -11953,10 +11983,12 @@ async fn execute_subagent_delegation(
     let collected_tools: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
     let collected_tokens: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
     let collected_ctx_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sub_emitted_any = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let text_sink = collected_text.clone();
     let tools_sink = collected_tools.clone();
     let tokens_sink = collected_tokens.clone();
     let ctx_err_sink = collected_ctx_err.clone();
+    let sub_emitted_any_sink = sub_emitted_any.clone();
     let parent_tid_for_sub = parent_req.thread_id.clone();
     let parent_run_for_sub = parent_run_id.to_string();
     let parent_msg_for_sub = parent_msg_id.to_string();
@@ -11966,6 +11998,7 @@ async fn execute_subagent_delegation(
 
     let sub_emit = |ev: AgentStreamEvent| match ev {
         AgentStreamEvent::TextDelta { run_id, thread_id, message_id, delta } => {
+            sub_emitted_any_sink.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut buf) = text_sink.lock() {
                 if buf.len() < 64_000 {
                     buf.push_str(&delta);
@@ -11974,12 +12007,14 @@ async fn execute_subagent_delegation(
             parent_emit(AgentStreamEvent::TextDelta { run_id, thread_id, message_id, delta });
         }
         AgentStreamEvent::TextReplaced { run_id, thread_id, message_id, content } => {
+            sub_emitted_any_sink.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut buf) = text_sink.lock() {
                 *buf = safe_truncate_prefix(&content, 64_000);
             }
             parent_emit(AgentStreamEvent::TextReplaced { run_id, thread_id, message_id, content });
         }
         AgentStreamEvent::ReasoningDelta { run_id, thread_id, message_id, delta } => {
+            sub_emitted_any_sink.store(true, std::sync::atomic::Ordering::Relaxed);
             parent_emit(AgentStreamEvent::ReasoningDelta { run_id, thread_id, message_id, delta });
         }
         AgentStreamEvent::ReasoningReset { run_id, thread_id, message_id } => {
@@ -11989,6 +12024,7 @@ async fn execute_subagent_delegation(
             parent_emit(AgentStreamEvent::SteeringApplied { run_id, thread_id, message_id, notes });
         }
         AgentStreamEvent::ToolStarted { run_id, thread_id, message_id, tool_call_id, tool_name, summary } => {
+            sub_emitted_any_sink.store(true, std::sync::atomic::Ordering::Relaxed);
             let step_no = tools_sink.lock().map(|c| *c + 1).unwrap_or(1);
             let tok_now = tokens_sink.lock().map(|t| *t).unwrap_or(0);
             let tok_sfx = if tok_now > 0 {
@@ -12457,7 +12493,9 @@ async fn execute_subagent_delegation(
                     .await
                 }
                 _ => {
-                    run_openai_compat_loop(
+                    let db_fb = db.clone();
+                    let mcp_fb = mcp.clone();
+                    let first_res = run_openai_compat_loop(
                         &sub_req,
                         &sub_run_id,
                         &sub_msg_id,
@@ -12468,7 +12506,30 @@ async fn execute_subagent_delegation(
                         mcp,
                         &sub_emit,
                     )
-                    .await
+                    .await;
+                    match first_res {
+                        Err(err)
+                            if !sub_emitted_any.load(std::sync::atomic::Ordering::Relaxed)
+                                && !*sub_cancel_rx.borrow()
+                                && is_responses_only_wire_error(&err) =>
+                        {
+                            let mut fb_req = sub_req.clone();
+                            fb_req.wire_format = "openai-responses".to_string();
+                            run_responses_stream(
+                                &fb_req,
+                                &sub_run_id,
+                                &sub_msg_id,
+                                api_key.as_deref(),
+                                &mut sub_cancel_rx,
+                                registry,
+                                db_fb,
+                                mcp_fb,
+                                &sub_emit,
+                            )
+                            .await
+                        }
+                        other => other,
+                    }
                 }
             }
         } => res,
@@ -12516,7 +12577,7 @@ async fn execute_subagent_delegation(
             let salvaged = wrap_quarantine_with_limit(
                 "subagent_partial",
                 &partial_cancel_text,
-                parent_req.quarantine_target_data,
+                registry.effective_safety(parent_req).quarantine_target_data,
                 4_000,
             );
             format!(
@@ -12629,7 +12690,7 @@ async fn execute_subagent_delegation(
                 output: wrap_quarantine_with_limit(
                     "spawn_subagent_task",
                     &final_report,
-                    parent_req.quarantine_target_data,
+                    registry.effective_safety(parent_req).quarantine_target_data,
                     20_000,
                 ),
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -12682,7 +12743,7 @@ async fn execute_subagent_delegation(
                 let salvaged = wrap_quarantine_with_limit(
                     "subagent_partial",
                     &partial_err_text,
-                    parent_req.quarantine_target_data,
+                    registry.effective_safety(parent_req).quarantine_target_data,
                     4_000,
                 );
                 format!(
@@ -13704,8 +13765,12 @@ where
         );
         let effective_max_tokens = effective_max_tokens_opt.unwrap_or(16_384);
 
-        let (emit_reasoning, omit_sampling) =
-            should_emit_responses_reasoning(&req.provider_id, &req.model_id, &req.reasoning_effort);
+        let (emit_reasoning, omit_sampling) = should_emit_responses_reasoning(
+            &req.provider_id,
+            &req.model_id,
+            &req.reasoning_effort,
+            &req.reasoning_effort_options,
+        );
         let store_false =
             req.send_store_false.unwrap_or(false) || req.zdr_enabled || req.provider_id == "lyber";
         let instructions_for_round = if req.provider_id == "lyber"
@@ -15424,7 +15489,7 @@ where
                                     "overflow-recovery".to_string()
                                 },
                             });
-                            let retry_safe = resolve_effective_output_budget(
+                            let mut retry_safe = resolve_effective_output_budget(
                                 req.max_tokens.map(|v| v.max(1024)),
                                 effective_default_out_anth,
                                 req.max_output_tokens_limit,
@@ -15438,12 +15503,19 @@ where
                                 .max_output_tokens_limit
                                 .unwrap_or(65_536)
                                 .clamp(65_536, 128_000) as u32;
-                            let retry_thinking_ceiling = compute_safe_output_budget(
+                            let mut retry_thinking_ceiling = compute_safe_output_budget(
                                 retry_cap_raw,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
                             );
+                            let (retry_effort, retry_think_budget) = if aggressive {
+                                retry_safe = (retry_safe / 2).max(1024);
+                                retry_thinking_ceiling = (retry_thinking_ceiling / 2).max(1024);
+                                ("none", None)
+                            } else {
+                                (req.reasoning_effort.as_str(), req.thinking_token_budget)
+                            };
                             payload["messages"] = Value::Array(msgs.clone());
                             if let Some(obj) = payload.as_object_mut() {
                                 obj.remove("thinking");
@@ -15458,8 +15530,8 @@ where
                                     &req.provider_id,
                                     &req.model_id,
                                     retry_safe,
-                                    &req.reasoning_effort,
-                                    req.thinking_token_budget,
+                                    retry_effort,
+                                    retry_think_budget,
                                     Some(retry_thinking_ceiling as u64),
                                     req.temperature
                                         .filter(|_| param_is_supported(&req.supported_parameters, "temperature"))
@@ -16071,7 +16143,7 @@ where
                                     "mid-stream-overflow-recovery".to_string()
                                 },
                             });
-                            let retry_safe = resolve_effective_output_budget(
+                            let mut retry_safe = resolve_effective_output_budget(
                                 req.max_tokens.map(|v| v.max(1024)),
                                 effective_default_out_anth,
                                 req.max_output_tokens_limit,
@@ -16085,12 +16157,19 @@ where
                                 .max_output_tokens_limit
                                 .unwrap_or(65_536)
                                 .clamp(65_536, 128_000) as u32;
-                            let retry_thinking_ceiling = compute_safe_output_budget(
+                            let mut retry_thinking_ceiling = compute_safe_output_budget(
                                 retry_cap_raw,
                                 req.max_output_tokens_limit,
                                 req.max_context_tokens,
                                 retry_est,
                             );
+                            let (retry_effort, retry_think_budget) = if aggressive {
+                                retry_safe = (retry_safe / 2).max(1024);
+                                retry_thinking_ceiling = (retry_thinking_ceiling / 2).max(1024);
+                                ("none", None)
+                            } else {
+                                (req.reasoning_effort.as_str(), req.thinking_token_budget)
+                            };
                             payload["messages"] = Value::Array(msgs.clone());
                             if let Some(obj) = payload.as_object_mut() {
                                 obj.remove("thinking");
@@ -16105,8 +16184,8 @@ where
                                     &req.provider_id,
                                     &req.model_id,
                                     retry_safe,
-                                    &req.reasoning_effort,
-                                    req.thinking_token_budget,
+                                    retry_effort,
+                                    retry_think_budget,
                                     Some(retry_thinking_ceiling as u64),
                                     req.temperature
                                         .filter(|_| param_is_supported(&req.supported_parameters, "temperature"))
@@ -17168,6 +17247,9 @@ pub async fn compact_thread_history_cancellable_with_zdr(
                 param_attempts += 1;
                 continue;
             }
+            if is_non_retryable_billing_unknown_502(code.as_u16(), &err_body) {
+                break Err("Upstream gateway returned HTTP 502 (request_outcome_unknown) — retry suppressed to prevent duplicate billing.".to_string());
+            }
             if is_retryable_status(code.as_u16()) && transient_attempts < 3 {
                 transient_attempts += 1;
                 if let Err(ce) = sleep_cancellable(retry_backoff_with_jitter_ms(transient_attempts, retry_after), &mut cancel_rx).await {
@@ -17266,6 +17348,9 @@ pub async fn compact_thread_history_cancellable_with_zdr(
                 param_attempts += 1;
                 continue;
             }
+            if is_non_retryable_billing_unknown_502(code.as_u16(), &err_body) {
+                break Err("Upstream gateway returned HTTP 502 (request_outcome_unknown) — retry suppressed to prevent duplicate billing.".to_string());
+            }
             if is_retryable_status(code.as_u16()) && transient_attempts < 3 {
                 transient_attempts += 1;
                 if let Err(ce) = sleep_cancellable(retry_backoff_with_jitter_ms(transient_attempts, retry_after), &mut cancel_rx).await {
@@ -17361,6 +17446,9 @@ pub async fn compact_thread_history_cancellable_with_zdr(
             {
                 param_attempts += 1;
                 continue;
+            }
+            if is_non_retryable_billing_unknown_502(code.as_u16(), &err_body) {
+                break Err("Upstream gateway returned HTTP 502 (request_outcome_unknown) — retry suppressed to prevent duplicate billing.".to_string());
             }
             if is_retryable_status(code.as_u16()) && transient_attempts < 3 {
                 transient_attempts += 1;
@@ -17729,8 +17817,12 @@ pub async fn run_openai_compat_single_text(
         let endpoint = join_endpoint_preserving_query(&base, "/responses");
         let store_false =
             req.send_store_false.unwrap_or(false) || req.zdr_enabled || req.provider_id == "lyber";
-        let (emit_reasoning, omit_sampling) =
-            should_emit_responses_reasoning(&req.provider_id, &req.model_id, &req.reasoning_effort);
+        let (emit_reasoning, omit_sampling) = should_emit_responses_reasoning(
+            &req.provider_id,
+            &req.model_id,
+            &req.reasoning_effort,
+            &req.reasoning_effort_options,
+        );
         let mut payload = json!({
             "model": req.model_id,
             "instructions": system,
@@ -19222,8 +19314,12 @@ pub async fn run_provider_diagnostic(mut req: ProviderDiagnosticRequest) -> Prov
         }
         p
     } else if req.wire_format == "openai-responses" {
-        let (emit_reasoning, omit_sampling) =
-            should_emit_responses_reasoning(&req.provider_id, &req.model_id, &req.reasoning_effort);
+        let (emit_reasoning, omit_sampling) = should_emit_responses_reasoning(
+            &req.provider_id,
+            &req.model_id,
+            &req.reasoning_effort,
+            &req.reasoning_effort_options,
+        );
         let mut p = json!({
             "model": req.model_id,
             "input": [{ "role": "user", "content": test_prompt }],
@@ -19238,14 +19334,19 @@ pub async fn run_provider_diagnostic(mut req: ProviderDiagnosticRequest) -> Prov
                 p["temperature"] = json!(t);
             }
         }
+        if req.provider_id == "lyber" {
+            if let Some(b) = req.thinking_token_budget.filter(|&b| b > 0) {
+                p["thinking_token_budget"] = json!(b);
+            }
+        }
         if emit_reasoning {
             if let Some(norm_effort) = resolve_reasoning_effort_for_request(
                 &req.provider_id,
                 &req.model_id,
                 &req.reasoning_effort,
                 "openai-responses",
-                &[],
-                &HashMap::new(),
+                &req.reasoning_effort_options,
+                &req.reasoning_effort_aliases,
             ) {
                 p["reasoning"] = json!({ "effort": norm_effort, "summary": "auto" });
             }
@@ -19273,8 +19374,8 @@ pub async fn run_provider_diagnostic(mut req: ProviderDiagnosticRequest) -> Prov
             &req.model_id,
             &req.reasoning_effort,
             "openai-chat",
-            &[],
-            &HashMap::new(),
+            &req.reasoning_effort_options,
+            &req.reasoning_effort_aliases,
         );
         let allow_sampling = !openai_reasoning_active
             || (req.provider_id != "openai" && req.provider_id != "custom")
@@ -20989,6 +21090,8 @@ mod live_tests {
                     Some("Reply with exactly: ABLITERATED_OK".into())
                 },
                 chat_template_kwargs_json: None,
+                reasoning_effort_options: Vec::new(),
+                reasoning_effort_aliases: HashMap::new(),
             })
             .await;
 
@@ -21559,18 +21662,22 @@ mod live_tests {
     #[test]
     fn guard_22_responses_reasoning_gating_for_non_reasoning_models() {
         // OpenAI non-reasoning models (gpt-4o, gpt-4.1) never emit reasoning and keep sampling
-        assert_eq!(should_emit_responses_reasoning("openai", "gpt-4o", "high"), (false, false));
-        assert_eq!(should_emit_responses_reasoning("openai", "gpt-4.1-mini", "medium"), (false, false));
+        assert_eq!(should_emit_responses_reasoning("openai", "gpt-4o", "high", &[]), (false, false));
+        assert_eq!(should_emit_responses_reasoning("openai", "gpt-4.1-mini", "medium", &[]), (false, false));
         // OpenAI reasoning models emit reasoning when active, and always omit sampling
-        assert_eq!(should_emit_responses_reasoning("openai", "o3", "high"), (true, true));
-        assert_eq!(should_emit_responses_reasoning("openai", "o3", "default"), (false, true));
-        assert_eq!(should_emit_responses_reasoning("openai", "gpt-5", "low"), (true, true));
+        assert_eq!(should_emit_responses_reasoning("openai", "o3", "high", &[]), (true, true));
+        assert_eq!(should_emit_responses_reasoning("openai", "o3", "default", &[]), (false, true));
+        assert_eq!(should_emit_responses_reasoning("openai", "gpt-5", "low", &[]), (true, true));
         // Empty / default / none / non-thinking ollama never emit reasoning; thinking ollama emits without dropping sampling
-        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", ""), (false, false));
-        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", "none"), (false, false));
-        assert_eq!(should_emit_responses_reasoning("ollama", "llama3.2", "high"), (false, false));
-        assert_eq!(should_emit_responses_reasoning("ollama", "qwen3", "high"), (true, false));
-        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", "high"), (true, true));
+        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", "", &[]), (false, false));
+        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", "none", &[]), (false, false));
+        // Lyber models explicitly advertising "none" emit reasoning: { effort: "none" } without dropping sampling
+        let lyber_opts = vec!["none".to_string(), "low".to_string(), "high".to_string()];
+        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", "none", &lyber_opts), (true, false));
+        assert_eq!(should_emit_responses_reasoning("ollama", "llama3.2", "high", &[]), (false, false));
+        assert_eq!(should_emit_responses_reasoning("ollama", "custom-thinker", "high", &["low".to_string(), "high".to_string()]), (true, false));
+        assert_eq!(should_emit_responses_reasoning("ollama", "qwen3", "high", &[]), (true, false));
+        assert_eq!(should_emit_responses_reasoning("lyber", "deepseek-v4.1-flash", "high", &[]), (true, true));
     }
 
     #[test]
@@ -22156,6 +22263,8 @@ mod live_tests {
                 test_tool_call: m.supports_tools,
                 prompt: Some("Call the ping tool or reply READY.".into()),
                 chat_template_kwargs_json: None,
+                reasoning_effort_options: m.reasoning_effort_options.clone(),
+                reasoning_effort_aliases: m.reasoning_effort_aliases.clone(),
             })
             .await;
             println!(
@@ -25874,7 +25983,7 @@ mod live_tests {
         // 3. Exact OpenAI, Gemini, Ollama, OpenRouter reasoning effort matrices
         assert_eq!(normalize_reasoning_effort_for_provider("openai", "gpt-5.2", "xhigh").as_deref(), Some("xhigh"));
         assert_eq!(normalize_reasoning_effort_for_provider("openai", "gpt-5.2", "none").as_deref(), Some("none"));
-        assert_eq!(should_emit_responses_reasoning("openai", "gpt-5.2", "none"), (true, false));
+        assert_eq!(should_emit_responses_reasoning("openai", "gpt-5.2", "none", &[]), (true, false));
         assert_eq!(normalize_reasoning_effort_for_provider("openai", "gpt-5", "minimal").as_deref(), Some("minimal"));
         assert_eq!(normalize_reasoning_effort_for_provider("openai", "gpt-5", "xhigh").as_deref(), Some("high"));
         assert_eq!(normalize_reasoning_effort_for_provider("openai", "o3", "none"), None);

@@ -329,6 +329,9 @@ fn is_forbidden_mount_root(norm: &Path) -> bool {
             norm_home.join("Library"),
             norm_home.join(".config"),
             norm_home.join(".codex"),
+            norm_home.join(".claude"),
+            norm_home.join(".hermes"),
+            norm_home.join(".azure"),
             norm_home.join(".docker"),
             norm_home.join(".foundry").join("keystores"),
             norm_home.join(".cargo"),
@@ -337,6 +340,19 @@ fn is_forbidden_mount_root(norm: &Path) -> bool {
             let norm_sub = abliterated_platform::normalize_path_for_compare(sub);
             if path_starts_with_platform(norm, &norm_sub) {
                 return true;
+            }
+        }
+    }
+    for env_key in ["CODEX_HOME", "HERMES_HOME"] {
+        if let Ok(custom_dir) = std::env::var(env_key) {
+            let trimmed = custom_dir.trim();
+            if !trimmed.is_empty() {
+                let raw = PathBuf::from(trimmed);
+                let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
+                let norm_sub = abliterated_platform::normalize_path_for_compare(&canon);
+                if path_starts_with_platform(norm, &norm_sub) {
+                    return true;
+                }
             }
         }
     }
@@ -1082,6 +1098,38 @@ pub(crate) fn apply_http_session_jar(
     applied_any
 }
 
+fn is_expired_http_cookie_date(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = chrono::Utc::now();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return dt.with_timezone(&chrono::Utc) <= now;
+    }
+    // RFC 1123 / Netscape dashed-date / RFC 850 / asctime cookie dates
+    let normalized = trimmed
+        .trim_end_matches(" GMT")
+        .trim_end_matches(" UTC")
+        .trim_end_matches(" gmt")
+        .trim_end_matches(" utc")
+        .trim();
+    for fmt in [
+        "%a, %d-%b-%Y %H:%M:%S",
+        "%a, %d %b %Y %H:%M:%S",
+        "%A, %d-%b-%y %H:%M:%S",
+        "%A, %d-%b-%Y %H:%M:%S",
+        "%a %b %e %H:%M:%S %Y",
+        "%d-%b-%Y %H:%M:%S",
+        "%d %b %Y %H:%M:%S",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(normalized, fmt) {
+            return naive.and_utc() <= now;
+        }
+    }
+    false
+}
+
 fn apply_record_into_jar(
     jar: &mut HttpRoleSessionJar,
     target_is_https: bool,
@@ -1100,8 +1148,10 @@ fn apply_record_into_jar(
             jar.auth_is_https = target_is_https;
         } else if (is_persisted_session_header(kt)
             || (store_all_non_hop_headers && !is_forbidden_role_session_header(kt)))
-            && (jar.extra_headers.len() < 16 || jar.extra_headers.contains_key(kt))
+            && (jar.extra_headers.len() < 16
+                || jar.extra_headers.keys().any(|ek| ek.eq_ignore_ascii_case(kt)))
         {
+            jar.extra_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(kt));
             jar.extra_headers.insert(kt.to_string(), vt.to_string());
             if target_is_https {
                 jar.auth_is_https = true;
@@ -1111,8 +1161,10 @@ fn apply_record_into_jar(
     for (k, v) in resp_headers {
         if (k.eq_ignore_ascii_case("x-csrf-token") || k.eq_ignore_ascii_case("x-xsrf-token"))
             && !v.trim().is_empty()
-            && (jar.extra_headers.len() < 16 || jar.extra_headers.contains_key(k))
+            && (jar.extra_headers.len() < 16
+                || jar.extra_headers.keys().any(|ek| ek.eq_ignore_ascii_case(k)))
         {
+            jar.extra_headers.retain(|ek, _| !ek.eq_ignore_ascii_case(k));
             jar.extra_headers.insert(k.clone(), v.trim().to_string());
         }
         if k.eq_ignore_ascii_case("set-cookie") {
@@ -1132,12 +1184,14 @@ fn apply_record_into_jar(
                         if val.trim().parse::<i64>().is_ok_and(|secs| secs <= 0) {
                             is_deleted = true;
                         }
-                    } else if lower.starts_with("expires=") && lower.contains("1970") {
-                        is_deleted = true;
                     } else if let Some((ak, av)) = attr.split_once('=') {
                         let ak_l = ak.trim().to_ascii_lowercase();
                         let av_t = av.trim();
-                        if ak_l == "domain" && !av_t.is_empty() {
+                        if ak_l == "expires" {
+                            if is_expired_http_cookie_date(av_t) {
+                                is_deleted = true;
+                            }
+                        } else if ak_l == "domain" && !av_t.is_empty() {
                             domain = Some(av_t.to_string());
                         } else if ak_l == "path" && !av_t.is_empty() {
                             path = Some(av_t.to_string());
@@ -2989,17 +3043,37 @@ fn openai_tool_definitions_with_options(
             }
         }));
     }
+    let workbench_actions: Value = if read_only_only {
+        json!(["status", "open_view", "open_file"])
+    } else {
+        json!([
+            "status",
+            "set_shell_mode",
+            "open_view",
+            "open_file",
+            "mount_folder",
+            "unmount_folder",
+            "load_repeater",
+            "set_engagement_name",
+            "update_setting"
+        ])
+    };
+    let workbench_desc = if read_only_only {
+        "Inspect workbench UI status or open views/files (read-only)."
+    } else {
+        "Inspect/control workbench UI, mount external folders for operator-specified files (mount_folder), or update live runtime settings."
+    };
     defs.push(json!({
         "type": "function",
         "function": {
             "name": "workbench_control",
-            "description": "Inspect/control workbench UI, mount external folders for operator-specified files (mount_folder), or update live runtime settings.",
+            "description": workbench_desc,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "set_shell_mode", "open_view", "open_file", "mount_folder", "unmount_folder", "load_repeater", "set_engagement_name", "update_setting"]
+                        "enum": workbench_actions
                     },
                     "mode": { "type": "string", "enum": ["harness", "ide", "read_only", "read_write"], "description": "Shell mode (set_shell_mode) or access mode (mount_folder, default read_only)" },
                     "view": {
@@ -8953,7 +9027,7 @@ fn sanitize_shell_stream_output(raw: &str) -> String {
 
 /// Builds/reuses a merged PEM bundle (system CA roots + local MITM CA cert) so `SSL_CERT_FILE`,
 /// `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` trust BOTH MITM-intercepted AND non-MITM HTTPS hosts.
-fn ensure_merged_proxy_ca_bundle(local_ca_cert_path: &str) -> Option<String> {
+pub(crate) fn ensure_merged_proxy_ca_bundle(local_ca_cert_path: &str) -> Option<String> {
     let local_path = Path::new(local_ca_cert_path);
     let local_pem = std::fs::read(local_path).ok()?;
     let local_mtime = std::fs::metadata(local_path).and_then(|m| m.modified()).ok();

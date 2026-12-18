@@ -1523,40 +1523,63 @@ fn run_web3_scan_blocking(
             .then_with(|| a.line_no.cmp(&b.line_no))
     });
 
-    let total_hits = hits.len();
+    // Honor workspace `.abliteratedignore` rules identically to native SAST scans.
+    let all_diags: Vec<abliterated_security::sast::SastDiagnostic> = hits
+        .into_iter()
+        .map(|h| {
+            let mut id_hasher = Sha256::new();
+            id_hasher.update(h.rel_file.as_bytes());
+            let file_tag = hex::encode(&id_hasher.finalize()[..4]);
+            abliterated_security::sast::SastDiagnostic {
+                id: format!("web3-{}-{}-{}-{}", h.rule_id, file_tag, h.line_no, h.column_utf16),
+                rule_id: h.rule_id.to_string(),
+                cwe: h.cwe.to_string(),
+                title: h.title.to_string(),
+                severity: h.severity.to_ascii_lowercase(),
+                file_path: h.logical_file,
+                relative_path: h.rel_file,
+                line_number: h.line_no,
+                column: h.column_utf16,
+                snippet: h.snippet,
+                remediation: h.guidance.to_string(),
+                scanner: "abliterated-web3".to_string(),
+            }
+        })
+        .collect();
+    let filtered_diags =
+        abliterated_security::sast::filter_diagnostics_by_ignore(workspace_root, all_diags);
+
+    let total_hits = filtered_diags.len();
     let mut out = Vec::new();
     out.push(format!(
         "Scanned {scanned_files} smart-contract / protocol source file(s); matched {total_hits} audit sink/hazard candidate(s) (showing up to {limit}):"
     ));
     let mut diags_json: Vec<Value> = Vec::new();
-    for h in hits.into_iter().take(limit) {
+    for d in filtered_diags.into_iter().take(limit) {
         out.push(format!(
             "\n[{sev}] {id} ({cwe}) — {title}\n  Location: {file}:{line}\n  Code: `{code}`\n  Audit Check: {guide}",
-            sev = h.severity,
-            id = h.rule_id,
-            cwe = h.cwe,
-            title = h.title,
-            file = h.rel_file,
-            line = h.line_no,
-            code = h.snippet,
-            guide = h.guidance,
+            sev = d.severity.to_ascii_uppercase(),
+            id = d.rule_id,
+            cwe = d.cwe,
+            title = d.title,
+            file = d.relative_path,
+            line = d.line_number,
+            code = d.snippet,
+            guide = d.remediation,
         ));
-        let mut id_hasher = Sha256::new();
-        id_hasher.update(h.rel_file.as_bytes());
-        let file_tag = hex::encode(&id_hasher.finalize()[..4]);
         diags_json.push(json!({
-            "id": format!("web3-{}-{}-{}-{}", h.rule_id, file_tag, h.line_no, h.column_utf16),
-            "ruleId": h.rule_id,
-            "cwe": h.cwe,
-            "title": h.title,
-            "severity": h.severity.to_ascii_lowercase(),
-            "filePath": h.logical_file,
-            "relativePath": h.rel_file,
-            "lineNumber": h.line_no,
-            "column": h.column_utf16,
-            "snippet": h.snippet,
-            "remediation": h.guidance,
-            "scanner": "abliterated-web3",
+            "id": d.id,
+            "ruleId": d.rule_id,
+            "cwe": d.cwe,
+            "title": d.title,
+            "severity": d.severity,
+            "filePath": d.file_path,
+            "relativePath": d.relative_path,
+            "lineNumber": d.line_number,
+            "column": d.column,
+            "snippet": d.snippet,
+            "remediation": d.remediation,
+            "scanner": d.scanner,
         }));
     }
     if total_hits == 0 {
@@ -1796,6 +1819,17 @@ impl U256 {
         } else {
             Some(Self(out))
         }
+    }
+
+    pub fn wrapping_add(self, rhs: Self) -> Self {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let s = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
+            *slot = s as u64;
+            carry = s >> 64;
+        }
+        Self(out)
     }
 
     pub fn wrapping_sub(self, rhs: Self) -> Self {
@@ -3273,19 +3307,19 @@ async fn exec_web3_crypto_toolkit(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let input = args
-        .get("input")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let a_arg = args.get("a").and_then(Value::as_str).unwrap_or("").to_string();
-    let b_arg = args.get("b").and_then(Value::as_str).unwrap_or("").to_string();
-    let denom_arg = args
-        .get("denominator")
-        .and_then(Value::as_str)
-        .unwrap_or("wad")
-        .to_string();
+    let json_str_or_int = |val: Option<&Value>| -> Option<String> {
+        match val {
+            Some(Value::String(s)) => Some(s.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    let input = json_str_or_int(args.get("input")).unwrap_or_default();
+    let a_arg = json_str_or_int(args.get("a")).unwrap_or_default();
+    let b_arg = json_str_or_int(args.get("b")).unwrap_or_default();
+    let denom_arg = json_str_or_int(args.get("denominator"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wad".to_string());
 
     let ws_confined = resolve_confined_workspace_path(workspace_root, "").ok();
 
@@ -3661,26 +3695,22 @@ async fn exec_web3_crypto_toolkit(
                     )
                 }
                 "array" => {
-                    let base_str = args
-                        .get("slot")
-                        .and_then(Value::as_str)
-                        .unwrap_or("0");
-                    let idx_str = args
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .unwrap_or("0");
-                    let base_slot = match parse_u256_or_scale(base_str) {
+                    let base_str = json_str_or_int(args.get("slot"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "0".to_string());
+                    let idx_str = json_str_or_int(args.get("key"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "0".to_string());
+                    let base_slot = match parse_u256_or_scale(&base_str) {
                         Ok(v) => v,
                         Err(e) => return err_result(format!("Invalid 'slot': {e}"), started),
                     };
-                    let idx = match parse_u256_or_scale(idx_str) {
+                    let idx = match parse_u256_or_scale(&idx_str) {
                         Ok(v) => v,
                         Err(e) => return err_result(format!("Invalid array index 'key': {e}"), started),
                     };
                     let data_start = U256::from_be_bytes(ethereum_keccak256(&base_slot.to_be_bytes()));
-                    let elem_slot = data_start
-                        .checked_add(idx)
-                        .unwrap_or(U256([0, 0, 0, 0]));
+                    let elem_slot = data_start.wrapping_add(idx);
                     let out = format!(
                         "Dynamic Array Base Slot: {} (0x{})\nkeccak256(slot): 0x{}\nElement[{}] Slot: 0x{}",
                         base_slot.to_decimal_string(),
@@ -3692,11 +3722,10 @@ async fn exec_web3_crypto_toolkit(
                     ok_result("local", format!("Array[{}] slot = 0x{}", idx.to_decimal_string(), hex::encode(elem_slot.to_be_bytes())), out, started)
                 }
                 _ => {
-                    let base_str = args
-                        .get("slot")
-                        .and_then(Value::as_str)
-                        .unwrap_or("0");
-                    let mut cur_slot = match parse_u256_or_scale(base_str) {
+                    let base_str = json_str_or_int(args.get("slot"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "0".to_string());
+                    let mut cur_slot = match parse_u256_or_scale(&base_str) {
                         Ok(v) => v.to_be_bytes(),
                         Err(e) => return err_result(format!("Invalid 'slot': {e}"), started),
                     };
@@ -3705,17 +3734,13 @@ async fn exec_web3_crypto_toolkit(
                         .and_then(Value::as_array)
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|v| {
-                                    v.as_str()
-                                        .map(String::from)
-                                        .or_else(|| v.as_u64().map(|n| n.to_string()))
-                                })
+                                .filter_map(|v| json_str_or_int(Some(v)).filter(|s| !s.is_empty()))
                                 .collect()
                         })
                         .unwrap_or_default();
                     if keys.is_empty() {
-                        if let Some(k) = args.get("key").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                            keys.push(k.to_string());
+                        if let Some(k) = json_str_or_int(args.get("key")).filter(|s| !s.is_empty()) {
+                            keys.push(k);
                         } else if !input.is_empty() {
                             keys.push(input.clone());
                         }
@@ -3749,7 +3774,10 @@ async fn exec_web3_crypto_toolkit(
         }
         "create2" => {
             let deployer_raw = args.get("deployer").and_then(Value::as_str).unwrap_or("").trim();
-            let salt_raw = args.get("salt").and_then(Value::as_str).unwrap_or("0x0").trim();
+            let salt_owned = json_str_or_int(args.get("salt"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "0x0".to_string());
+            let salt_raw = salt_owned.as_str();
             if deployer_raw.is_empty() {
                 return err_result("create2 requires 'deployer' (20-byte 0x address), 'salt', and 'init_code_hash' (or 'init_code')".into(), started);
             }

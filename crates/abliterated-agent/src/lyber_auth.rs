@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use uuid::Uuid;
 
 pub const LYBER_LOGIN_WEB_URL: &str = "https://www.lyber.ai/login/?next=/dashboard/";
@@ -222,11 +222,26 @@ struct PairingConnCtx {
     html_body: Arc<Vec<u8>>,
 }
 
+pub(crate) struct PairedLyberDelivery {
+    pub(crate) api_key: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) model: String,
+    ack_tx: oneshot::Sender<Result<(), String>>,
+    flushed_rx: oneshot::Receiver<()>,
+}
+
+impl PairedLyberDelivery {
+    pub(crate) async fn complete_and_flush(self, outcome: Result<(), String>) {
+        let _ = self.ack_tx.send(outcome);
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.flushed_rx).await;
+    }
+}
+
 async fn handle_lyber_pairing_conn(
     mut stream: TcpStream,
     ctx: Arc<PairingConnCtx>,
     mut cancel_rx: watch::Receiver<bool>,
-    token_tx: mpsc::Sender<(String, String)>,
+    token_tx: mpsc::Sender<PairedLyberDelivery>,
 ) {
     // Allow up to 32 KiB for request headers (browsers share RFC 6265 cookies across ports on
     // 127.0.0.1, so local dev cookies can exceed 8 KiB on GET /<nonce>/), while keeping POST body
@@ -447,14 +462,59 @@ async fn handle_lyber_pairing_conn(
             return;
         }
 
-        write_loopback_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            br#"{"connected":true}"#,
-        )
-        .await;
-        let _ = token_tx.send((key.to_string(), model.to_string())).await;
+        let (ack_tx, ack_rx) = oneshot::channel::<Result<(), String>>();
+        let (flushed_tx, flushed_rx) = oneshot::channel::<()>();
+        if token_tx
+            .send(PairedLyberDelivery {
+                api_key: key.to_string(),
+                model: model.to_string(),
+                ack_tx,
+                flushed_rx,
+            })
+            .await
+            .is_err()
+        {
+            write_loopback_response(
+                &mut stream,
+                "409 Conflict",
+                "application/json",
+                br#"{"error":"pairing_already_completed"}"#,
+            )
+            .await;
+            let _ = flushed_tx.send(());
+            return;
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(25), ack_rx).await;
+        match outcome {
+            Ok(Ok(Ok(()))) => {
+                write_loopback_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    br#"{"connected":true}"#,
+                )
+                .await;
+            }
+            Ok(Ok(Err(_))) => {
+                write_loopback_response(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    "application/json",
+                    br#"{"error":"verification_or_save_failed"}"#,
+                )
+                .await;
+            }
+            _ => {
+                write_loopback_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    br#"{"error":"pairing_completion_failed"}"#,
+                )
+                .await;
+            }
+        }
+        let _ = flushed_tx.send(());
         return;
     }
 
@@ -462,13 +522,15 @@ async fn handle_lyber_pairing_conn(
 }
 
 /// Runs the ephemeral single-use localhost HTTP/1.1 pairing server until it receives a valid
-/// Lyber key POST, is cancelled via `cancel_rx`, or expires.
-pub(crate) async fn serve_lyber_pairing_once(
+/// Lyber key POST, returning a `PairedLyberDelivery` whose `complete_and_flush` sends the
+/// HTTP 200 / 502 status back to the browser ONLY after live `/v1/models` verification and
+/// Keychain storage finish.
+pub(crate) async fn serve_lyber_pairing_with_ack(
     listener: TcpListener,
     nonce: String,
     expires: u64,
     mut cancel_rx: watch::Receiver<bool>,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<PairedLyberDelivery>, String> {
     let local_port = listener
         .local_addr()
         .map_err(|e| format!("Failed reading loopback address: {e}"))?
@@ -484,7 +546,7 @@ pub(crate) async fn serve_lyber_pairing_once(
         expires,
     });
     let conn_sem = Arc::new(Semaphore::new(8));
-    let (token_tx, mut token_rx) = mpsc::channel::<(String, String)>(1);
+    let (token_tx, mut token_rx) = mpsc::channel::<PairedLyberDelivery>(1);
 
     loop {
         if *cancel_rx.borrow() {
@@ -509,8 +571,8 @@ pub(crate) async fn serve_lyber_pairing_once(
                 }
             }
             paired = token_rx.recv() => {
-                if let Some(pair) = paired {
-                    return Ok(Some(pair));
+                if let Some(delivery) = paired {
+                    return Ok(Some(delivery));
                 }
             }
             _ = tokio::time::sleep(remaining) => {
@@ -548,6 +610,24 @@ pub(crate) async fn serve_lyber_pairing_once(
             }
         }
     }
+}
+
+/// Runs the ephemeral single-use localhost HTTP/1.1 pairing server and immediately acks valid
+/// deliveries (helper used by unit tests and manual loopback harness).
+#[cfg(test)]
+pub(crate) async fn serve_lyber_pairing_once(
+    listener: TcpListener,
+    nonce: String,
+    expires: u64,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<(String, String)>, String> {
+    let Some(delivery) = serve_lyber_pairing_with_ack(listener, nonce, expires, cancel_rx).await?
+    else {
+        return Ok(None);
+    };
+    let pair = (delivery.api_key.clone(), delivery.model.clone());
+    delivery.complete_and_flush(Ok(())).await;
+    Ok(Some(pair))
 }
 
 fn select_hermes_catalog_model(json: &Value) -> Option<String> {
@@ -643,8 +723,8 @@ where
         .await
         .map_err(|e| format!("Browser launch task failed: {e}"))??;
 
-    let Some((api_key, _paired_model)) =
-        serve_lyber_pairing_once(listener, nonce, expires, cancel_rx).await?
+    let Some(delivery) =
+        serve_lyber_pairing_with_ack(listener, nonce, expires, cancel_rx).await?
     else {
         return Ok(LyberSignInOutcome {
             status: "cancelled".to_string(),
@@ -655,30 +735,46 @@ where
             account: None,
         });
     };
+    let api_key = delivery.api_key.clone();
 
-    // Verify live `/v1/models` access BEFORE overwriting any previously saved key in Keychain/vault
+    // Verify live `/v1/models` access AND persist to Keychain/vault BEFORE returning HTTP 200
+    // to the browser bridge page so a failed verification/save never claims "Connected".
     let origin = resolve_safe_lyber_api_origin(base_url_override);
-    let client = build_lyber_http_client(12)?;
-    let models_probe = client
-        .get(format!("{origin}/v1/models"))
-        .header("Accept", "application/json")
-        .bearer_auth(&api_key)
-        .send()
-        .await
-        .map_err(|e| format!("Paired Lyber key could not reach {origin}/v1/models: {e}"))?;
-    if !models_probe.status().is_success() {
-        let code = models_probe.status().as_u16();
-        let body = models_probe.text().await.unwrap_or_default();
-        return Err(format!(
-            "Lyber key verification failed at /v1/models (HTTP {code}): {}",
-            body.chars().take(200).collect::<String>()
-        ));
-    }
+    let verify_and_save: Result<(), String> = async {
+        let client = build_lyber_http_client(12)?;
+        let models_probe = client
+            .get(format!("{origin}/v1/models"))
+            .header("Accept", "application/json")
+            .bearer_auth(&api_key)
+            .send()
+            .await
+            .map_err(|e| format!("Paired Lyber key could not reach {origin}/v1/models: {e}"))?;
+        if !models_probe.status().is_success() {
+            let code = models_probe.status().as_u16();
+            let body = models_probe.text().await.unwrap_or_default();
+            return Err(format!(
+                "Lyber key verification failed at /v1/models (HTTP {code}): {}",
+                body.chars().take(200).collect::<String>()
+            ));
+        }
 
-    let key_to_save = api_key.clone();
-    tokio::task::spawn_blocking(move || set_provider_key("lyber", &key_to_save))
-        .await
-        .map_err(|e| format!("Keychain save task failed: {e}"))??;
+        let key_to_save = api_key.clone();
+        tokio::task::spawn_blocking(move || set_provider_key("lyber", &key_to_save))
+            .await
+            .map_err(|e| format!("Keychain save task failed: {e}"))??;
+        Ok(())
+    }
+    .await;
+
+    match verify_and_save {
+        Ok(()) => {
+            delivery.complete_and_flush(Ok(())).await;
+        }
+        Err(err) => {
+            delivery.complete_and_flush(Err(err.clone())).await;
+            return Err(err);
+        }
+    }
 
     let latest_hint = tokio::task::spawn_blocking(|| list_key_statuses(&["lyber"]))
         .await
@@ -1999,6 +2095,49 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 200);
         let _ = tx.send(true);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn loopback_pairing_returns_502_when_verification_ack_fails() {
+        let nonce = generate_lyber_pairing_nonce_b64url().unwrap();
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_tx, rx) = watch::channel(false);
+        let n_clone = nonce.clone();
+        let srv = tokio::spawn(async move {
+            let delivery = serve_lyber_pairing_with_ack(listener, n_clone, expires, rx)
+                .await
+                .unwrap()
+                .expect("expected delivery");
+            delivery
+                .complete_and_flush(Err("simulated /v1/models 401".to_string()))
+                .await;
+        });
+
+        let (valid_key, _, _) = generate_lyber_prepaid_key().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let resp = client
+            .post(format!("{origin}/{nonce}/complete"))
+            .header("Origin", &origin)
+            .header("X-Lyber-Pair", &nonce)
+            .json(&json!({
+                "type": "lyber-hermes-key",
+                "nonce": nonce,
+                "key": valid_key,
+                "model": "cyberseek-1214",
+                "router": "https://api.lyber.ai/v1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 502);
+        srv.await.unwrap();
     }
 
     /// Manual / Playwright E2E harness exercising the real compiled loopback pairing server.

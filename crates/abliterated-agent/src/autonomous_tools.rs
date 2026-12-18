@@ -3804,10 +3804,18 @@ async fn exec_bg_process_start(
             extra_env.insert("ALL_PROXY".into(), proxy_url);
             let ca = abliterated_security::ca::get_local_ca_status();
             if ca.exists && !ca.cert_path.is_empty() {
-                extra_env.insert("SSL_CERT_FILE".into(), ca.cert_path.clone());
-                extra_env.insert("REQUESTS_CA_BUNDLE".into(), ca.cert_path.clone());
-                extra_env.insert("NODE_EXTRA_CA_CERTS".into(), ca.cert_path.clone());
-                extra_env.insert("CURL_CA_BUNDLE".into(), ca.cert_path);
+                let ca_path_for_bundle = ca.cert_path.clone();
+                let merged_bundle = tokio::task::spawn_blocking(move || {
+                    crate::tools::ensure_merged_proxy_ca_bundle(&ca_path_for_bundle)
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| ca.cert_path.clone());
+                extra_env.insert("SSL_CERT_FILE".into(), merged_bundle.clone());
+                extra_env.insert("REQUESTS_CA_BUNDLE".into(), merged_bundle.clone());
+                extra_env.insert("CURL_CA_BUNDLE".into(), merged_bundle);
+                extra_env.insert("NODE_EXTRA_CA_CERTS".into(), ca.cert_path);
             }
         }
     }

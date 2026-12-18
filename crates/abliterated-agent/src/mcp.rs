@@ -844,6 +844,8 @@ impl McpRegistry {
     pub fn set_server_enabled(&self, id: &str, enabled: bool) -> Vec<McpServerConfig> {
         let sanitized = sanitize_server_id(id);
         if let Ok(mut inner) = self.inner.lock() {
+            let gen = inner.generations.entry(sanitized.clone()).or_insert(0);
+            *gen = gen.wrapping_add(1);
             if let Some(srv) = inner.servers.get_mut(&sanitized) {
                 srv.enabled = enabled;
                 Self::persist_snapshot_from_inner(&inner);
