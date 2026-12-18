@@ -2456,6 +2456,50 @@ where
     Ok(())
 }
 
+fn evaluate_http_or_ws_scope(
+    url: &str,
+    req_headers: &HashMap<String, String>,
+    rules: &[ScopeRule],
+    mandatory_roe: bool,
+) -> crate::scope::ScopeDecision {
+    let is_ws_upgrade = req_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket"))
+        && req_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade"));
+    if !is_ws_upgrade {
+        return evaluate_scope_with_policy(url, rules, mandatory_roe);
+    }
+    let ws_url = if let Some(rest) = url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        url.to_string()
+    };
+    let ws_dec = evaluate_scope_with_policy(&ws_url, rules, mandatory_roe);
+    let http_dec = evaluate_scope_with_policy(url, rules, mandatory_roe);
+    // Any explicit DENY rule or hard SSRF/metadata/default-deny gate on either scheme fails closed;
+    // avoid substring-matching target hostnames embedded inside "Host '...' is outside active RoE scope".
+    let explicitly_denied = |d: &crate::scope::ScopeDecision| {
+        !d.allowed
+            && (d.matched_rule.is_some()
+                || d.reason.starts_with("BLOCKED:")
+                || d.reason.starts_with("Explicitly excluded")
+                || d.reason.contains("default deny"))
+    };
+    if explicitly_denied(&ws_dec) {
+        ws_dec
+    } else if explicitly_denied(&http_dec) {
+        http_dec
+    } else if ws_dec.allowed {
+        ws_dec
+    } else {
+        http_dec
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_http_exchange<S, F, G, H>(
     stream: &mut S,
@@ -2623,42 +2667,9 @@ where
         return Ok(false);
     }
 
-    // Detect WebSocket upgrade BEFORE RoE evaluation so `ws://` and `wss://` ALLOW rules match!
-    let is_ws_upgrade_initial = req_headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket"))
-        && req_headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade"));
-
-    // Enforce RoE Scope Broker on forwarded HTTP & WebSocket requests
+    // Enforce RoE Scope Broker on forwarded HTTP & WebSocket requests (evaluating ws(s):// before http(s)://)
     let mandatory_roe = mandatory_scope_attestation.load(Ordering::SeqCst);
-    let decision = if is_ws_upgrade_initial {
-        let ws_url = if let Some(rest) = url.strip_prefix("https://") {
-            format!("wss://{rest}")
-        } else if let Some(rest) = url.strip_prefix("http://") {
-            format!("ws://{rest}")
-        } else {
-            url.clone()
-        };
-        let ws_dec = evaluate_scope_with_policy(&ws_url, &current_rules, mandatory_roe);
-        let http_dec = evaluate_scope_with_policy(&url, &current_rules, mandatory_roe);
-        // Any explicit DENY rule on either ws(s):// or http(s):// MUST fail closed; otherwise allow if either matched an ALLOW rule.
-        let explicitly_denied = |d: &crate::scope::ScopeDecision| {
-            !d.allowed && (d.matched_rule.is_some() || d.reason.to_ascii_lowercase().contains("deny") || d.reason.to_ascii_lowercase().contains("blocked"))
-        };
-        if explicitly_denied(&ws_dec) {
-            ws_dec
-        } else if explicitly_denied(&http_dec) {
-            http_dec
-        } else if ws_dec.allowed {
-            ws_dec
-        } else {
-            http_dec
-        }
-    } else {
-        evaluate_scope_with_policy(&url, &current_rules, mandatory_roe)
-    };
+    let decision = evaluate_http_or_ws_scope(&url, &req_headers, &current_rules, mandatory_roe);
     if !decision.allowed {
         let err_body = format!(
             "Blocked by abliterated.tools RoE Scope Broker: {}",
@@ -2824,10 +2835,11 @@ where
                 return Ok(false);
             }
 
-            // Re-read live RoE scope rules after waiting in intercept queue (covers both edited URLs and mid-pause rule updates)
+            // Re-read live RoE scope rules after waiting in intercept queue (covers edited URLs, WS upgrades, and mid-pause rule updates)
             let latest_rules = scope_rules.read().map(|g| g.clone()).unwrap_or_default();
-            let final_decision = evaluate_scope_with_policy(
+            let final_decision = evaluate_http_or_ws_scope(
                 &url,
+                &req_headers,
                 &latest_rules,
                 mandatory_scope_attestation.load(Ordering::SeqCst),
             );
@@ -4506,5 +4518,49 @@ mod tests {
             panic!("RFC 9112 BWS before ; must be accepted");
         };
         assert_eq!(ok_body, b"hello");
+
+        // WebSocket scope helper matches wss:// allow rules even when host contains "deny"/"blocked",
+        // and still enforces explicit wss:// DENY precedence over https:// ALLOW.
+        let mut ws_hdrs = HashMap::new();
+        ws_hdrs.insert("Upgrade".into(), "websocket".into());
+        ws_hdrs.insert("Connection".into(), "Upgrade".into());
+        let allow_wss_only = vec![ScopeRule {
+            id: "r1".into(),
+            mode: "allow".into(),
+            pattern: "wss://deny-test.example.com".into(),
+            enabled: true,
+            note: None,
+        }];
+        let allowed_dec = evaluate_http_or_ws_scope(
+            "https://deny-test.example.com/ws",
+            &ws_hdrs,
+            &allow_wss_only,
+            true,
+        );
+        assert!(allowed_dec.allowed, "wss:// ALLOW rule must match even if host contains 'deny'");
+
+        let deny_wss_rules = vec![
+            ScopeRule {
+                id: "r1".into(),
+                mode: "allow".into(),
+                pattern: "https://ws.example.com".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "r2".into(),
+                mode: "deny".into(),
+                pattern: "wss://ws.example.com".into(),
+                enabled: true,
+                note: None,
+            },
+        ];
+        let denied_dec = evaluate_http_or_ws_scope(
+            "https://ws.example.com/socket",
+            &ws_hdrs,
+            &deny_wss_rules,
+            true,
+        );
+        assert!(!denied_dec.allowed, "explicit wss:// DENY must override https:// ALLOW");
     }
 }

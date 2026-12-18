@@ -6119,7 +6119,7 @@ async fn exec_engagement_upsert_finding(
     .unwrap_or_else(|e| err_local(format!("engagement_upsert_finding task failed: {e}"), started))
 }
 
-/// Artex-style provenance-gated goal completion: refuses unsubstantiated victory claims until
+/// Provenance-gated goal completion: refuses unsubstantiated victory claims until
 /// at least one cited finding ID, captured HTTP record ID, or existing workspace artifact is
 /// cryptographically/factually verified in SQLite, the live proxy ring buffer, or disk!
 async fn exec_engagement_prove_goal(

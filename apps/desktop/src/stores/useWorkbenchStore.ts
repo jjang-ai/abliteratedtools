@@ -3705,8 +3705,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ipc.cancelHttpBatch().catch(() => {});
         // Lock proxy scope to fail-closed & drop held intercepts BEFORE switching proxy workspace
         // so traffic from Workspace A can never leak under Workspace B's rules during transition.
+        // Skip dropping on initial cold boot (`!prev`) so live held intercepts survive reload.
         scopeRulesSeq += 1;
-        if (get().proxyRunning || get().proxyIntercepting || get().interceptQueue.length > 0) {
+        if (prev && (get().proxyRunning || get().proxyIntercepting || get().interceptQueue.length > 0)) {
           await ipc.dropAllAndDisableIntercept().catch(() => {});
           set({ proxyIntercepting: false, interceptQueue: [] });
         }
@@ -9515,6 +9516,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               `${detail}\n\nOverwrite these external disk modifications and revert to the pre-edit checkpoint anyway?`,
               "Overwrite External Disk Edits"
             ));
+          if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+            return { ok: false, stale: true, error: "Workspace changed during revert confirmation" };
+          }
           if (!confirmed) {
             const msg = `Revert paused: ${detail}`;
             if (!silent) {
@@ -9642,6 +9646,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               `${detail}\n\nOverwrite current disk edits and re-apply checkpoint ${checkpointId}?`,
               "Overwrite External Disk Edits"
             ));
+          if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+            return { ok: false, stale: true, error: "Workspace changed during redo confirmation" };
+          }
           if (!confirmed) {
             const msg = `Redo paused: ${detail}`;
             if (!silent) get().pushToast("warning", msg);
@@ -10826,24 +10833,45 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             t.id === ev.threadId
               ? {
                   ...t,
-                  messages: t.messages.map((m) =>
-                    m.id === ev.messageId
-                      ? {
-                          ...m,
-                          toolCalls: (m.toolCalls ?? []).map((tc) =>
-                            tc.id === ev.toolCallId
-                              ? {
-                                  ...tc,
-                                  status: "awaiting-approval",
-                                  summary: ev.summary,
-                                  approvalId: ev.approvalId,
-                                  argsPreview: ev.argsPreview,
-                                }
-                              : tc
-                          ),
-                        }
-                      : m
-                  ),
+                  messages: t.messages.map((m) => {
+                    if (m.id !== ev.messageId) return m;
+                    const existingCalls = m.toolCalls ?? [];
+                    const hasCard = existingCalls.some((tc) => tc.id === ev.toolCallId);
+                    if (hasCard) {
+                      return {
+                        ...m,
+                        toolCalls: existingCalls.map((tc) =>
+                          tc.id === ev.toolCallId
+                            ? {
+                                ...tc,
+                                status: "awaiting-approval" as const,
+                                summary: ev.summary,
+                                approvalId: ev.approvalId,
+                                argsPreview: ev.argsPreview,
+                              }
+                            : tc
+                        ),
+                      };
+                    }
+                    return appendToolToMessageTimeline(
+                      {
+                        ...m,
+                        toolCalls: [
+                          ...existingCalls,
+                          {
+                            id: ev.toolCallId,
+                            toolName: ev.toolName,
+                            summary: ev.summary,
+                            status: "awaiting-approval" as const,
+                            approvalId: ev.approvalId,
+                            argsPreview: ev.argsPreview,
+                          },
+                        ],
+                      },
+                      ev.toolCallId,
+                      Date.now()
+                    );
+                  }),
                 }
               : t
           ),
@@ -14164,6 +14192,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }),
   addInterceptedRequest: (req) => {
     const curSt = get();
+    if (curSt.interceptQueue.some((item) => item.id === req.id)) {
+      return;
+    }
     const originWs = req.workspaceRoot?.trim();
     if (curSt.workspaceRoot) {
       if (!originWs && isTauriRuntime()) {

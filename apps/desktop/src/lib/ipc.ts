@@ -1901,11 +1901,6 @@ export const ipc = {
     return tauriInvoke("resolve_proxy_intercept", { id, resolution });
   },
 
-  async dropAllProxyIntercepts(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    return tauriInvoke("drop_all_proxy_intercepts");
-  },
-
   async dropAllAndDisableIntercept(): Promise<void> {
     if (!isTauriRuntime()) return;
     return tauriInvoke("drop_all_and_disable_intercept");

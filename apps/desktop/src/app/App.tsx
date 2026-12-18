@@ -117,6 +117,7 @@ export const App: React.FC = () => {
 
   const dragRef = useRef<"left" | "right" | "bottom" | null>(null);
   const watchSeqRef = useRef(0);
+  const prevMountedWatchSigRef = useRef<string | null>(null);
   const appliedCustomThemeKeysRef = useRef<string[]>([]);
   const bypassCloseConfirmRef = useRef(false);
   const closingRef = useRef(false);
@@ -308,6 +309,17 @@ export const App: React.FC = () => {
       }
       if (cancelled) return;
       void useWorkbenchStore.getState().refreshWorkspaceCatalog();
+      if (isTauriRuntime()) {
+        void ipc
+          .listPendingIntercepts()
+          .then((pending) => {
+            if (cancelled || !Array.isArray(pending)) return;
+            for (const req of pending) {
+              addInterceptedRequest(req);
+            }
+          })
+          .catch(() => {});
+      }
 
       try {
         let autoImportDismissed = false;
@@ -393,17 +405,6 @@ export const App: React.FC = () => {
       if (cancelled) fn();
       else unlistenIntercept = fn;
     });
-    if (isTauriRuntime()) {
-      void ipc
-        .listPendingIntercepts()
-        .then((pending) => {
-          if (cancelled || !Array.isArray(pending)) return;
-          for (const req of pending) {
-            addInterceptedRequest(req);
-          }
-        })
-        .catch(() => {});
-    }
     ipc.onProxyInterceptResolved(removeInterceptedRequest).then((fn) => {
       if (cancelled) fn();
       else unlistenInterceptResolved = fn;
@@ -525,14 +526,28 @@ export const App: React.FC = () => {
     refreshCheckpoints,
   ]);
 
-  // Keep live OS filesystem watcher attached to active workspace root & mounted folders (StrictMode & switch safe via seq)
+  // Keep live OS filesystem watcher attached to active workspace root (StrictMode & switch safe via seq)
   useEffect(() => {
-    if (!workspaceRoot) return;
+    if (!workspaceRoot) {
+      prevMountedWatchSigRef.current = null;
+      return;
+    }
     const seq = ++watchSeqRef.current;
+    prevMountedWatchSigRef.current = mountedFoldersSignature;
     ipc.watchWorkspace(workspaceRoot, seq).catch(() => {});
     return () => {
-      ipc.stopWorkspaceWatcher(seq).catch(() => {});
+      ipc.stopWorkspaceWatcher(watchSeqRef.current).catch(() => {});
     };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceRoot]);
+
+  // Atomically sync mounted-folder changes into the live watcher without tearing down first
+  useEffect(() => {
+    if (!workspaceRoot) return;
+    if (prevMountedWatchSigRef.current === mountedFoldersSignature) return;
+    prevMountedWatchSigRef.current = mountedFoldersSignature;
+    const seq = ++watchSeqRef.current;
+    ipc.watchWorkspace(workspaceRoot, seq).catch(() => {});
   }, [workspaceRoot, mountedFoldersSignature]);
 
   // Smart throttled auto-persistence to local SQLite WAL via store subscription:

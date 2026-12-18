@@ -4112,8 +4112,10 @@ impl Database {
 
         match tx_res {
             Ok(moved) => {
-                conn.execute_batch("COMMIT")
-                    .map_err(|e| format!("Failed committing workspace relocation: {e}"))?;
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(format!("Failed committing workspace relocation: {e}"));
+                }
                 if let Ok(mut cache) = self.recent_agent_findings.lock() {
                     cache.retain(|k, _| !workspace_root_matches_variants(k, &old_variants));
                 }
@@ -4134,9 +4136,15 @@ impl Database {
             return Err("Refusing to write database backup into a protected credential directory.".into());
         }
         let norm_path = |p: &Path| -> PathBuf {
-            fs::canonicalize(p)
-                .map(|c| abliterated_platform::normalize_path_for_compare(&c))
-                .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(p))
+            if let Ok(c) = fs::canonicalize(p) {
+                return abliterated_platform::normalize_path_for_compare(&c);
+            }
+            if let (Some(parent), Some(name)) = (p.parent().filter(|d| !d.as_os_str().is_empty()), p.file_name()) {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    return abliterated_platform::normalize_path_for_compare(&canon_parent.join(name));
+                }
+            }
+            abliterated_platform::normalize_path_for_compare(p)
         };
         let norm_dest = norm_path(dest_path);
         let forbidden_live = [
@@ -5169,7 +5177,7 @@ mod tests {
     }
 
     #[test]
-    fn milestone8_finding_merge_tombstone_fts5_turn_checkpoint_and_atomic_pair() {
+    fn finding_merge_tombstone_fts5_turn_checkpoint_and_atomic_pair() {
         let tmp = std::env::temp_dir().join(format!("abliterated-m8-{}.db", Uuid::new_v4()));
         let db = Database::open_at(tmp.clone()).expect("open db");
         let ws = "/tmp/ws-m8-test";

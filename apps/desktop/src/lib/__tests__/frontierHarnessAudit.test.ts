@@ -57,7 +57,7 @@ function makeDefaultCfg(): AgentConfig {
   };
 }
 
-test("sanitizeFindings preserves triaged/validated statuses and Artex evidence metadata", () => {
+test("sanitizeFindings preserves triaged/validated statuses and structured evidence metadata", () => {
   const sanitized = sanitizeFindings([
     {
       id: "f-1",
@@ -167,7 +167,7 @@ test("sanitizeAgentThreads & sanitizeAgentMessage preserve nested multi-model su
   assert.equal(sanitizedMsg.toolCalls[0].subRunId, undefined);
 });
 
-test("toolPresentation covers new frontier dsh & Artex tools and keeps groupableRead consistent", () => {
+test("toolPresentation covers frontier harness and dual-graph tools and keeps groupableRead consistent", () => {
   assert.ok(GROUPABLE_READ_TOOL_NAMES.has("run_sast_scan"));
   assert.ok(GROUPABLE_READ_TOOL_NAMES.has("web3_invariant_scaffold"));
   assert.ok(GROUPABLE_READ_TOOL_NAMES.has("intent_dag_query"));

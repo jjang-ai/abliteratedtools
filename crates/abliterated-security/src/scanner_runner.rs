@@ -1028,15 +1028,16 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     })
     .await;
 
-    let (exit_ok, exit_code_opt, timed_out) = match timed {
+    let (exit_ok, exit_code_opt, timed_out, was_cancelled) = match timed {
         Ok(Ok(status)) => {
-            // Leader has already been reaped by `child.wait()`; disarm without `kill(-pid)` to avoid PID-reuse races.
-            pg_guard.disarm();
-            (status.success(), status.code(), false)
+            // Leader has already been reaped by `child.wait()`; disarm returns `true` iff this
+            // PID was still registered (i.e. NOT drained externally by `cancel_active_scanners()`).
+            let still_registered = pg_guard.disarm();
+            (status.success(), status.code(), false, child_pid.is_some() && !still_registered)
         }
         Ok(Err(e)) => {
             kill_scanner_process_group(child_pid, &mut child).await;
-            pg_guard.disarm();
+            let _ = pg_guard.disarm();
             return ScannerRunResult {
                 ok: false,
                 blocked_by_scope: false,
@@ -1051,19 +1052,9 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         }
         Err(_) => {
             kill_scanner_process_group(child_pid, &mut child).await;
-            pg_guard.disarm();
-            (false, None, true)
+            let _ = pg_guard.disarm();
+            (false, None, true, false)
         }
-    };
-    // Detect explicit operator cancellation (PID already drained by `cancel_active_scanners()`) or signal termination
-    let was_cancelled = if let Some(pid) = child_pid {
-        let mut g = match active_scanner_pids().lock() {
-            Ok(s) => s,
-            Err(p) => p.into_inner(),
-        };
-        !g.remove(&pid)
-    } else {
-        false
     };
     let signal_terminated = !timed_out && !exit_ok && exit_code_opt.is_none();
     let aborted = timed_out || was_cancelled || signal_terminated;
@@ -1210,12 +1201,16 @@ impl ProcessGroupGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    fn disarm(&mut self) -> bool {
         if let Some(pid) = self.pid.take() {
             abliterated_platform::unregister_active_child_pgid(pid);
-            if let Ok(mut set) = active_scanner_pids().lock() {
-                set.remove(&pid);
-            }
+            let mut set = match active_scanner_pids().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            set.remove(&pid)
+        } else {
+            false
         }
     }
 }
@@ -2044,5 +2039,20 @@ mod tests {
         .await;
         assert!(blocked_etc.blocked_by_scope);
         let _ = std::fs::remove_dir_all(&tmp_ws);
+
+        // ProcessGroupGuard::disarm() distinguishes normal exit (returns true) from external cancel (returns false)
+        let fake_normal_pid = 999_991u32;
+        let mut guard_normal = ProcessGroupGuard::new(Some(fake_normal_pid));
+        assert!(guard_normal.disarm(), "normal exit disarm must report PID was still active");
+        let fake_cancelled_pid = 999_992u32;
+        let mut guard_cancelled = ProcessGroupGuard::new(Some(fake_cancelled_pid));
+        {
+            let mut set = active_scanner_pids().lock().unwrap();
+            assert!(set.remove(&fake_cancelled_pid));
+        }
+        assert!(
+            !guard_cancelled.disarm(),
+            "externally cancelled disarm must report PID was already drained"
+        );
     }
 }

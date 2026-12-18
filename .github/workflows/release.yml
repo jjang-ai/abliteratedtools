@@ -382,7 +382,7 @@ jobs:
           if [[ -n "${PYPI_API_TOKEN:-}" ]]; then echo "has_pypi=true" >> "$GITHUB_OUTPUT"; else echo "has_pypi=false" >> "$GITHUB_OUTPUT"; fi
 
       - name: Host signed DMG & version.json on abliterated.tools + purge Cloudflare cache
-        if: ${{ inputs.publish_website != false && steps.gates.outputs.has_vps == 'true' }}
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_website != false) && steps.gates.outputs.has_vps == 'true' }}
         env:
           OUT_DIR: ${{ steps.build.outputs.out_dir }}
           DMG_PATH: ${{ steps.build.outputs.dmg_path }}
@@ -489,7 +489,7 @@ jobs:
           fi
 
       - name: Auto-update Homebrew Cask tap (jjang-ai/homebrew-abliterated)
-        if: ${{ steps.meta.outputs.is_prerelease != 'true' && inputs.publish_homebrew != false && steps.gates.outputs.has_homebrew == 'true' }}
+        if: ${{ steps.meta.outputs.is_prerelease != 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish_homebrew != false) && steps.gates.outputs.has_homebrew == 'true' }}
         env:
           VER: ${{ steps.meta.outputs.version }}
           SHA256: ${{ steps.build.outputs.sha256 }}

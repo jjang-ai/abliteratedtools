@@ -24326,7 +24326,7 @@ mod live_tests {
     }
 
     #[tokio::test]
-    async fn guard_39_frontier_dsh_artex_subagent_and_lifecycle_invariants() {
+    async fn guard_39_frontier_harness_subagent_and_lifecycle_invariants() {
         // 1. FALLBACK_TIERS generic error MUST NOT strip `reasoning_content` (P0-2)
         let ck = param_cache_key("lyber", "https://api.lyber.ai/v1", "deepseek-v4-g39");
         let mut p_generic = json!({
@@ -24613,7 +24613,7 @@ mod live_tests {
         let final_app = std::fs::read_to_string(ws.join("src/app.rs")).unwrap();
         assert!(final_app.contains("let x = 42;") && final_app.contains("let y = 99;"));
 
-        // 9. Artex Dual-Graph + Evidence-Backed Findings + Provenance-Gated `engagement_prove_goal` (C3)
+        // 9. Dual-Graph + Evidence-Backed Findings + Provenance-Gated `engagement_prove_goal`
         let dag_up = execute_tool(
             "intent_dag_upsert_node",
             &json!({
@@ -24625,7 +24625,7 @@ mod live_tests {
                 "confidence": 0.8
             }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             false,
             &[],
@@ -24640,7 +24640,7 @@ mod live_tests {
             "intent_dag_query",
             &json!({ "node_id": "hyp-1" }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             true,
             &[],
@@ -24666,7 +24666,7 @@ mod live_tests {
                 "remediation": "Enforce session user == resource owner"
             }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             false,
             &[],
@@ -24687,7 +24687,7 @@ mod live_tests {
                 "finding_ids": ["f-nonexistent-999"]
             }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             false,
             &[],
@@ -24708,7 +24708,7 @@ mod live_tests {
                 "dag_node_id": "hyp-1"
             }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             false,
             &[],
@@ -24730,7 +24730,7 @@ mod live_tests {
                 "evidence_files": [".", "src"]
             }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             false,
             &[],
@@ -24780,7 +24780,7 @@ mod live_tests {
                 "http_record_ids": ["http-agent-iso-1"]
             }),
             &ws_str,
-            "t-g39-artex",
+            "t-g39-dualgraph",
             &req.enabled_tools,
             false,
             &[],
@@ -25384,7 +25384,7 @@ mod live_tests {
     }
 
     #[tokio::test]
-    async fn guard_41_deep_clash_parity_and_zdr_invariants() {
+    async fn guard_41_workspace_parity_and_zdr_invariants() {
         // 1. ZDR protection: strip_rejected_optional_params_zdr & apply_cached_param_stripping_zdr
         //    must NEVER strip `provider` or `store` when ZDR is active, while still stripping non-ZDR params.
         let cache_key = format!("zdr-test-{}", uuid::Uuid::new_v4());

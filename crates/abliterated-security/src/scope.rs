@@ -1547,7 +1547,7 @@ mod tests {
     }
 
     #[test]
-    fn milestone8_hardens_ipv6_transition_tld_wildcards_imds_cidr_and_connect_ports() {
+    fn hardens_ipv6_transition_tld_wildcards_imds_cidr_and_connect_ports() {
         // Sub-/96 IPv4-mapped IPv6 CIDR overlapping IMDS must be rejected
         assert!(validate_agent_scope_pattern("::ffff:169.0.0.0/104", "allow").is_err());
         assert!(validate_agent_scope_pattern("::ffff:100.100.100.0/120", "allow").is_err());

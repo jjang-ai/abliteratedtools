@@ -1991,9 +1991,11 @@ export const SettingsPage: React.FC = () => {
     setLabRunning(true);
     try {
       let modelToRun = labModel.trim();
+      let catalogForProvider = remoteModelsByProvider[labProvider] ?? [];
       if (!modelToRun) {
         const synced = await syncProviderModels(labProvider);
         if (!mountedRef.current) return;
+        catalogForProvider = synced;
         const pref = synced.find((m) => m.ready);
         if (!pref) {
           pushToast("error", `No ready live models discovered for ${preset?.name ?? labProvider}`);
@@ -2002,9 +2004,7 @@ export const SettingsPage: React.FC = () => {
         modelToRun = pref.id;
         setLabModel(pref.id);
       }
-      const selectedLabDesc = (remoteModelsByProvider[labProvider] ?? []).find(
-        (m) => m.id === modelToRun
-      );
+      const selectedLabDesc = catalogForProvider.find((m) => m.id === modelToRun);
       const res = await ipc.runProviderDiagnostic({
         providerId: labProvider,
         baseUrl: resolveProviderBaseUrl(providerBaseUrls, labProvider),

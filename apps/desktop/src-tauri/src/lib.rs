@@ -2155,11 +2155,6 @@ fn resolve_proxy_intercept(
 }
 
 #[tauri::command]
-fn drop_all_proxy_intercepts(state: State<'_, AppState>) {
-    state.proxy.drop_all_pending_intercepts();
-}
-
-#[tauri::command]
 fn drop_all_and_disable_intercept(state: State<'_, AppState>) {
     state.proxy.drop_all_and_disable_intercept();
 }
@@ -4939,7 +4934,6 @@ pub fn run() {
             set_active_proxy_workspace,
             list_pending_intercepts,
             resolve_proxy_intercept,
-            drop_all_proxy_intercepts,
             drop_all_and_disable_intercept,
             cleanup_thread_runtime_state,
             launch_lab_browser,

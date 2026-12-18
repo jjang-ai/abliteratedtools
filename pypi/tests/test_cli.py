@@ -210,7 +210,7 @@ class TestAbliteratedCli(unittest.TestCase):
                 plistlib.dump({"CFBundleShortVersionString": "0.1.0"}, fh)
 
             with (
-                mock.patch("abliterated_tools.cli.sys.platform", "darwin"),
+                mock.patch("abliterated_tools.cli.platform.system", return_value="Darwin"),
                 mock.patch("abliterated_tools.cli._is_apple_silicon", return_value=True),
                 mock.patch("abliterated_tools.cli.fetch_manifest", return_value=manifest),
                 mock.patch("abliterated_tools.cli.find_installed_app", return_value=other_app),
