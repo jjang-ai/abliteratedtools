@@ -39,7 +39,7 @@ test("matches Windows drive and UNC roots and paths case-insensitively", () => {
     true
   );
   assert.equal(
-    doesWatchedEventMatchTab("C:\\Users\\Eric\\Repo", ["src/App.tsx"], "D:\\Other\\src\\App.tsx"),
+    doesWatchedEventMatchTab("C:\\Users\\Operator\\Repo", ["src/App.tsx"], "D:\\Other\\src\\App.tsx"),
     false
   );
 });

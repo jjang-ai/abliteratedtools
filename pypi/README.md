@@ -11,16 +11,24 @@ pip install abliterated-tools
 # Install the Apple-Notarized macOS Apple Silicon app (SHA-256 + codesign verified)
 abliterated-tools install
 
+# Upgrade in place (or opt into the prerelease beta channel)
+abliterated-tools upgrade
+abliterated-tools upgrade --beta
+
+# Install to a custom folder or force reinstall
+abliterated-tools install --dir ~/Applications --force
+
 # Launch abliterated.tools (optionally opening a workspace folder)
 abliterated-tools .
 
-# Quietly check if a newer version is available
+# Quietly check if a newer stable or beta version is available
 abliterated-tools check
+abliterated-tools check --beta
 ```
 
 ## Security Guarantees
-- Fetches the signed release manifest strictly over HTTPS from `https://abliterated.tools/version.json` (64 KiB cap, zero redirects to untrusted origins, zero telemetry).
-- Verifies the downloaded `.dmg` against its exact `SHA-256` checksum and runs Apple `codesign --verify --deep --strict` before copying `abliterated.tools.app` into `~/Applications`.
+- Fetches the signed release manifest strictly over HTTPS from `https://abliterated.tools/version.json` (64 KiB cap, allowlisted HTTPS origins with bounded redirects, zero telemetry).
+- Verifies the downloaded `.dmg` against its exact `SHA-256` checksum and runs Apple `codesign --verify --deep --strict` plus Gatekeeper `spctl --assess` before atomically installing or upgrading `abliterated.tools.app` (upgrading writable `/Applications` installs in place, or defaulting to `~/Applications` / explicit `--dir`).
 
 ## License
 Proprietary — All Rights Reserved. Copyright © 2026 Eric Jang (`eric@dealign.ai`).

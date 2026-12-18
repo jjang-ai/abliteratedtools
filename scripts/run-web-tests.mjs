@@ -65,7 +65,10 @@ try {
     outFiles.push(outFile);
   }
 
-  const res = spawnSync(process.execPath, ["--test", ...outFiles], { stdio: "inherit" });
+  const res = spawnSync(process.execPath, ["--test", ...outFiles], {
+    cwd: repoRoot,
+    stdio: "inherit",
+  });
   process.exitCode = res.status ?? 1;
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

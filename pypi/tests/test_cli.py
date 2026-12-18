@@ -197,6 +197,32 @@ class TestAbliteratedCli(unittest.TestCase):
             self.assertEqual(main(["upgrade", "--beta"]), 0)
             inst_mock.assert_called_once_with(None, force=False, beta=True)
 
+    def test_explicit_dir_install_does_not_skip_when_other_copy_exists(self) -> None:
+        manifest = {
+            "version": "0.1.0",
+            "macosArm64DmgUrl": "https://abliterated.tools/downloads/abliterated.tools-0.1.0-arm64.dmg",
+            "macosArm64Sha256": "a" * 64,
+        }
+        with tempfile.TemporaryDirectory() as other_tmp, tempfile.TemporaryDirectory() as custom_dir:
+            other_app = Path(other_tmp) / "abliterated.tools.app"
+            (other_app / "Contents").mkdir(parents=True)
+            with (other_app / "Contents" / "Info.plist").open("wb") as fh:
+                plistlib.dump({"CFBundleShortVersionString": "0.1.0"}, fh)
+
+            with (
+                mock.patch("abliterated_tools.cli.sys.platform", "darwin"),
+                mock.patch("abliterated_tools.cli._is_apple_silicon", return_value=True),
+                mock.patch("abliterated_tools.cli.fetch_manifest", return_value=manifest),
+                mock.patch("abliterated_tools.cli.find_installed_app", return_value=other_app),
+                mock.patch(
+                    "abliterated_tools.cli.download_verified_dmg",
+                    side_effect=RuntimeError("reached_download"),
+                ) as dl_mock,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "reached_download"):
+                    install_macos(Path(custom_dir), force=False)
+                dl_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

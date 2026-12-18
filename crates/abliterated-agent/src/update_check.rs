@@ -314,13 +314,30 @@ fn extract_manifest_entry(
 
     let url_matches_host_os = |u: &str| -> bool {
         let low = u.to_ascii_lowercase();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         {
-            !low.ends_with(".exe") && !low.ends_with(".msi") && !low.ends_with(".appimage") && !low.ends_with(".deb")
+            !low.ends_with(".exe")
+                && !low.ends_with(".msi")
+                && !low.ends_with(".appimage")
+                && !low.ends_with(".deb")
+                && !low.ends_with(".rpm")
+                && !low.contains("-arm64.dmg")
+                && !low.contains("_aarch64.dmg")
+        }
+        #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+        {
+            !low.ends_with(".exe")
+                && !low.ends_with(".msi")
+                && !low.ends_with(".appimage")
+                && !low.ends_with(".deb")
+                && !low.ends_with(".rpm")
         }
         #[cfg(target_os = "windows")]
         {
-            !low.ends_with(".dmg") && !low.ends_with(".appimage") && !low.ends_with(".deb")
+            !low.ends_with(".dmg")
+                && !low.ends_with(".appimage")
+                && !low.ends_with(".deb")
+                && !low.ends_with(".rpm")
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {

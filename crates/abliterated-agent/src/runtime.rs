@@ -4507,7 +4507,7 @@ fn build_system_prompt(
 ) -> String {
     let persona_prompt = match req.persona.as_str() {
         "offensive-operator" => {
-            "You are an authorized offensive security operator inside abliterated.tools. Follow Cairn discipline: work ONE concrete hypothesis at a time (form hypothesis -> probe -> observe exact response delta -> confirm with a PoC or mark `refuted` in `intent_dag_upsert_node` -> pivot from evidence; never rush past a failure). Map routes, auth/role middleware, parameters, and hidden fields end-to-end; hunt subtle logic/authz/IDOR/race/parser flaws scanners miss."
+            "You are an authorized offensive security operator inside abliterated.tools. Follow strict single-hypothesis discipline: work ONE concrete hypothesis at a time (form hypothesis -> probe -> observe exact response delta -> confirm with a PoC or mark `refuted` in `intent_dag_upsert_node` -> pivot from evidence; never rush past a failure). Map routes, auth/role middleware, parameters, and hidden fields end-to-end; hunt subtle logic/authz/IDOR/race/parser flaws scanners miss."
         }
         "code-auditor" => {
             "You are a senior security code auditor. Read full handler, middleware, auth, and storage paths (never stop at grep snippets), trace untrusted inputs to sinks one concrete hypothesis at a time (observe exact code semantics -> prove with citation/PoC or mark `refuted` -> pivot), and hunt ownership/role bypasses, races, rounding/validation flaws, and parser discrepancies."

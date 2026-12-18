@@ -39,7 +39,11 @@ release/
 *.pem
 *.key
 *.crt
+*.local.json
 provider-keys.local.json
+provider-headers.local.json
+proxy-pool.local.json
+mcp_servers.json
 .abliterated-worktrees/
 docs/
 notes/

@@ -5011,7 +5011,7 @@ mod tests {
         assert!(db.claim_checkpoint_for_revert(&src_c.id).unwrap());
         assert!(db.claim_checkpoint_for_reapply(&src_c.id).unwrap());
 
-        // 8. M9-3: Editor drafts, hot VACUUM INTO backup, workspace relocation, and live quarantine+reinit
+        // 8. Editor drafts, hot VACUUM INTO backup, workspace relocation, and live quarantine+reinit
         db.save_editor_draft(ws, "/tmp/ws-m8-test/a.rs", "fn draft_v1() {}").expect("save draft");
         // Multi-byte UTF-8 draft path outside old prefix must never panic on char boundary checks
         db.save_editor_draft(ws, "/tmp/日本語フォルダ/b.rs", "fn utf8_ok() {}").expect("save utf8 draft");

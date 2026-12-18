@@ -92,6 +92,8 @@ jobs:
             const checks = [
               ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version, expected],
               ["apps/desktop/package.json", JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8")).version, expected],
+              ["packages/contracts/package.json", JSON.parse(fs.readFileSync("packages/contracts/package.json", "utf8")).version, expected],
+              ["packages/theme/package.json", JSON.parse(fs.readFileSync("packages/theme/package.json", "utf8")).version, expected],
               ["apps/desktop/src-tauri/tauri.conf.json", JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version, expected],
               ["Cargo.toml", (fs.readFileSync("Cargo.toml", "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m) || [])[1], expected],
               ["apps/desktop/src-tauri/Cargo.toml", (() => {
@@ -106,6 +108,11 @@ jobs:
                 console.error(`ERROR: release version (${want}) does not match ${file} (${actual})`);
                 process.exit(1);
               }
+            }
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+            if (!changelog.includes(`## [${expected}]`)) {
+              console.error(`ERROR: CHANGELOG.md is missing a "## [${expected}]" heading`);
+              process.exit(1);
             }
           ' "$VER"
           IS_PRE="false"
@@ -316,17 +323,22 @@ jobs:
               }
             }
             const isPre = process.env.IS_PRERELEASE === "true";
+            const dmgUrl = `https://abliterated.tools/downloads/${dmg}`;
             const manifest = {
               version: ver,
               publishedAt: new Date().toISOString().slice(0, 10),
-              releaseUrl: "https://abliterated.tools/#platforms",
-              downloadUrl: `https://abliterated.tools/downloads/${dmg}`,
-              macosDmgUrl: `https://abliterated.tools/downloads/${dmg}`,
+              releaseUrl: isPre
+                ? `https://github.com/jjang-ai/abliteratedtools/releases/tag/v${ver}`
+                : "https://abliterated.tools/#platforms",
+              downloadUrl: dmgUrl,
+              macosDmgUrl: dmgUrl,
+              macosArm64DmgUrl: dmgUrl,
               checksumUrl: isPre
                 ? "https://abliterated.tools/downloads/SHA256SUMS-beta.txt"
                 : "https://abliterated.tools/downloads/SHA256SUMS.txt",
               dmgSizeBytes: bytes,
               sha256: sha,
+              macosArm64Sha256: sha,
               homebrew: "brew install --cask jjang-ai/abliterated/abliterated-tools",
               notes: extra || changelogSummary || `abliterated.tools v${ver} — Signed & Apple Notarized macOS Apple Silicon release.`,
             };
@@ -344,16 +356,16 @@ jobs:
           set -euo pipefail
           PRE_FLAG=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then
-            PRE_FLAG=(--prerelease)
+            PRE_FLAG=(--prerelease --latest=false)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DMG_PATH" "$OUT_DIR/SHA256SUMS.txt" --clobber
-            gh release edit "$TAG" --title "abliterated.tools ${TAG}" --notes-file "$OUT_DIR/RELEASE-NOTES.md" "${PRE_FLAG[@]}"
+            gh release edit "$TAG" --title "abliterated.tools ${TAG}" --notes-file "$OUT_DIR/RELEASE-NOTES.md" --prerelease="${IS_PRERELEASE}"
           else
             gh release create "$TAG" "$DMG_PATH" "$OUT_DIR/SHA256SUMS.txt" \
               --title "abliterated.tools ${TAG}" \
               --notes-file "$OUT_DIR/RELEASE-NOTES.md" \
-              "${PRE_FLAG[@]}"
+              ${PRE_FLAG[@]+"${PRE_FLAG[@]}"}
           fi
 
       - name: Check optional deploy secret gates
@@ -435,6 +447,33 @@ jobs:
           else
             ln -sfn "${DL_DIR}/${DMG_NAME}" "${DL_DIR}/abliterated.tools-latest-arm64.dmg"
             mv -f "${DL_DIR}/.SHA256SUMS.txt.tmp.${STAMP}" "${DL_DIR}/SHA256SUMS.txt"
+            python3 - <<'PY' /var/www/abliterated.tools/version.json "/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
+          import json, os, re, sys
+          live_path, new_path = sys.argv[1], sys.argv[2]
+          def semver_key(v):
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$", str(v).strip().lstrip("v"))
+              if not m:
+                  return (0, 0, 0, 0, ())
+              core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+              pre = m.group(4)
+              if not pre:
+                  return (*core, 1, ())
+              parts = tuple((0, int(p)) if p.isdigit() else (1, p) for p in pre.split("."))
+              return (*core, 0, parts)
+          with open(new_path, "r", encoding="utf-8") as f:
+              stable_manifest = json.load(f)
+          if os.path.exists(live_path):
+              with open(live_path, "r", encoding="utf-8") as f:
+                  live = json.load(f)
+              existing_beta = live.get("beta")
+              if isinstance(existing_beta, dict) and existing_beta.get("version"):
+                  if semver_key(existing_beta["version"]) > semver_key(stable_manifest.get("version", "")):
+                      stable_manifest["beta"] = existing_beta
+          with open(new_path, "w", encoding="utf-8") as f:
+              json.dump(stable_manifest, f, indent=2)
+              f.write("\n")
+          PY
+            chmod 0644 "/var/www/abliterated.tools/.version.json.tmp.${STAMP}"
             mv -f "/var/www/abliterated.tools/.version.json.tmp.${STAMP}" "/var/www/abliterated.tools/version.json"
           fi
           chown -R nginx:nginx "${DL_DIR}" /var/www/abliterated.tools/version.json 2>/dev/null || true

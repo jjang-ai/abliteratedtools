@@ -333,6 +333,7 @@ def install_macos(
 
     # When --dir is omitted and an existing installation is writable (e.g. /Applications via Homebrew),
     # upgrade it in place rather than creating a split-brain second copy in ~/Applications.
+    explicit_dir = target_dir is not None
     if target_dir is None:
         detected = find_installed_app()
         if detected is not None and detected.parent.exists():
@@ -347,7 +348,11 @@ def install_macos(
     dest_app = target_dir / APP_BUNDLE_NAME
     if dest_app.is_symlink():
         raise RuntimeError(f"Refusing to overwrite symlink at {dest_app}")
-    existing_app = dest_app if dest_app.exists() else find_installed_app()
+    existing_app = (
+        (dest_app if dest_app.exists() else None)
+        if explicit_dir
+        else (dest_app if dest_app.exists() else find_installed_app())
+    )
     if existing_app is not None and not force:
         installed_ver = read_installed_app_version(existing_app)
         if installed_ver is not None and compare_semver(installed_ver, ver) >= 0:

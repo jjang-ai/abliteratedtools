@@ -86,9 +86,13 @@ function collectCategorizedCommits(version) {
   const other = [];
   for (const line of lines) {
     const low = line.toLowerCase();
-    if (/^(feat|feature)[:(]|\badd(ed)?\b|\bnew\b/.test(low)) features.push(line);
-    else if (/^(sec|security)[:(]|\bharden|\bquarantine|\bscope|\bsandbox/.test(low)) security.push(line);
-    else if (/^(fix|bug)[:(]|\bfix(ed)?\b|\bresolve/.test(low)) fixes.push(line);
+    // Prioritize explicit conventional-commit prefixes before fallback keyword matching.
+    if (/^(feat|feature)[:(]/.test(low)) features.push(line);
+    else if (/^(sec|security)[:(]/.test(low)) security.push(line);
+    else if (/^(fix|bug)[:(]/.test(low)) fixes.push(line);
+    else if (/\badd(ed)?\b|\bnew\b/.test(low)) features.push(line);
+    else if (/\bharden|\bquarantine|\bscope|\bsandbox/.test(low)) security.push(line);
+    else if (/\bfix(ed)?\b|\bresolve/.test(low)) fixes.push(line);
     else other.push(line);
   }
   const chunks = [`### Changes Since \`${prevTag}\``];

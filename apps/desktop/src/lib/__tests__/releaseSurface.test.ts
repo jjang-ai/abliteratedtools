@@ -44,9 +44,9 @@ test("repository release surface excludes private docs, signing secrets, interna
     { re: /^docs\//i, reason: "internal docs/ directory must not be tracked" },
     { re: /^notes\//i, reason: "internal notes/ directory must not be tracked" },
     { re: /^\.release/i, reason: "local release directory must not be tracked" },
-    { re: /(?:^|\/)(?:frontierZ\d+|wave\d+)/i, reason: "internal sprint/wave filenames must not be tracked" },
+    { re: /(?:^|\/)(?:frontierZ\d+|wave\d+|milestone\d+Batch\d+|deepClash)/i, reason: "internal sprint/wave/milestone filenames must not be tracked" },
     { re: /\.(?:p12|p8|mobileprovision|key|pem|crt|dmg|blockmap|db|db-wal|db-shm)$/i, reason: "binary/secret/signing artifacts must not be tracked" },
-    { re: /(?:^|\/)(?:signing\.env|\.env(?:\..+)?|provider-keys\.local\.json)$/i, reason: "local environment/key files must not be tracked" },
+    { re: /(?:^|\/)(?:signing\.env|\.env(?:\..+)?|[^/]+\.local\.json|mcp_servers\.json)$/i, reason: "local environment/key/vault files must not be tracked" },
     { re: /notary/i, reason: "notarization receipts or configs must not be tracked" },
   ];
 
@@ -56,17 +56,27 @@ test("repository release surface excludes private docs, signing secrets, interna
     }
   }
 
-  // 2. Version parity across all 5 workspace & bundle manifests
+  // 2. Version parity across all workspace & bundle manifests
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps/desktop/package.json"), "utf8"));
+  const contractsPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/contracts/package.json"), "utf8"));
+  const themePkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/theme/package.json"), "utf8"));
   const tauriConf = JSON.parse(
     fs.readFileSync(path.join(repoRoot, "apps/desktop/src-tauri/tauri.conf.json"), "utf8")
   );
   const rootCargo = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
-  const tauriCargo = fs.readFileSync(path.join(repoRoot, "apps/desktop/src-tauri/Cargo.toml"), "utf8");
-
+  const memberCargos = [
+    "apps/desktop/src-tauri/Cargo.toml",
+    "crates/abliterated-agent/Cargo.toml",
+    "crates/abliterated-db/Cargo.toml",
+    "crates/abliterated-ide/Cargo.toml",
+    "crates/abliterated-platform/Cargo.toml",
+    "crates/abliterated-security/Cargo.toml",
+  ];
   const pypiToml = fs.readFileSync(path.join(repoRoot, "pypi/pyproject.toml"), "utf8");
   const pypiInit = fs.readFileSync(path.join(repoRoot, "pypi/src/abliterated_tools/__init__.py"), "utf8");
+  const pypiLicense = fs.readFileSync(path.join(repoRoot, "pypi/LICENSE"), "utf8");
+  const changelogText = fs.readFileSync(path.join(repoRoot, "CHANGELOG.md"), "utf8");
 
   const expectedVersion = rootPkg.version;
   assert.match(expectedVersion, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
@@ -80,15 +90,24 @@ test("repository release surface excludes private docs, signing secrets, interna
   };
   const expectedPypiVersion = semverToPep440(expectedVersion);
   assert.equal(desktopPkg.version, expectedVersion, "apps/desktop/package.json version must match root");
+  assert.equal(contractsPkg.version, expectedVersion, "packages/contracts/package.json version must match root");
+  assert.equal(themePkg.version, expectedVersion, "packages/theme/package.json version must match root");
   assert.equal(tauriConf.version, expectedVersion, "tauri.conf.json version must match root");
   assert.ok(
     rootCargo.includes(`version = "${expectedVersion}"`),
     "Cargo.toml workspace version must match root"
   );
-  assert.ok(
-    tauriCargo.includes(`version = "${expectedVersion}"`) || tauriCargo.includes("version.workspace = true"),
-    "src-tauri/Cargo.toml version must match root"
-  );
+  for (const memberPath of memberCargos) {
+    const raw = fs.readFileSync(path.join(repoRoot, memberPath), "utf8");
+    assert.ok(
+      raw.includes(`version = "${expectedVersion}"`) || raw.includes("version.workspace = true"),
+      `${memberPath} version must match root`
+    );
+    assert.ok(raw.includes("license.workspace = true"), `${memberPath} must inherit workspace license`);
+    assert.ok(raw.includes("authors.workspace = true"), `${memberPath} must inherit workspace authors`);
+    assert.ok(raw.includes("homepage.workspace = true"), `${memberPath} must inherit workspace homepage`);
+    assert.ok(raw.includes("repository.workspace = true"), `${memberPath} must inherit workspace repository`);
+  }
   assert.ok(
     pypiToml.includes(`version = "${expectedPypiVersion}"`),
     `pypi/pyproject.toml version must match PEP 440 (${expectedPypiVersion}) for ${expectedVersion}`
@@ -96,6 +115,11 @@ test("repository release surface excludes private docs, signing secrets, interna
   assert.ok(
     pypiInit.includes(`__version__ = "${expectedPypiVersion}"`),
     `pypi/src/abliterated_tools/__init__.py version must match PEP 440 (${expectedPypiVersion}) for ${expectedVersion}`
+  );
+  assert.equal(pypiLicense.trim(), licenseText.trim(), "pypi/LICENSE must match root LICENSE");
+  assert.ok(
+    changelogText.includes(`## [${expectedVersion}]`),
+    `CHANGELOG.md must contain a "## [${expectedVersion}]" section`
   );
 
   // Ensure tauri.conf.json never embeds Apple signing identity, Team ID, or providerShortName
@@ -108,6 +132,8 @@ test("repository release surface excludes private docs, signing secrets, interna
   const forbiddenContentRe = new RegExp(
     [
       "\\/Users\\/(?!(?:dev|operator|alice|bob|test|demo|shared|user|example)(?:\\/|\\b))[A-Za-z0-9][A-Za-z0-9._-]*",
+      "\\/home\\/(?!(?:linuxbrew|dev|operator|alice|bob|test|demo|shared|user|example)(?:\\/|\\b))[A-Za-z0-9][A-Za-z0-9._-]*",
+      "C:\\\\\\\\Users\\\\\\\\(?!(?:dev|operator|alice|bob|test|demo|shared|user|example)(?:\\\\\\\\|\\b))[A-Za-z0-9][A-Za-z0-9._-]*",
       "Developer ID Application:",
       "Apple Development:",
       "com\\.apple\\.developer\\.team-identifier",
@@ -116,7 +142,8 @@ test("repository release surface excludes private docs, signing secrets, interna
       "\\bpercolator\\b",
       "Sprint Z\\d+",
       "\\bsprint_z\\d+_",
-      "\\bsz\\d+_",
+      "\\bsz\\d+\\b",
+      "\\bM\\d+-\\d+\\b",
       "\\bw\\d+[su]_[chml]\\d+_",
       "\\bW\\d+[SU]-[CHML]\\d+\\b",
       "\\bSZ\\d+U?-[CHML]\\d+\\b",
@@ -134,6 +161,9 @@ test("repository release surface excludes private docs, signing secrets, interna
       "\\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\\b",
       "\\bgithub_pat_[A-Za-z0-9_]{20,}\\b",
       "\\bAKIA[0-9A-Z]{16}\\b",
+      "\\bsk-ant-(?:api|admin)\\d*-[A-Za-z0-9_-]{20,}\\b",
+      "\\bpypi-AgEI[A-Za-z0-9_-]{20,}\\b",
+      "\\bAIza[0-9A-Za-z_-]{35}\\b",
     ].join("|")
   );
 
@@ -162,7 +192,7 @@ test("repository release surface excludes private docs, signing secrets, interna
   }
 
   // 4. Author copyright & proprietary attribution header present on all first-party source files
-  const headerRequiredRe = /\.(?:rs|ts|tsx|mjs|py|css|html|toml)$/i;
+  const headerRequiredRe = /\.(?:rs|ts|tsx|js|mjs|py|css|html|toml|ya?ml)$/i;
   for (const file of trackedFiles) {
     if (!headerRequiredRe.test(file)) continue;
     const full = path.join(repoRoot, file);

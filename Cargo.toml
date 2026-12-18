@@ -15,6 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.1-beta.7"
 edition = "2021"
+rust-version = "1.91"
 license = "LicenseRef-Proprietary"
 authors = ["Eric Jang <eric@dealign.ai>"]
 homepage = "https://abliterated.tools"

@@ -1839,7 +1839,7 @@ replace example.com/a => example.com/b v1.0.0
         )
         .unwrap();
 
-        let inv = inventory_workspace_sbom(&dir.to_string_lossy()).expect("sz68 inventory");
+        let inv = inventory_workspace_sbom(&dir.to_string_lossy()).expect("sbom workspace inventory");
 
         // Verify multi-line optional-dependencies preserved with exact risk flags
         assert!(inv.components.iter().any(|c| c.name == "pytest" && c.version == "==8.3.2" && c.scope == "optional"));

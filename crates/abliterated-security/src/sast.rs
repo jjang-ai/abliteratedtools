@@ -1816,7 +1816,7 @@ security = [
         )
         .unwrap();
 
-        let diags = scan_workspace_sast(&dir.to_string_lossy(), 200).expect("sz65 scan");
+        let diags = scan_workspace_sast(&dir.to_string_lossy(), 200).expect("sast workspace scan");
 
         // escaped-external-pkg MUST still be flagged as SEC-036 (not exempted via symlinked workspace)
         assert!(

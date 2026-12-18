@@ -13,6 +13,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Eric Jang", email = "eric@dealign.ai" }]
 license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
 keywords = ["security", "ide", "agent", "web3", "pentesting", "sast", "harness"]
 classifiers = [
   "Development Status :: 4 - Beta",
