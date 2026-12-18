@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "abliterated-tools"
-version = "0.1.1b7"
+version = "0.1.1b8"
 description = "Official verified CLI installer & launcher for abliterated.tools — Agent-First Security Engineering & Autonomous Harness IDE"
 readme = "README.md"
 requires-python = ">=3.9"
