@@ -1207,7 +1207,7 @@ export const ipc = {
       const hasAllow = rules.some((r) => r.enabled && r.mode === "allow");
       const allowed =
         rules.some((r) => r.enabled && r.mode === "allow" && target.includes(r.pattern.replace("*.", ""))) ||
-        (!hasAllow && mandatoryScopeAttestation === false);
+        (!hasAllow && mandatoryScopeAttestation !== true);
       return {
         allowed,
         target,

@@ -116,7 +116,6 @@ export const Titlebar: React.FC = () => {
   const [recentLoading, setRecentLoading] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [switchingWs, setSwitchingWs] = useState(false);
-  const [confirmStopSwarm, setConfirmStopSwarm] = useState(false);
   const mountedRef = useRef(true);
   const focusRafRef = useRef<number | null>(null);
   const pickingFolderRef = useRef(false);
@@ -125,18 +124,6 @@ export const Titlebar: React.FC = () => {
   const workspaceTriggerRef = useRef<HTMLButtonElement>(null);
   const workspaceCloseBtnRef = useRef<HTMLButtonElement>(null);
   const rightPaneToggleBtnRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (activeSwarmCount === 0 && confirmStopSwarm) {
-      setConfirmStopSwarm(false);
-    }
-  }, [activeSwarmCount, confirmStopSwarm]);
-
-  useEffect(() => {
-    if (!confirmStopSwarm) return;
-    const t = setTimeout(() => setConfirmStopSwarm(false), 4500);
-    return () => clearTimeout(t);
-  }, [confirmStopSwarm]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -636,45 +623,21 @@ export const Titlebar: React.FC = () => {
             </button>
           )}
 
-        {/* Contextual 2-Step Stop Swarm Pill — always visible in both Harness & IDE whenever any swarm is active */}
+        {/* Contextual 1-Click Stop Swarm Pill — always visible in both Harness & IDE whenever any swarm is active */}
         {activeSwarmCount > 0 && (
-          confirmStopSwarm ? (
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-              <button
-                type="button"
-                className="pill-btn danger"
-                onClick={() => {
-                  setConfirmStopSwarm(false);
-                  stopAllActiveSwarms();
-                  restoreFocusSafe(() => rightPaneToggleBtnRef.current, { onlyIfDropped: true });
-                }}
-                aria-label={`Confirm stopping ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
-              >
-                <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>Confirm Stop ({activeSwarmCount})</span>
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Cancel stop swarm"
-                title="Cancel"
-                onClick={() => setConfirmStopSwarm(false)}
-              >
-                <X size={10} aria-hidden="true" />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="pill-btn danger"
-              onClick={() => setConfirmStopSwarm(true)}
-              aria-label={`Stop ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
-              title={`Click twice to stop all active swarm lanes (${activeSwarmCount} active)`}
-            >
-              <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>{t("agent.stopSwarm")}</span>
-            </button>
-          )
+          <button
+            type="button"
+            className="pill-btn danger"
+            onClick={() => {
+              stopAllActiveSwarms();
+              restoreFocusSafe(() => rightPaneToggleBtnRef.current, { onlyIfDropped: true });
+            }}
+            aria-label={`Stop ${activeSwarmCount} active swarm${activeSwarmCount === 1 ? "" : "s"}`}
+            title={`Immediately stop all active swarm lanes (${activeSwarmCount} active; lanes stay saved & resumable)`}
+          >
+            <Square size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>{t("agent.stopSwarm")}</span>
+          </button>
         )}
 
         {/* Contextual Tool Approval Pill — hidden completely when 0 pending */}

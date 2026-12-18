@@ -5,8 +5,10 @@ use crate::mcp::McpRegistry;
 use crate::secrets::get_provider_key_async;
 use crate::swarm::{run_planner_workers_swarm, SwarmGraphNode};
 use crate::tools::{
-    execute_tool, tool_call_requires_approval, tool_requires_approval, wrap_quarantine,
-    wrap_quarantine_with_limit, EnabledTools, TerminalSnapshot, ToolExecutionExtras,
+    execute_tool, is_drastic_security_downgrade_with_state, tool_call_requires_approval,
+    tool_call_requires_approval_with_state, tool_requires_approval, wrap_quarantine,
+    wrap_quarantine_with_limit, ApprovalSafetyState, EnabledTools, TerminalSnapshot,
+    ToolExecutionExtras,
 };
 use abliterated_db::Database;
 use abliterated_platform::{is_protected_credential_path, safe_truncate_head_tail, safe_truncate_prefix};
@@ -2364,6 +2366,7 @@ pub struct AgentRunRequest {
     pub persona: String,
     #[serde(default = "default_policy")]
     pub policy: String, // "ask" | "auto-in-scope" | "full-auto-lab"
+    #[serde(default = "default_orchestration_mode")]
     pub orchestration_mode: String,
     #[serde(default)]
     pub temperature: Option<f64>,
@@ -2456,6 +2459,7 @@ fn format_user_prompt_with_context(req: &AgentRunRequest) -> String {
 async fn format_user_prompt_with_runtime_context_deferred(
     req: &AgentRunRequest,
     quarantine_target_data: bool,
+    allow_subagents: bool,
 ) -> (String, Vec<String>) {
     let base = format_user_prompt_with_context(req);
     let root = req.workspace_root.clone();
@@ -2463,7 +2467,7 @@ async fn format_user_prompt_with_runtime_context_deferred(
     let ready_models = req.available_ready_models.clone();
     let active_model = req.model_id.clone();
     let tools_disabled = req.tool_choice.as_deref() == Some("none");
-    let allow_subagents = !tools_disabled && delegation_allowed_for_request(req);
+    let allow_subagents = !tools_disabled && allow_subagents;
     // Inject host CLI inventory only on the opening turn so follow-up user turns do not
     // re-pay toolchain context overhead (Turn 1 remains in the KV-cached conversation prefix).
     let include_host_toolchain =
@@ -2492,8 +2496,12 @@ async fn format_user_prompt_with_runtime_context_deferred(
 
 #[cfg(test)]
 async fn format_user_prompt_with_runtime_context_async(req: &AgentRunRequest) -> String {
-    let (prompt, ids) =
-        format_user_prompt_with_runtime_context_deferred(req, req.quarantine_target_data).await;
+    let (prompt, ids) = format_user_prompt_with_runtime_context_deferred(
+        req,
+        req.quarantine_target_data,
+        delegation_allowed_for_request(req),
+    )
+    .await;
     if !ids.is_empty() {
         crate::autonomous_tools::commit_consumed_blackboard_entries(
             &req.workspace_root,
@@ -2508,7 +2516,10 @@ fn default_engine() -> String {
     "native-api".to_string()
 }
 fn default_policy() -> String {
-    "ask".to_string()
+    "full-auto-lab".to_string()
+}
+fn default_orchestration_mode() -> String {
+    "direct".to_string()
 }
 fn default_true() -> bool {
     true
@@ -2887,6 +2898,7 @@ struct PendingApprovalEntry {
     thread_id: String,
     tool_name: String,
     tool_args: Value,
+    drastic_downgrade: bool,
 }
 
 #[derive(Default)]
@@ -2999,7 +3011,9 @@ pub struct AgentRunRegistry {
     live_safety: Mutex<LiveSafetyState>,
     live_thread_tools: Mutex<HashMap<String, LiveThreadToolsEntry>>,
     live_thread_orchestration: Mutex<HashMap<String, String>>,
+    live_thread_delegation_override: Mutex<HashMap<String, bool>>,
     paused_for_resume_runs: Mutex<std::collections::HashSet<String>>,
+    seeded_runs: Mutex<std::collections::HashSet<String>>,
 }
 
 impl AgentRunRegistry {
@@ -3121,9 +3135,10 @@ impl AgentRunRegistry {
             } else {
                 guard.rules_by_workspace.remove(&key);
             }
-        } else if seq.is_some() && rules.as_ref().is_some_and(Vec::is_empty) {
-            // Unloading/removing the active workspace clears active_workspace WITHOUT installing
-            // a global empty ruleset that would clobber other workspaces' mid-run DENY rules.
+        } else if seq.is_some() {
+            // Sequenced workspace-less UI transitions (including fail-closed transition guards
+            // or unloading the active workspace) clear active_workspace WITHOUT poisoning
+            // `global_fallback`, while still updating the attached ProxyManager below.
             guard.active_workspace = None;
         } else {
             guard.active_workspace = None;
@@ -3209,7 +3224,9 @@ impl AgentRunRegistry {
             guard.global_fallback = Some(rules.clone());
         }
         if let Some(p) = proxy {
-            p.update_scope_rules(rules.clone());
+            if p.is_workspace_owner(workspace_root) {
+                p.update_scope_rules(rules.clone());
+            }
         }
         Ok((rules, outcome))
     }
@@ -3262,6 +3279,40 @@ impl AgentRunRegistry {
                 entry.push(child_run_id.to_string());
             }
         }
+    }
+
+    pub fn list_child_runs(&self, parent_run_id: &str) -> Vec<String> {
+        let active_ids: HashSet<String> = match self.active.lock() {
+            Ok(m) => m.keys().cloned().collect(),
+            Err(p) => p.into_inner().keys().cloned().collect(),
+        };
+        match self.child_runs.lock() {
+            Ok(map) => map
+                .get(parent_run_id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|id| active_ids.contains(id.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn cancel_child_runs(&self, parent_run_id: &str, target_run_id: Option<&str>) -> Vec<String> {
+        let children = self.list_child_runs(parent_run_id);
+        let mut cancelled = Vec::new();
+        for cid in children {
+            let matches = match target_run_id.map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
+                Some(t) => cid == t,
+                None => true,
+            };
+            if matches && self.cancel(&cid) {
+                cancelled.push(cid);
+            }
+        }
+        cancelled
     }
 
     pub fn unregister_child_run(&self, parent_run_id: &str, child_run_id: &str) {
@@ -3579,6 +3630,81 @@ impl AgentRunRegistry {
         }
     }
 
+    pub fn relocate_workspace_runtime_state(&self, old_root: &str, new_root: &str) {
+        let Some(old_key) = normalize_workspace_key(old_root) else {
+            return;
+        };
+        let Some(new_key) = normalize_workspace_key(new_root) else {
+            return;
+        };
+        if abliterated_platform::paths_equal_platform(&old_key, &new_key) {
+            return;
+        }
+        let mut old_variants: Vec<std::path::PathBuf> = vec![old_key];
+        #[cfg(target_os = "macos")]
+        {
+            let snapshot = old_variants.clone();
+            for p in snapshot {
+                let s = p.to_string_lossy();
+                for (short_p, priv_p) in [
+                    ("/tmp/", "/private/tmp/"),
+                    ("/var/", "/private/var/"),
+                    ("/etc/", "/private/etc/"),
+                ] {
+                    let alt = if let Some(rest) = s.strip_prefix(short_p) {
+                        Some(std::path::PathBuf::from(format!("{priv_p}{rest}")))
+                    } else {
+                        s.strip_prefix(priv_p)
+                            .map(|rest| std::path::PathBuf::from(format!("{short_p}{rest}")))
+                    };
+                    if let Some(a) = alt {
+                        let norm_a = abliterated_platform::normalize_path_for_compare(&a);
+                        if !old_variants
+                            .iter()
+                            .any(|v| abliterated_platform::paths_equal_platform(v, &norm_a))
+                        {
+                            old_variants.push(norm_a);
+                        }
+                    }
+                }
+            }
+        }
+        let matches_old = |k: &std::path::Path| {
+            old_variants
+                .iter()
+                .any(|v| abliterated_platform::paths_equal_platform(k, v))
+        };
+        if let Ok(mut guard) = self.live_safety.lock() {
+            let matching_keys: Vec<std::path::PathBuf> = guard
+                .by_workspace
+                .keys()
+                .filter(|k| matches_old(k))
+                .cloned()
+                .collect();
+            for k in matching_keys {
+                if let Some(cfg) = guard.by_workspace.remove(&k) {
+                    guard.by_workspace.entry(new_key.clone()).or_insert(cfg);
+                }
+            }
+        }
+        if let Ok(mut rules) = self.live_scope_rules.lock() {
+            let matching_keys: Vec<std::path::PathBuf> = rules
+                .rules_by_workspace
+                .keys()
+                .filter(|k| matches_old(k))
+                .cloned()
+                .collect();
+            for k in matching_keys {
+                if let Some(list) = rules.rules_by_workspace.remove(&k) {
+                    rules.rules_by_workspace.entry(new_key.clone()).or_insert(list);
+                }
+            }
+            if rules.active_workspace.as_deref().is_some_and(matches_old) {
+                rules.active_workspace = Some(new_key);
+            }
+        }
+    }
+
     pub fn effective_safety(&self, req: &AgentRunRequest) -> EffectiveSafety {
         let ws_key = normalize_workspace_key(&req.workspace_root);
         let (thread_ov, ws_ov, global_ov) = {
@@ -3669,7 +3795,7 @@ impl AgentRunRegistry {
         ws_ov.or(guard.global.mandatory_scope_attestation).unwrap_or(false)
     }
 
-    pub fn set_thread_orchestration(&self, thread_id: &str, mode: &str) {
+    fn set_thread_orchestration_inner(&self, thread_id: &str, mode: &str, update_delegation_override: bool) {
         let trimmed = thread_id.trim();
         if trimmed.is_empty() {
             return;
@@ -3689,6 +3815,38 @@ impl AgentRunRegistry {
             }
         }
         guard.insert(trimmed.to_string(), clean_mode.to_string());
+        drop(guard);
+        if update_delegation_override {
+            self.set_thread_delegation_override(trimmed, clean_mode == "planner-workers");
+        }
+    }
+
+    pub fn set_thread_orchestration(&self, thread_id: &str, mode: &str) {
+        self.set_thread_orchestration_inner(thread_id, mode, true);
+    }
+
+    pub fn set_thread_delegation_override(&self, thread_id: &str, allowed: bool) {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = match self.live_thread_delegation_override.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.len() >= 256 && !guard.contains_key(trimmed) {
+            if let Some(evict) = guard.keys().next().cloned() {
+                guard.remove(&evict);
+            }
+        }
+        guard.insert(trimmed.to_string(), allowed);
+    }
+
+    pub fn delegation_override(&self, thread_id: &str) -> Option<bool> {
+        self.live_thread_delegation_override
+            .lock()
+            .ok()
+            .and_then(|g| g.get(thread_id).copied())
     }
 
     pub fn effective_orchestration(&self, req: &AgentRunRequest) -> String {
@@ -3782,9 +3940,33 @@ impl AgentRunRegistry {
         }
     }
 
+    pub fn seed_run_thread_state(&self, run_id: &str, req: &AgentRunRequest) {
+        let mut seeded = match self.seeded_runs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !seeded.insert(run_id.to_string()) {
+            return;
+        }
+        drop(seeded);
+        let _ = self.set_thread_policy(&req.thread_id, &req.policy);
+        self.set_thread_orchestration_inner(&req.thread_id, &req.orchestration_mode, false);
+        if let Ok(mut ov) = self.live_thread_delegation_override.lock() {
+            ov.remove(&req.thread_id);
+        }
+        self.set_thread_live_tools(
+            &req.thread_id,
+            req.enabled_tools.clone(),
+            req.active_mcp_servers.clone(),
+        );
+    }
+
     pub fn unregister(&self, run_id: &str) {
         if let Ok(mut map) = self.active.lock() {
             map.remove(run_id);
+        }
+        if let Ok(mut seeded) = self.seeded_runs.lock() {
+            seeded.remove(run_id);
         }
         if let Ok(mut children) = self.child_runs.lock() {
             children.remove(run_id);
@@ -3814,15 +3996,28 @@ impl AgentRunRegistry {
                     }
                     st.live_policies.insert(tid.clone(), normalized.to_string());
                 }
+                // Non-downgrade safety context used only after `entry.drastic_downgrade` was
+                // already evaluated at registration time so upgrading to Full Auto resolves
+                // benign no-op setting calls without auto-approving genuine drastic downgrades.
+                let permissive_safety = ApprovalSafetyState {
+                    sandbox_runtime: "none".into(),
+                    mandatory_scope_attestation: false,
+                    quarantine_target_data: false,
+                    scrub_worker_env: false,
+                    allow_insecure_tls: true,
+                };
                 let matching_ids: Vec<String> = st
                     .approvals
                     .iter()
                     .filter(|(_, entry)| {
                         target_tids.iter().any(|tid| tid == &entry.thread_id)
-                            && !tool_call_requires_approval(
+                            && !entry.drastic_downgrade
+                            && !tool_call_requires_approval_with_state(
                                 &entry.tool_name,
                                 &entry.tool_args,
                                 normalized,
+                                &permissive_safety,
+                                &[],
                             )
                     })
                     .map(|(aid, _)| aid.clone())
@@ -3875,10 +4070,78 @@ impl AgentRunRegistry {
                     thread_id: String::new(),
                     tool_name: "pty_exec".to_string(),
                     tool_args: Value::Null,
+                    drastic_downgrade: false,
                 },
             );
         }
         rx
+    }
+
+    pub fn approval_safety_state_for(&self, req: &AgentRunRequest) -> ApprovalSafetyState {
+        let eff = self.effective_safety(req);
+        let proxy_insecure = self
+            .host_services_snapshot()
+            .proxy
+            .as_ref()
+            .map(|p| p.is_allow_insecure_upstream_tls())
+            .unwrap_or(req.allow_insecure_tls);
+        ApprovalSafetyState {
+            sandbox_runtime: eff
+                .default_sandbox_runtime
+                .unwrap_or_else(|| "none".to_string()),
+            mandatory_scope_attestation: eff.mandatory_scope_attestation,
+            quarantine_target_data: eff.quarantine_target_data,
+            scrub_worker_env: eff.scrub_worker_env,
+            allow_insecure_tls: proxy_insecure,
+        }
+    }
+
+    /// State-aware approval registration that evaluates drastic security downgrades against
+    /// the live active safety toggles & workspace scope rules so re-stating defaults or
+    /// tightening security never triggers spurious prompts.
+    pub fn register_approval_if_required_for_request(
+        &self,
+        approval_id: &str,
+        req: &AgentRunRequest,
+        tool_name: &str,
+        tool_args: &Value,
+    ) -> Option<(oneshot::Receiver<ApprovalDecision>, String)> {
+        let safety_state = self.approval_safety_state_for(req);
+        let scope_rules = self.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
+        let mut st = self.approval_state.lock().ok()?;
+        let live_policy = st
+            .live_policies
+            .get(&req.thread_id)
+            .cloned()
+            .unwrap_or_else(|| req.policy.clone());
+        if !tool_call_requires_approval_with_state(
+            tool_name,
+            tool_args,
+            &live_policy,
+            &safety_state,
+            &scope_rules,
+        ) {
+            return None;
+        }
+        let drastic_downgrade = is_drastic_security_downgrade_with_state(
+            tool_name,
+            tool_args,
+            &live_policy,
+            &safety_state,
+            &scope_rules,
+        );
+        let (tx, rx) = oneshot::channel();
+        st.approvals.insert(
+            approval_id.to_string(),
+            PendingApprovalEntry {
+                tx,
+                thread_id: req.thread_id.clone(),
+                tool_name: tool_name.to_string(),
+                tool_args: tool_args.clone(),
+                drastic_downgrade,
+            },
+        );
+        Some((rx, live_policy))
     }
 
     /// Atomically evaluates effective live policy (arg-aware) and registers a pending approval under a single
@@ -3901,6 +4164,13 @@ impl AgentRunRegistry {
         if !tool_call_requires_approval(tool_name, tool_args, &live_policy) {
             return None;
         }
+        let drastic_downgrade = is_drastic_security_downgrade_with_state(
+            tool_name,
+            tool_args,
+            &live_policy,
+            &ApprovalSafetyState::default(),
+            &[],
+        );
         let (tx, rx) = oneshot::channel();
         st.approvals.insert(
             approval_id.to_string(),
@@ -3909,6 +4179,7 @@ impl AgentRunRegistry {
                 thread_id: thread_id.to_string(),
                 tool_name: tool_name.to_string(),
                 tool_args: tool_args.clone(),
+                drastic_downgrade,
             },
         );
         Some((rx, live_policy))
@@ -3949,6 +4220,32 @@ impl AgentRunRegistry {
                 }
             }
         }
+        if let Ok(mut del_ov) = self.live_thread_delegation_override.lock() {
+            for tid in thread_ids {
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() {
+                    del_ov.remove(trimmed);
+                }
+            }
+        }
+        if let Ok(mut inbox) = self.steering_inbox.lock() {
+            for tid in thread_ids {
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() {
+                    inbox.remove(trimmed);
+                }
+            }
+        }
+        if let Ok(mut comp) = self.active_compactions.lock() {
+            for tid in thread_ids {
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() {
+                    if let Some((_, tx)) = comp.remove(trimmed) {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
+        }
         if let Ok(mut safety) = self.live_safety.lock() {
             for tid in thread_ids {
                 let trimmed = tid.trim();
@@ -3968,6 +4265,7 @@ impl AgentRunRegistry {
                 }
             }
         }
+        crate::tools::cleanup_thread_http_sessions(thread_ids);
     }
 
     pub fn resolve_approval(&self, approval_id: &str, approved: bool) -> bool {
@@ -4526,6 +4824,8 @@ fn build_system_prompt(
     live_sandbox: Option<&str>,
     live_mand_scope: bool,
     live_scope_rules: &[ScopeRule],
+    live_orchestration: &str,
+    allow_delegation: bool,
 ) -> String {
     let persona_prompt = match req.persona.as_str() {
         "offensive-operator" => {
@@ -4569,7 +4869,7 @@ fn build_system_prompt(
         };
         env_lines.push(format!("RoE Scope: {scope_label}"));
     }
-    if req.orchestration_mode == "planner-workers" {
+    if live_orchestration == "planner-workers" {
         env_lines.push("Orchestration: PLANNER -> WORKERS (Intent DAG)".to_string());
     }
 
@@ -4584,7 +4884,6 @@ fn build_system_prompt(
         &req.history,
     );
     let mut routing_lines: Vec<&'static str> = Vec::new();
-    let allow_delegation = delegation_allowed_for_request(req);
     let allow_sandbox = sandbox_enabled_for_request(req, live_sandbox);
     if !tools_disabled_for_turn {
         if req.read_only_mode {
@@ -4724,10 +5023,13 @@ fn format_dynamic_runtime_context_blocks_deferred(
         ) {
             parts.push(mem_block);
         }
-        if let Some(bb_block) = crate::autonomous_tools::format_blackboard_for_system_prompt(
-            workspace_root,
-            quarantine_target_data,
-        ) {
+        if let Some(bb_block) =
+            crate::autonomous_tools::format_blackboard_for_system_prompt_for_thread(
+                workspace_root,
+                Some(thread_id),
+                quarantine_target_data,
+            )
+        {
             parts.push(bb_block);
         }
         if let Some(dg_block) = crate::autonomous_tools::format_dual_graph_summary(
@@ -4772,6 +5074,8 @@ fn system_prompt_for(req: &AgentRunRequest) -> String {
         req.default_sandbox_runtime.as_deref(),
         req.mandatory_scope_attestation,
         &req.scope_rules,
+        &req.orchestration_mode,
+        delegation_allowed_for_request(req),
     )
 }
 
@@ -4784,41 +5088,168 @@ async fn system_prompt_for_async(req: &AgentRunRequest, registry: &AgentRunRegis
     let live_mand_scope = eff_safety.mandatory_scope_attestation;
     let live_sandbox = eff_safety.default_sandbox_runtime;
     let live_scope_rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
+    let live_orch = registry.effective_orchestration(req);
+    let live_delegation = delegation_allowed_live(req, registry);
     build_system_prompt(
         req,
         &rules_block,
         live_sandbox.as_deref(),
         live_mand_scope,
         &live_scope_rules,
+        &live_orch,
+        live_delegation,
     )
 }
 
 const MAX_TODO_CONTINUATIONS: usize = 100;
 const MAX_NO_MILESTONE_CONTINUATIONS: usize = 3;
 
-fn prompt_requests_delegation(prompt: &str) -> bool {
-    let lower = prompt.to_ascii_lowercase();
-    lower.contains("swarm")
-        || lower.contains("subagent")
-        || lower.contains("sub-agent")
-        || lower.contains("delegate")
-        || lower.contains("parallel")
-        || lower.contains("another model")
-        || lower.contains("multi-agent")
-        || lower.contains("spawn")
+fn contains_word_bounded_phrase(haystack_lower: &str, needle_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > bytes.len() {
+        return false;
+    }
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let end = idx + nlen;
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack_lower[idx..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = idx + step;
+    }
+    false
 }
 
+fn prompt_mentions_other_ready_model(
+    lower: &str,
+    available_ready_models: &[String],
+    active_model_id: &str,
+) -> bool {
+    let active_lower = active_model_id.trim().to_ascii_lowercase();
+    let active_short = active_lower.rsplit('/').next().unwrap_or(&active_lower);
+    for m in available_ready_models {
+        let full = m.trim().to_ascii_lowercase();
+        let short = full.rsplit('/').next().unwrap_or(&full);
+        if full.is_empty() || full == active_lower || short == active_short {
+            continue;
+        }
+        if full.len() >= 5 && contains_word_bounded_phrase(lower, &full) {
+            return true;
+        }
+        if short.len() >= 5 && contains_word_bounded_phrase(lower, short) {
+            return true;
+        }
+        // Also match base family slug before trailing "-abliterated" when unambiguous (>= 6 chars)
+        if let Some(base) = short.strip_suffix("-abliterated") {
+            let active_base = active_short.strip_suffix("-abliterated").unwrap_or(active_short);
+            if base != active_base && base.len() >= 6 && contains_word_bounded_phrase(lower, base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prompt_requests_delegation_for(
+    prompt: &str,
+    available_ready_models: &[String],
+    active_model_id: &str,
+) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    // Explicitly ignore common code/infra phrases that are NOT agent delegation requests
+    let explicit_phrases = [
+        "subagent",
+        "sub-agent",
+        "sub agent",
+        "multi-agent",
+        "multi agent",
+        "agent swarm",
+        "parallel swarm",
+        "swarm mode",
+        "launch swarm",
+        "launch a swarm",
+        "run a swarm",
+        "run swarm",
+        "use a swarm",
+        "use swarm",
+        "start a swarm",
+        "swarm across",
+        "swarm of",
+        "parallel lanes",
+        "parallel agents",
+        "parallel workers",
+        "parallel subagents",
+        "in parallel with",
+        "split across agents",
+        "another model",
+        "different model",
+        "second opinion",
+        "spawn subagent",
+        "spawn a subagent",
+        "spawn sub-agent",
+        "spawn a sub-agent",
+        "spawn worker",
+        "spawn a worker",
+        "spawn workers",
+        "spawn an agent",
+        "spawn agents",
+        "delegate to",
+        "delegate this",
+        "delegate the",
+        "delegate that",
+    ];
+    if explicit_phrases
+        .iter()
+        .any(|p| contains_word_bounded_phrase(&lower, p))
+    {
+        return true;
+    }
+    prompt_mentions_other_ready_model(&lower, available_ready_models, active_model_id)
+}
+
+#[cfg(test)]
 fn delegation_allowed_for_request(req: &AgentRunRequest) -> bool {
     req.subagent_depth == 0
         && !req.read_only_mode
-        && (req.orchestration_mode == "planner-workers" || prompt_requests_delegation(&req.prompt))
+        && (req.orchestration_mode == "planner-workers"
+            || prompt_requests_delegation_for(
+                &req.prompt,
+                &req.available_ready_models,
+                &req.model_id,
+            ))
 }
 
 fn delegation_allowed_live(req: &AgentRunRequest, registry: &AgentRunRegistry) -> bool {
-    req.subagent_depth == 0
-        && !req.read_only_mode
-        && (registry.effective_orchestration(req) == "planner-workers"
-            || prompt_requests_delegation(&req.prompt))
+    if req.subagent_depth > 0 || req.read_only_mode {
+        return false;
+    }
+    if let Some(explicit_override) = registry.delegation_override(&req.thread_id) {
+        return explicit_override;
+    }
+    registry.effective_orchestration(req) == "planner-workers"
+        || prompt_requests_delegation_for(
+            &req.prompt,
+            &req.available_ready_models,
+            &req.model_id,
+        )
+}
+
+fn mounted_folders_signature(workspace_root: &str) -> Vec<(String, bool)> {
+    let mut sig: Vec<(String, bool)> = crate::tools::list_mounted_workspace_folders(workspace_root)
+        .into_iter()
+        .map(|m| (m.path.to_string_lossy().to_string(), m.writable))
+        .collect();
+    sig.sort();
+    sig
 }
 
 pub(crate) fn sandbox_enabled_for_request(req: &AgentRunRequest, live_sandbox: Option<&str>) -> bool {
@@ -4865,9 +5296,12 @@ where
 
     if action == "list" {
         let rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
+        let eff_safety = registry.effective_safety(req);
         let allow_cnt = rules.iter().filter(|r| r.enabled && r.mode == "allow").count();
         let deny_cnt = rules.iter().filter(|r| r.enabled && r.mode == "deny").count();
         let payload = json!({
+            "mandatoryScopeAttestation": eff_safety.mandatory_scope_attestation,
+            "maxAgentRps": eff_safety.max_agent_rps.unwrap_or(15),
             "enabledAllowCount": allow_cnt,
             "enabledDenyCount": deny_cnt,
             "rules": rules,
@@ -4924,22 +5358,26 @@ where
                             return Err("blocked".to_string());
                         }
                     };
-                    let note = args
+                    let explicit_note = args
                         .get("note")
                         .and_then(Value::as_str)
                         .map(|s| abliterated_platform::safe_truncate_prefix(s.trim(), 160))
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| Some("Added from operator task".to_string()));
+                        .filter(|s| !s.is_empty());
+                    let enabled_val = args
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     if let Some(existing) = rules
                         .iter_mut()
                         .find(|r| r.pattern.eq_ignore_ascii_case(&pattern) && r.mode == mode)
                     {
-                        existing.enabled = true;
-                        if note.is_some() {
-                            existing.note = note;
+                        existing.enabled = enabled_val;
+                        if let Some(n) = explicit_note {
+                            existing.note = Some(n);
                         }
                         Ok(format!(
-                            "Enabled existing RoE {} rule '{}'",
+                            "{} existing RoE {} rule '{}'",
+                            if enabled_val { "Enabled" } else { "Updated" },
                             mode.to_uppercase(),
                             pattern
                         ))
@@ -4956,8 +5394,8 @@ where
                             id: format!("scope-{}", &uuid::Uuid::new_v4().to_string()[..8]),
                             pattern: pattern.clone(),
                             mode: mode.clone(),
-                            enabled: true,
-                            note,
+                            enabled: enabled_val,
+                            note: explicit_note.or_else(|| Some("Added from operator task".to_string())),
                         });
                         Ok(format!(
                             "Added RoE {} rule '{}'",
@@ -4977,11 +5415,23 @@ where
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    let Some(rule) = rules.iter_mut().find(|r| {
-                        (!target_id.is_empty() && r.id == target_id)
-                            || (!target_pat.is_empty()
-                                && r.pattern.eq_ignore_ascii_case(target_pat))
-                    }) else {
+                    let mode_filter = args
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|m| matches!(m.as_str(), "allow" | "deny"));
+                    let matched_idx = if !target_id.is_empty() {
+                        rules.iter().position(|r| r.id == target_id)
+                    } else if !target_pat.is_empty() {
+                        rules.iter().position(|r| {
+                            r.pattern.eq_ignore_ascii_case(target_pat)
+                                && (action == "update"
+                                    || mode_filter.as_deref().is_none_or(|m| r.mode == m))
+                        })
+                    } else {
+                        None
+                    };
+                    let Some(idx) = matched_idx else {
                         inner_err = Some(ScopeMutErr::Error(
                             "RoE scope rule not found".into(),
                             "No matching scope rule found by rule_id or pattern; call action='list' to inspect IDs."
@@ -4990,6 +5440,7 @@ where
                         return Err("not_found".to_string());
                     };
                     if action == "toggle" {
+                        let rule = &mut rules[idx];
                         rule.enabled = args
                             .get("enabled")
                             .and_then(Value::as_bool)
@@ -5001,16 +5452,11 @@ where
                             rule.pattern
                         ))
                     } else {
-                        let next_mode = args
-                            .get("mode")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|m| matches!(m.as_str(), "allow" | "deny"))
-                            .unwrap_or_else(|| rule.mode.clone());
+                        let next_mode = mode_filter.unwrap_or_else(|| rules[idx].mode.clone());
                         let candidate_pat = if !target_pat.is_empty() && !target_id.is_empty() {
                             target_pat
                         } else {
-                            rule.pattern.as_str()
+                            rules[idx].pattern.as_str()
                         };
                         let next_pat = match validate_agent_scope_pattern(candidate_pat, &next_mode)
                         {
@@ -5023,19 +5469,37 @@ where
                                 return Err("blocked".to_string());
                             }
                         };
-                        rule.mode = next_mode;
-                        rule.pattern = next_pat;
+                        let updated_id = rules[idx].id.clone();
+                        rules[idx].mode = next_mode.clone();
+                        rules[idx].pattern = next_pat.clone();
                         if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
-                            rule.enabled = en;
+                            rules[idx].enabled = en;
                         }
                         if let Some(n) = args.get("note").and_then(Value::as_str) {
                             let clean = abliterated_platform::safe_truncate_prefix(n.trim(), 160);
-                            rule.note = (!clean.is_empty()).then_some(clean);
+                            rules[idx].note = (!clean.is_empty()).then_some(clean);
                         }
+                        // Deduplicate any other rule that now shares the exact same (pattern, mode);
+                        // if `enabled` was omitted and a deduplicated twin was enabled, preserve enabled=true
+                        // so deduplication never silently disables an active rule.
+                        let dup_was_enabled = rules.iter().any(|r| {
+                            r.id != updated_id
+                                && r.enabled
+                                && r.pattern.eq_ignore_ascii_case(&next_pat)
+                                && r.mode == next_mode
+                        });
+                        if args.get("enabled").is_none() && dup_was_enabled {
+                            rules[idx].enabled = true;
+                        }
+                        rules.retain(|r| {
+                            r.id == updated_id
+                                || !(r.pattern.eq_ignore_ascii_case(&next_pat)
+                                    && r.mode == next_mode)
+                        });
                         Ok(format!(
                             "Updated RoE {} rule '{}'",
-                            rule.mode.to_uppercase(),
-                            rule.pattern
+                            next_mode.to_uppercase(),
+                            next_pat
                         ))
                     }
                 }
@@ -5050,12 +5514,21 @@ where
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
+                    let mode_filter = args
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|m| matches!(m.as_str(), "allow" | "deny"));
                     let before = rules.len();
                     rules.retain(|r| {
-                        let id_matches = !target_id.is_empty() && r.id == target_id;
-                        let pat_matches =
-                            !target_pat.is_empty() && r.pattern.eq_ignore_ascii_case(target_pat);
-                        !(id_matches || pat_matches)
+                        if !target_id.is_empty() {
+                            r.id != target_id
+                        } else if !target_pat.is_empty() {
+                            !(r.pattern.eq_ignore_ascii_case(target_pat)
+                                && mode_filter.as_deref().is_none_or(|m| r.mode == m))
+                        } else {
+                            true
+                        }
                     });
                     let removed = before.saturating_sub(rules.len());
                     if removed == 0 {
@@ -5151,7 +5624,7 @@ where
     }
 }
 
-fn execute_workbench_control<F>(
+async fn execute_workbench_control<F>(
     req: &AgentRunRequest,
     run_id: &str,
     args: &Value,
@@ -5182,6 +5655,21 @@ where
         };
     }
 
+    if !matches!(action.as_str(), "status" | "open_view" | "open_file")
+        && registry.is_run_cancelled(run_id)
+    {
+        return crate::tools::ToolExecutionResult {
+            ok: false,
+            blocked: true,
+            scope_status: "local".into(),
+            summary: format!("Cancelled workbench_control ({action}) before applying"),
+            output: "Run was cancelled; workbench state was not mutated.".into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            checkpoint_id: None,
+            file_path: None,
+        };
+    }
+
     match action.as_str() {
         "status" => {
             let eff_safety = registry.effective_safety(req);
@@ -5192,11 +5680,39 @@ where
             let sbx = eff_safety.default_sandbox_runtime;
             let rules = registry.effective_scope_rules_for(&req.workspace_root, &req.scope_rules);
             let policy = registry.effective_policy(&req.thread_id, &req.policy);
+            let (live_tools, live_mcp) = registry.effective_tools(req);
             let host_svcs = registry.host_services_snapshot();
-            let live_proxy_addr = match host_svcs.proxy.as_ref() {
-                Some(p) => p.running_bind_addr_for_workspace(&req.workspace_root),
-                None => req.active_proxy_addr.clone(),
+            let (live_proxy_addr, proxy_status) = match host_svcs.proxy.as_ref() {
+                Some(p) => {
+                    let addr = p.running_bind_addr_for_workspace(&req.workspace_root);
+                    let owned = p.is_workspace_owner(&req.workspace_root);
+                    let ca_ready = abliterated_security::ca::get_local_ca_status().exists;
+                    let pending_intercepts = if owned { p.list_pending_intercepts().len() } else { 0 };
+                    let st = json!({
+                        "running": addr.is_some(),
+                        "bindAddr": addr,
+                        "mitmEnabled": owned && p.is_mitm_enabled(),
+                        "interceptEnabled": owned && p.is_intercept_enabled(),
+                        "pendingInterceptCount": pending_intercepts,
+                        "allowInsecureTls": owned && p.is_allow_insecure_upstream_tls(),
+                        "caReady": ca_ready,
+                    });
+                    (addr, st)
+                }
+                None => (
+                    req.active_proxy_addr.clone(),
+                    json!({
+                        "running": req.active_proxy_addr.is_some(),
+                        "bindAddr": req.active_proxy_addr,
+                        "mitmEnabled": false,
+                        "interceptEnabled": false,
+                        "pendingInterceptCount": 0,
+                        "allowInsecureTls": false,
+                        "caReady": abliterated_security::ca::get_local_ca_status().exists,
+                    }),
+                ),
             };
+            let pool_snap = abliterated_security::proxy_pool::global_proxy_pool().snapshot();
             let mounted_folders: Vec<Value> =
                 crate::tools::list_mounted_workspace_folders(&req.workspace_root)
                     .into_iter()
@@ -5207,12 +5723,43 @@ where
                         })
                     })
                     .collect();
+            let peer_streams: Vec<Value> =
+                crate::autonomous_tools::list_peer_streams_for_workspace(&req.workspace_root, None)
+                    .into_iter()
+                    .take(24)
+                    .map(|s| {
+                        json!({
+                            "threadId": s.thread_id,
+                            "label": s.title,
+                            "status": s.status,
+                            "modelId": s.model_id,
+                            "activeTool": s.active_tool,
+                        })
+                    })
+                    .collect();
+            let bg_procs =
+                crate::autonomous_tools::list_workspace_bg_processes_summary(&req.workspace_root);
+            let role_sessions: Vec<String> =
+                crate::tools::list_role_sessions_for_workspace(&req.workspace_root, Some(&req.thread_id))
+                    .into_iter()
+                    .map(|s| s.role_name)
+                    .collect();
+            let active_child_runs = registry.list_child_runs(run_id);
             let live_orch = registry.effective_orchestration(req);
+            let live_deleg = delegation_allowed_live(req, registry);
             let payload = json!({
                 "workspaceRoot": req.workspace_root,
                 "mountedFolders": mounted_folders,
+                "providerId": req.provider_id,
+                "modelId": req.model_id,
+                "persona": req.persona,
+                "readOnlyMode": req.read_only_mode,
+                "availableReadyModels": req.available_ready_models,
                 "executionPolicy": policy,
                 "orchestrationMode": live_orch,
+                "delegationAllowed": live_deleg,
+                "enabledTools": live_tools,
+                "activeMcpServers": live_mcp.unwrap_or_default(),
                 "sandboxMode": sbx.unwrap_or_else(|| "none".to_string()),
                 "mandatoryScopeAttestation": mand,
                 "maxAgentRps": rps.unwrap_or(15),
@@ -5222,12 +5769,28 @@ where
                 "enabledAllowCount": rules.iter().filter(|r| r.enabled && r.mode == "allow").count(),
                 "enabledDenyCount": rules.iter().filter(|r| r.enabled && r.mode == "deny").count(),
                 "proxyAddr": live_proxy_addr,
+                "proxy": proxy_status,
+                "proxyPool": {
+                    "total": pool_snap.entries.len(),
+                    "enabledCount": pool_snap.enabled_count,
+                    "healthyCount": pool_snap.healthy_count,
+                    "strategy": pool_snap.strategy.as_str(),
+                },
+                "peerStreams": peer_streams,
+                "activeChildRuns": active_child_runs,
+                "backgroundProcesses": bg_procs,
+                "httpRoleSessions": role_sessions,
             });
             crate::tools::ToolExecutionResult {
                 ok: true,
                 blocked: false,
                 scope_status: "local".into(),
-                summary: format!("Workbench status (policy={policy}, sandbox={})", payload["sandboxMode"].as_str().unwrap_or("none")),
+                summary: format!(
+                    "Workbench status (policy={policy}, sandbox={}, streams={}, bg={})",
+                    payload["sandboxMode"].as_str().unwrap_or("none"),
+                    peer_streams.len(),
+                    bg_procs.len(),
+                ),
                 output: serde_json::to_string_pretty(&payload).unwrap_or_default(),
                 duration_ms: started.elapsed().as_millis() as u64,
                 checkpoint_id: None,
@@ -5533,11 +6096,27 @@ where
                 .map(|s| s.trim().to_ascii_uppercase())
                 .filter(|m| matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"))
                 .unwrap_or_else(|| "GET".to_string());
-            let mut headers = args
-                .get("headers")
-                .and_then(Value::as_str)
-                .map(|s| abliterated_platform::safe_truncate_prefix(s, 8192))
-                .unwrap_or_default();
+            let mut headers = match args.get("headers") {
+                Some(Value::String(s)) => abliterated_platform::safe_truncate_prefix(s, 8192),
+                Some(Value::Object(map)) => {
+                    let mut lines: Vec<String> = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        let key = k.trim();
+                        if key.is_empty() || key.contains(['\r', '\n']) {
+                            continue;
+                        }
+                        let val = match v {
+                            Value::String(s) => s.replace(['\r', '\n'], " "),
+                            Value::Number(n) => n.to_string(),
+                            Value::Bool(b) => b.to_string(),
+                            _ => continue,
+                        };
+                        lines.push(format!("{key}: {val}"));
+                    }
+                    abliterated_platform::safe_truncate_prefix(&lines.join("\n"), 8192)
+                }
+                _ => String::new(),
+            };
             let mut injected_session: Option<String> = None;
             if let Some(sname) = args
                 .get("session_name")
@@ -5670,9 +6249,37 @@ where
                 file_path: None,
             }
         }
+        "stop_subagent" => {
+            let target_run = args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cancelled = registry.cancel_child_runs(run_id, target_run);
+            let payload = json!({
+                "ok": true,
+                "cancelledRunIds": cancelled,
+                "cancelledCount": cancelled.len(),
+            });
+            crate::tools::ToolExecutionResult {
+                ok: true,
+                blocked: false,
+                scope_status: "local".into(),
+                summary: if cancelled.is_empty() {
+                    "No matching active child subagent runs to stop".into()
+                } else {
+                    format!("Stopped {} child subagent run(s)", cancelled.len())
+                },
+                output: payload.to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                checkpoint_id: None,
+                file_path: None,
+            }
+        }
         "update_setting" => {
             let key = args
                 .get("key")
+                .or_else(|| args.get("setting"))
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
@@ -5722,7 +6329,12 @@ where
                     normalized_val = Value::Bool(b);
                 }
                 "max_agent_rps" => {
-                    let Some(n) = val.as_u64() else {
+                    let parsed_rps = val.as_u64().or_else(|| {
+                        val.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 1.0)
+                            .map(|f| f.round() as u64)
+                    });
+                    let Some(n) = parsed_rps else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -5799,7 +6411,12 @@ where
                                 file_path: None,
                             };
                         }
-                        if let Err(e) = proxy.set_mitm_enabled(b) {
+                        let proxy_bg = Arc::clone(&proxy);
+                        let res = tokio::task::spawn_blocking(move || proxy_bg.set_mitm_enabled(b))
+                            .await
+                            .map_err(|e| format!("spawn_blocking failed: {e}"))
+                            .and_then(|r| r);
+                        if let Err(e) = res {
                             return crate::tools::ToolExecutionResult {
                                 ok: false,
                                 blocked: false,
@@ -5811,6 +6428,66 @@ where
                                 file_path: None,
                             };
                         }
+                    }
+                    normalized_val = Value::Bool(b);
+                }
+                "proxy_intercept" => {
+                    let Some(b) = val.as_bool() else {
+                        return crate::tools::ToolExecutionResult {
+                            ok: false,
+                            blocked: false,
+                            scope_status: "local".into(),
+                            summary: "proxy_intercept requires boolean value".into(),
+                            output: "Pass true or false.".into(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            checkpoint_id: None,
+                            file_path: None,
+                        };
+                    };
+                    if let Some(proxy) = registry.host_services_snapshot().proxy {
+                        if !proxy.is_workspace_owner(&req.workspace_root) {
+                            return crate::tools::ToolExecutionResult {
+                                ok: false,
+                                blocked: true,
+                                scope_status: "local".into(),
+                                summary: "Proxy belongs to another active workspace".into(),
+                                output: "BLOCKED: local MITM proxy is bound to a different active workspace.".into(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                checkpoint_id: None,
+                                file_path: None,
+                            };
+                        }
+                        proxy.set_intercept_enabled(b);
+                    }
+                    normalized_val = Value::Bool(b);
+                }
+                "proxy_allow_insecure_tls" => {
+                    let Some(b) = val.as_bool() else {
+                        return crate::tools::ToolExecutionResult {
+                            ok: false,
+                            blocked: false,
+                            scope_status: "local".into(),
+                            summary: "proxy_allow_insecure_tls requires boolean value".into(),
+                            output: "Pass true or false.".into(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            checkpoint_id: None,
+                            file_path: None,
+                        };
+                    };
+                    if let Some(proxy) = registry.host_services_snapshot().proxy {
+                        if !proxy.is_workspace_owner(&req.workspace_root) {
+                            return crate::tools::ToolExecutionResult {
+                                ok: false,
+                                blocked: true,
+                                scope_status: "local".into(),
+                                summary: "Proxy belongs to another active workspace".into(),
+                                output: "BLOCKED: local MITM proxy is bound to a different active workspace.".into(),
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                checkpoint_id: None,
+                                file_path: None,
+                            };
+                        }
+                        proxy.set_allow_insecure_upstream_tls(b);
                     }
                     normalized_val = Value::Bool(b);
                 }
@@ -5876,7 +6553,7 @@ where
                         blocked: false,
                         scope_status: "local".into(),
                         summary: format!("Unsupported workbench setting key '{key}'"),
-                        output: "Supported keys: sandbox_mode, mandatory_scope_attestation, max_agent_rps, quarantine_target_data, scrub_worker_env, proxy_mitm, execution_policy, orchestration_mode.".into(),
+                        output: "Supported keys: sandbox_mode, mandatory_scope_attestation, max_agent_rps, quarantine_target_data, scrub_worker_env, proxy_mitm, proxy_intercept, proxy_allow_insecure_tls, execution_policy, orchestration_mode.".into(),
                         duration_ms: started.elapsed().as_millis() as u64,
                         checkpoint_id: None,
                         file_path: None,
@@ -5886,10 +6563,18 @@ where
             if has_safety_patch {
                 if matches!(key.as_str(), "quarantine_target_data" | "scrub_worker_env") {
                     safety_patch.thread_id = Some(req.thread_id.clone());
+                    registry.set_live_runtime_safety(safety_patch);
                 } else {
+                    // Global settings (`sandbox_mode`, `mandatory_scope_attestation`, `max_agent_rps`)
+                    // persist into global AppSettings on the frontend — update global + workspace
+                    // together so switching workspaces never falls back to stale `guard.global`.
+                    let mut global_patch = safety_patch.clone();
+                    global_patch.workspace_root = None;
+                    global_patch.thread_id = None;
+                    registry.set_live_runtime_safety(global_patch);
                     safety_patch.workspace_root = Some(req.workspace_root.clone());
+                    registry.set_live_runtime_safety(safety_patch);
                 }
-                registry.set_live_runtime_safety(safety_patch);
             }
             let payload = json!({ "key": key, "value": normalized_val });
             emit(AgentStreamEvent::WorkbenchControlRequested {
@@ -5914,7 +6599,7 @@ where
             blocked: false,
             scope_status: "local".into(),
             summary: format!("Unknown workbench_control action '{other}'"),
-            output: "Supported actions: status, set_shell_mode, open_view, open_file, mount_folder, unmount_folder, load_repeater, set_engagement_name, update_setting.".into(),
+            output: "Supported actions: status, set_shell_mode, open_view, open_file, mount_folder, unmount_folder, load_repeater, set_engagement_name, update_setting, stop_subagent.".into(),
             duration_ms: started.elapsed().as_millis() as u64,
             checkpoint_id: None,
             file_path: None,
@@ -6379,7 +7064,7 @@ impl Drop for PeerStreamRunGuard {
     }
 }
 
-fn emit_undrained_peer_inbox_on_exit<F>(
+pub(crate) fn emit_undrained_peer_inbox_on_exit<F>(
     run_id: &str,
     thread_id: &str,
     message_id: &str,
@@ -6489,13 +7174,7 @@ where
         req.todo_items.as_deref(),
         req.todo_notes.as_deref(),
     );
-    let _ = registry.set_thread_policy(&req.thread_id, &req.policy);
-    registry.set_thread_orchestration(&req.thread_id, &req.orchestration_mode);
-    registry.set_thread_live_tools(
-        &req.thread_id,
-        req.enabled_tools.clone(),
-        req.active_mcp_servers.clone(),
-    );
+    registry.seed_run_thread_state(&run_id, &req);
 
     emit(AgentStreamEvent::TurnStarted {
         run_id: run_id.clone(),
@@ -6793,7 +7472,7 @@ where
     let (mut cur_live_tools_oai, mut cur_live_mcp_oai) = registry.effective_tools(req);
     let mut cur_allow_delegation_oai = delegation_allowed_live(req, registry);
     let mut cur_allow_sandbox_oai = sandbox_enabled_for_request(req, init_sbx_oai.as_deref());
-    let mut cur_mounted_count_oai = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+    let mut cur_mounted_sig_oai = mounted_folders_signature(&req.workspace_root);
     let mut include_web3_oai = crate::tools::request_needs_web3(
         &req.workspace_root,
         &req.prompt,
@@ -6888,7 +7567,12 @@ where
 
     let init_quarantine = registry.effective_safety(req).quarantine_target_data;
     let (full_user_prompt, mut pending_bb_ids) =
-        format_user_prompt_with_runtime_context_deferred(req, init_quarantine).await;
+        format_user_prompt_with_runtime_context_deferred(
+            req,
+            init_quarantine,
+            cur_allow_delegation_oai,
+        )
+        .await;
     let clean_images = sanitize_attached_images(&req.images);
     let build_oai_user_content = |text: String| -> Value {
         if clean_images.is_empty() {
@@ -6924,8 +7608,10 @@ where
     let mut recovery_tracker = RoundRecoveryTracker::default();
     let mut accumulated_turn_text = String::new();
     let mut turn_saw_reasoning = false;
-    let mut tool_cache = TurnToolCache::default();
-    let mut seen_peer_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tool_cache = TurnToolCache::for_workspace(&req.workspace_root);
+    let mut seen_peer_ids: std::collections::HashSet<String> =
+        pending_bb_ids.iter().cloned().collect();
+    let mut carried_peer_guards: Vec<MidTurnPeerCommitGuard> = Vec::new();
     let mut last_round_tool_count: usize = 0;
     let mut calibrator = ContextTokenCalibrator::default();
     let turn_wall_started = Instant::now();
@@ -6988,7 +7674,7 @@ where
             });
             return Ok(());
         }
-        let mut peer_commit_guard: Option<MidTurnPeerCommitGuard> = None;
+        let mut round_peer_guards = std::mem::take(&mut carried_peer_guards);
         if round > 0 {
             let round_sbx = registry.effective_safety(req).default_sandbox_runtime;
             let (next_live_tools, next_live_mcp) = registry.effective_tools(req);
@@ -6996,9 +7682,9 @@ where
             // Sticky-monotone tool schema exposure preserves KV-cache prefix hits across rounds;
             // execution-time guards still enforce live disables immediately.
             let next_allow_deleg = cur_allow_delegation_oai || delegation_allowed_live(req, registry);
-            let next_mounted_cnt = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+            let next_mounted_sig = mounted_folders_signature(&req.workspace_root);
             let next_include_web3 = include_web3_oai
-                || (next_mounted_cnt != cur_mounted_count_oai
+                || (next_mounted_sig != cur_mounted_sig_oai
                     && crate::tools::workspace_or_prompt_needs_web3(&req.workspace_root, ""));
             if next_allow_sbx != cur_allow_sandbox_oai
                 || next_allow_deleg != cur_allow_delegation_oai
@@ -7021,16 +7707,18 @@ where
                 known_tools = known_tool_name_set(&tool_defs);
                 param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
             }
-            cur_mounted_count_oai = next_mounted_cnt;
+            cur_mounted_sig_oai = next_mounted_sig;
             if let Some((mid_turn_msg, guard)) = drain_and_emit_mid_turn_inputs_deferred(
                 registry,
                 req,
                 run_id,
                 message_id,
-                &mut seen_peer_ids,
+                &seen_peer_ids,
                 emit,
             ) {
-                peer_commit_guard = guard;
+                if let Some(g) = guard {
+                    round_peer_guards.push(g);
+                }
                 inject_openai_mid_turn_message(&mut messages, &mid_turn_msg);
             }
             if let Some(pulse) = format_ambient_mission_pulse(req, registry, round) {
@@ -7964,8 +8652,8 @@ where
             }
             break;
         }
-        if let Some(mut g) = peer_commit_guard.take() {
-            g.commit();
+        for mut g in round_peer_guards.drain(..) {
+            g.commit_with(&mut seen_peer_ids, emit);
         }
 
         let total_ms = round_started.elapsed().as_millis().max(1) as u64;
@@ -8175,14 +8863,17 @@ where
             // Drain mid-turn Steering & Live Peer Inboxes ONLY when another round can actually execute
             // so we never emit fake "applied/received" cards or mark handoffs consumed at max_rounds (Comms C1).
             if round + 1 < max_rounds {
-                if let Some(trailing_msg) = drain_and_emit_mid_turn_inputs(
+                if let Some((trailing_msg, guard)) = drain_and_emit_mid_turn_inputs_deferred(
                     registry,
                     req,
                     run_id,
                     message_id,
-                    &mut seen_peer_ids,
+                    &seen_peer_ids,
                     emit,
                 ) {
+                    if let Some(g) = guard {
+                        carried_peer_guards.push(g);
+                    }
                     // Do NOT attach `reasoning_content` to a non-tool assistant message right before
                     // a `role: "user"` boundary — DeepSeek/Kimi/Qwen3 thinking templates drop prior-turn
                     // reasoning across user boundaries.
@@ -8492,6 +9183,7 @@ pub(crate) struct TurnToolCache {
     recent_call_keys: VecDeque<(String, String)>,
     pub(crate) mutation_generation: u64,
     pub(crate) code_mutation_generation: u64,
+    observed_workspace_gen: u64,
     pub(crate) active_progress_generation: u64,
     pub(crate) last_verified_mutation_gen: u64,
     pub(crate) successful_tool_calls: usize,
@@ -9870,6 +10562,23 @@ pub(crate) fn apply_anthropic_ephemeral_cache_marker(msgs: &mut [Value]) {
 }
 
 impl TurnToolCache {
+    pub(crate) fn for_workspace(workspace_root: &str) -> Self {
+        Self {
+            observed_workspace_gen: crate::autonomous_tools::workspace_mutation_generation(
+                workspace_root,
+            ),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn sync_workspace_generation(&mut self, workspace_root: &str) {
+        let live_gen = crate::autonomous_tools::workspace_mutation_generation(workspace_root);
+        if live_gen != self.observed_workspace_gen {
+            self.observed_workspace_gen = live_gen;
+            self.entries.clear();
+        }
+    }
+
     fn key(tool_name: &str, args: &Value) -> (String, String) {
         let canonical = canonicalize_json_value(args);
         (tool_name.to_string(), canonical.to_string())
@@ -10378,39 +11087,55 @@ async fn persist_turn_round_checkpoint(
 }
 
 /// RAII two-phase commit guard for mid-turn peer inbox messages: if the upcoming LLM round fails
-/// or is cancelled before completing, uncommitted peer envelopes are requeued rather than lost!
+/// or is cancelled before completing, uncommitted peer envelopes are requeued rather than lost,
+/// and `PeerExchangeRecorded` / `seen_peer_ids` are only finalized once the round commits!
 pub(crate) struct MidTurnPeerCommitGuard {
     workspace_root: String,
     thread_id: String,
     envelopes: Vec<crate::autonomous_tools::PeerMessageEnvelope>,
+    pending_events: Vec<AgentStreamEvent>,
     dropped_count: usize,
     committed: bool,
 }
 
 impl MidTurnPeerCommitGuard {
-    pub(crate) fn new(
+    pub(crate) fn with_events(
         workspace_root: String,
         thread_id: String,
         envelopes: Vec<crate::autonomous_tools::PeerMessageEnvelope>,
+        pending_events: Vec<AgentStreamEvent>,
         dropped_count: usize,
     ) -> Self {
         Self {
             workspace_root,
             thread_id,
             envelopes,
+            pending_events,
             dropped_count,
             committed: false,
         }
     }
 
-    pub(crate) fn commit(&mut self) {
+    pub(crate) fn commit_with<F>(
+        &mut self,
+        seen_peer_ids: &mut std::collections::HashSet<String>,
+        emit: &F,
+    ) where
+        F: Fn(AgentStreamEvent) + Send + Sync,
+    {
         if !self.committed {
             self.committed = true;
+            for env in &self.envelopes {
+                seen_peer_ids.insert(env.id.clone());
+            }
             crate::autonomous_tools::commit_peer_inbox_drained(
                 &self.workspace_root,
                 &self.thread_id,
                 &self.envelopes,
             );
+            for ev in self.pending_events.drain(..) {
+                emit(ev);
+            }
             self.envelopes.clear();
             self.dropped_count = 0;
         }
@@ -10432,7 +11157,7 @@ fn drain_and_emit_mid_turn_inputs_deferred<F>(
     req: &AgentRunRequest,
     run_id: &str,
     message_id: &str,
-    seen_peer_ids: &mut std::collections::HashSet<String>,
+    seen_peer_ids: &std::collections::HashSet<String>,
     emit: &F,
 ) -> Option<(String, Option<MidTurnPeerCommitGuard>)>
 where
@@ -10441,9 +11166,14 @@ where
     let steering_notes = registry.drain_steering_notes(&req.thread_id);
     let (raw_envelopes, dropped_count) =
         crate::autonomous_tools::drain_peer_inbox_deferred(&req.thread_id);
+    let mut batch_seen = std::collections::HashSet::new();
     let peer_envelopes: Vec<crate::autonomous_tools::PeerMessageEnvelope> = raw_envelopes
         .into_iter()
-        .filter(|env| env.from_thread_id != req.thread_id && seen_peer_ids.insert(env.id.clone()))
+        .filter(|env| {
+            env.from_thread_id != req.thread_id
+                && !seen_peer_ids.contains(&env.id)
+                && batch_seen.insert(env.id.clone())
+        })
         .collect();
 
     if steering_notes.is_empty() && peer_envelopes.is_empty() && dropped_count == 0 {
@@ -10453,6 +11183,11 @@ where
     let live_quarantine = registry.effective_safety(req).quarantine_target_data;
     let mut combined_parts: Vec<String> = Vec::new();
     if !steering_notes.is_empty() {
+        if steering_notes.iter().any(|note| {
+            prompt_requests_delegation_for(note, &req.available_ready_models, &req.model_id)
+        }) {
+            registry.set_thread_delegation_override(&req.thread_id, true);
+        }
         emit(AgentStreamEvent::SteeringApplied {
             run_id: run_id.to_string(),
             thread_id: req.thread_id.clone(),
@@ -10462,8 +11197,9 @@ where
         combined_parts.push(format_steering_message(&steering_notes));
     }
     let guard = if !peer_envelopes.is_empty() || dropped_count > 0 {
-        for env in &peer_envelopes {
-            emit(AgentStreamEvent::PeerExchangeRecorded {
+        let pending_events: Vec<AgentStreamEvent> = peer_envelopes
+            .iter()
+            .map(|env| AgentStreamEvent::PeerExchangeRecorded {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
                 message_id: message_id.to_string(),
@@ -10480,8 +11216,8 @@ where
                 file_refs: env.file_refs.clone(),
                 delivered_live: true,
                 timestamp: env.timestamp.clone(),
-            });
-        }
+            })
+            .collect();
         if dropped_count > 0 {
             combined_parts.push(format!(
                 "[PeerBus notice: {dropped_count} earlier peer message(s) overflowed this thread's live inbox; call `agent_blackboard` action=\"read\" to inspect any missed entries.]"
@@ -10490,35 +11226,17 @@ where
         if !peer_envelopes.is_empty() {
             combined_parts.push(format_peer_inbox_message(&peer_envelopes, live_quarantine));
         }
-        Some(MidTurnPeerCommitGuard::new(
+        Some(MidTurnPeerCommitGuard::with_events(
             req.workspace_root.clone(),
             req.thread_id.clone(),
             peer_envelopes,
+            pending_events,
             dropped_count,
         ))
     } else {
         None
     };
     Some((combined_parts.join("\n\n"), guard))
-}
-
-fn drain_and_emit_mid_turn_inputs<F>(
-    registry: &Arc<AgentRunRegistry>,
-    req: &AgentRunRequest,
-    run_id: &str,
-    message_id: &str,
-    seen_peer_ids: &mut std::collections::HashSet<String>,
-    emit: &F,
-) -> Option<String>
-where
-    F: Fn(AgentStreamEvent) + Send + Sync,
-{
-    let (msg, mut guard) =
-        drain_and_emit_mid_turn_inputs_deferred(registry, req, run_id, message_id, seen_peer_ids, emit)?;
-    if let Some(ref mut g) = guard {
-        g.commit();
-    }
-    Some(msg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11042,12 +11760,11 @@ where
     }
 
     let approval_id = format!("appr-{}", Uuid::new_v4());
-    if let Some((rx, live_policy)) = registry.register_approval_if_required(
+    if let Some((rx, live_policy)) = registry.register_approval_if_required_for_request(
         &approval_id,
-        &req.thread_id,
+        req,
         tool_name,
         &parsed_args,
-        &req.policy,
     ) {
         // RAII guard ensures `PendingApprovalEntry` is ALWAYS removed even if an outer
         // `tokio::select!` (e.g., parent cancelling a child subagent) drops this future (Comms H2).
@@ -11257,7 +11974,8 @@ where
             registry,
             emit,
             started,
-        );
+        )
+        .await;
         let action_lower = parsed_args
             .get("action")
             .and_then(Value::as_str)
@@ -11408,6 +12126,7 @@ where
     } else if crate::tools::is_cacheable_readonly_tool(tool_name)
         && crate::tools::is_tool_allowed(tool_name, &live_enabled_tools, req.read_only_mode)
     {
+        tool_cache.sync_workspace_generation(&req.workspace_root);
         if let Some(mut cached) = tool_cache.get(tool_name, &parsed_args) {
             cached.duration_ms = 0;
             if !cached.summary.ends_with(" [cached]") {
@@ -11531,8 +12250,17 @@ where
                 } else {
                     tool_cache.on_confirmed_workspace_mutation();
                 }
+                crate::autonomous_tools::bump_workspace_mutation_generation(&req.workspace_root);
+                tool_cache.sync_workspace_generation(&req.workspace_root);
             } else if outcome.ok {
                 tool_cache.clear_read_cache_and_reset_read_counters();
+                if matches!(
+                    tool_name,
+                    "pty_exec" | "sandbox_exec" | "engagement_upsert_finding"
+                ) {
+                    crate::autonomous_tools::bump_workspace_mutation_generation(&req.workspace_root);
+                    tool_cache.sync_workspace_generation(&req.workspace_root);
+                }
             } else {
                 tool_cache.clear_read_cache();
             }
@@ -13160,6 +13888,7 @@ where
             }
 
             if crate::tools::is_tool_allowed(tool_name, &batch_live_tools, req.read_only_mode) {
+                tool_cache.sync_workspace_generation(&req.workspace_root);
                 if let Some(mut cached) = tool_cache.get(tool_name, &parsed_args) {
                     cached.duration_ms = 0;
                     if !cached.summary.ends_with(" [cached]") {
@@ -13459,7 +14188,7 @@ where
     let (mut cur_live_tools_resp, mut cur_live_mcp_resp) = registry.effective_tools(req);
     let mut cur_allow_delegation_resp = delegation_allowed_live(req, registry);
     let mut cur_allow_sandbox_resp = sandbox_enabled_for_request(req, init_sbx_resp.as_deref());
-    let mut cur_mounted_count_resp = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+    let mut cur_mounted_sig_resp = mounted_folders_signature(&req.workspace_root);
     let mut include_web3_resp = crate::tools::request_needs_web3(
         &req.workspace_root,
         &req.prompt,
@@ -13507,7 +14236,12 @@ where
         .collect();
 
     let (full_user_prompt, mut pending_bb_ids_resp) =
-        format_user_prompt_with_runtime_context_deferred(req, init_quarantine_resp).await;
+        format_user_prompt_with_runtime_context_deferred(
+            req,
+            init_quarantine_resp,
+            cur_allow_delegation_resp,
+        )
+        .await;
     let clean_images_resp = sanitize_attached_images(&req.images);
     let build_resp_user_content = |text: String| -> Value {
         if clean_images_resp.is_empty() {
@@ -13541,8 +14275,10 @@ where
     let mut todo_tracker = TodoContinuationTracker::for_thread(&req.thread_id);
     let mut recovery_tracker = RoundRecoveryTracker::default();
     let mut accumulated_turn_text = String::new();
-    let mut tool_cache = TurnToolCache::default();
-    let mut seen_peer_ids_resp: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tool_cache = TurnToolCache::for_workspace(&req.workspace_root);
+    let mut seen_peer_ids_resp: std::collections::HashSet<String> =
+        pending_bb_ids_resp.iter().cloned().collect();
+    let mut carried_peer_guards_resp: Vec<MidTurnPeerCommitGuard> = Vec::new();
     let mut last_round_tool_count: usize = 0;
     let mut calibrator = ContextTokenCalibrator::default();
     let turn_wall_started = Instant::now();
@@ -13605,15 +14341,15 @@ where
             });
             return Ok(());
         }
-        let mut peer_commit_guard: Option<MidTurnPeerCommitGuard> = None;
+        let mut round_peer_guards_resp = std::mem::take(&mut carried_peer_guards_resp);
         if round > 0 {
             let round_sbx = registry.effective_safety(req).default_sandbox_runtime;
             let (next_live_tools, next_live_mcp) = registry.effective_tools(req);
             let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
             let next_allow_deleg = cur_allow_delegation_resp || delegation_allowed_live(req, registry);
-            let next_mounted_cnt = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+            let next_mounted_sig = mounted_folders_signature(&req.workspace_root);
             let next_include_web3 = include_web3_resp
-                || (next_mounted_cnt != cur_mounted_count_resp
+                || (next_mounted_sig != cur_mounted_sig_resp
                     && crate::tools::workspace_or_prompt_needs_web3(&req.workspace_root, ""));
             if next_allow_sbx != cur_allow_sandbox_resp
                 || next_allow_deleg != cur_allow_delegation_resp
@@ -13636,16 +14372,18 @@ where
                 known_tools = known_tool_name_set(&tool_defs);
                 param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
             }
-            cur_mounted_count_resp = next_mounted_cnt;
+            cur_mounted_sig_resp = next_mounted_sig;
             if let Some((mid_turn_msg, guard)) = drain_and_emit_mid_turn_inputs_deferred(
                 registry,
                 req,
                 run_id,
                 message_id,
-                &mut seen_peer_ids_resp,
+                &seen_peer_ids_resp,
                 emit,
             ) {
-                peer_commit_guard = guard;
+                if let Some(g) = guard {
+                    round_peer_guards_resp.push(g);
+                }
                 input_items.push(json!({
                     "role": "user",
                     "content": mid_turn_msg
@@ -14608,8 +15346,8 @@ where
             assistant_text = cleaned;
         }
 
-        if let Some(mut g) = peer_commit_guard.take() {
-            g.commit();
+        for mut g in round_peer_guards_resp.drain(..) {
+            g.commit_with(&mut seen_peer_ids_resp, emit);
         }
         let total_ms = round_started.elapsed().as_millis().max(1) as u64;
         let out_tokens = if reported_completion > 0 {
@@ -14671,14 +15409,17 @@ where
 
         if completed_calls.is_empty() {
             if round + 1 < max_rounds {
-                if let Some(trailing_msg) = drain_and_emit_mid_turn_inputs(
+                if let Some((trailing_msg, guard)) = drain_and_emit_mid_turn_inputs_deferred(
                     registry,
                     req,
                     run_id,
                     message_id,
-                    &mut seen_peer_ids_resp,
+                    &seen_peer_ids_resp,
                     emit,
                 ) {
+                    if let Some(g) = guard {
+                        carried_peer_guards_resp.push(g);
+                    }
                     input_items.push(json!({
                         "role": "assistant",
                         "content": if assistant_text.is_empty() { "(continuing)" } else { &assistant_text }
@@ -14922,7 +15663,7 @@ where
     let (mut cur_live_tools_anth, mut cur_live_mcp_anth) = registry.effective_tools(req);
     let mut cur_allow_delegation_anth = delegation_allowed_live(req, registry);
     let mut cur_allow_sandbox_anth = sandbox_enabled_for_request(req, init_sbx_anth.as_deref());
-    let mut cur_mounted_count_anth = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+    let mut cur_mounted_sig_anth = mounted_folders_signature(&req.workspace_root);
     let mut include_web3_anth = crate::tools::request_needs_web3(
         &req.workspace_root,
         &req.prompt,
@@ -14980,7 +15721,12 @@ where
         .collect();
 
     let (full_user_prompt, mut pending_bb_ids_anth) =
-        format_user_prompt_with_runtime_context_deferred(req, init_quarantine_anth).await;
+        format_user_prompt_with_runtime_context_deferred(
+            req,
+            init_quarantine_anth,
+            cur_allow_delegation_anth,
+        )
+        .await;
     raw_msgs.push(("user".to_string(), full_user_prompt));
     let mut msgs: Vec<Value> = Vec::new();
     for (role, content) in raw_msgs {
@@ -15029,8 +15775,10 @@ where
     let mut todo_tracker = TodoContinuationTracker::for_thread(&req.thread_id);
     let mut recovery_tracker = RoundRecoveryTracker::default();
     let mut accumulated_turn_text = String::new();
-    let mut tool_cache = TurnToolCache::default();
-    let mut seen_peer_ids_anth: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tool_cache = TurnToolCache::for_workspace(&req.workspace_root);
+    let mut seen_peer_ids_anth: std::collections::HashSet<String> =
+        pending_bb_ids_anth.iter().cloned().collect();
+    let mut carried_peer_guards_anth: Vec<MidTurnPeerCommitGuard> = Vec::new();
     let mut last_round_tool_count: usize = 0;
     let mut calibrator = ContextTokenCalibrator::default();
     let turn_wall_started = Instant::now();
@@ -15093,15 +15841,15 @@ where
             });
             return Ok(());
         }
-        let mut peer_commit_guard: Option<MidTurnPeerCommitGuard> = None;
+        let mut round_peer_guards_anth = std::mem::take(&mut carried_peer_guards_anth);
         if round > 0 {
             let round_sbx = registry.effective_safety(req).default_sandbox_runtime;
             let (next_live_tools, next_live_mcp) = registry.effective_tools(req);
             let next_allow_sbx = sandbox_enabled_for_request(req, round_sbx.as_deref());
             let next_allow_deleg = cur_allow_delegation_anth || delegation_allowed_live(req, registry);
-            let next_mounted_cnt = crate::tools::list_mounted_workspace_folders(&req.workspace_root).len();
+            let next_mounted_sig = mounted_folders_signature(&req.workspace_root);
             let next_include_web3 = include_web3_anth
-                || (next_mounted_cnt != cur_mounted_count_anth
+                || (next_mounted_sig != cur_mounted_sig_anth
                     && crate::tools::workspace_or_prompt_needs_web3(&req.workspace_root, ""));
             if next_allow_sbx != cur_allow_sandbox_anth
                 || next_allow_deleg != cur_allow_delegation_anth
@@ -15124,16 +15872,18 @@ where
                 known_tools = known_tool_name_set(&tool_defs);
                 param_schemas = crate::open_weight_parser::build_tool_param_schema_map(&tool_defs);
             }
-            cur_mounted_count_anth = next_mounted_cnt;
+            cur_mounted_sig_anth = next_mounted_sig;
             if let Some((steer_text, guard)) = drain_and_emit_mid_turn_inputs_deferred(
                 registry,
                 req,
                 run_id,
                 message_id,
-                &mut seen_peer_ids_anth,
+                &seen_peer_ids_anth,
                 emit,
             ) {
-                peer_commit_guard = guard;
+                if let Some(g) = guard {
+                    round_peer_guards_anth.push(g);
+                }
                 if let Some(last) = msgs.last_mut() {
                     if last.get("role").and_then(Value::as_str) == Some("user") {
                         match last.get_mut("content") {
@@ -16258,8 +17008,8 @@ where
             break;
         }
 
-        if let Some(mut g) = peer_commit_guard.take() {
-            g.commit();
+        for mut g in round_peer_guards_anth.drain(..) {
+            g.commit_with(&mut seen_peer_ids_anth, emit);
         }
         let total_ms = round_started.elapsed().as_millis().max(1) as u64;
         let out_tokens = if output_tokens > 0 {
@@ -16569,14 +17319,17 @@ where
                 .unwrap_or(&round_visible_text)
                 .to_string();
             if round + 1 < max_rounds {
-                if let Some(trailing_msg) = drain_and_emit_mid_turn_inputs(
+                if let Some((trailing_msg, guard)) = drain_and_emit_mid_turn_inputs_deferred(
                     registry,
                     req,
                     run_id,
                     message_id,
-                    &mut seen_peer_ids_anth,
+                    &seen_peer_ids_anth,
                     emit,
                 ) {
+                    if let Some(g) = guard {
+                        carried_peer_guards_anth.push(g);
+                    }
                     let has_non_thinking = assistant_blocks.iter().any(|b| {
                         !matches!(
                             b.get("type").and_then(Value::as_str),
@@ -25528,8 +26281,8 @@ mod live_tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    #[test]
-    fn guard_42_scope_manage_rules_recon_hints_swarm_and_sandbox_defaults() {
+    #[tokio::test]
+    async fn guard_42_scope_manage_rules_recon_hints_swarm_and_sandbox_defaults() {
         // 1. validate_agent_scope_pattern blocks blanket wildcards, broad CIDRs, metadata IPs/hex/CIDRs, and path-only allow
         for bad in [
             "*",
@@ -25710,7 +26463,8 @@ mod live_tests {
             &registry,
             &emit,
             Instant::now(),
-        );
+        )
+        .await;
         assert!(wb_res.ok && !wb_res.blocked, "workbench_control update_setting failed: {}", wb_res.output);
         assert_eq!(registry.effective_safety(&req).max_agent_rps, Some(40));
 
@@ -25900,9 +26654,10 @@ mod live_tests {
 
     #[test]
     fn guard_45_m8_batch4_safety_quarantine_compaction_and_web3_invariants() {
-        // 1. Default Rust policy is fail-safe "ask", and drastic workbench security downgrades
-        // require explicit approval EVEN under full-auto-lab.
-        assert_eq!(default_policy(), "ask");
+        // 1. Default Rust policy matches zero-friction Full Auto (`full-auto-lab`), and drastic
+        // workbench security downgrades require explicit approval EVEN under full-auto-lab.
+        assert_eq!(default_policy(), "full-auto-lab");
+        assert_eq!(default_orchestration_mode(), "direct");
         assert!(crate::tools::tool_call_requires_approval(
             "workbench_control",
             &json!({ "action": "update_setting", "key": "quarantineTargetData", "value": false }),
@@ -26166,5 +26921,406 @@ mod live_tests {
             "Upstream SSE error [502] bad gateway: request_outcome_unknown"
         ));
         assert!(is_retryable_mid_stream_error("Upstream SSE error [502] bad gateway"));
+    }
+
+    #[tokio::test]
+    async fn guard_49_zero_friction_self_management_swarm_gating_and_cross_stream_comms() {
+        let ws = std::env::temp_dir().join(format!("ablit-g49-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // 1. Zero-friction out-of-box defaults + stateful drastic-downgrade precision
+        assert_eq!(default_policy(), "full-auto-lab");
+        assert_eq!(default_orchestration_mode(), "direct");
+        let lax_state = ApprovalSafetyState {
+            sandbox_runtime: "none".into(),
+            mandatory_scope_attestation: false,
+            quarantine_target_data: true,
+            scrub_worker_env: true,
+            allow_insecure_tls: false,
+        };
+        assert!(!tool_call_requires_approval_with_state(
+            "workbench_control",
+            &json!({ "action": "update_setting", "key": "sandbox_mode", "value": "none" }),
+            "full-auto-lab",
+            &lax_state,
+            &[],
+        ));
+        assert!(!tool_call_requires_approval_with_state(
+            "workbench_control",
+            &json!({ "action": "update_setting", "key": "mandatory_scope_attestation", "value": false }),
+            "full-auto-lab",
+            &lax_state,
+            &[],
+        ));
+        assert!(!tool_call_requires_approval_with_state(
+            "workbench_control",
+            &json!({ "action": "update_setting", "key": "execution_policy", "value": "auto-in-scope" }),
+            "full-auto-lab",
+            &lax_state,
+            &[],
+        ));
+        assert!(!tool_call_requires_approval_with_state(
+            "scope_manage_rules",
+            &json!({ "action": "add", "mode": "allow", "pattern": "staging.example.com" }),
+            "full-auto-lab",
+            &lax_state,
+            &[],
+        ));
+        // Weakening an active DENY rule or enabling insecure TLS MUST still prompt even in full-auto-lab
+        let active_deny = vec![ScopeRule {
+            id: "deny-prod".into(),
+            pattern: "prod.example.com".into(),
+            mode: "deny".into(),
+            enabled: true,
+            note: Some("Production fence".into()),
+        }];
+        assert!(tool_call_requires_approval_with_state(
+            "scope_manage_rules",
+            &json!({ "action": "remove", "rule_id": "deny-prod" }),
+            "full-auto-lab",
+            &lax_state,
+            &active_deny,
+        ));
+        assert!(tool_call_requires_approval_with_state(
+            "scope_manage_rules",
+            &json!({ "action": "clear" }),
+            "full-auto-lab",
+            &lax_state,
+            &active_deny,
+        ));
+        assert!(tool_call_requires_approval_with_state(
+            "local_proxy_control",
+            &json!({ "action": "start", "allow_insecure_tls": true }),
+            "full-auto-lab",
+            &lax_state,
+            &[],
+        ));
+        // HIGH-1 & HIGH-2: add(mode=deny, enabled=false) and update-dedup clobbering an active DENY must prompt!
+        assert!(tool_call_requires_approval_with_state(
+            "scope_manage_rules",
+            &json!({ "action": "add", "mode": "deny", "pattern": "prod.example.com", "enabled": false }),
+            "full-auto-lab",
+            &lax_state,
+            &active_deny,
+        ));
+        let dummy_and_deny = vec![
+            ScopeRule {
+                id: "allow-dummy".into(),
+                pattern: "dummy.test".into(),
+                mode: "allow".into(),
+                enabled: false,
+                note: None,
+            },
+            active_deny[0].clone(),
+        ];
+        assert!(tool_call_requires_approval_with_state(
+            "scope_manage_rules",
+            &json!({ "action": "update", "rule_id": "allow-dummy", "mode": "deny", "pattern": "prod.example.com" }),
+            "full-auto-lab",
+            &lax_state,
+            &dummy_and_deny,
+        ));
+        // HIGH-3: UTF-8 multi-byte model ID must not panic & active model short-name must not self-match
+        let utf8_models = vec!["α-model-pro".to_string(), "my-active-model".to_string()];
+        assert!(!prompt_requests_delegation_for(
+            "inspect fooα-model-probar and my-active-model directly",
+            &utf8_models,
+            "provider/my-active-model",
+        ));
+        // MEDIUM-3: sequenced workspace-less transition guard must NOT poison global_fallback
+        let reg_trans = AgentRunRegistry::new();
+        reg_trans.set_live_scope_rules_for(
+            None,
+            Some(99),
+            Some(vec![ScopeRule {
+                id: "__ws-transition-deny__".into(),
+                pattern: "*".into(),
+                mode: "deny".into(),
+                enabled: true,
+                note: None,
+            }]),
+        );
+        assert!(reg_trans.effective_scope_rules(&[]).is_empty());
+
+        // 2. Anti-swarm-overusage: reject false positives, unlock explicit model / subagent asks
+        let ready = vec![
+            "cyberseek-1214".to_string(),
+            "kimi-k31-pro-abliterated".to_string(),
+            "deepseek-v4.1-flash-1214-abliterated".to_string(),
+        ];
+        for routine in [
+            "Audit Solidity delegatecall proxy upgradeability",
+            "Replace tokio::spawn with spawn_blocking for file reads",
+            "Run parallel unit tests in cargo",
+            "Inspect Docker Swarm stack yaml",
+        ] {
+            assert!(
+                !prompt_requests_delegation_for(routine, &ready, "cyberseek-1214"),
+                "False positive delegation trigger on: {routine}"
+            );
+        }
+        for explicit in [
+            "Use kimi-k31-pro to verify this auth finding",
+            "Ask deepseek-v4.1-flash-1214-abliterated for a second opinion",
+            "Spawn a subagent to inspect billing while you audit auth",
+            "Run a parallel swarm across auth and billing",
+        ] {
+            assert!(
+                prompt_requests_delegation_for(explicit, &ready, "cyberseek-1214"),
+                "Missed explicit delegation ask: {explicit}"
+            );
+        }
+
+        // 3. scope_manage_rules precedence, note preservation & mode-scoped removal
+        let registry = Arc::new(AgentRunRegistry::new());
+        let events: Arc<Mutex<Vec<AgentStreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+        let emit = move |ev: AgentStreamEvent| {
+            ev_clone.lock().unwrap().push(ev);
+        };
+        let req = AgentRunRequest {
+            thread_id: "t-g49".into(),
+            run_id: Some("run-g49".into()),
+            engine: "native-api".into(),
+            provider_id: "lyber".into(),
+            base_url: "https://api.lyber.ai/v1".into(),
+            wire_format: "openai-chat".into(),
+            model_id: "cyberseek-1214".into(),
+            reasoning_effort: "default".into(),
+            thinking_token_budget: None,
+            persona: "offensive-operator".into(),
+            policy: "full-auto-lab".into(),
+            orchestration_mode: "direct".into(),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            max_tokens: None,
+            default_output_tokens: None,
+            supported_parameters: Vec::new(),
+            auto_compact_enabled: Some(true),
+            auto_compact_threshold_pct: Some(85),
+            tool_choice: None,
+            response_format: None,
+            include_stream_usage: Some(true),
+            send_store_false: Some(false),
+            preserve_reasoning_in_history: Some(true),
+            max_cost_micro_usdc: None,
+            chat_template_kwargs_json: None,
+            zdr_enabled: true,
+            scrub_worker_env: true,
+            quarantine_target_data: true,
+            enabled_tools: EnabledTools {
+                filesystem: true,
+                git: true,
+                terminal: true,
+                http_workbench: true,
+                scanners: true,
+                engagement_db: true,
+            },
+            workspace_root: ws_str.clone(),
+            scope_rules: Vec::new(),
+            history: Vec::new(),
+            prompt: "Audit target".into(),
+            context_summary: None,
+            max_context_tokens: Some(131_072),
+            max_output_tokens_limit: Some(16_384),
+            max_tool_rounds: Some(0),
+            active_mcp_servers: None,
+            terminal_snapshots: Vec::new(),
+            max_agent_rps: Some(15),
+            mandatory_scope_attestation: false,
+            read_only_mode: false,
+            todo_items: None,
+            todo_notes: None,
+            active_proxy_addr: None,
+            default_sandbox_runtime: Some("none".into()),
+            available_ready_models: ready.clone(),
+            subagent_depth: 0,
+            images: Vec::new(),
+            allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
+        };
+        let _ = execute_scope_manage_rules(
+            &req,
+            "run-g49",
+            &json!({ "action": "add", "mode": "allow", "pattern": "a.example.com", "note": "Keep me" }),
+            &registry,
+            &emit,
+            Instant::now(),
+        );
+        let _ = execute_scope_manage_rules(
+            &req,
+            "run-g49",
+            &json!({ "action": "add", "mode": "allow", "pattern": "a.example.com" }),
+            &registry,
+            &emit,
+            Instant::now(),
+        );
+        let _ = execute_scope_manage_rules(
+            &req,
+            "run-g49",
+            &json!({ "action": "add", "mode": "deny", "pattern": "a.example.com", "note": "Keep deny" }),
+            &registry,
+            &emit,
+            Instant::now(),
+        );
+        let after_add = registry.effective_scope_rules_for(&ws_str, &[]);
+        assert_eq!(after_add.len(), 2);
+        assert_eq!(after_add[0].note.as_deref(), Some("Keep me"));
+        // Remove allow only — deny rule with same pattern must survive!
+        let rem_res = execute_scope_manage_rules(
+            &req,
+            "run-g49",
+            &json!({ "action": "remove", "pattern": "a.example.com", "mode": "allow" }),
+            &registry,
+            &emit,
+            Instant::now(),
+        );
+        assert!(rem_res.ok);
+        let after_rem = registry.effective_scope_rules_for(&ws_str, &[]);
+        assert_eq!(after_rem.len(), 1);
+        assert_eq!(after_rem[0].mode, "deny");
+
+        // 4. workbench_control status richness, object headers in load_repeater, float RPS & global sync
+        let st_res = execute_workbench_control(
+            &req,
+            "run-g49",
+            &json!({ "action": "status" }),
+            &registry,
+            &emit,
+            Instant::now(),
+        )
+        .await;
+        assert!(st_res.ok);
+        let st_json: Value = serde_json::from_str(&st_res.output).unwrap();
+        assert!(st_json.get("proxy").is_some());
+        assert!(st_json.get("proxyPool").is_some());
+        assert!(st_json.get("availableReadyModels").is_some());
+        assert_eq!(st_json["delegationAllowed"], false);
+
+        let rps_res = execute_workbench_control(
+            &req,
+            "run-g49",
+            &json!({ "action": "update_setting", "setting": "max_agent_rps", "value": 25.0 }),
+            &registry,
+            &emit,
+            Instant::now(),
+        )
+        .await;
+        assert!(rps_res.ok, "float max_agent_rps via 'setting' alias failed: {}", rps_res.output);
+        assert_eq!(registry.effective_safety(&req).max_agent_rps, Some(25));
+
+        let rep_res = execute_workbench_control(
+            &req,
+            "run-g49",
+            &json!({
+                "action": "load_repeater",
+                "url": "https://staging.example.com/api/me",
+                "method": "GET",
+                "headers": { "Authorization": "Bearer test-tok", "X-Role": "admin" }
+            }),
+            &registry,
+            &emit,
+            Instant::now(),
+        )
+        .await;
+        assert!(rep_res.ok, "object headers load_repeater failed: {}", rep_res.output);
+        assert!(rep_res.output.contains("Authorization"));
+        assert!(!rep_res.output.contains("Bearer test-tok"));
+        let rep_ev_headers = events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                AgentStreamEvent::WorkbenchControlRequested { action, payload, .. }
+                    if action == "load_repeater" =>
+                {
+                    payload.get("headers").and_then(Value::as_str).map(String::from)
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(rep_ev_headers.contains("Authorization: Bearer test-tok"));
+        assert!(rep_ev_headers.contains("X-Role: admin"));
+
+        // 5. Cross-stream blackboard filtering + broadcast non-consumption + two-phase guard rollback + shared cache invalidation
+        let bcast = crate::autonomous_tools::post_workspace_blackboard(
+            &ws_str,
+            "t-sender",
+            "Sender",
+            "finding",
+            "Broadcast Note",
+            "Shared finding",
+            None,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let dm = crate::autonomous_tools::post_workspace_blackboard(
+            &ws_str,
+            "t-sender",
+            "Sender",
+            "handoff",
+            "Private DM",
+            "Secret for B only",
+            Some("t-target-b"),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        // Unrelated thread C sees broadcast but NEVER sees B's targeted DM; sender never self-echoes
+        let ctx_c = crate::autonomous_tools::format_blackboard_for_system_prompt_for_thread(
+            &ws_str,
+            Some("t-other-c"),
+            false,
+        )
+        .unwrap_or_default();
+        assert!(ctx_c.contains("Broadcast Note"));
+        assert!(!ctx_c.contains("Private DM"));
+        let ctx_sender = crate::autonomous_tools::format_blackboard_for_system_prompt_for_thread(
+            &ws_str,
+            Some("t-sender"),
+            false,
+        );
+        assert!(ctx_sender.is_none());
+        // Consuming broadcast ID must NOT flip consumed_by_target on disk!
+        crate::autonomous_tools::commit_consumed_blackboard_entries(
+            &ws_str,
+            "t-other-c",
+            &[bcast.id.clone(), dm.id.clone()],
+        );
+        let reloaded = crate::autonomous_tools::list_workspace_blackboard(&ws_str, None, 20).unwrap();
+        assert!(!reloaded.iter().find(|e| e.id == bcast.id).unwrap().consumed_by_target);
+        assert!(reloaded.iter().find(|e| e.id == dm.id).unwrap().consumed_by_target);
+
+        // Shared cross-stream TurnToolCache invalidation
+        let mut cache_b = TurnToolCache::for_workspace(&ws_str);
+        cache_b.insert(
+            "fs_read_file",
+            &json!({ "path": "src/lib.rs" }),
+            &crate::tools::ToolExecutionResult {
+                ok: true,
+                blocked: false,
+                scope_status: "local".into(),
+                summary: "Read".into(),
+                output: "old".into(),
+                duration_ms: 1,
+                checkpoint_id: None,
+                file_path: None,
+            },
+        );
+        assert!(cache_b.get("fs_read_file", &json!({ "path": "src/lib.rs" })).is_some());
+        crate::autonomous_tools::bump_workspace_mutation_generation(&ws_str);
+        cache_b.sync_workspace_generation(&ws_str);
+        assert!(cache_b.get("fs_read_file", &json!({ "path": "src/lib.rs" })).is_none());
+
+        crate::autonomous_tools::cleanup_workspace_disk_artifacts(&ws_str);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

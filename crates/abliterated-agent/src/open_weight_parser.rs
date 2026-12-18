@@ -4873,8 +4873,16 @@ fn normalize_tool_args_aliases(tool_name: &str, map: &mut serde_json::Map<String
                 }
             }
         }
-        "agent_memory" | "agent_blackboard" => {
+        "agent_memory" => {
             copy_alias(map, "content", &["text", "message", "body", "value", "note"]);
+        }
+        "agent_blackboard" => {
+            copy_alias(map, "content", &["text", "message", "body", "value", "note"]);
+            copy_alias(
+                map,
+                "target_thread_id",
+                &["to_thread_id", "recipient", "peer_id", "stream_id"],
+            );
         }
         "headless_browser" => {
             copy_alias(map, "timeout_secs", &["timeout", "timeout_seconds"]);

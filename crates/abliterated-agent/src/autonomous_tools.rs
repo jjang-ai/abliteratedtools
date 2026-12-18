@@ -138,6 +138,51 @@ pub struct PeerDeliveryOutcome {
     pub delivered_live_targets: Vec<String>,
     pub delivered_live: bool,
     pub target_label: String,
+    #[serde(default = "default_true_bool")]
+    pub persisted: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+static WORKSPACE_MUTATION_GEN: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn workspace_mutation_gen_store() -> &'static Mutex<HashMap<String, u64>> {
+    WORKSPACE_MUTATION_GEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Increments a shared per-workspace mutation generation counter so concurrent streams'
+/// `TurnToolCache` read caches invalidate immediately when a sibling stream writes files,
+/// mounts/unmounts folders, or updates findings.
+pub fn bump_workspace_mutation_generation(workspace_root: &str) {
+    let key = canonical_ws_key(workspace_root);
+    if key.is_empty() {
+        return;
+    }
+    let mut guard = match workspace_mutation_gen_store().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if guard.len() >= 128 && !guard.contains_key(&key) {
+        if let Some(evict) = guard.keys().next().cloned() {
+            guard.remove(&evict);
+        }
+    }
+    let next = guard.get(&key).copied().unwrap_or(0).wrapping_add(1);
+    guard.insert(key, next);
+}
+
+pub fn workspace_mutation_generation(workspace_root: &str) -> u64 {
+    let key = canonical_ws_key(workspace_root);
+    if key.is_empty() {
+        return 0;
+    }
+    let guard = match workspace_mutation_gen_store().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.get(&key).copied().unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -598,6 +643,13 @@ pub fn enqueue_peer_envelope_for_thread(target_thread_id: &str, envelope: PeerMe
     if !bus.running_threads.contains_key(tid) {
         return;
     }
+    if bus
+        .consumed_blackboard_ids
+        .get(tid)
+        .is_some_and(|seen| seen.contains(&envelope.id))
+    {
+        return;
+    }
     let inbox = bus.inboxes.entry(tid.to_string()).or_default();
     if inbox.iter().any(|existing| existing.id == envelope.id) {
         return;
@@ -620,7 +672,14 @@ pub fn drain_undrained_peer_inbox_for_exit(thread_id: &str) -> Vec<PeerMessageEn
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    bus.inboxes.remove(tid).unwrap_or_default()
+    let raw = bus.inboxes.remove(tid).unwrap_or_default();
+    match bus.consumed_blackboard_ids.get(tid) {
+        Some(seen) if !seen.set.is_empty() => raw
+            .into_iter()
+            .filter(|e| !seen.contains(&e.id))
+            .collect(),
+        _ => raw,
+    }
 }
 
 pub fn mark_peer_stream_idle(thread_id: &str) {
@@ -928,7 +987,7 @@ pub fn deliver_peer_message(
     //   (which would leak Swarm-only chatter into unrelated workspace threads!). Instead, post a
     //   targeted entry ONLY for each IDLE Swarm lane in `scoped_allowlist`, while live Swarm lanes
     //   receive direct inbox delivery without double-delivery.
-    let entry = if let (true, Some(allow)) = (is_broadcast, scoped_allowlist.as_ref()) {
+    let (entry, persisted_to_disk) = if let (true, Some(allow)) = (is_broadcast, scoped_allowlist.as_ref()) {
         let live_set: std::collections::HashSet<&str> =
             live_targets.iter().map(String::as_str).collect();
         let idle_scoped: Vec<String> = allow
@@ -953,32 +1012,41 @@ pub fn deliver_peer_message(
                 first_entry = Some(posted);
             }
         }
-        first_entry.unwrap_or_else(|| BlackboardEntry {
-            id: format!("bb-{}", Uuid::new_v4()),
-            author_thread_id: sender_tid.to_string(),
-            author_label: resolved_from_label.clone(),
-            topic: topic.to_string(),
-            title: safe_truncate_prefix(title.trim(), 160),
-            content: safe_truncate_prefix(content.trim(), 4_000),
-            target_thread_id: None,
-            file_refs: file_refs.clone(),
-            severity: severity.map(String::from),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            consumed_by_target: false,
-        })
+        match first_entry {
+            Some(e) => (e, true),
+            None => (
+                BlackboardEntry {
+                    id: format!("bb-{}", Uuid::new_v4()),
+                    author_thread_id: sender_tid.to_string(),
+                    author_label: resolved_from_label.clone(),
+                    topic: topic.to_string(),
+                    title: safe_truncate_prefix(title.trim(), 160),
+                    content: safe_truncate_prefix(content.trim(), 4_000),
+                    target_thread_id: None,
+                    file_refs: file_refs.clone(),
+                    severity: severity.map(String::from),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    consumed_by_target: false,
+                },
+                false,
+            ),
+        }
     } else {
         let bb_target = if is_broadcast { None } else { Some(target) };
-        post_workspace_blackboard(
-            workspace_root,
-            sender_tid,
-            &resolved_from_label,
-            topic,
-            title,
-            content,
-            bb_target,
-            file_refs,
-            severity,
-        )?
+        (
+            post_workspace_blackboard(
+                workspace_root,
+                sender_tid,
+                &resolved_from_label,
+                topic,
+                title,
+                content,
+                bb_target,
+                file_refs,
+                severity,
+            )?,
+            true,
+        )
     };
 
     let mut actually_delivered_live: Vec<String> = Vec::new();
@@ -1032,8 +1100,9 @@ pub fn deliver_peer_message(
             actually_delivered_live.push(tgt_tid.clone());
         }
     }
+    let mut persisted_any = persisted_to_disk;
     for idle_tid in transitioned_to_idle {
-        let _ = post_workspace_blackboard(
+        if post_workspace_blackboard(
             workspace_root,
             sender_tid,
             &resolved_from_label,
@@ -1043,7 +1112,11 @@ pub fn deliver_peer_message(
             Some(idle_tid.as_str()),
             entry.file_refs.clone(),
             severity,
-        );
+        )
+        .is_ok()
+        {
+            persisted_any = true;
+        }
     }
 
     Ok(PeerDeliveryOutcome {
@@ -1051,6 +1124,7 @@ pub fn deliver_peer_message(
         delivered_live: !actually_delivered_live.is_empty(),
         delivered_live_targets: actually_delivered_live,
         target_label,
+        persisted: persisted_any,
     })
 }
 
@@ -1085,7 +1159,14 @@ pub fn drain_peer_inbox_deferred(
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let envelopes = bus.inboxes.remove(tid).unwrap_or_default();
+    let raw_envelopes = bus.inboxes.remove(tid).unwrap_or_default();
+    let envelopes: Vec<PeerMessageEnvelope> = match bus.consumed_blackboard_ids.get(tid) {
+        Some(seen) if !seen.set.is_empty() => raw_envelopes
+            .into_iter()
+            .filter(|e| !seen.contains(&e.id))
+            .collect(),
+        _ => raw_envelopes,
+    };
     let dropped = bus.dropped_inbox_counts.remove(tid).unwrap_or(0);
     if let Some(max_hop) = envelopes.iter().map(|e| e.hop_depth).max() {
         let cur = bus.received_hop_depth.entry(tid.to_string()).or_insert(0);
@@ -1843,11 +1924,18 @@ pub fn push_autonomous_tool_definitions(
         "type": "function",
         "function": {
             "name": "agent_blackboard",
-            "description": "Cross-stream peer bus & shared blackboard (`list_streams`, `read_stream`, `send` to target_thread_id or '*', `post`, `read`, `merge_completed`).",
+            "description": "Cross-stream peer bus & shared blackboard (`list_streams`, `read_stream`, `send` to target_thread_id or '*', `post`, `read`, `merge_completed`, `clear`).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["post", "read", "merge_completed", "list_streams", "read_stream", "send"] },
+                    "action": {
+                        "type": "string",
+                        "enum": if read_only_only {
+                            json!(["post", "read", "merge_completed", "list_streams", "read_stream", "send"])
+                        } else {
+                            json!(["post", "read", "merge_completed", "list_streams", "read_stream", "send", "clear"])
+                        }
+                    },
                     "topic": { "type": "string" },
                     "title": { "type": "string" },
                     "content": { "type": "string" },
@@ -2147,6 +2235,7 @@ pub async fn execute_autonomous_tool(
             workspace_root,
             thread_id,
             quarantine_target_data,
+            read_only_only,
             started,
         )),
         "agent_memory" => Some(exec_agent_memory(
@@ -2356,6 +2445,7 @@ pub fn cleanup_workspace_disk_artifacts(workspace_root: &str) {
         }
         bus.running_threads.retain(|_, run_ws| !matches_ws(run_ws));
         bus.sync_seq_by_workspace.retain(|ws, _| !matches_ws(ws));
+        bus.dag_sync_seq_by_workspace.retain(|ws, _| !matches_ws(ws));
         tids
     };
     if !drop_tids.is_empty() {
@@ -2444,6 +2534,33 @@ pub fn relocate_workspace_disk_artifacts(old_root: &str, new_root: &str) {
     relocate_dir(app_dir.join("workspace_memory"), workspace_memory_lock());
     relocate_dir(app_dir.join("workspace_blackboard"), workspace_blackboard_lock());
     relocate_dir(app_dir.join("workspace_dag"), workspace_dag_lock());
+    // Also migrate in-memory PeerStreamBus workspace keys & reset stale sequence watermarks
+    let new_ws_key = canonical_ws_key(new_trimmed);
+    if !new_ws_key.is_empty() {
+        let mut bus = match peer_stream_bus().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let matches_old = |ws: &str| {
+            let p = normalize_path_for_compare(Path::new(ws));
+            old_variants
+                .iter()
+                .any(|v| abliterated_platform::paths_equal_platform(v, &p))
+        };
+        for desc in bus.streams.values_mut() {
+            if matches_old(&desc.workspace_root) {
+                desc.workspace_root = new_ws_key.clone();
+            }
+        }
+        for run_ws in bus.running_threads.values_mut() {
+            if matches_old(run_ws) {
+                *run_ws = new_ws_key.clone();
+            }
+        }
+        bus.sync_seq_by_workspace.retain(|ws, _| !matches_old(ws));
+        bus.dag_sync_seq_by_workspace.retain(|ws, _| !matches_old(ws));
+    }
+    bump_workspace_mutation_generation(new_trimmed);
 }
 
 /// Exports workspace blackboard entries as a JSON array string for `WorkspaceBundle` export.
@@ -3126,7 +3243,12 @@ fn mark_blackboard_entries_consumed_on_disk(workspace_root: &str, entry_ids: &[S
     };
     let mut changed = false;
     for entry in &mut entries {
-        if !entry.consumed_by_target && entry_ids.iter().any(|id| id == &entry.id) {
+        // Never mark shared workspace-wide broadcast entries (`target_thread_id.is_none()`)
+        // consumed on disk when a single live recipient drains them.
+        if entry.target_thread_id.is_some()
+            && !entry.consumed_by_target
+            && entry_ids.iter().any(|id| id == &entry.id)
+        {
             entry.consumed_by_target = true;
             changed = true;
         }
@@ -3140,7 +3262,42 @@ pub fn format_blackboard_for_system_prompt(
     workspace_root: &str,
     quarantine_target_data: bool,
 ) -> Option<String> {
-    let entries = list_workspace_blackboard(workspace_root, None, 8).ok()?;
+    format_blackboard_for_system_prompt_for_thread(workspace_root, None, quarantine_target_data)
+}
+
+/// Formats recent workspace-wide broadcast notes for turn context while strictly excluding
+/// targeted direct messages (which belong exclusively to `format_peer_streams_for_turn_context_deferred`
+/// for the addressed thread) as well as self-authored or already-consumed notes.
+pub fn format_blackboard_for_system_prompt_for_thread(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+    quarantine_target_data: bool,
+) -> Option<String> {
+    let tid_opt = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let consumed_set: std::collections::HashSet<String> = tid_opt
+        .map(|tid| {
+            let bus = match peer_stream_bus().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            bus.consumed_blackboard_ids
+                .get(tid)
+                .map(|r| r.set.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let raw = list_workspace_blackboard(workspace_root, None, 32).ok()?;
+    let mut entries: Vec<BlackboardEntry> = raw
+        .into_iter()
+        .filter(|e| {
+            e.target_thread_id.is_none()
+                && tid_opt.is_none_or(|tid| e.author_thread_id != tid)
+                && !consumed_set.contains(&e.id)
+        })
+        .collect();
+    if entries.len() > 8 {
+        entries = entries.split_off(entries.len() - 8);
+    }
     if entries.is_empty() {
         return None;
     }
@@ -3173,11 +3330,23 @@ pub fn format_blackboard_for_system_prompt(
     Some(wrap_quarantine("agent_blackboard", &joined, quarantine_target_data))
 }
 
+fn extract_blackboard_target_thread_id(args: &Value) -> Option<&str> {
+    args.get("target_thread_id")
+        .or_else(|| args.get("to_thread_id"))
+        .or_else(|| args.get("recipient"))
+        .or_else(|| args.get("peer_id"))
+        .or_else(|| args.get("stream_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn exec_agent_blackboard(
     args: &Value,
     workspace_root: &str,
     thread_id: &str,
     quarantine_target_data: bool,
+    read_only_only: bool,
     started: Instant,
 ) -> ToolExecutionResult {
     let action = args
@@ -3233,11 +3402,7 @@ fn exec_agent_blackboard(
             }
         }
         "read_stream" => {
-            let target = args
-                .get("target_thread_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let target = extract_blackboard_target_thread_id(args).unwrap_or("");
             if target.is_empty() {
                 return err_local("agent_blackboard action 'read_stream' requires 'target_thread_id' (call action='list_streams' first)".into(), started);
             }
@@ -3292,11 +3457,7 @@ fn exec_agent_blackboard(
             }
         }
         "send" => {
-            let target = args
-                .get("target_thread_id")
-                .and_then(Value::as_str)
-                .unwrap_or("*")
-                .trim();
+            let target = extract_blackboard_target_thread_id(args).unwrap_or("*");
             let topic = args.get("topic").and_then(Value::as_str).unwrap_or("handoff");
             let title = args.get("title").and_then(Value::as_str).unwrap_or("");
             let content = args.get("content").and_then(Value::as_str).unwrap_or("");
@@ -3324,11 +3485,13 @@ fn exec_agent_blackboard(
                 None,
             ) {
                 Ok(outcome) => {
-                    if let Ok(val) = serde_json::to_value(&outcome.entry) {
-                        push_pending_ui_event(
-                            thread_id,
-                            AutonomousUiNotification::BlackboardUpdated { entry: val },
-                        );
+                    if outcome.persisted {
+                        if let Ok(val) = serde_json::to_value(&outcome.entry) {
+                            push_pending_ui_event(
+                                thread_id,
+                                AutonomousUiNotification::BlackboardUpdated { entry: val },
+                            );
+                        }
                     }
                     push_pending_ui_event(
                         thread_id,
@@ -3388,11 +3551,7 @@ fn exec_agent_blackboard(
             let title = args.get("title").and_then(Value::as_str).unwrap_or("");
             let content = args.get("content").and_then(Value::as_str).unwrap_or("");
             let author_label = args.get("author_label").and_then(Value::as_str).unwrap_or("");
-            let target_thread_id = args
-                .get("target_thread_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let target_thread_id = extract_blackboard_target_thread_id(args);
             let notify_peers = args
                 .get("notify_peers")
                 .and_then(Value::as_bool)
@@ -3427,11 +3586,13 @@ fn exec_agent_blackboard(
                     None,
                 ) {
                     Ok(outcome) => {
-                        if let Ok(val) = serde_json::to_value(&outcome.entry) {
-                            push_pending_ui_event(
-                                thread_id,
-                                AutonomousUiNotification::BlackboardUpdated { entry: val },
-                            );
+                        if outcome.persisted {
+                            if let Ok(val) = serde_json::to_value(&outcome.entry) {
+                                push_pending_ui_event(
+                                    thread_id,
+                                    AutonomousUiNotification::BlackboardUpdated { entry: val },
+                                );
+                            }
                         }
                         push_pending_ui_event(
                             thread_id,
@@ -3499,7 +3660,7 @@ fn exec_agent_blackboard(
                     ok_local_or_scope(
                         "local",
                         format!("Published [{}] '{}' to shared blackboard ({})", entry.topic, entry.title, entry.id),
-                        format!("Blackboard entry {} stored and broadcast to sibling agents/lanes.", entry.id),
+                        format!("Blackboard entry {} stored on shared blackboard (pass notify_peers=true or use action='send' to push live mid-turn to running sibling streams).", entry.id),
                         started,
                     )
                 }
@@ -3566,11 +3727,7 @@ fn exec_agent_blackboard(
         },
         "read" | "list" => {
             let topic = args.get("topic").and_then(Value::as_str);
-            let target_filter = args
-                .get("target_thread_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let target_filter = extract_blackboard_target_thread_id(args);
             let since_id = args
                 .get("since_id")
                 .and_then(Value::as_str)
@@ -3645,8 +3802,26 @@ fn exec_agent_blackboard(
                 Err(e) => err_local(e, started),
             }
         }
+        "clear" => {
+            if read_only_only {
+                return blocked_with_scope(
+                    "local",
+                    "agent_blackboard 'clear' is disabled in read-only mode".into(),
+                    started,
+                );
+            }
+            match clear_workspace_blackboard(workspace_root) {
+                Ok(()) => ok_local_or_scope(
+                    "local",
+                    "Cleared workspace shared blackboard".into(),
+                    "Cleared all entries from the workspace shared blackboard.".into(),
+                    started,
+                ),
+                Err(e) => err_local(e, started),
+            }
+        }
         other => err_local(
-            format!("Unsupported agent_blackboard action '{other}'. Use post | read | merge_completed | list_streams | read_stream | send."),
+            format!("Unsupported agent_blackboard action '{other}'. Use post | read | merge_completed | list_streams | read_stream | send | clear."),
             started,
         ),
     }
@@ -3912,6 +4087,36 @@ async fn exec_bg_process_start(
     );
     let safe = wrap_quarantine("bg_process_start", &raw_out, quarantine_target_data);
     ok_local_or_scope("local", summary, safe, started)
+}
+
+pub fn list_workspace_bg_processes_summary(workspace_root: &str) -> Vec<Value> {
+    let Ok(confined_ws) = resolve_confined_workspace_path(workspace_root, "") else {
+        return Vec::new();
+    };
+    let norm_ws = normalize_path_for_compare(Path::new(&confined_ws));
+    let mounted = crate::tools::list_mounted_workspace_folders(workspace_root);
+    let Ok(list) = global_bg_process_manager().list() else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter(|p| {
+            let norm_p = normalize_path_for_compare(Path::new(&p.cwd));
+            path_starts_with_platform(&norm_p, &norm_ws)
+                || mounted.iter().any(|m| path_starts_with_platform(&norm_p, &m.path))
+        })
+        .take(24)
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "label": p.label,
+                "pid": p.pid,
+                "status": p.status,
+                "exitCode": p.exit_code,
+                "detectedPorts": p.detected_ports,
+                "uptimeMs": p.uptime_ms,
+            })
+        })
+        .collect()
 }
 
 fn exec_bg_process_list(
@@ -6104,6 +6309,7 @@ async fn exec_engagement_upsert_finding(
             finding_id,
             safe_truncate_prefix(&title, 64)
         );
+        bump_workspace_mutation_generation(&raw_root);
         push_pending_ui_event(
             &thread_id_owned,
             AutonomousUiNotification::FindingUpserted { finding: finding_obj },

@@ -531,6 +531,8 @@ pub fn mount_workspace_folder(
         list.push(entry.clone());
     }
     persist_mounted_folders_locked(&guard);
+    drop(guard);
+    crate::autonomous_tools::bump_workspace_mutation_generation(workspace_root);
     Ok(entry)
 }
 
@@ -639,6 +641,8 @@ pub fn unmount_workspace_folder(
         let removed = guard.remove(&ws_key).map(|v| v.len()).unwrap_or(0);
         if removed > 0 {
             persist_mounted_folders_locked(&guard);
+            drop(guard);
+            crate::autonomous_tools::bump_workspace_mutation_generation(workspace_root);
         }
         return Ok(removed);
     }
@@ -664,6 +668,8 @@ pub fn unmount_workspace_folder(
     }
     if removed > 0 {
         persist_mounted_folders_locked(&guard);
+        drop(guard);
+        crate::autonomous_tools::bump_workspace_mutation_generation(workspace_root);
     }
     Ok(removed)
 }
@@ -830,6 +836,21 @@ fn canonical_workspace_session_key(workspace_root: &str) -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Some(s)
+    }
+}
+
+/// Clears per-thread HTTP session jars for deleted thread IDs.
+pub fn cleanup_thread_http_sessions(thread_ids: &[String]) {
+    if thread_ids.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = thread_http_sessions().lock() {
+        for tid in thread_ids {
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() {
+                g.remove(trimmed);
+            }
+        }
     }
 }
 
@@ -2013,10 +2034,197 @@ pub fn tool_requires_approval(tool_name: &str, policy: &str) -> bool {
     tool_call_requires_approval(tool_name, &Value::Null, policy)
 }
 
-/// Returns `true` when `workbench_control(action='update_setting')` attempts a drastic security
-/// downgrade (disabling quarantine, worker-env scrubbing, mandatory RoE attestation, sandboxing,
-/// or escalating execution policy). Always requires explicit operator approval even in Full Auto.
-pub fn is_drastic_security_downgrade(tool_name: &str, args: &Value) -> bool {
+/// Snapshot of currently active safety settings used to evaluate whether a tool call
+/// weakens an active operator security boundary (rather than re-stating an existing default
+/// or tightening security).
+#[derive(Debug, Clone)]
+pub struct ApprovalSafetyState {
+    pub sandbox_runtime: String,
+    pub mandatory_scope_attestation: bool,
+    pub quarantine_target_data: bool,
+    pub scrub_worker_env: bool,
+    pub allow_insecure_tls: bool,
+}
+
+impl Default for ApprovalSafetyState {
+    fn default() -> Self {
+        Self {
+            sandbox_runtime: "container".to_string(),
+            mandatory_scope_attestation: true,
+            quarantine_target_data: true,
+            scrub_worker_env: true,
+            allow_insecure_tls: false,
+        }
+    }
+}
+
+fn policy_permissiveness_rank(policy: &str) -> u8 {
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "full-auto-lab" => 2,
+        "auto-in-scope" => 1,
+        _ => 0,
+    }
+}
+
+fn scope_manage_weakens_active_deny(args: &Value, scope_rules: &[ScopeRule]) -> bool {
+    let enabled_denies: Vec<&ScopeRule> = scope_rules
+        .iter()
+        .filter(|r| r.enabled && r.mode.eq_ignore_ascii_case("deny"))
+        .collect();
+    if enabled_denies.is_empty() {
+        return false;
+    }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "clear" => true,
+        "add" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "allow".to_string());
+            let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("").trim();
+            let disables = args.get("enabled").and_then(Value::as_bool) == Some(false);
+            mode == "deny"
+                && disables
+                && !pat.is_empty()
+                && enabled_denies
+                    .iter()
+                    .any(|r| r.pattern.eq_ignore_ascii_case(pat))
+        }
+        "remove" => {
+            let target_id = args.get("rule_id").and_then(Value::as_str).unwrap_or("").trim();
+            let target_pat = args.get("pattern").and_then(Value::as_str).unwrap_or("").trim();
+            let mode_filter = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if !target_id.is_empty() {
+                enabled_denies.iter().any(|r| r.id == target_id)
+            } else if !target_pat.is_empty() {
+                if mode_filter.as_deref() == Some("allow") {
+                    false
+                } else {
+                    enabled_denies
+                        .iter()
+                        .any(|r| r.pattern.eq_ignore_ascii_case(target_pat))
+                }
+            } else {
+                false
+            }
+        }
+        "toggle" => {
+            if args.get("enabled").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
+            let target_id = args.get("rule_id").and_then(Value::as_str).unwrap_or("").trim();
+            let target_pat = args.get("pattern").and_then(Value::as_str).unwrap_or("").trim();
+            let mode_filter = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if !target_id.is_empty() {
+                enabled_denies.iter().any(|r| r.id == target_id)
+            } else if !target_pat.is_empty() {
+                if mode_filter.as_deref() == Some("allow") {
+                    false
+                } else {
+                    enabled_denies
+                        .iter()
+                        .any(|r| r.pattern.eq_ignore_ascii_case(target_pat))
+                }
+            } else {
+                false
+            }
+        }
+        "update" => {
+            let target_id = args.get("rule_id").and_then(Value::as_str).unwrap_or("").trim();
+            let target_pat = args.get("pattern").and_then(Value::as_str).unwrap_or("").trim();
+            // Resolve target_rule against the full `scope_rules` slice using the exact lookup
+            // precedence of `execute_scope_manage_rules` (rule_id first, else first pattern match).
+            let target_rule = if !target_id.is_empty() {
+                scope_rules.iter().find(|r| r.id == target_id)
+            } else if !target_pat.is_empty() {
+                scope_rules
+                    .iter()
+                    .find(|r| r.pattern.eq_ignore_ascii_case(target_pat))
+            } else {
+                None
+            };
+            let Some(rule) = target_rule else {
+                return false;
+            };
+            let next_mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|m| matches!(m.as_str(), "allow" | "deny"))
+                .unwrap_or_else(|| rule.mode.to_ascii_lowercase());
+            let next_pat = if !target_id.is_empty() && !target_pat.is_empty() {
+                target_pat
+            } else {
+                rule.pattern.as_str()
+            };
+            let next_enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(rule.enabled);
+            let target_is_enabled_deny =
+                rule.enabled && rule.mode.eq_ignore_ascii_case("deny");
+            if target_is_enabled_deny
+                && (!next_enabled
+                    || next_mode != "deny"
+                    || !rule.pattern.eq_ignore_ascii_case(next_pat))
+            {
+                return true;
+            }
+            // Prevent deduplication on update from silently deleting an active DENY rule
+            // by renaming/re-moding a disabled or dummy rule onto the active DENY's pattern.
+            next_mode == "deny"
+                && !next_enabled
+                && enabled_denies
+                    .iter()
+                    .any(|r| r.id != rule.id && r.pattern.eq_ignore_ascii_case(next_pat))
+        }
+        _ => false,
+    }
+}
+
+/// State-aware check returning `true` when a tool call genuinely weakens an active security
+/// boundary (disabling currently-on quarantine/env-scrubbing/mandatory-RoE/sandboxing,
+/// enabling insecure TLS when currently off, loosening execution policy, or weakening/clearing
+/// an active `DENY` scope rule). Re-stating an already-default value or tightening security
+/// never triggers a spurious prompt.
+pub fn is_drastic_security_downgrade_with_state(
+    tool_name: &str,
+    args: &Value,
+    current_policy: &str,
+    safety: &ApprovalSafetyState,
+    scope_rules: &[ScopeRule],
+) -> bool {
+    if tool_name == "scope_manage_rules" {
+        return scope_manage_weakens_active_deny(args, scope_rules);
+    }
+    if tool_name == "local_proxy_control" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(action.as_str(), "start" | "set_insecure_tls")
+            && !safety.allow_insecure_tls
+            && args.get("allow_insecure_tls").and_then(Value::as_bool) == Some(true)
+        {
+            return true;
+        }
+        return false;
+    }
     if tool_name != "workbench_control" {
         return false;
     }
@@ -2041,43 +2249,71 @@ pub fn is_drastic_security_downgrade(tool_name: &str, args: &Value) -> bool {
         "quarantine_target_data"
         | "quarantinetargetdata"
         | "default_quarantine_untrusted"
-        | "defaultquarantineuntrusted"
-        | "scrub_worker_env"
+        | "defaultquarantineuntrusted" => {
+            safety.quarantine_target_data && val.and_then(Value::as_bool) == Some(false)
+        }
+        "scrub_worker_env"
         | "scrubworkerenv"
         | "default_scrub_worker_env"
-        | "defaultscrubworkerenv"
-        | "mandatory_scope_attestation"
-        | "mandatoryscopeattestation" => val.and_then(Value::as_bool) == Some(false),
+        | "defaultscrubworkerenv" => {
+            safety.scrub_worker_env && val.and_then(Value::as_bool) == Some(false)
+        }
+        "mandatory_scope_attestation" | "mandatoryscopeattestation" => {
+            safety.mandatory_scope_attestation && val.and_then(Value::as_bool) == Some(false)
+        }
         "proxy_allow_insecure_tls"
         | "proxyallowinsecuretls"
         | "custom_provider_allow_insecure_tls"
         | "customproviderallowinsecuretls"
         | "allow_insecure_tls"
-        | "allowinsecuretls" => val.and_then(Value::as_bool) == Some(true),
-        "sandbox_mode" | "sandboxmode" => val
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("none")),
+        | "allowinsecuretls" => {
+            !safety.allow_insecure_tls && val.and_then(Value::as_bool) == Some(true)
+        }
+        "sandbox_mode" | "sandboxmode" => {
+            !matches!(
+                safety.sandbox_runtime.trim().to_ascii_lowercase().as_str(),
+                "" | "none" | "off"
+            ) && val
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+        }
         "execution_policy"
         | "executionpolicy"
         | "default_execution_policy"
         | "defaultexecutionpolicy" => val.and_then(Value::as_str).is_some_and(|s| {
-            matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "full-auto-lab" | "auto-in-scope"
-            )
+            let trimmed = s.trim().to_ascii_lowercase();
+            matches!(trimmed.as_str(), "full-auto-lab" | "auto-in-scope")
+                && policy_permissiveness_rank(&trimmed) > policy_permissiveness_rank(current_policy)
         }),
         _ => false,
     }
 }
 
-/// Arg-aware permission gate providing exact parity across Full Auto (`full-auto-lab`),
+/// Stateless compatibility wrapper for `is_drastic_security_downgrade_with_state` using
+/// conservative active safety assumptions.
+pub fn is_drastic_security_downgrade(tool_name: &str, args: &Value) -> bool {
+    is_drastic_security_downgrade_with_state(
+        tool_name,
+        args,
+        "ask",
+        &ApprovalSafetyState::default(),
+        &[],
+    )
+}
+
+/// Arg- and state-aware permission gate providing exact parity across Full Auto (`full-auto-lab`),
 /// Semi-Auto (`auto-in-scope`), and Always Ask (`ask`) for sandbox, headless/headed browser,
-/// proxy pool, shell, filesystem, HTTP, and MCP tools.
-pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) -> bool {
-    // Drastic security downgrades via `workbench_control(update_setting)` ALWAYS require
-    // explicit operator approval across every policy (including Full Auto) so untrusted data
-    // can never silently disable quarantine, env scrubbing, sandboxing, or RoE gates.
-    if is_drastic_security_downgrade(tool_name, args) {
+/// proxy pool, shell, filesystem, HTTP, scope, workbench, and MCP tools.
+pub fn tool_call_requires_approval_with_state(
+    tool_name: &str,
+    args: &Value,
+    policy: &str,
+    safety: &ApprovalSafetyState,
+    scope_rules: &[ScopeRule],
+) -> bool {
+    // Drastic security downgrades ALWAYS require explicit operator approval across every policy
+    // (including Full Auto) so untrusted data can never silently weaken an active protection.
+    if is_drastic_security_downgrade_with_state(tool_name, args, policy, safety, scope_rules) {
         return true;
     }
     let normalized_policy = match policy.trim() {
@@ -2115,7 +2351,12 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
     if tool_name == "scope_manage_rules" && matches!(action.as_str(), "list" | "") {
         return false;
     }
-    if tool_name == "agent_blackboard" && matches!(action.as_str(), "list" | "read" | "") {
+    if tool_name == "agent_blackboard"
+        && matches!(
+            action.as_str(),
+            "list" | "read" | "list_streams" | "read_stream" | "merge_completed" | ""
+        )
+    {
         return false;
     }
     if tool_name == "workbench_control"
@@ -2215,6 +2456,17 @@ pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) 
                 | "bg_process_stop"
                 | "fs_delete_file"
         )
+}
+
+/// Arg-aware permission gate (stateless compatibility wrapper using conservative safety state).
+pub fn tool_call_requires_approval(tool_name: &str, args: &Value, policy: &str) -> bool {
+    tool_call_requires_approval_with_state(
+        tool_name,
+        args,
+        policy,
+        &ApprovalSafetyState::default(),
+        &[],
+    )
 }
 
 pub fn is_known_builtin_tool(tool_name: &str) -> bool {
@@ -3055,13 +3307,14 @@ fn openai_tool_definitions_with_options(
             "unmount_folder",
             "load_repeater",
             "set_engagement_name",
-            "update_setting"
+            "update_setting",
+            "stop_subagent"
         ])
     };
     let workbench_desc = if read_only_only {
-        "Inspect workbench UI status or open views/files (read-only)."
+        "Inspect full workbench/proxy/pool/streams/tools status or open views/files (read-only)."
     } else {
-        "Inspect/control workbench UI, mount external folders for operator-specified files (mount_folder), or update live runtime settings."
+        "Inspect full workbench/proxy/pool/streams/tools status, control UI, mount external folders, update live runtime settings, or stop child subagents."
     };
     defs.push(json!({
         "type": "function",
@@ -3080,18 +3333,22 @@ fn openai_tool_definitions_with_options(
                         "type": "string",
                         "enum": ["explorer", "search", "git", "engagement", "http", "repeater", "scanners", "graph", "swarm", "telemetry", "settings", "terminal", "proxy", "processes", "problems", "tool-runs", "audit-log", "workspaces"]
                     },
-                    "settings_section": { "type": "string" },
+                    "settings_section": {
+                        "type": "string",
+                        "enum": ["appearance", "providers", "agent-defaults", "safety", "proxy", "keybindings", "system"]
+                    },
                     "path": { "type": "string", "description": "File path (open_file) or external folder/file path (mount_folder)" },
                     "line": { "type": "integer" },
                     "method": { "type": "string" },
                     "url": { "type": "string" },
-                    "headers": { "type": "string" },
+                    "headers": { "description": "HTTP headers for load_repeater (object map or raw 'Name: Value' lines)" },
                     "body": { "type": "string" },
                     "session_name": { "type": "string", "description": "Optional role session jar to inject on load_repeater" },
                     "name": { "type": "string" },
+                    "run_id": { "type": "string", "description": "Child subagent run ID for action='stop_subagent' (or '*' for all child runs)" },
                     "key": {
                         "type": "string",
-                        "enum": ["sandbox_mode", "mandatory_scope_attestation", "max_agent_rps", "quarantine_target_data", "scrub_worker_env", "proxy_mitm", "execution_policy", "orchestration_mode"]
+                        "enum": ["sandbox_mode", "mandatory_scope_attestation", "max_agent_rps", "quarantine_target_data", "scrub_worker_env", "proxy_mitm", "proxy_intercept", "proxy_allow_insecure_tls", "execution_policy", "orchestration_mode"]
                     },
                     "value": { "description": "New value for update_setting" }
                 },
@@ -7030,6 +7287,17 @@ pub async fn execute_tool(
                         },
                     );
                     if ok {
+                        let addr = proxy.running_bind_addr();
+                        crate::autonomous_tools::push_pending_ui_event(
+                            thread_id,
+                            crate::autonomous_tools::AutonomousUiNotification::ProxyStateChanged {
+                                running: addr.is_some(),
+                                bind_addr: addr,
+                                mitm_enabled: proxy.is_mitm_enabled(),
+                                intercept_enabled: proxy.is_intercept_enabled(),
+                                allow_insecure_tls: proxy.is_allow_insecure_upstream_tls(),
+                            },
+                        );
                         ok_res(
                             "local",
                             format!("Resolved intercept '{intercept_id}' -> {decision}"),
@@ -7053,6 +7321,17 @@ pub async fn execute_tool(
                         );
                     }
                     let count = proxy.drop_all_pending_intercepts_for_workspace(workspace_root);
+                    let addr = proxy.running_bind_addr();
+                    crate::autonomous_tools::push_pending_ui_event(
+                        thread_id,
+                        crate::autonomous_tools::AutonomousUiNotification::ProxyStateChanged {
+                            running: addr.is_some(),
+                            bind_addr: addr,
+                            mitm_enabled: proxy.is_mitm_enabled(),
+                            intercept_enabled: proxy.is_intercept_enabled(),
+                            allow_insecure_tls: proxy.is_allow_insecure_upstream_tls(),
+                        },
+                    );
                     ok_res(
                         "local",
                         format!("Dropped {count} pending intercepted request(s)"),
@@ -7068,7 +7347,11 @@ pub async fn execute_tool(
                             started,
                         );
                     }
-                    let enabled_val = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let enabled_val = args
+                        .get("enabled")
+                        .or_else(|| args.get("mitm_enabled"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     let proxy_arc = std::sync::Arc::clone(proxy);
                     let res = tokio::task::spawn_blocking(move || proxy_arc.set_mitm_enabled(enabled_val))
                         .await

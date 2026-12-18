@@ -271,7 +271,6 @@ export const PureHarnessWorkspace: React.FC = () => {
   const [editingMemKey, setEditingMemKey] = useState<string | null>(null);
   const [editingMemDraft, setEditingMemDraft] = useState("");
   const [confirmDeleteMemKey, setConfirmDeleteMemKey] = useState<string | null>(null);
-  const [confirmStopSwarmId, setConfirmStopSwarmId] = useState<string | null>(null);
   const [confirmDeleteScopeRuleId, setConfirmDeleteScopeRuleId] = useState<string | null>(null);
   const [approvingFullAutoIds, setApprovingFullAutoIds] = useState<Record<string, boolean>>({});
   const approvingFullAutoRef = useRef<Set<string>>(new Set());
@@ -598,7 +597,6 @@ export const PureHarnessWorkspace: React.FC = () => {
     setBbTitleDraft("");
     setBbContentDraft("");
     setConfirmDeleteSwarmId(null);
-    setConfirmStopSwarmId(null);
     setConfirmDeleteScopeRuleId(null);
     setConfirmRevertChkId(null);
     setTodoDraft("");
@@ -609,7 +607,6 @@ export const PureHarnessWorkspace: React.FC = () => {
 
   useEffect(() => {
     setConfirmDeleteSwarmId(null);
-    setConfirmStopSwarmId(null);
     setConfirmDeleteScopeRuleId(null);
     setConfirmDeleteMemKey(null);
     setConfirmRevertChkId(null);
@@ -3411,10 +3408,10 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 ? [
                                     {
                                       id: "stop-sw",
-                                      label: "Stop Running Lanes…",
+                                      label: "Stop Running Lanes",
                                       icon: <Square size={12} />,
                                       danger: true,
-                                      onSelect: () => setConfirmStopSwarmId(sw.id),
+                                      onSelect: () => stopSwarm(sw.id),
                                     },
                                   ]
                                 : []),
@@ -3469,39 +3466,21 @@ export const PureHarnessWorkspace: React.FC = () => {
                               {sw.status.toUpperCase()}
                             </span>
                             {isSwarmLive && (
-                              confirmStopSwarmId === sw.id ? (
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                                  <button
-                                    type="button"
-                                    className="code-action-btn danger"
-                                    aria-label={`Confirm stop swarm ${sw.title}`}
-                                    onClick={() => {
-                                      setConfirmStopSwarmId(null);
-                                      stopSwarm(sw.id);
-                                    }}
-                                  >
-                                    Confirm
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="code-action-btn"
-                                    onClick={() => setConfirmStopSwarmId(null)}
-                                  >
-                                    Cancel
-                                  </button>
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="code-action-btn"
-                                  aria-label={`Stop swarm ${sw.title}`}
-                                  title="Stop running swarm lanes"
-                                  onClick={() => setConfirmStopSwarmId(sw.id)}
-                                >
-                                  <Square size={8} aria-hidden="true" />
-                                  Stop
-                                </button>
-                              )
+                              <button
+                                type="button"
+                                className="code-action-btn danger"
+                                aria-label={`Stop swarm ${sw.title}`}
+                                title="Immediately stop running swarm lanes (lanes remain saved & resumable)"
+                                onClick={() => {
+                                  stopSwarm(sw.id);
+                                  restoreHarnessFocus(
+                                    () => swarmDeleteBtnRefs.current[sw.id] ?? tabBtnRefs.current.swarm
+                                  );
+                                }}
+                              >
+                                <Square size={8} aria-hidden="true" />
+                                Stop
+                              </button>
                             )}
                             <button
                               ref={(el) => {
@@ -3640,6 +3619,23 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     {laneApproval ? " · Approval" : ""}
                                   </span>
                                 </button>
+                                {laneRunning && (
+                                  <button
+                                    type="button"
+                                    className="code-action-btn danger"
+                                    title={`Stop Lane ${lane.index}: ${lane.title}`}
+                                    aria-label={`Stop Lane ${lane.index}: ${lane.title}`}
+                                    onClick={() => {
+                                      useWorkbenchStore.getState().stopThreadRun(lane.threadId);
+                                      restoreHarnessFocus(
+                                        () => swarmDeleteBtnRefs.current[sw.id] ?? tabBtnRefs.current.swarm
+                                      );
+                                    }}
+                                    style={{ padding: "1px 4px", flexShrink: 0 }}
+                                  >
+                                    <Square size={8} aria-hidden="true" />
+                                  </button>
+                                )}
                                 {canQuickResume && (
                                   <button
                                     type="button"
@@ -3806,7 +3802,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 title: postedTitle,
                                 content: bbContentDraft.trim(),
                                 authorLabel: "Operator",
-                                authorThreadId: activeThread?.id,
+                                authorThreadId: "operator",
                                 deliverLive: true,
                               });
                               if (!mountedRef.current || !created) return;

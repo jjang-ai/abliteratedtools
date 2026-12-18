@@ -3959,6 +3959,7 @@ export const SettingsPage: React.FC = () => {
                 Boolean(keyDrafts[p.id]?.trim()) ||
                 (isKeylessProvider && (remoteModelsByProvider[p.id]?.length ?? 0) > 0) ||
                 (providerBaseUrls[p.id] && providerBaseUrls[p.id] !== p.baseUrl);
+              const isDefaultProvider = (settings.defaultProvider ?? "lyber") === p.id;
               const isExpanded = isConfigured || Boolean(expandedProviders[p.id]);
               return (
                 <div
@@ -3969,7 +3970,7 @@ export const SettingsPage: React.FC = () => {
                     background: "var(--bg-surface)",
                     border: isActiveProvider
                       ? "1px solid var(--accent-gold)"
-                      : p.id === "lyber"
+                      : isDefaultProvider
                         ? "1px solid var(--accent-gold-edge)"
                         : "1px solid var(--border-hairline)",
                     display: "flex",
@@ -3991,7 +3992,7 @@ export const SettingsPage: React.FC = () => {
                           Keychain {st.maskedHint}
                         </span>
                       )}
-                      {p.id === "lyber" && <span className="meta-chip">Default</span>}
+                      {isDefaultProvider && <span className="meta-chip">Default</span>}
                       {isActiveProvider ? (
                         <span className="meta-chip" style={{ borderColor: "var(--accent-gold)", color: "var(--accent-gold)" }}>
                           Active

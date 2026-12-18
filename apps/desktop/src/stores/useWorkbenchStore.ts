@@ -679,6 +679,7 @@ let lastPersistErrorToastAt = 0;
 let lastPersistedCatalogSig = "";
 let peerSyncSeq = 0;
 let suppressPeerSyncDepth = 0;
+let interceptRefreshSeq = 0;
 
 function serializeMessageForHistory(m: AgentMessage): string {
   const parts: string[] = [];
@@ -706,6 +707,12 @@ function serializeMessageForHistory(m: AgentMessage): string {
     const exchanges: string[] = [];
     for (const b of m.timeline) {
       if (b.kind === "exchange") {
+        // Never serialize queued unconsumed peer handoffs (`deliveredLive === false`) into
+        // `role: "assistant"` history — Rust injects them cleanly once with `<untrusted_target_data>`
+        // quarantine via `<peer_stream_handoffs>` on Round 0!
+        if (b.direction === "received" && b.deliveredLive === false) {
+          continue;
+        }
         const arrow =
           b.direction === "sent"
             ? `→ ${b.peerLabel}`
@@ -1637,6 +1644,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   keybindingOverrides: {},
   customPromptSnippets: [],
   desktopNotificationsEnabled: true,
+  defaultProvider: "lyber",
   defaultModelByProvider: {},
 };
 
@@ -1684,20 +1692,23 @@ export function createDefaultAgentConfig(
     | "defaultPreserveReasoningInHistory"
     | "defaultIncludeStreamUsage"
     | "defaultSendStoreFalse"
+    | "defaultProvider"
     | "defaultModelByProvider"
   >
 ): AgentConfig {
   const thresholdRaw = defaults?.defaultAutoCompactThresholdPct;
   const threshold =
     typeof thresholdRaw === "number" && Number.isFinite(thresholdRaw)
-      ? Math.max(50, Math.min(95, Math.round(thresholdRaw)))
+      ? Math.max(60, Math.min(95, Math.round(thresholdRaw)))
       : 85;
+  const provider: ProviderId = defaults?.defaultProvider ?? "lyber";
+  const preset = PROVIDER_PRESETS.find((p) => p.id === provider);
   return {
     orchestrationMode: defaults?.defaultOrchestrationMode ?? "direct",
     engine: "native-api",
-    provider: "lyber",
-    wireFormat: "openai-chat",
-    modelId: defaults?.defaultModelByProvider?.lyber?.trim() || "",
+    provider,
+    wireFormat: preset?.wireFormat ?? "openai-chat",
+    modelId: defaults?.defaultModelByProvider?.[provider]?.trim() || "",
     customModelOverride: "",
     reasoningEffort: "default",
     thinkingTokenBudget: null,
@@ -2029,6 +2040,8 @@ export interface WorkbenchState {
   bumpGitRefresh: () => void;
   bgLogRefreshNonce: number;
   bumpBgLogRefresh: () => void;
+  roleSessionsRefreshNonce: number;
+  bumpRoleSessionsRefresh: () => void;
   expandedTimelineKeys: Record<string, boolean>;
   toggleTimelineExpanded: (key: string, defaultOpen?: boolean) => void;
   setTimelineExpanded: (key: string, open: boolean) => void;
@@ -2201,12 +2214,23 @@ export interface WorkbenchState {
   setActiveThread: (id: string) => void;
   updateActiveAgentConfig: (
     patch: Partial<AgentConfig>,
-    opts?: { syncDefault?: boolean; cascadeAllSwarms?: boolean }
+    opts?: {
+      syncDefault?: boolean;
+      cascadeAllSwarms?: boolean;
+      cascadeAllThreads?: boolean;
+      skipLiveOrchestrationSync?: boolean;
+    }
   ) => void;
   updateThreadAgentConfig: (
     threadId: string,
     patch: Partial<AgentConfig>,
-    opts?: { syncDefault?: boolean; cascadeAllSwarms?: boolean; skipLivePolicySync?: boolean }
+    opts?: {
+      syncDefault?: boolean;
+      cascadeAllSwarms?: boolean;
+      cascadeAllThreads?: boolean;
+      skipLivePolicySync?: boolean;
+      skipLiveOrchestrationSync?: boolean;
+    }
   ) => void;
   setExecutionPolicyEverywhere: (
     policy: AgentConfig["policy"],
@@ -2577,14 +2601,60 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
   },
   relocateSavedWorkspace: async (oldRoot) => {
+    const hasBlockingActiveWork = (st: WorkbenchState) =>
+      Object.keys(st.activeRunIdsByThread).length > 0 ||
+      Object.keys(st.compactingThreads).length > 0 ||
+      activePlanningRunIdBySwarm.size > 0 ||
+      st.swarmSessions.some((sw) => sw.status === "planning");
+    let clearedHydratedRoot: string | null = null;
     try {
+      const stBefore = get();
+      const isRelocatingActiveBefore =
+        Boolean(stBefore.workspaceRoot) &&
+        pathsEqualCrossPlatform(stBefore.workspaceRoot!, oldRoot);
+      if (isRelocatingActiveBefore && hasBlockingActiveWork(stBefore)) {
+        get().pushToast(
+          "warning",
+          "Stop active agent runs or swarm planning before relocating the open workspace folder."
+        );
+        return false;
+      }
       const picked = await ipc.pickWorkspaceFolder();
       if (!picked) return false;
+      // Re-read fresh store state after native folder picker closes so runs started or
+      // workspace switches triggered while picking are respected cleanly.
+      const stAfterPick = get();
+      const isRelocatingActive =
+        Boolean(stAfterPick.workspaceRoot) &&
+        pathsEqualCrossPlatform(stAfterPick.workspaceRoot!, oldRoot);
+      if (isRelocatingActive && hasBlockingActiveWork(stAfterPick)) {
+        get().pushToast(
+          "warning",
+          "Stop active agent runs or swarm planning before relocating the open workspace folder."
+        );
+        return false;
+      }
+      if (
+        isRelocatingActive &&
+        stAfterPick.hydratedWorkspaceRoot &&
+        pathsEqualCrossPlatform(stAfterPick.hydratedWorkspaceRoot, oldRoot)
+      ) {
+        // Persist any unsaved active edits to `oldRoot` BEFORE moving its SQLite rows, then
+        // clear `hydratedWorkspaceRoot` BEFORE calling `ipc.relocateWorkspace` so no concurrent
+        // debounced autosave can write a ghost SQLite row back onto `oldRoot` during relocation.
+        await get().persistToSqlite();
+        clearedHydratedRoot = stAfterPick.hydratedWorkspaceRoot;
+        set({ hydratedWorkspaceRoot: null });
+      }
       const moved = await ipc.relocateWorkspace(oldRoot, picked);
       if (!moved) {
+        if (clearedHydratedRoot) {
+          set({ hydratedWorkspaceRoot: clearedHydratedRoot });
+        }
         get().pushToast("info", "Workspace path unchanged.");
         return false;
       }
+      clearedHydratedRoot = null;
       let nextRegistered: string[] = [];
       set((s) => {
         const mapped = s.registeredWorkspaces.map((p) =>
@@ -2600,7 +2670,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           deduped.unshift(picked);
         }
         nextRegistered = deduped;
-        return { registeredWorkspaces: deduped };
+        return {
+          registeredWorkspaces: deduped,
+          ...(isRelocatingActive ? { hydratedWorkspaceRoot: null } : {}),
+        };
       });
       saveRegisteredWorkspaces(nextRegistered);
       await get().refreshWorkspaceCatalog();
@@ -2608,6 +2681,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().pushToast("success", `Relocated engagement history to "${pathBasename(picked) || picked}"`);
       return true;
     } catch (e) {
+      if (clearedHydratedRoot) {
+        set({ hydratedWorkspaceRoot: clearedHydratedRoot });
+      }
       get().pushToast("error", `Failed relocating workspace: ${String(e)}`);
       return false;
     }
@@ -2848,6 +2924,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   auditRadarHasScanned: false,
   gitRefreshNonce: 0,
   bgLogRefreshNonce: 0,
+  roleSessionsRefreshNonce: 0,
   expandedTimelineKeys: {},
   scrollToToolCallRequest: null,
   agentActivity: EMPTY_AGENT_ACTIVITY,
@@ -3708,10 +3785,25 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         // Skip dropping on initial cold boot (`!prev`) so live held intercepts survive reload.
         scopeRulesSeq += 1;
         if (prev && (get().proxyRunning || get().proxyIntercepting || get().interceptQueue.length > 0)) {
+          interceptRefreshSeq += 1;
           await ipc.dropAllAndDisableIntercept().catch(() => {});
           set({ proxyIntercepting: false, interceptQueue: [] });
         }
-        await ipc.updateProxyScopeRules([], { workspaceRoot: null, seq: scopeRulesSeq }).catch(() => {});
+        const transitionScopeRules: ScopeRule[] =
+          prev && get().proxyRunning
+            ? [
+                {
+                  id: "__ws-transition-deny__",
+                  mode: "deny",
+                  pattern: "*",
+                  enabled: true,
+                  note: "Temporary fail-closed guard during workspace transition",
+                },
+              ]
+            : [];
+        await ipc
+          .updateProxyScopeRules(transitionScopeRules, { workspaceRoot: null, seq: scopeRulesSeq })
+          .catch(() => {});
         await ipc.setActiveProxyWorkspace(root).catch(() => {});
         dagSyncSeq += 1;
         findingIdHighWater = 0;
@@ -3737,13 +3829,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
     if (workspaceLifecycleSeq !== openEpoch) return false;
     if (!sameWorkspace) {
+      const defaultCfg = createDefaultAgentConfig(get().settings);
       const preferred = pickPreferredReadyModel(
-        get().remoteModelsByProvider.lyber,
-        get().settings.defaultModelByProvider?.lyber
+        get().remoteModelsByProvider[defaultCfg.provider],
+        get().settings.defaultModelByProvider?.[defaultCfg.provider]
       );
       const baseCfg = preferred
-        ? applyDiscoveredModelToConfig(createDefaultAgentConfig(get().settings), preferred, true)
-        : createDefaultAgentConfig(get().settings);
+        ? applyDiscoveredModelToConfig(defaultCfg, preferred, true)
+        : defaultCfg;
       const freshThread: AgentThread = {
         id: `thread-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title: `${pathBasename(root)} Session`,
@@ -7034,6 +7127,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           tid &&
             deletedIds.some((d) => tid === d || tid.startsWith(`${d}-sub-`))
         );
+      blackboardSeq += 1;
+      const nextTurnChksDel: Record<string, TurnCheckpointRecord> = {};
+      for (const [k, v] of Object.entries(s.turnCheckpointsByThread)) {
+        if (!deletedSet.has(k)) nextTurnChksDel[k] = v;
+      }
       return {
         threads: remaining,
         activeThreadId: nextActive,
@@ -7044,6 +7142,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         splitTabId: nextSplitTab,
         focusedEditorPane: nextSplitTab ? s.focusedEditorPane : ("primary" as const),
         checkpoints: s.checkpoints.filter((c) => !deletedSet.has(c.threadId)),
+        turnCheckpointsByThread: nextTurnChksDel,
         blackboardEntries: s.blackboardEntries.filter(
           (e) => !matchesDeletedBlackboard(e.authorThreadId) && !matchesDeletedBlackboard(e.targetThreadId)
         ),
@@ -7119,6 +7218,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     get().updateThreadAgentConfig(st.activeThreadId, activePatch, {
       syncDefault: true,
       cascadeAllSwarms: true,
+      cascadeAllThreads: true,
     });
     if (opts?.unlimitedTurns) {
       get().updateSettings({ defaultExecutionPolicy: policy, defaultMaxToolRounds: 0 });
@@ -7248,6 +7348,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       for (const did of collectDescendantThreadIds(curState.threads, rootTid)) {
         cascadePolicyIds.add(did);
       }
+      if (opts?.cascadeAllThreads) {
+        for (const t of curState.threads) {
+          cascadePolicyIds.add(t.id);
+        }
+      }
       if (opts?.cascadeAllSwarms) {
         for (const tid of Object.keys(curState.activeRunIdsByThread)) {
           for (const did of collectDescendantThreadIds(curState.threads, tid)) {
@@ -7295,7 +7400,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             const cascadedCfg: AgentConfig = {
               ...t.config,
               ...(inPolicyCascade && patch.policy !== undefined ? { policy: patch.policy } : {}),
-              ...(inLiveCascade && patch.maxToolRounds !== undefined
+              ...((inLiveCascade || (inPolicyCascade && Boolean(opts?.cascadeAllThreads))) &&
+              patch.maxToolRounds !== undefined
                 ? { maxToolRounds: sanitizeMaxToolRounds(patch.maxToolRounds, 0) }
                 : {}),
               ...(inLiveCascade && patch.enabledTools !== undefined
@@ -7309,6 +7415,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 : {}),
               ...(inLiveCascade && patch.quarantineTargetData !== undefined
                 ? { quarantineTargetData: patch.quarantineTargetData }
+                : {}),
+              ...(inLiveCascade && patch.orchestrationMode !== undefined
+                ? { orchestrationMode: patch.orchestrationMode }
                 : {}),
             };
             return {
@@ -7522,6 +7631,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (patch.sendStoreFalse !== undefined) {
         defaultsPatch.defaultSendStoreFalse = patch.sendStoreFalse;
       }
+      if (patch.provider !== undefined) {
+        defaultsPatch.defaultProvider = patch.provider;
+      }
       if (patch.modelId !== undefined && patch.modelId.trim()) {
         const latestThreadForDef = get().threads.find((t) => t.id === threadId);
         if (latestThreadForDef) {
@@ -7618,8 +7730,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           .catch(() => {});
       }
     }
-    if (patch.orchestrationMode !== undefined) {
-      ipc.setThreadLiveOrchestration(threadId, patch.orchestrationMode).catch(() => {});
+    if (patch.orchestrationMode !== undefined && !opts?.skipLiveOrchestrationSync) {
+      for (const fid of familyThreadIds) {
+        ipc.setThreadLiveOrchestration(fid, patch.orchestrationMode).catch(() => {});
+      }
     }
     if (providerToAutoSync) {
       void get().syncProviderModels(providerToAutoSync);
@@ -7766,6 +7880,29 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         map[st.providerId] = st;
       }
       set({ providerKeyStatuses: map });
+      // Non-Lyber cold-boot unblock: if default/active thread is a fresh empty session on
+      // unconfigured Lyber while another preset provider already has a stored key, adopt it.
+      const cur = get();
+      const activeThr = cur.threads.find((t) => t.id === cur.activeThreadId);
+      const curProv = activeThr?.config.provider;
+      const curHasKey = Boolean(curProv && map[curProv]?.hasKey);
+      const curReadyCount = curProv
+        ? (cur.remoteModelsByProvider[curProv] ?? []).filter((m) => m.ready).length
+        : 0;
+      if (
+        activeThr &&
+        activeThr.messages.length === 0 &&
+        curProv === "lyber" &&
+        !curHasKey &&
+        curReadyCount === 0
+      ) {
+        const configured = PROVIDER_PRESETS.find(
+          (p) => p.id !== "lyber" && Boolean(map[p.id]?.hasKey)
+        );
+        if (configured) {
+          get().updateActiveAgentConfig({ provider: configured.id });
+        }
+      }
       return map;
     } catch {
       return get().providerKeyStatuses;
@@ -7818,6 +7955,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         curProvReadyCount === 0
       ) {
         get().updateActiveAgentConfig({ provider: st.providerId as ProviderId });
+      } else if (
+        (cur.settings.defaultProvider ?? "lyber") === "lyber" &&
+        st.providerId !== "lyber" &&
+        !cur.providerKeyStatuses.lyber?.hasKey
+      ) {
+        get().updateSettings({ defaultProvider: st.providerId as ProviderId });
       }
     }
   },
@@ -7972,22 +8115,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const activeId = st.activeThreadId;
     const isSwarmActive = (sw: SwarmSession) =>
       sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing";
-    const linkedActiveSwarm = st.swarmSessions.find(
+    // Priority 1: If the active thread itself IS a running Swarm coordinator or lane, stop that swarm.
+    const activeThreadSwarm = st.swarmSessions.find(
       (sw) =>
         isSwarmActive(sw) &&
-        (sw.coordinatorThreadId === activeId ||
-          sw.lanes.some((l) => l.threadId === activeId) ||
-          (st.activeTabId === "special:graph" && sw.id === st.activeSwarmId))
+        (sw.coordinatorThreadId === activeId || sw.lanes.some((l) => l.threadId === activeId))
     );
-    if (linkedActiveSwarm) {
-      get().stopSwarm(linkedActiveSwarm.id);
+    if (activeThreadSwarm) {
+      get().stopSwarm(activeThreadSwarm.id);
       return;
     }
+    // Priority 2: If the active standalone thread has an active run or compaction, stop it (even if Swarm tab is open).
     if (st.activeRunIdsByThread[activeId] || st.compactingThreads[activeId]) {
       get().stopThreadRun(activeId);
       return;
     }
-    // Fallback: if active thread is idle but ANY Swarm is running/planning/synthesizing, stop it cleanly!
+    // Priority 3: Active thread is idle — stop the focused/active Swarm if any is running/planning/synthesizing.
     const fallbackSwarm =
       st.swarmSessions.find((sw) => sw.id === st.activeSwarmId && isSwarmActive(sw)) ??
       st.swarmSessions.find(isSwarmActive);
@@ -8012,6 +8155,25 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (get().compactingThreads[threadId]) {
       ipc.cancelThreadCompaction(threadId).catch(() => {});
     }
+    // If stopping a Swarm coordinator directly while planning or synthesizing, cancel those runs too
+    for (const sess of get().swarmSessions) {
+      if (sess.coordinatorThreadId === threadId) {
+        const planRunId = activePlanningRunIdBySwarm.get(sess.id);
+        if (planRunId) {
+          activePlanningRunIdBySwarm.delete(sess.id);
+          recordFinishedRun(planRunId);
+          recordRecentlyStoppedRun(planRunId);
+          ipc.cancelAgentTurn(planRunId).catch(() => {});
+        }
+        const synthRunId = activeSynthesisRunIdBySwarm.get(sess.id);
+        if (synthRunId) {
+          activeSynthesisRunIdBySwarm.delete(sess.id);
+          recordFinishedRun(synthRunId);
+          recordRecentlyStoppedRun(synthRunId);
+          ipc.cancelAgentTurn(synthRunId).catch(() => {});
+        }
+      }
+    }
     // Reject any pending awaiting-approval gates on this thread so cancelled runs never leave dangling prompts
     const curTargetThread = get().threads.find((t) => t.id === threadId);
     if (curTargetThread) {
@@ -8023,12 +8185,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
       }
     }
-    // Cascade stop to any active nested child subagent threads spawned by this thread
-    const childRunningIds = get()
-      .threads.filter((t) => t.parentThreadId === threadId && Boolean(get().activeRunIdsByThread[t.id]))
-      .map((t) => t.id);
-    for (const cid of childRunningIds) {
-      get().stopThreadRun(cid);
+    // Recursively cascade stop to all descendant subagent threads (running, compacting, or stuck running badge)
+    const snapNow = get();
+    const descendantIds = collectDescendantThreadIds(snapNow.threads, threadId).filter((id) => id !== threadId);
+    for (const cid of descendantIds) {
+      const childThr = get().threads.find((t) => t.id === cid);
+      if (
+        get().activeRunIdsByThread[cid] ||
+        get().compactingThreads[cid] ||
+        childThr?.subagentStatus === "running"
+      ) {
+        get().stopThreadRun(cid);
+      }
     }
     set((s) => {
       const runState = withThreadRun(s, threadId, null);
@@ -8037,9 +8205,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const targetThread = s.threads.find((t) => t.id === threadId);
       const nextSessions = s.swarmSessions.map((sess) => {
         if (sess.coordinatorThreadId === threadId) {
+          activePlanningRunIdBySwarm.delete(sess.id);
           activeSynthesisRunIdBySwarm.delete(sess.id);
           deferredAutoSynthSwarms.delete(sess.id);
-          if (sess.status === "synthesizing") {
+          if (sess.status === "planning" || sess.status === "synthesizing") {
             return { ...sess, status: "stopped" as const };
           }
         }
@@ -8325,6 +8494,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const nextActiveTabId =
         s.activeTabId && openTabIds.has(s.activeTabId) ? s.activeTabId : (nextTabs[0]?.id ?? null);
       const nextSplitTabId = s.splitTabId && openTabIds.has(s.splitTabId) ? s.splitTabId : null;
+      blackboardSeq += 1;
+      const nextTurnChksSwarm: Record<string, TurnCheckpointRecord> = {};
+      for (const [k, v] of Object.entries(s.turnCheckpointsByThread)) {
+        if (!ownedSet.has(k)) nextTurnChksSwarm[k] = v;
+      }
       return {
         swarmSessions: remainingSwarms,
         activeSwarmId: s.activeSwarmId === swarmId ? remainingSwarms[0]?.id ?? null : s.activeSwarmId,
@@ -8338,6 +8512,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         attachedChipsByThread: nextChipsMap,
         attachedChips: nextChipsMap[nextActiveThread] ?? [],
         checkpoints: s.checkpoints.filter((c) => !ownedSet.has(c.threadId)),
+        turnCheckpointsByThread: nextTurnChksSwarm,
         blackboardEntries: s.blackboardEntries.filter(
           (e) =>
             !ownedThreadIds.some(
@@ -8397,11 +8572,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const planRunId = activePlanningRunIdBySwarm.get(swarmId);
     if (planRunId) {
       activePlanningRunIdBySwarm.delete(swarmId);
+      recordFinishedRun(planRunId);
+      recordRecentlyStoppedRun(planRunId);
       ipc.cancelAgentTurn(planRunId).catch(() => {});
     }
     const synthRunId = activeSynthesisRunIdBySwarm.get(swarmId);
     if (synthRunId) {
       activeSynthesisRunIdBySwarm.delete(swarmId);
+      recordFinishedRun(synthRunId);
+      recordRecentlyStoppedRun(synthRunId);
       ipc.cancelAgentTurn(synthRunId).catch(() => {});
     }
     deferredAutoSynthSwarms.delete(swarmId);
@@ -8688,7 +8867,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     } catch (err) {
       activePlanningRunIdBySwarm.delete(swarmId);
       if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
-      if (!get().swarmSessions.some((sw) => sw.id === swarmId)) return null;
+      const curSwarm = get().swarmSessions.find((sw) => sw.id === swarmId);
+      if (!curSwarm || curSwarm.status === "stopped") return null;
       set((s) => ({
         swarmSessions: s.swarmSessions.map((sw) => (sw.id === swarmId ? { ...sw, status: "stopped" } : sw)),
         intentNodes: s.intentNodes.map((n) =>
@@ -9332,7 +9512,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         messages: t.messages.map((m) => ({
           ...m,
           toolCalls: m.toolCalls?.map((tc) =>
-            tc.approvalId === approvalId
+            tc.approvalId === approvalId && tc.status === "awaiting-approval"
               ? { ...tc, status: approved ? "running" : "blocked", approvalId: undefined }
               : tc
           ),
@@ -10522,9 +10702,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
 
     if (ev.kind === "peerExchangeRecorded") {
-      if (!ownsRun(ev.runId, ev.threadId)) return;
+      const stPeer = get();
+      const belongs = Boolean(stPeer.workspaceRoot) && stPeer.threads.some((t) => t.id === ev.threadId);
+      const inGrace = isWithinStoppedGrace(ev.runId) && belongs;
+      if ((!ownsRun(ev.runId, ev.threadId) || !belongs) && !inGrace) return;
       const nowMs = Date.now();
-      const dir =
+      const dir: "sent" | "received" | "broadcast" =
         ev.direction === "sent" || ev.direction === "received" || ev.direction === "broadcast"
           ? ev.direction
           : "received";
@@ -10542,6 +10725,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         Boolean(ev.toThreadId) &&
         ev.toThreadId !== ev.threadId &&
         !ev.deliveredLive;
+      const shouldMirrorBroadcastToIdle =
+        dir === "broadcast" && !ev.isSubagentMirror && !ev.toThreadId;
       set((s) => {
         let agentActivity = withHarnessTabUnseen(s, "swarm", "gold");
         if (dir === "sent" && !ev.isSubagentMirror && ev.toThreadId && !ev.deliveredLive) {
@@ -10556,30 +10741,53 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             if (t.id === ev.threadId) {
               return {
                 ...t,
-                messages: t.messages.map((m) =>
-                  m.id === ev.messageId
-                    ? appendExchangeToMessageTimeline(
-                        m,
-                        {
-                          kind: "exchange",
-                          id: exId,
-                          direction: dir,
-                          peerThreadId,
-                          peerLabel,
-                          topic: ev.topic,
-                          title: ev.title,
-                          content: ev.content,
-                          fileRefs: ev.fileRefs?.length ? ev.fileRefs : undefined,
-                          deliveredLive: ev.deliveredLive,
-                          timestamp: nowStamp,
-                        },
-                        nowMs
+                messages: t.messages.map((m) => {
+                  if (m.id !== ev.messageId) return m;
+                  const nextBlock = {
+                    kind: "exchange" as const,
+                    id: exId,
+                    direction: dir,
+                    peerThreadId,
+                    peerLabel,
+                    topic: ev.topic,
+                    title: ev.title,
+                    content: ev.content,
+                    fileRefs: ev.fileRefs?.length ? ev.fileRefs : undefined,
+                    deliveredLive: ev.deliveredLive,
+                    timestamp: nowStamp,
+                  };
+                  const matchingIdx = m.timeline
+                    ? m.timeline.findIndex(
+                        (b) =>
+                          b.kind === "exchange" &&
+                          (b.id === `${baseExId}-sent` ||
+                            b.id === `${baseExId}-received` ||
+                            b.id === `${baseExId}-broadcast`)
                       )
-                    : m
-                ),
+                    : -1;
+                  if (matchingIdx >= 0) {
+                    // Sub-agent mirror never duplicates an existing card; authoritative live
+                    // parent receipt replaces an earlier mirrored card in-place cleanly.
+                    if (ev.isSubagentMirror) {
+                      return m;
+                    }
+                    const nextTimeline = [...(m.timeline ?? [])];
+                    nextTimeline[matchingIdx] = nextBlock;
+                    return { ...m, timeline: nextTimeline };
+                  }
+                  return appendExchangeToMessageTimeline(m, nextBlock, nowMs);
+                }),
               };
             }
-            if (shouldMirrorToIdleTarget && t.id === ev.toThreadId) {
+            const mirrorForDirect = shouldMirrorToIdleTarget && t.id === ev.toThreadId;
+            const mirrorForBroadcast =
+              shouldMirrorBroadcastToIdle &&
+              t.id !== ev.fromThreadId &&
+              t.id !== ev.threadId &&
+              !t.parentThreadId &&
+              (t.messages.length > 0 || Boolean(t.swarmId)) &&
+              !s.activeRunIdsByThread[t.id];
+            if (mirrorForDirect || mirrorForBroadcast) {
               const recvBlock = {
                 kind: "exchange" as const,
                 id: `${baseExId}-received`,
@@ -10962,6 +11170,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                               ? {
                                   ...tc,
                                   status: ev.status,
+                                  approvalId: undefined,
                                   scopeStatus: ev.scopeStatus,
                                   summary: ev.summary,
                                   outputPreview: ev.outputPreview,
@@ -11030,6 +11239,21 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       if (ev.status === "success" && ev.toolName === "agent_memory" && /^(saved|deleted)/i.test(ev.summary)) {
         void get().refreshWorkspaceMemories();
+      }
+      if (
+        ev.status === "success" &&
+        ev.toolName === "agent_blackboard" &&
+        /^cleared/i.test(ev.summary)
+      ) {
+        void get().refreshBlackboard();
+      }
+      if (
+        ev.status === "success" &&
+        (ev.toolName === "http_role_session" ||
+          ev.toolName === "http_send_request" ||
+          ev.toolName === "http_fuzz_batch")
+      ) {
+        get().bumpRoleSessionsRefresh();
       }
       if (ev.toolName === "spawn_subagent_task") {
         void get().refreshBlackboard();
@@ -11208,7 +11432,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
 
     if (ev.kind === "proxyPoolUpdated") {
-      if (!ownsRun(ev.runId, ev.threadId)) return;
+      const stPool = get();
+      const belongs = Boolean(stPool.workspaceRoot) && stPool.threads.some((t) => t.id === ev.threadId);
+      const inGrace = isWithinStoppedGrace(ev.runId) && belongs;
+      if ((!ownsRun(ev.runId, ev.threadId) || !belongs) && !inGrace) return;
       if (ev.snapshot) {
         set({ proxyPoolSnapshot: ev.snapshot });
       } else {
@@ -11266,7 +11493,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
 
     if (ev.kind === "proxyStateChanged") {
-      if (!ownsRun(ev.runId, ev.threadId)) return;
+      const stProxy = get();
+      const belongs = Boolean(stProxy.workspaceRoot) && stProxy.threads.some((t) => t.id === ev.threadId);
+      const inGrace = isWithinStoppedGrace(ev.runId) && belongs;
+      if ((!ownsRun(ev.runId, ev.threadId) || !belongs) && !inGrace) return;
       let nextSettingsToPersist: AppSettings | null = null;
       set((s) => {
         const nextInsecure =
@@ -11312,6 +11542,25 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
       }
       void get().refreshSandboxBrowserStatus();
+      if (ev.running && ev.interceptEnabled) {
+        const proxyEpoch = workspaceLifecycleSeq;
+        const reqSeq = ++interceptRefreshSeq;
+        void ipc
+          .listPendingIntercepts()
+          .then((items) => {
+            if (
+              interceptRefreshSeq === reqSeq &&
+              workspaceLifecycleSeq === proxyEpoch &&
+              get().proxyRunning &&
+              get().proxyIntercepting
+            ) {
+              set({ interceptQueue: items });
+            }
+          })
+          .catch(() => {});
+      } else {
+        interceptRefreshSeq += 1;
+      }
       return;
     }
 
@@ -11524,6 +11773,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 void ipc.updateLiveRuntimeSafety({ threadId: tid, quarantineTargetData: val }).catch(() => {});
               }
             }
+            void get().persistToSqlite();
           } else if (key === "scrub_worker_env" && typeof val === "boolean") {
             get().updateSettings({ defaultScrubWorkerEnv: val }, { skipBackendSync: true });
             const curS = get();
@@ -11556,9 +11806,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 void ipc.updateLiveRuntimeSafety({ threadId: tid, scrubWorkerEnv: val }).catch(() => {});
               }
             }
+            void get().persistToSqlite();
           } else if (key === "proxy_mitm" && typeof val === "boolean") {
             set({ proxyMitmEnabled: val });
             get().updateSettings({ proxyMitmEnabled: val }, { skipBackendSync: true });
+          } else if (key === "proxy_intercept" && typeof val === "boolean") {
+            set({ proxyIntercepting: val, ...(!val ? { interceptQueue: [] } : {}) });
+            get().updateSettings({ proxyAutoIntercept: val }, { skipBackendSync: true });
+          } else if (key === "proxy_allow_insecure_tls" && typeof val === "boolean") {
+            set({ proxyAllowInsecureTls: val });
+            get().updateSettings({ proxyAllowInsecureTls: val }, { skipBackendSync: true });
           } else if (
             key === "execution_policy" &&
             (val === "ask" || val === "auto-in-scope" || val === "full-auto-lab")
@@ -11661,8 +11918,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             key === "orchestration_mode" &&
             (val === "direct" || val === "planner-workers")
           ) {
-            get().updateSettings({ defaultOrchestrationMode: val }, { skipBackendSync: true });
-            get().updateThreadAgentConfig(ev.threadId, { orchestrationMode: val });
+            // Keep thread-local orchestration mode without silently hijacking global defaultOrchestrationMode
+            // and skip echoing back to Rust since Rust already updated live_thread_orchestration.
+            get().updateThreadAgentConfig(
+              ev.threadId,
+              { orchestrationMode: val },
+              { syncDefault: false, skipLiveOrchestrationSync: true }
+            );
           }
           break;
         }
@@ -12041,8 +12303,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                   ...t,
                   ...(t.parentThreadId ? { subagentStatus: "error" as const } : {}),
                   messages: cancelInFlightToolCalls(
-                    t.messages.map((m) => {
-                      if (m.id !== ev.messageId) return m;
+                    t.messages.map((m, idx, arr) => {
+                      const matchesMsg =
+                        ev.messageId
+                          ? m.id === ev.messageId
+                          : m.role === "assistant" && idx === arr.length - 1;
+                      if (!matchesMsg) return m;
                       const errText = `**Error:** ${ev.message}`;
                       const withErr = applyStreamOpsToMessage(
                         { ...m, retryNotice: undefined },
@@ -12568,11 +12834,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               .then((out) => {
                 if (
                   !out?.entry ||
+                  out.persisted === false ||
                   workspaceLifecycleSeq !== handoffEpoch ||
                   get().workspaceRoot !== handoffRoot
                 ) {
                   return;
                 }
+                blackboardSeq += 1;
                 set((s) => ({
                   blackboardEntries: [...s.blackboardEntries.filter((b) => b.id !== out.entry.id), out.entry].slice(-120),
                 }));
@@ -14239,11 +14507,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     );
   },
   removeInterceptedRequest: (id) => {
+    interceptRefreshSeq += 1;
     set((s) => ({
       interceptQueue: s.interceptQueue.filter((r) => r.id !== id),
     }));
   },
   resolveInterceptedRequest: (id, resolution) => {
+    interceptRefreshSeq += 1;
     set((s) => {
       const nextQueue = s.interceptQueue.filter((r) => r.id !== id);
       let agentActivity = s.agentActivity;
@@ -14897,6 +15167,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   bumpBgLogRefresh: () => set((s) => ({ bgLogRefreshNonce: s.bgLogRefreshNonce + 1 })),
 
+  bumpRoleSessionsRefresh: () =>
+    set((s) => ({ roleSessionsRefreshNonce: s.roleSessionsRefreshNonce + 1 })),
+
   toggleTimelineExpanded: (key, defaultOpen = false) =>
     set((s) => {
       const cur = s.expandedTimelineKeys[key] ?? defaultOpen;
@@ -14943,7 +15216,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return [];
     }
     try {
-      const list = await ipc.listWorkspaceBlackboard(root, undefined, 80);
+      const list = await ipc.listWorkspaceBlackboard(root, undefined, 120);
       if (
         workspaceLifecycleSeq === startEpoch &&
         blackboardSeq === reqSeq &&
@@ -15714,6 +15987,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         });
         if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
         if (out?.entry) {
+          blackboardSeq += 1;
           set((s) => ({
             blackboardEntries: [...s.blackboardEntries.filter((b) => b.id !== out.entry.id), out.entry].slice(-120),
             agentActivity: withThreadUnseen(s, targetThreadId, "gold"),
@@ -15777,7 +16051,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           content: clean,
         });
         if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
-        if (out?.entry) {
+        if (out?.entry && out.persisted !== false) {
+          blackboardSeq += 1;
           set((s) => ({
             blackboardEntries: [...s.blackboardEntries.filter((b) => b.id !== out.entry.id), out.entry].slice(-120),
           }));

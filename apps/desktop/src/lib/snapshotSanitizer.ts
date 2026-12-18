@@ -495,8 +495,17 @@ export function sanitizeAgentConfig(raw: unknown, defaultCfg: AgentConfig): { co
         typeof c.quarantineTargetData === "boolean" ? c.quarantineTargetData : defaultCfg.quarantineTargetData,
       showReasoningTrace:
         typeof c.showReasoningTrace === "boolean" ? c.showReasoningTrace : defaultCfg.showReasoningTrace,
-      autoCompactEnabled: c.autoCompactEnabled !== false,
-      autoCompactThresholdPct: clampFinite(c.autoCompactThresholdPct, 60, 95, 85, true),
+      autoCompactEnabled:
+        typeof c.autoCompactEnabled === "boolean"
+          ? c.autoCompactEnabled
+          : (defaultCfg.autoCompactEnabled ?? true),
+      autoCompactThresholdPct: clampFinite(
+        c.autoCompactThresholdPct,
+        60,
+        95,
+        defaultCfg.autoCompactThresholdPct ?? 85,
+        true
+      ),
       maxToolRounds: sanitizeMaxToolRounds(c.maxToolRounds, defaultCfg.maxToolRounds ?? 0),
       enabledTools,
       activeMcpServers: safeMcpServers,

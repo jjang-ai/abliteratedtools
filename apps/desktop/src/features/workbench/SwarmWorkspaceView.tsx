@@ -336,7 +336,6 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     () => Object.values(activeRunIdsByThread).some(Boolean),
     [activeRunIdsByThread]
   );
-  const [confirmStopSwarm, setConfirmStopSwarm] = useState(false);
   const [confirmClearBb, setConfirmClearBb] = useState(false);
   const [laneCtxMenu, setLaneCtxMenu] = useState<{
     x: number;
@@ -395,7 +394,6 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       setInspectorCollapsed(mem.inspectorCollapsed);
       setLaneCtxMenu(null);
       setConfirmDeleteSwarm(false);
-      setConfirmStopSwarm(false);
       setConfirmClearBb(false);
       setPendingRevertCheckpointId(null);
       setAddingLane(false);
@@ -405,7 +403,6 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   useEffect(() => {
     setLaneCtxMenu(null);
     setConfirmDeleteSwarm(false);
-    setConfirmStopSwarm(false);
     setPendingRevertCheckpointId(null);
   }, [activeSwarmId]);
   useEffect(() => {
@@ -899,12 +896,6 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       activeSession.status === "synthesizing" ||
       (stats?.runningLanes ?? 0) > 0 ||
       !!stats?.coordinatorRunning);
-
-  useEffect(() => {
-    if (!isAnyLaneActive) {
-      setConfirmStopSwarm(false);
-    }
-  }, [isAnyLaneActive]);
 
   const pausedOrErrorCount = useMemo(
     () =>
@@ -2511,37 +2502,18 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 <span>{stats.coordinatorRunning ? "Synthesizing…" : "Synthesize"}</span>
               </button>
               {isAnyLaneActive && (
-                confirmStopSwarm ? (
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                    <button
-                      type="button"
-                      className="pill-btn danger"
-                      onClick={() => {
-                        setConfirmStopSwarm(false);
-                        stopSwarm(activeSession.id);
-                        restoreFocusRaf(() => addLaneBtnRef.current, () => lanesTabRef.current);
-                      }}
-                    >
-                      Confirm Stop All
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => setConfirmStopSwarm(false)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="pill-btn danger"
-                    onClick={() => setConfirmStopSwarm(true)}
-                  >
-                    <Square size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span>Stop All</span>
-                  </button>
-                )
+                <button
+                  type="button"
+                  className="pill-btn danger"
+                  title="Immediately stop all running swarm lanes, planner, and synthesis (lanes stay saved & resumable)"
+                  onClick={() => {
+                    stopSwarm(activeSession.id);
+                    restoreFocusRaf(() => addLaneBtnRef.current, () => lanesTabRef.current);
+                  }}
+                >
+                  <Square size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>Stop All</span>
+                </button>
               )}
             </div>
           </div>

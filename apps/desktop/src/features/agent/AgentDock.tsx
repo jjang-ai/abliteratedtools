@@ -162,24 +162,6 @@ const PERSONA_OPTIONS = [
   { value: "appsec-patcher" as AgentPersonaId, label: "AppSec Patcher", sublabel: "Safe minimal diffs & regression tests" },
 ];
 
-const POLICY_OPTIONS = [
-  {
-    value: "full-auto-lab" as ExecutionPolicy,
-    label: "⚡ Full Auto",
-    sublabel: "Always Allow · Zero Prompts · Auto-Continue",
-  },
-  {
-    value: "auto-in-scope" as ExecutionPolicy,
-    label: "◐ Semi-Auto",
-    sublabel: "Auto Read/Edit/HTTP · Ask Shell, Delete & MCP",
-  },
-  {
-    value: "ask" as ExecutionPolicy,
-    label: "🔒 Always Ask",
-    sublabel: "Require Approval Before Every Tool",
-  },
-];
-
 const POLICY_COMPACT_OPTIONS = [
   {
     value: "full-auto-lab" as ExecutionPolicy,
@@ -1277,6 +1259,7 @@ export const AgentDock: React.FC<{
       if (approvalId) {
         await approveAndEnableFullAuto(approvalId, targetThreadId);
       } else {
+        updateSettings({ defaultExecutionPolicy: "full-auto-lab", defaultMaxToolRounds: 0 });
         updateThreadAgentConfig(targetThreadId, {
           policy: "full-auto-lab",
           maxToolRounds: 0,
@@ -9610,7 +9593,7 @@ export const AgentDock: React.FC<{
                 type="button"
                 className="pill-btn gold-outline"
                 aria-label="Swarm Mode active — click to switch back to Direct Thread mode"
-                title="Swarm Mode ON (sub-agents & multi-lane enabled). Click to switch back to Direct Thread mode."
+                title="Swarm Mode ON (Planner → Parallel Workers). Click to switch back to Direct Thread mode."
                 onClick={() => {
                   updateActiveAgentConfig({ orchestrationMode: "direct" });
                   announce("Switched to Direct Thread mode (Swarm off)", "essential");

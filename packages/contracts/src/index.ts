@@ -368,6 +368,7 @@ export interface PeerDeliveryOutcome {
   deliveredLiveTargets: string[];
   deliveredLive: boolean;
   targetLabel: string;
+  persisted?: boolean;
 }
 
 export interface SandboxBrowserStatus {
@@ -820,6 +821,7 @@ export interface AppSettings {
   defaultPreserveReasoningInHistory?: boolean;
   defaultIncludeStreamUsage?: boolean;
   defaultSendStoreFalse?: boolean;
+  defaultProvider?: ProviderId;
   defaultModelByProvider?: Partial<Record<ProviderId, string>>;
   desktopNotificationsEnabled?: boolean;
   mandatoryScopeAttestation: boolean;

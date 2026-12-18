@@ -631,6 +631,7 @@ const RepeaterAndDecoderView: React.FC = () => {
   const [roleSessions, setRoleSessions] = useState<RoleSessionSummary[]>([]);
   const roleSessionsSeqRef = useRef(0);
   const activeThreadIdForRoles = useWorkbenchStore((s) => s.activeThreadId);
+  const roleSessionsRefreshNonce = useWorkbenchStore((s) => s.roleSessionsRefreshNonce);
 
   const refreshRoleSessions = () => {
     const seq = ++roleSessionsSeqRef.current;
@@ -650,7 +651,7 @@ const RepeaterAndDecoderView: React.FC = () => {
 
   useEffect(() => {
     refreshRoleSessions();
-  }, [workspaceRoot, activeThreadIdForRoles]);
+  }, [workspaceRoot, activeThreadIdForRoles, roleSessionsRefreshNonce]);
 
   useEffect(() => {
     if (roleSessionsOpen) {

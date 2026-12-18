@@ -265,3 +265,14 @@ test("sanitizeAppSettings & portable profiles preserve includeBetaUpdates, start
     assert.equal(parsed.patch.customThemeOverrides, null);
   }
 });
+
+test("sanitizeAppSettings persists valid defaultProvider and rejects bogus provider IDs", () => {
+  const withAnthropic = sanitizeAppSettings({ defaultProvider: "anthropic" }, BASE_SETTINGS);
+  assert.equal(withAnthropic.defaultProvider, "anthropic");
+
+  const withBogus = sanitizeAppSettings(
+    { defaultProvider: "not-a-provider" as unknown as "lyber" },
+    BASE_SETTINGS
+  );
+  assert.equal(withBogus.defaultProvider, "lyber");
+});

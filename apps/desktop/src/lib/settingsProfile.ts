@@ -408,6 +408,14 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
       typeof p.desktopNotificationsEnabled === "boolean"
         ? p.desktopNotificationsEnabled
         : (base.desktopNotificationsEnabled ?? true),
+    ...(p.defaultProvider !== undefined || base.defaultProvider !== undefined
+      ? {
+          defaultProvider:
+            typeof p.defaultProvider === "string" && VALID_PROVIDER_IDS.has(p.defaultProvider as ProviderId)
+              ? (p.defaultProvider as ProviderId)
+              : (base.defaultProvider ?? "lyber"),
+        }
+      : {}),
     ...(p.defaultModelByProvider !== undefined || base.defaultModelByProvider !== undefined
       ? {
           defaultModelByProvider: sanitizeDefaultModelByProvider(

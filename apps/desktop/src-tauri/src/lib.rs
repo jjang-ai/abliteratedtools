@@ -2530,9 +2530,10 @@ async fn start_agent_turn(
     };
     let cancel_rx = registry.try_register(&run_id)?;
     let run_id_for_task = run_id.clone();
-    // Acquire thread steering-inbox ownership synchronously before returning run_id so any
-    // steer_agent_run call fired immediately after start_agent_turn is never wiped on startup.
+    // Acquire thread steering-inbox ownership & seed live policy/orchestration/tools
+    // synchronously BEFORE returning run_id so immediate UI toggles/steering never race startup.
     let pre_steer_guard = registry.begin_thread_run_guard(&req.thread_id);
+    registry.seed_run_thread_state(&run_id, &req);
 
     let thread_id_for_guard = req.thread_id.clone();
     tauri::async_runtime::spawn(async move {
@@ -3219,11 +3220,13 @@ async fn relocate_workspace(
     let Some(db) = state.db_arc() else {
         return Err("Local SQLite database unavailable".into());
     };
+    let agent_runs = Arc::clone(&state.agent_runs);
     tauri::async_runtime::spawn_blocking(move || {
         let moved = db.relocate_workspace(&old_root, &new_root)?;
         abliterated_agent::autonomous_tools::relocate_workspace_disk_artifacts(&old_root, &new_root);
         abliterated_agent::tools::relocate_mounted_workspace_folders(&old_root, &new_root);
         abliterated_agent::tools::relocate_workspace_http_sessions(&old_root, &new_root);
+        agent_runs.relocate_workspace_runtime_state(&old_root, &new_root);
         Ok(moved)
     })
     .await
