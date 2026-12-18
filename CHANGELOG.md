@@ -2,6 +2,13 @@
 
 All notable releases of **abliterated.tools** are documented in this file.
 
+## [0.1.1-beta.7] — 2026-12-17
+
+### Lyber.ai Browser Sign-In Recovery, Hermes Qualification & Null-Safety Hardening
+- **1-Click Post-OAuth Recovery (`Re-open Approval`):** Stored the active pending `(pairing_url, expires_at)` inside `AppState` with a new `reopen_lyber_sign_in` Tauri command (`lib.rs`, `ipc.ts`, `useWorkbenchStore.ts`) and added a race-safe **Re-open Approval** button + helper hint beside **Cancel** in Settings → Providers and AgentDock, allowing instant 1-click recovery if Google OAuth or Email Magic Link strips the `#fragment` on first login (with double-click/sequence guards, cancelled-slot browser suppression, immediate post-connect state clearing, and keyboard focus restoration).
+- **Hermes Catalog Qualification, Exact Slug Validator & 32 KiB Loopback Header Cap:** Filtered `/v1/catalog` by `lyber.qualified_clients.includes("hermes")` (skipping non-Hermes-qualified models like `ergo-abliterated`), matched Lyber's exact `/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/` model slug regex, raised the loopback pairing header cap from `8 KiB` → `32 KiB` so Chrome developer cookies on `127.0.0.1` never trigger `400 Bad Request` on `GET /<nonce>/`, and verified end-to-end with real Google Chrome ↔ compiled Rust `lyber_auth::serve_lyber_pairing_once`.
+- **Null-Safety Render Guards:** Guarded optional `reasoningEffortOptions` accesses across `AgentDock.tsx`, `SwarmWorkspaceView.tsx`, and `SettingsPage.tsx` so partial or legacy remote model descriptors can never crash rendering.
+
 ## [0.1.1-beta.6] — 2026-12-17
 
 ### Lyber.ai E2E Authentication, Live Billing/Catalog & Zero-Friction Sign-In
