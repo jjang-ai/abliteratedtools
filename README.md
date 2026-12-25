@@ -8,7 +8,7 @@
   </p>
 
   <p>
-    <a href="https://abliterated.tools/downloads/abliterated.tools-latest-arm64.dmg"><strong>Download for macOS</strong></a>
+    <a href="https://abliterated.tools/downloads/abliterated.tools-beta-arm64.dmg"><strong>Download for macOS</strong></a>
     &nbsp;&nbsp;&nbsp;
     <a href="https://abliterated.tools">Website</a>
     &nbsp;&nbsp;&nbsp;
@@ -181,16 +181,16 @@ abliteratedtools/
 ## Downloads & Getting Started
 
 ### Official Signed & Notarized macOS Release
-Download the latest Developer-ID signed & Apple Notarized `.dmg` and `SHA256SUMS.txt` directly from [**abliterated.tools**](https://abliterated.tools/downloads/abliterated.tools-latest-arm64.dmg), install via **Homebrew Cask**, or use the verified **PyPI CLI**:
+Download the latest Developer-ID signed & Apple Notarized `.dmg` and `SHA256SUMS-beta.txt` directly from [**abliterated.tools**](https://abliterated.tools/downloads/abliterated.tools-beta-arm64.dmg), install via **Homebrew Cask**, or use the verified **PyPI CLI**:
 
 ```bash
-# Homebrew Cask (macOS Apple Silicon)
-brew install --cask jjang-ai/abliterated/abliterated-tools
-
-# Or verified Python CLI installer & workspace launcher
+# Verified Python CLI installer (latest beta) & workspace launcher
 pip install abliterated-tools
-abliterated-tools install
+abliterated-tools install --beta
 abliterated-tools .
+
+# Or Homebrew Cask (stable GA channel)
+brew install --cask jjang-ai/abliterated/abliterated-tools
 ```
 
 Inside the app, a quiet HTTPS-only update checker (`abliterated.tools/version.json`, zero telemetry, no modal popups) surfaces a subtle StatusBar indicator only when a newer release drops—with 1-click **Later (7d)**, **Skip Version**, and **Turn off auto-checks** controls in the popover and **Settings → Advanced & Diagnostics**.
