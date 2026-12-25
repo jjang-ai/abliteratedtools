@@ -436,7 +436,7 @@ export const ProcessesTabView: React.FC = () => {
           style={{ flexShrink: 0 }}
         >
           <Play size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-          <span>{starting ? "Starting…" : "Start BG"}</span>
+          <span>{starting ? "Starting…" : "Start process"}</span>
         </button>
         <button
           type="button"
@@ -496,12 +496,10 @@ export const ProcessesTabView: React.FC = () => {
             }}
           >
             <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)", fontWeight: 600 }}>
-              No Managed Background Processes Running
+              No background processes running
             </div>
-            <div className="mono" style={{ fontSize: "var(--fs-xs)", maxWidth: 560 }}>
-              Start a local dev/demo server, listener, or watcher above — or let the Autonomous Agent launch &amp; monitor services directly via{" "}
-              <span style={{ color: "var(--accent-gold)" }}>bg_process_start</span> /{" "}
-              <span style={{ color: "var(--accent-gold)" }}>bg_process_logs</span>.
+            <div style={{ fontSize: "var(--fs-xs)", maxWidth: 480 }}>
+              Start a local dev server, listener, or watcher above, or let the agent launch and monitor services for you.
             </div>
           </div>
         ) : (
@@ -599,12 +597,13 @@ export const ProcessesTabView: React.FC = () => {
                               className="meta-chip"
                               title={`Started in external workspace: ${proc.cwd}`}
                             >
-                              EXT:{pathBasename(proc.cwd) || "other"}
+                              External: {pathBasename(proc.cwd) || "other"}
                             </span>
                           )}
                         </div>
-                        <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                          {proc.startedBy === "agent" ? "AGENT" : "USER"} · {formatUptime(proc.uptimeMs)}
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                          <span>{proc.startedBy === "agent" ? "Agent" : "User"}</span>
+                          <span className="mono">{formatUptime(proc.uptimeMs)}</span>
                         </span>
                       </div>
 
@@ -625,9 +624,9 @@ export const ProcessesTabView: React.FC = () => {
                     </button>
 
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4, flexWrap: "wrap" }}>
-                      <div className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                      <div className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
                         <span>{proc.id}</span>
-                        {proc.pid && <span>· PID {proc.pid}</span>}
+                        {proc.pid && <span>PID {proc.pid}</span>}
                         {proc.detectedPorts.map((port) => (
                           <button
                             key={port}
@@ -703,13 +702,15 @@ export const ProcessesTabView: React.FC = () => {
                       flexShrink: 0,
                     }}
                   >
-                    <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
-                      {selectedProc.label} ({selectedProc.id}) · {((logPayload?.totalBytes ?? selectedProc.logBytes) / 1024).toFixed(1)} KiB
-                    </span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
+                      <span>{selectedProc.label}</span>
+                      <span className="mono" style={{ color: "var(--ink-muted)" }}>{selectedProc.id}</span>
+                      <span className="mono" style={{ color: "var(--ink-muted)" }}>{((logPayload?.totalBytes ?? selectedProc.logBytes) / 1024).toFixed(1)} KiB</span>
+                    </div>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                       <input
                         type="text"
-                        className="field-input mono"
+                        className="field-input"
                         aria-label="Filter process logs"
                         placeholder="Filter logs…"
                         value={logFilter}
@@ -816,7 +817,7 @@ export const ProcessesTabView: React.FC = () => {
                   {!autoFollow && (
                     <button
                       type="button"
-                      className="pill-btn gold"
+                      className="pill-btn"
                       onClick={() => {
                         setAutoFollow(true);
                         if (logPreRef.current) {
@@ -871,7 +872,7 @@ export const ProcessesTabView: React.FC = () => {
                         onClick={() => void handleSendStdin()}
                       >
                         <Send size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                        <span>Stdin</span>
+                        <span>Send input</span>
                       </button>
                     </div>
                   )}

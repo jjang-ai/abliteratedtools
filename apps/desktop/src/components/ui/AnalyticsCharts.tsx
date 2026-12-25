@@ -25,12 +25,12 @@ function clampPct(value: number): number {
   return Math.min(100, value);
 }
 
-const SEV_META: Record<Severity, { label: string; short: string; color: string }> = {
-  critical: { label: "Critical", short: "CRIT", color: "var(--sev-critical)" },
-  high: { label: "High", short: "HIGH", color: "var(--sev-high)" },
-  medium: { label: "Medium", short: "MED", color: "var(--sev-medium)" },
-  low: { label: "Low", short: "LOW", color: "var(--sev-low)" },
-  info: { label: "Info", short: "INFO", color: "var(--sev-low)" },
+const SEV_META: Record<Severity, { label: string; color: string }> = {
+  critical: { label: "Critical", color: "var(--sev-critical)" },
+  high: { label: "High", color: "var(--sev-high)" },
+  medium: { label: "Medium", color: "var(--sev-medium)" },
+  low: { label: "Low", color: "var(--sev-low)" },
+  info: { label: "Info", color: "var(--sev-low)" },
 };
 
 export const SeverityBreakdownBar: React.FC<{
@@ -39,7 +39,7 @@ export const SeverityBreakdownBar: React.FC<{
   activeSeverity?: "all" | Severity;
   onSelectSeverity?: (sev: "all" | Severity) => void;
   surface?: "canvas" | "surface";
-}> = ({ counts, title = "Severity Posture", activeSeverity, onSelectSeverity, surface = "canvas" }) => {
+}> = ({ counts, title = "Issue severity", activeSeverity, onSelectSeverity, surface = "canvas" }) => {
   const safeCounts: Record<Severity, number> = {
     critical: safeNonNeg(counts.critical),
     high: safeNonNeg(counts.high),
@@ -48,12 +48,11 @@ export const SeverityBreakdownBar: React.FC<{
     info: safeNonNeg(counts.info),
   };
   const total = SEV_ORDER.reduce((acc, s) => acc + safeCounts[s], 0);
+  if (total === 0) return null;
   const summaryText =
-    total === 0
-      ? `${title}: 0 items`
-      : `${title}: ${total} total — ${SEV_ORDER.filter((s) => safeCounts[s] > 0)
-          .map((s) => `${safeCounts[s]} ${SEV_META[s].label}`)
-          .join(", ")}`;
+    `${title}: ${total} total — ${SEV_ORDER.filter((s) => safeCounts[s] > 0)
+      .map((s) => `${safeCounts[s]} ${SEV_META[s].label}`)
+      .join(", ")}`;
 
   return (
     <div
@@ -61,7 +60,6 @@ export const SeverityBreakdownBar: React.FC<{
         padding: "7px 8px",
         borderRadius: 5,
         background: surface === "surface" ? "var(--bg-surface)" : "var(--bg-canvas)",
-        border: "1px solid var(--border-hairline)",
         display: "flex",
         flexDirection: "column",
         gap: 6,
@@ -71,7 +69,7 @@ export const SeverityBreakdownBar: React.FC<{
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
         <span className="eyebrow">{title}</span>
         <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
-          {total} total
+          {total}
         </span>
       </div>
 
@@ -80,52 +78,50 @@ export const SeverityBreakdownBar: React.FC<{
         role="img"
         aria-label={summaryText}
         style={{
-          height: "calc(7px * var(--ui-zoom, 1))",
-          borderRadius: 4,
+          height: "calc(6px * var(--ui-zoom, 1))",
+          borderRadius: 2,
           background: "var(--border-strong)",
           overflow: "hidden",
           display: "flex",
-          gap: total > 0 ? 1 : 0,
+          gap: 1,
         }}
       >
-        {total > 0 &&
-          SEV_ORDER.map((sev) => {
-            const n = safeCounts[sev];
-            if (n <= 0) return null;
-            const pct = clampPct((n / total) * 100);
-            return (
-              <div
-                key={sev}
-                title={`${SEV_META[sev].label}: ${n} (${Math.round(pct)}%)`}
-                style={{
-                  width: `${pct}%`,
-                  minWidth: 4,
-                  height: "100%",
-                  background: SEV_META[sev].color,
-                }}
-              />
-            );
-          })}
+        {SEV_ORDER.map((sev) => {
+          const n = safeCounts[sev];
+          if (n <= 0) return null;
+          const pct = clampPct((n / total) * 100);
+          return (
+            <div
+              key={sev}
+              title={`${SEV_META[sev].label}: ${n} (${Math.round(pct)}%)`}
+              style={{
+                width: `${pct}%`,
+                minWidth: 4,
+                height: "100%",
+                background: SEV_META[sev].color,
+              }}
+            />
+          );
+        })}
       </div>
 
       <div
         role={onSelectSeverity ? "group" : undefined}
         aria-label={onSelectSeverity ? "Filter by severity" : undefined}
-        style={{ display: "flex", flexWrap: "wrap", gap: 4 }}
+        style={{ display: "flex", flexWrap: "wrap", gap: 6 }}
       >
         {SEV_ORDER.map((sev) => {
           const n = safeCounts[sev];
           const isSelected = activeSeverity === sev;
           const badge = (
             <span
-              className="mono"
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 4,
+                gap: 5,
                 fontSize: "var(--fs-2xs)",
                 color: isSelected
-                  ? "var(--accent-gold)"
+                  ? "var(--ink-primary)"
                   : n > 0
                     ? "var(--ink-primary)"
                     : "var(--ink-muted)",
@@ -136,15 +132,14 @@ export const SeverityBreakdownBar: React.FC<{
                 style={{
                   width: 6,
                   height: 6,
-                  borderRadius: "50%",
+                  borderRadius: 1,
                   background: SEV_META[sev].color,
-                  opacity: n > 0 ? 1 : 0.4,
+                  opacity: n > 0 ? 1 : 0.35,
                   flexShrink: 0,
                 }}
               />
-              <span>
-                {SEV_META[sev].short} {n}
-              </span>
+              <span>{SEV_META[sev].label}</span>
+              <span className="mono" style={{ color: "var(--ink-secondary)" }}>{n}</span>
             </span>
           );
 
@@ -160,7 +155,7 @@ export const SeverityBreakdownBar: React.FC<{
             <button
               key={sev}
               type="button"
-              className={`code-action-btn ${isSelected ? "gold" : "bordered"}`}
+              className={`code-action-btn ${isSelected ? "active" : ""}`}
               aria-pressed={isSelected}
               aria-label={`Filter by ${SEV_META[sev].label} (${n})`}
               onClick={() => onSelectSeverity(isSelected ? "all" : sev)}
@@ -179,7 +174,7 @@ export const FileHotspotChart: React.FC<{
   onSelectFile?: (hotspot: FileHotspot) => void;
   actionLabel?: string;
   surface?: "canvas" | "surface";
-}> = ({ hotspots, onSelectFile, actionLabel = "Filter diagnostics by", surface = "canvas" }) => {
+}> = ({ hotspots, onSelectFile, actionLabel = "Filter issues by", surface = "canvas" }) => {
   if (hotspots.length === 0) return null;
   const maxTotal = Math.max(1, ...hotspots.map((h) => safeNonNeg(h.total)));
 
@@ -189,14 +184,13 @@ export const FileHotspotChart: React.FC<{
         padding: "7px 9px",
         borderRadius: 5,
         background: surface === "surface" ? "var(--bg-surface)" : "var(--bg-canvas)",
-        border: "1px solid var(--border-hairline)",
         display: "flex",
         flexDirection: "column",
-        gap: 5,
+        gap: 6,
         minWidth: 0,
       }}
     >
-      <div className="eyebrow">Top SAST File Hotspots</div>
+      <div className="eyebrow">Files with most issues</div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         {hotspots.map((h) => {
           const safeTotal = safeNonNeg(h.total);
@@ -211,11 +205,9 @@ export const FileHotspotChart: React.FC<{
                   : "low";
           const barColor = SEV_META[maxSevKey].color;
           const maxSevLabel = SEV_META[maxSevKey].label;
-          const maxSevShort = SEV_META[maxSevKey].short;
           const inner = (
             <>
               <div
-                className="mono"
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -227,6 +219,7 @@ export const FileHotspotChart: React.FC<{
                 }}
               >
                 <span
+                  className="mono"
                   style={{
                     color: "var(--ink-primary)",
                     overflow: "hidden",
@@ -239,13 +232,9 @@ export const FileHotspotChart: React.FC<{
                 >
                   {h.relativePath}
                 </span>
-                <span style={{ color: barColor, fontWeight: 700, flexShrink: 0 }}>
-                  <span aria-hidden="true">
-                    {maxSevShort} · {safeTotal}
-                  </span>
-                  <span className="sr-only">
-                    {safeTotal} ({maxSevLabel} peak severity)
-                  </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <span style={{ color: barColor, fontWeight: 500 }}>{maxSevLabel}</span>
+                  <span className="mono" style={{ color: "var(--ink-secondary)" }}>{safeTotal}</span>
                 </span>
               </div>
               <div
@@ -253,7 +242,7 @@ export const FileHotspotChart: React.FC<{
                 style={{
                   width: "100%",
                   height: "calc(4px * var(--ui-zoom, 1))",
-                  borderRadius: 2,
+                  borderRadius: 1,
                   background: "var(--border-strong)",
                   overflow: "hidden",
                 }}
@@ -266,11 +255,10 @@ export const FileHotspotChart: React.FC<{
             return (
               <div
                 key={h.relativePath}
-                title={`${h.relativePath} (${safeTotal} diagnostics, peak ${maxSevLabel})`}
+                title={`${h.relativePath} (${safeTotal} issues, highest severity ${maxSevLabel})`}
                 style={{
                   padding: "4px 6px",
                   borderRadius: 4,
-                  border: "1px solid var(--border-hairline)",
                   background: "var(--bg-canvas)",
                   display: "flex",
                   flexDirection: "column",
@@ -286,16 +274,18 @@ export const FileHotspotChart: React.FC<{
             <button
               key={h.relativePath}
               type="button"
-              className="ide-card-btn"
-              aria-label={`${actionLabel} ${h.relativePath} (${safeTotal} issue${safeTotal === 1 ? "" : "s"}, peak ${maxSevLabel})`}
+              className="search-hit-row"
+              aria-label={`${actionLabel} ${h.relativePath} (${safeTotal} issue${safeTotal === 1 ? "" : "s"}, highest severity ${maxSevLabel})`}
               onClick={() => onSelectFile(h)}
-              title={`${actionLabel} ${h.relativePath} (${safeTotal} diagnostics, peak ${maxSevLabel})`}
+              title={`${actionLabel} ${h.relativePath} (${safeTotal} issues, highest severity ${maxSevLabel})`}
               style={{
                 padding: "4px 6px",
+                borderRadius: 4,
                 display: "flex",
                 flexDirection: "column",
                 gap: 3,
                 minWidth: 0,
+                width: "100%",
               }}
             >
               {inner}
@@ -320,12 +310,11 @@ export const SwarmTelemetryChart: React.FC<{
     <div
       id={id}
       role="region"
-      aria-label="Swarm per-lane telemetry chart"
+      aria-label="Lane token usage"
       style={{
         padding: "8px 10px",
         borderRadius: 6,
         background: "var(--bg-surface)",
-        border: "1px solid var(--border-hairline)",
         display: "flex",
         flexDirection: "column",
         gap: 6,
@@ -334,30 +323,29 @@ export const SwarmTelemetryChart: React.FC<{
       }}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <span className="eyebrow">Per-Lane Token, Cache &amp; Context Telemetry</span>
+        <span className="eyebrow">Lane token usage</span>
         <span
-          className="mono"
           style={{
             display: "inline-flex",
             alignItems: "center",
-            gap: 8,
+            gap: 10,
             flexWrap: "wrap",
             fontSize: "var(--fs-2xs)",
             color: "var(--ink-muted)",
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 2, background: "var(--accent-gold)", flexShrink: 0 }} />
+            <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 1, background: "var(--accent-gold)", flexShrink: 0 }} />
             <span>Total</span>
           </span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 2, background: "var(--sev-low)", flexShrink: 0 }} />
+            <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 1, background: "var(--sev-low)", flexShrink: 0 }} />
             <span>Cached</span>
           </span>
-          <span>Ctx %</span>
+          <span>Context</span>
         </span>
       </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         {perLane.map((lane, idx) => {
           const laneTotalTokens = safeNonNeg(lane.totalTokens);
           const laneCachedTokens = Math.min(laneTotalTokens, safeNonNeg(lane.cachedTokens));
@@ -373,33 +361,35 @@ export const SwarmTelemetryChart: React.FC<{
               ? "var(--sev-critical)"
               : lane.health.level === "warn"
                 ? "var(--sev-medium)"
-                : "var(--accent-gold)";
+                : "var(--ink-secondary)";
           const displayLaneIdx = lane.laneIndex > 0 ? lane.laneIndex : idx + 1;
           const laneSummary = `Inspect Lane ${displayLaneIdx} (${lane.title}): ${formatTokenCount(laneTotalTokens)} total tokens${laneCachedTokens > 0 ? `, ${formatTokenCount(laneCachedTokens)} cached` : ""}${lane.avgTokPerSec ? `, ${lane.avgTokPerSec} tokens per second` : ""}, ${safeCtxPct}% context window used`;
           return (
             <button
               key={lane.laneId}
               type="button"
-              className={`ide-card-btn ${isSelected ? "active" : ""}`}
+              className="search-hit-row"
               aria-pressed={isSelected}
               aria-label={laneSummary}
               onClick={() => onSelectLaneThread(lane.threadId)}
               style={{
                 padding: "5px 7px",
+                borderRadius: 4,
+                background: isSelected ? "var(--bg-elevated)" : "transparent",
                 display: "flex",
                 flexDirection: "column",
                 gap: 4,
                 minWidth: 0,
+                width: "100%",
               }}
             >
               <div
-                className="mono"
                 style={{
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   flexWrap: "wrap",
-                  gap: 6,
+                  gap: 8,
                   width: "100%",
                   minWidth: 0,
                 }}
@@ -408,7 +398,7 @@ export const SwarmTelemetryChart: React.FC<{
                   title={`Lane ${displayLaneIdx}: ${lane.title}`}
                   style={{
                     fontSize: "var(--fs-2xs)",
-                    fontWeight: 600,
+                    fontWeight: 500,
                     color: "var(--ink-primary)",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
@@ -416,30 +406,36 @@ export const SwarmTelemetryChart: React.FC<{
                     textAlign: "left",
                     minWidth: 0,
                     flex: "1 1 min(calc(90px * var(--ui-zoom, 1)), 100%)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
                   }}
                 >
-                  L{displayLaneIdx} · {lane.title}
+                  <span className="mono" style={{ color: "var(--ink-muted)", flexShrink: 0 }}>L{displayLaneIdx}</span>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{lane.title}</span>
                 </span>
                 <span
+                  className="mono"
                   style={{
                     fontSize: "var(--fs-2xs)",
                     color: "var(--ink-secondary)",
-                    textAlign: "right",
-                    maxWidth: "100%",
-                    overflowWrap: "anywhere",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexShrink: 0,
                   }}
                 >
-                  {formatTokenCount(laneTotalTokens)}
-                  {lane.avgTokPerSec ? ` · ${lane.avgTokPerSec}t/s` : ""} ·{" "}
-                  <strong style={{ color: ctxColor }}>{safeCtxPct}%</strong>
+                  <span>{formatTokenCount(laneTotalTokens)}</span>
+                  {lane.avgTokPerSec ? <span>{lane.avgTokPerSec}t/s</span> : null}
+                  <span style={{ color: ctxColor }}>{safeCtxPct}%</span>
                 </span>
               </div>
               <div
                 aria-hidden="true"
                 style={{
                   width: "100%",
-                  height: "calc(6px * var(--ui-zoom, 1))",
-                  borderRadius: 3,
+                  height: "calc(5px * var(--ui-zoom, 1))",
+                  borderRadius: 1,
                   background: "var(--border-strong)",
                   overflow: "hidden",
                   position: "relative",

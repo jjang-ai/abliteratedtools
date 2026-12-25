@@ -21,10 +21,8 @@ import {
   Radar,
   Search,
   Send,
-  Settings,
   Share2,
   Shield,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -196,7 +194,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchToggleBtnRef = useRef<HTMLButtonElement>(null);
   const addWorkspaceBtnRef = useRef<HTMLButtonElement>(null);
-  const bottomAddWorkspaceBtnRef = useRef<HTMLButtonElement>(null);
   const confirmCancelBtnRef = useRef<HTMLButtonElement>(null);
 
   const restoreRailFocus = (
@@ -347,7 +344,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
 
   const normalizedQuery = filterText.trim().toLowerCase();
 
-  const handleAddWorkspaceFolders = async (trigger: "top" | "bottom" = "top") => {
+  const handleAddWorkspaceFolders = async () => {
     if (pickingFolders) return;
     setPickingFolders(true);
     try {
@@ -363,10 +360,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
     } finally {
       if (mountedRef.current) {
         setPickingFolders(false);
-        restoreRailFocus(
-          () => (trigger === "bottom" ? bottomAddWorkspaceBtnRef.current : addWorkspaceBtnRef.current),
-          { onlyIfDropped: true }
-        );
+        restoreRailFocus(() => addWorkspaceBtnRef.current, { onlyIfDropped: true });
       }
     }
   };
@@ -390,8 +384,8 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
       },
       {
         id: "launch-swarm",
-        label: "Open Multi-Lane Swarm…",
-        icon: <Sparkles size={12} />,
+        label: "Open Agent Swarm…",
+        icon: <GitFork size={12} />,
         disabled: !ws.existsOnDisk,
         onSelect: () => {
           if (ws.isActive) {
@@ -830,7 +824,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                     <span
                       style={{
                         fontSize: "var(--fs-2xs)",
-                        fontWeight: childSelected ? 600 : 400,
+                        fontWeight: 400,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -1166,13 +1160,13 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
         {host === "harness" && (
           <button
             type="button"
-            className="pill-btn gold"
+            className="pill-btn"
             onClick={() => createNewThread()}
             style={{
               width: "100%",
               justifyContent: "center",
-              minHeight: "calc(30px * var(--ui-zoom, 1))",
-              borderRadius: 8,
+              minHeight: "calc(28px * var(--ui-zoom, 1))",
+              borderRadius: 7,
               fontSize: "var(--fs-sm)",
             }}
           >
@@ -1306,7 +1300,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                     restoreRailFocus(() => addWorkspaceBtnRef.current);
                   }}
                 >
-                  Remove
+                  Remove workspace
                 </button>
                 <button
                   type="button"
@@ -1318,7 +1312,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                     restoreRailFocus(() => addWorkspaceBtnRef.current);
                   }}
                 >
-                  Remove + Clear History
+                  Remove and clear history
                 </button>
               </>
             ) : (
@@ -1336,7 +1330,11 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                   restoreRailFocus(() => addWorkspaceBtnRef.current);
                 }}
               >
-                {confirmDelete.kind === "thread" && confirmDelete.isLast ? "Reset" : "Delete"}
+                {confirmDelete.kind === "swarm"
+                  ? "Delete swarm"
+                  : confirmDelete.isLast
+                    ? "Reset chat"
+                    : "Delete chat"}
               </button>
             )}
             <button
@@ -1374,11 +1372,10 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
             <span
-              className="mono"
-              title={`Note → ${peerNoteTarget.title}`}
+              title={`Note to ${peerNoteTarget.title}`}
               style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
             >
-              Note → {peerNoteTarget.title}
+              Note to {peerNoteTarget.title}
             </span>
             <button
               type="button"
@@ -1417,7 +1414,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
               disabled={!peerNoteDraft.trim() || sendingNote}
               onClick={submitPeerNote}
             >
-              Send
+              Send note
             </button>
           </div>
         </div>
@@ -1438,7 +1435,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                 id: "empty-add-ws",
                 label: "Add Workspace Folder(s)…",
                 icon: <FolderPlus size={12} />,
-                onSelect: () => void handleAddWorkspaceFolders("top"),
+                onSelect: () => void handleAddWorkspaceFolders(),
               },
               ...(workspaceRoot
                 ? [
@@ -1484,7 +1481,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
               type="button"
               className="pill-btn gold"
               style={{ justifyContent: "center" }}
-              onClick={() => void handleAddWorkspaceFolders("top")}
+              onClick={() => void handleAddWorkspaceFolders()}
             >
               <FolderPlus size={12} aria-hidden="true" />
               <span>Add Folder(s)…</span>
@@ -1545,9 +1542,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                       padding: "4px 6px",
                       borderRadius: 6,
                       background: ws.isActive ? "var(--bg-elevated)" : "transparent",
-                      border: ws.isActive
-                        ? "1px solid var(--border-hairline)"
-                        : "1px solid transparent",
                       minWidth: 0,
                     }}
                   >
@@ -1621,7 +1615,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                       <span
                         style={{
                           fontSize: "var(--fs-xs)",
-                          fontWeight: ws.isActive ? 600 : 500,
+                          fontWeight: 500,
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
@@ -1631,21 +1625,13 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                       >
                         {ws.name}
                       </span>
-                      {!ws.existsOnDisk ? (
+                      {!ws.existsOnDisk && (
                         <span
-                          className="mono"
                           style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)", flexShrink: 0 }}
                         >
-                          missing
+                          Missing
                         </span>
-                      ) : totalChildCount > 0 ? (
-                        <span
-                          className="mono"
-                          style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}
-                        >
-                          {totalChildCount}
-                        </span>
-                      ) : null}
+                      )}
                     </button>
 
                     {!ws.existsOnDisk && (
@@ -1808,9 +1794,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                       padding: "4px 6px",
                                       borderRadius: 5,
                                       background: coordSelected ? "var(--accent-gold-wash)" : "transparent",
-                                      border: coordSelected
-                                        ? "1px solid var(--accent-gold-edge)"
-                                        : "1px solid transparent",
                                       minWidth: 0,
                                     }}
                                   >
@@ -1849,7 +1832,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                           startInlineRename(coordinator.id, swarm.title || coordinator.title);
                                         }
                                       }}
-                                      title={`Swarm: ${swarm.title} (${laneThreads.length} lanes · ${swarm.status})`}
+                                      title={`Swarm: ${swarm.title} (${laneThreads.length} lanes, ${swarm.status})`}
                                       style={{
                                         flex: 1,
                                         minWidth: 0,
@@ -1865,12 +1848,12 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                       }}
                                     >
                                       {renderStatusDot(swRunning, swApproval, swUnseen) ?? (
-                                        <Sparkles size={11} aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-gold)" }} />
+                                        <GitFork size={11} aria-hidden="true" style={{ flexShrink: 0, color: "var(--ink-muted)" }} />
                                       )}
                                       <span
                                         style={{
                                           fontSize: "var(--fs-xs)",
-                                          fontWeight: coordSelected ? 600 : 500,
+                                          fontWeight: 500,
                                           overflow: "hidden",
                                           textOverflow: "ellipsis",
                                           whiteSpace: "nowrap",
@@ -1879,9 +1862,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                         }}
                                       >
                                         {swarm.title}
-                                      </span>
-                                      <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                                        {laneThreads.length}L
                                       </span>
                                     </button>
                                     <span className="ws-tree-row-actions">
@@ -1993,9 +1973,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                                 padding: "3px 6px",
                                                 borderRadius: 5,
                                                 background: laneSelected ? "var(--accent-gold-wash)" : "transparent",
-                                                border: laneSelected
-                                                  ? "1px solid var(--accent-gold-edge)"
-                                                  : "1px solid transparent",
                                                 minWidth: 0,
                                               }}
                                             >
@@ -2025,7 +2002,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                                 <span
                                                   style={{
                                                     fontSize: "var(--fs-xs)",
-                                                    fontWeight: laneSelected ? 600 : 400,
+                                                    fontWeight: 400,
                                                     overflow: "hidden",
                                                     textOverflow: "ellipsis",
                                                     whiteSpace: "nowrap",
@@ -2100,9 +2077,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                       padding: "5px 7px",
                                       borderRadius: 7,
                                       background: isSelected ? "var(--bg-elevated)" : "transparent",
-                                      border: isSelected
-                                        ? "1px solid var(--border-hairline)"
-                                        : "1px solid transparent",
                                       minWidth: 0,
                                     }}
                                   >
@@ -2110,7 +2084,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                       type="button"
                                       onClick={() => focusAgentStage({ threadId: thread.id })}
                                       onDoubleClick={() => startInlineRename(thread.id, thread.title)}
-                                      title={`${thread.title} · ${thread.messages.length} msg${thread.messages.length === 1 ? "" : "s"}`}
+                                      title={`${thread.title} (${thread.messages.length} message${thread.messages.length === 1 ? "" : "s"})`}
                                       style={{
                                         flex: 1,
                                         minWidth: 0,
@@ -2135,7 +2109,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                       <span
                                         style={{
                                           fontSize: "var(--fs-xs)",
-                                          fontWeight: isSelected ? 600 : 400,
+                                          fontWeight: 400,
                                           overflow: "hidden",
                                           textOverflow: "ellipsis",
                                           whiteSpace: "nowrap",
@@ -2145,14 +2119,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                       >
                                         {thread.title}
                                       </span>
-                                      {thread.messages.length > 0 && (
-                                        <span
-                                          className="mono"
-                                          style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}
-                                        >
-                                          {thread.messages.length}
-                                        </span>
-                                      )}
                                     </button>
                                     <span className="ws-tree-row-actions">
                                       <button
@@ -2263,7 +2229,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                             }
                                           });
                                         }}
-                                        title={`${st.title} (${ws.name})${st.messageCount ? ` · ${st.messageCount} msgs` : ""}`}
+                                        title={`${st.title} (${ws.name})${st.messageCount ? `, ${st.messageCount} messages` : ""}`}
                                         style={{
                                           flex: 1,
                                           minWidth: 0,
@@ -2281,7 +2247,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                         {isSubagent ? (
                                           <CornerDownRight size={9} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.65 }} />
                                         ) : matchedSwarm && !isWorker ? (
-                                          <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-gold)" }} />
+                                          <GitFork size={10} aria-hidden="true" style={{ flexShrink: 0, color: "var(--ink-muted)" }} />
                                         ) : (
                                           <MessageSquare size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.5 }} />
                                         )}
@@ -2297,11 +2263,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                         >
                                           {st.title}
                                         </span>
-                                        {typeof st.messageCount === "number" && st.messageCount > 0 && (
-                                          <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                                            {st.messageCount}
-                                          </span>
-                                        )}
                                       </button>
                                       <span className="ws-tree-row-actions">
                                         <button
@@ -2327,14 +2288,13 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                             ws.summary.threadCount > savedThreads.length && (
                               <div
                                 role="listitem"
-                                className="mono"
                                 style={{
                                   padding: "2px 8px",
                                   fontSize: "var(--fs-2xs)",
                                   color: "var(--ink-muted)",
                                 }}
                               >
-                                +{ws.summary.threadCount - savedThreads.length} more in workspace — click workspace to view all
+                                +{ws.summary.threadCount - savedThreads.length} more chats in workspace
                               </div>
                             )}
                         </>
@@ -2348,34 +2308,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
         )}
       </div>
 
-      {/* Bottom Add Workspace button only when workspace list is empty (header '+' handles additions otherwise) */}
-      {workspaceEntries.length === 0 && (
-        <div
-          style={{
-            padding: "6px 8px",
-            borderTop: "1px solid var(--border-hairline)",
-            flexShrink: 0,
-            display: "flex",
-            alignItems: "center",
-            gap: 5,
-          }}
-        >
-          <button
-            ref={bottomAddWorkspaceBtnRef}
-            type="button"
-            className="pill-btn"
-            disabled={pickingFolders}
-            onClick={() => void handleAddWorkspaceFolders("bottom")}
-            style={{ flex: 1, justifyContent: "center" }}
-            title="Select one or multiple folders to add to Workspaces"
-          >
-            <FolderPlus size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span className="pill-btn-label">{pickingFolders ? "…" : t("workspaces.addButton")}</span>
-          </button>
-        </div>
-      )}
-
-      {/* Serene Pure Harness Quick-Access Navigation + Pinned Settings Floor */}
+      {/* Harness Quick-Access Navigation */}
       {host === "harness" && (() => {
         const enabledScopeCount = scopeRules.filter((r) => r.enabled).length;
         const engagementUnseen = agentActivity.railUnseen.engagement;
@@ -2389,14 +2322,14 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
               : enabledScopeCount > 0
                 ? `Scope & Findings (${enabledScopeCount} active scope rule${enabledScopeCount === 1 ? "" : "s"})`
                 : "Scope & Findings";
-        const httpProxyLabel = proxyRunning ? "HTTP & Proxy (MITM proxy running)" : "HTTP & Proxy";
-        const swarmDagLabel =
+        const httpProxyLabel = proxyRunning ? "HTTP & Proxy (proxy running)" : "HTTP & Proxy";
+        const swarmLabel =
           swarmSessions.length > 0
-            ? `Swarm & DAG (${swarmSessions.length} session${swarmSessions.length === 1 ? "" : "s"})`
-            : "Swarm & DAG";
+            ? `Agent Swarm (${swarmSessions.length} session${swarmSessions.length === 1 ? "" : "s"})`
+            : "Agent Swarm";
         return (
           <nav
-            aria-label="Workbench tools and settings"
+            aria-label="Workbench tools"
             style={{
               borderTop: "1px solid var(--border-hairline)",
               padding: "8px 8px 6px",
@@ -2410,7 +2343,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
             }}
           >
             <span className="eyebrow" style={{ padding: "0 8px 4px", fontSize: "var(--fs-2xs)" }}>
-              Workbench
+              Tools
             </span>
             <button
               type="button"
@@ -2427,20 +2360,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                   Scope &amp; Findings
                 </span>
               </span>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                {engagementUnseen && (
-                  <span className={`agent-activity-dot ${engagementUnseen.tone}`} aria-hidden="true" />
-                )}
-                {(findings.length > 0 || enabledScopeCount > 0) && (
-                  <span className="mono" aria-hidden="true" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
-                    {findings.length > 0 && enabledScopeCount > 0
-                      ? `${findings.length}F·${enabledScopeCount}S`
-                      : findings.length > 0
-                        ? `${findings.length}F`
-                        : `${enabledScopeCount}S`}
-                  </span>
-                )}
-              </span>
+              {engagementUnseen && (
+                <span className={`agent-activity-dot ${engagementUnseen.tone}`} aria-hidden="true" />
+              )}
             </button>
             <button
               type="button"
@@ -2468,8 +2390,8 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
             <button
               type="button"
               className="sidebar-nav-item"
-              title="Scanners & Web3"
-              aria-label="Open Scanners and Web3 Audit"
+              title="Scanners"
+              aria-label="Open Scanners"
               onClick={() => {
                 setLeftOpen(true);
                 setActiveView("scanners");
@@ -2478,7 +2400,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <Radar size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  Scanners &amp; Web3
+                  Scanners
                 </span>
               </span>
               {scannersUnseen && (
@@ -2488,25 +2410,20 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
             <button
               type="button"
               className="sidebar-nav-item"
-              title={swarmDagLabel}
-              aria-label={swarmDagLabel}
+              title={swarmLabel}
+              aria-label={swarmLabel}
               onClick={() => {
-                openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
-                  subtitle: "Multi-Lane Harness & DAG",
+                openSpecialTab("graph", "special:graph", "Agent Swarm", {
+                  subtitle: "Multi-Lane Harness",
                 });
               }}
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <GitFork size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  Swarm &amp; DAG
+                  Agent Swarm
                 </span>
               </span>
-              {swarmSessions.length > 0 && (
-                <span className="mono" aria-hidden="true" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
-                  {swarmSessions.length}
-                </span>
-              )}
             </button>
             <button
               type="button"
@@ -2525,20 +2442,6 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                 </span>
               </span>
             </button>
-            <div style={{ borderTop: "1px solid var(--border-hairline)", marginTop: 4, paddingTop: 4 }}>
-              <button
-                type="button"
-                className="sidebar-nav-item"
-                title={t("settings.title")}
-                aria-label={t("settings.title")}
-                onClick={() => openSettingsAtSection("providers")}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                  <Settings size={13} aria-hidden="true" style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-                  <span>{t("settings.title")}</span>
-                </span>
-              </button>
-            </div>
           </nav>
         );
       })()}

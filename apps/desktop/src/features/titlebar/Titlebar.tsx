@@ -4,6 +4,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
+  Bot,
   Check,
   ChevronDown,
   Code2,
@@ -17,7 +18,6 @@ import {
   Search,
   Settings,
   ShieldAlert,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
@@ -431,22 +431,22 @@ export const Titlebar: React.FC = () => {
               </div>
 
               {recentLoading ? (
-                <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "8px 4px" }}>
+                <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "8px 4px" }}>
                   Loading workspaces…
                 </div>
               ) : workspaceMenuEntries.length === 0 ? (
-                <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "6px 4px" }}>
+                <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "6px 4px" }}>
                   No saved workspaces yet.
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                   {workspaceMenuEntries.map((ws) => {
                     const isCurrent = Boolean(workspaceRoot && pathsEqualCrossPlatform(ws.workspaceRoot, workspaceRoot));
                     return (
                       <button
                         key={ws.workspaceRoot}
                         type="button"
-                        className={`ide-card-btn ${isCurrent ? "active" : ""}`}
+                        className="search-hit-row"
                         disabled={switchingWs || pickingFolder || !ws.existsOnDisk}
                         aria-current={isCurrent ? "true" : undefined}
                         title={ws.existsOnDisk ? ws.workspaceRoot : `${ws.workspaceRoot} (missing on disk)`}
@@ -478,17 +478,20 @@ export const Titlebar: React.FC = () => {
                         }}
                         style={{
                           padding: "6px 8px",
+                          borderRadius: 5,
+                          background: isCurrent ? "var(--bg-canvas)" : "transparent",
                           display: "flex",
                           flexDirection: "column",
                           gap: 2,
                           textAlign: "left",
+                          width: "100%",
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
                           <span
                             style={{
                               fontSize: "var(--fs-xs)",
-                              fontWeight: 600,
+                              fontWeight: 500,
                               color: "var(--ink-primary)",
                               overflow: "hidden",
                               textOverflow: "ellipsis",
@@ -497,32 +500,13 @@ export const Titlebar: React.FC = () => {
                           >
                             {pathBasename(ws.workspaceRoot)}
                           </span>
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: "var(--fs-2xs)",
-                              color: !ws.existsOnDisk
-                                ? "var(--sev-high)"
-                                : isCurrent
-                                  ? "var(--accent-gold)"
-                                  : "var(--ink-secondary)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 3,
-                              flexShrink: 0,
-                            }}
-                          >
-                            {!ws.existsOnDisk ? (
-                              "missing"
-                            ) : isCurrent ? (
-                              <>
-                                <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                                Active
-                              </>
-                            ) : (
-                              `${ws.threadCount} chat${ws.threadCount === 1 ? "" : "s"}`
-                            )}
-                          </span>
+                          {!ws.existsOnDisk ? (
+                            <span style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)", flexShrink: 0 }}>
+                              Missing
+                            </span>
+                          ) : isCurrent ? (
+                            <Check size={12} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                          ) : null}
                         </div>
                         <span
                           className="mono"
@@ -593,15 +577,15 @@ export const Titlebar: React.FC = () => {
             title={
               interceptQueue.length > 0
                 ? `${interceptQueue.length} intercepted request(s) held — click to review`
-                : `Intercept Queue ARMED on ${livePortLabel} — requests pause until forwarded/dropped`
+                : `Intercept queue armed on ${livePortLabel} — requests pause until forwarded or dropped`
             }
           >
             <Radio size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span>{proxyMitmEnabled ? `MITM ${livePortLabel}` : livePortLabel}</span>
+            <span className="mono">{proxyMitmEnabled ? `MITM ${livePortLabel}` : livePortLabel}</span>
             {interceptQueue.length > 0 ? (
-              <span className="mono">{interceptQueue.length} HELD</span>
+              <span>{interceptQueue.length} held</span>
             ) : (
-              <span className="mono">INTERCEPT</span>
+              <span>Intercept</span>
             )}
           </button>
         )}
@@ -687,7 +671,7 @@ export const Titlebar: React.FC = () => {
             }}
             title={`Pure Agentic Harness Mode (${modeToggleKey})`}
           >
-            <Sparkles size={10} aria-hidden="true" color={shellMode === "harness" ? "var(--accent-gold)" : undefined} />
+            <Bot size={11} aria-hidden="true" color={shellMode === "harness" ? "var(--accent-gold)" : undefined} />
             <span>{t("titlebar.modeHarness")}</span>
           </button>
         </div>
@@ -737,8 +721,8 @@ export const Titlebar: React.FC = () => {
             }
             title={
               shellMode === "harness"
-                ? `Toggle Workspaces Rail (${sidebarKey})${leftUnseen ? " · Unread updates" : ""}`
-                : `Toggle Left Sidebar (${sidebarKey})${leftUnseen ? " · Unread updates" : ""}`
+                ? `Toggle Workspaces Rail (${sidebarKey})${leftUnseen ? " (Unread updates)" : ""}`
+                : `Toggle Left Sidebar (${sidebarKey})${leftUnseen ? " (Unread updates)" : ""}`
             }
           >
             <PanelLeft size={13} aria-hidden="true" />
@@ -763,7 +747,7 @@ export const Titlebar: React.FC = () => {
               }}
               aria-pressed={bottomOpen}
               aria-label={`Toggle Bottom Drawer (${bottomKey})${bottomUnseen ? ", updated by agent" : ""}`}
-              title={`Toggle Bottom Drawer (${bottomKey})${bottomUnseen ? " · Updated by agent" : ""}`}
+              title={`Toggle Bottom Drawer (${bottomKey})${bottomUnseen ? " (Updated by agent)" : ""}`}
             >
               <PanelBottom size={13} aria-hidden="true" />
               {bottomUnseen && (
@@ -799,7 +783,7 @@ export const Titlebar: React.FC = () => {
             }
             title={
               shellMode === "harness"
-                ? `Toggle Inspector (${agentKey})${harnessInspectorUnseen ? " · Updated by agent" : ""}`
+                ? `Toggle Inspector (${agentKey})${harnessInspectorUnseen ? " (Updated by agent)" : ""}`
                 : `Toggle Right Agent Dock (${agentKey})`
             }
           >

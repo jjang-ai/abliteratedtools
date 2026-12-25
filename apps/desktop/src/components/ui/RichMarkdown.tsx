@@ -410,7 +410,7 @@ const CodeBlock: React.FC<{
               type="button"
               className="code-action-btn"
               aria-label="Insert code at active editor cursor"
-              title="Insert at Monaco cursor"
+              title="Insert at cursor"
               onClick={() => onInsertInEditor(code)}
             >
               <Code2 size={10} aria-hidden="true" style={{ flexShrink: 0 }} />

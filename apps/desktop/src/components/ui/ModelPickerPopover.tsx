@@ -289,7 +289,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           <div
             ref={menuRef}
             data-dropdown-portal="true"
-            role="dialog"
+            role="region"
             aria-label="Filter and select model"
             className="floating-popover"
             style={{
@@ -302,10 +302,6 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               zIndex: 1450,
               display: "flex",
               flexDirection: "column",
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-strong)",
-              borderRadius: 8,
-              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.45)",
               overflow: "hidden",
             }}
           >
@@ -333,7 +329,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                   fontSize: "var(--fs-xs)",
                   outline: "none",
                 }}
-                placeholder={`Search ${models.length} models (id, vision, wire)…`}
+                placeholder={`Search ${models.length} models…`}
                 aria-label="Filter models"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -452,7 +448,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                           <span
                             style={{
                               fontSize: "var(--fs-xs)",
-                              fontWeight: isSelected ? 600 : 500,
+                              fontWeight: 500,
                               color: "var(--ink-primary)",
                               overflow: "hidden",
                               textOverflow: "ellipsis",
@@ -468,7 +464,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                           )}
                           {!m.ready && (
                             <span className="ui-mini-badge" style={{ fontSize: 9 }}>
-                              PAUSED
+                              Paused
                             </span>
                           )}
                         </div>
@@ -478,15 +474,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                             color: "var(--ink-muted)",
                             display: "flex",
                             alignItems: "center",
-                            gap: 6,
+                            gap: 8,
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
                           }}
                         >
-                          <span>{Math.round((m.contextLength || 0) / 1024)}k ctx</span>
-                          <span>· {m.recommendedWireFormat ?? "chat"}</span>
-                          {priceTag && <span>· {priceTag}/M</span>}
+                          <span className="mono">{Math.round((m.contextLength || 0) / 1024)}k context</span>
+                          <span>{m.recommendedWireFormat ?? "chat"}</span>
+                          {priceTag && <span className="mono">{priceTag}/M</span>}
                         </div>
                       </button>
                     </div>

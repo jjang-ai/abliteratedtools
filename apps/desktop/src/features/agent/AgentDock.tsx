@@ -8,13 +8,16 @@ import {
   ArrowUp,
   ArrowUpRight,
   Bot,
+  Brain,
   Camera,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Code2,
   Compass,
   Copy,
+  CornerDownRight,
   Cpu,
   Download,
   ExternalLink,
@@ -43,7 +46,6 @@ import {
   Send,
   Shield,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -166,17 +168,17 @@ const POLICY_COMPACT_OPTIONS = [
   {
     value: "full-auto-lab" as ExecutionPolicy,
     label: "Auto",
-    sublabel: "Always Allow · Zero Prompts · Auto-Continue",
+    sublabel: "Always allow all tools without prompts",
   },
   {
     value: "auto-in-scope" as ExecutionPolicy,
     label: "Semi",
-    sublabel: "Auto Read/Edit/HTTP · Ask Shell, Delete & MCP",
+    sublabel: "Auto read, edit, and HTTP; ask before shell, delete, and MCP",
   },
   {
     value: "ask" as ExecutionPolicy,
     label: "Ask",
-    sublabel: "Require Approval Before Every Tool",
+    sublabel: "Require approval before every tool",
   },
 ];
 
@@ -279,7 +281,7 @@ const LiveReasoningLabel: React.FC<{
       typeof startedAtMs === "number"
         ? Math.max(0.1, Math.round(Math.max(0, nowMs - startedAtMs) / 100) / 10)
         : null;
-    return <span>{elapsed !== null ? `Thinking · ${elapsed.toFixed(1)}s` : "Thinking…"}</span>;
+    return <span>{elapsed !== null ? `Thinking ${elapsed.toFixed(1)}s` : "Thinking…"}</span>;
   }
   if (typeof durationSec === "number" && durationSec > 0) {
     return <span>Thought for {durationSec.toFixed(1)}s</span>;
@@ -3069,16 +3071,16 @@ export const AgentDock: React.FC<{
                 setThreadTitleDraft(activeThread.title);
                 setRenamingThread(true);
               }}
-              title={`${activeThread.title} — ${workspaceRoot ? pathBasename(workspaceRoot) : "Workspace"} · ${cfg.provider}/${displayModel} (double-click to rename)`}
+              title={`${activeThread.title} (double-click to rename)`}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                 {activeRunId && (
-                  <span className="streaming-dot" aria-hidden="true" title="Agent streaming live…" style={{ flexShrink: 0 }} />
+                  <span className="streaming-dot" aria-hidden="true" title="Running" style={{ flexShrink: 0 }} />
                 )}
                 <span
                   style={{
                     fontSize: "var(--fs-md)",
-                    fontWeight: 600,
+                    fontWeight: 500,
                     color: "var(--ink-primary)",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
@@ -3089,17 +3091,6 @@ export const AgentDock: React.FC<{
                   {activeThread.title}
                 </span>
               </div>
-              <span
-                style={{
-                  fontSize: "var(--fs-2xs)",
-                  color: "var(--ink-muted)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {workspaceRoot ? pathBasename(workspaceRoot) : "Workspace"} · {cfg.provider}/{displayModel}
-              </span>
             </div>
           ) : (
             <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
@@ -3107,33 +3098,16 @@ export const AgentDock: React.FC<{
                 compact
                 value={activeThread.id}
                 onChange={setActiveThread}
-                ariaLabel="Select Agent Thread"
+                ariaLabel="Select chat"
                 options={sortedThreads.map((t) => {
                   const awaitingApproval = t.messages.some((m) =>
                     m.toolCalls?.some((tc) => tc.status === "awaiting-approval")
                   );
-                  const tTodos = t.todoItems ?? [];
-                  const tDone = tTodos.filter((i) => i.status === "completed").length;
-                  const todoNote = tTodos.length > 0 ? ` · Plan ${tDone}/${tTodos.length}` : "";
                   return {
                     value: t.id,
                     label: t.title,
-                    sublabel: `${t.config.provider}/${t.config.customModelOverride.trim() || t.config.modelId || "auto"} · ${t.messages.length}m${todoNote}`,
-                    badge: awaitingApproval
-                      ? "APPROVAL"
-                      : activeRunIdsByThread[t.id]
-                        ? "LIVE"
-                        : agentActivity.threadUnseen[t.id]
-                          ? "PEER"
-                          : t.swarmLaneRole === "coordinator"
-                            ? "SYNTH"
-                            : t.swarmId
-                              ? "LANE"
-                              : t.parentThreadId
-                                ? "SUB"
-                                : t.pinned
-                                  ? "PIN"
-                                  : undefined,
+                    sublabel: `${t.config.provider}/${t.config.customModelOverride.trim() || t.config.modelId || "auto"} (${t.messages.length} messages)`,
+                    badge: awaitingApproval ? "Approval" : undefined,
                   };
                 })}
               />
@@ -3375,7 +3349,7 @@ export const AgentDock: React.FC<{
               <ArrowLeft size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 Swarm: {ownerSwarm.title}
-                {ownerLane ? ` · L${ownerLane.index}: ${ownerLane.title}` : " · Coordinator"}
+                {ownerLane ? ` — L${ownerLane.index}: ${ownerLane.title}` : " — Coordinator"}
               </span>
             </button>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, marginLeft: "auto" }}>
@@ -3443,18 +3417,18 @@ export const AgentDock: React.FC<{
             }}
           >
             <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--ink-primary)", minWidth: 0 }}>
-              <Sparkles size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+              <KeyRound size={11} aria-hidden="true" color="var(--ink-secondary)" style={{ flexShrink: 0 }} />
               <span
                 style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                 title={
                   lyberAccountStatus?.detectedLocalHint
                     ? `Lyber.ai key detected (${lyberAccountStatus.detectedLocalHint})`
-                    : "Connect Lyber.ai (#1 Recommended)"
+                    : "Connect Lyber.ai"
                 }
               >
                 {lyberAccountStatus?.detectedLocalHint
                   ? `Lyber.ai key detected (${lyberAccountStatus.detectedLocalHint})`
-                  : "Connect Lyber.ai (#1 Recommended)"}
+                  : "Connect Lyber.ai"}
               </span>
             </span>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", maxWidth: "100%" }}>
@@ -3895,13 +3869,13 @@ export const AgentDock: React.FC<{
                   buildThreadDiffDocument(activeThread)
                 );
                 setCompareThreadOpen(false);
-                pushToast("info", `Opened thread diff in Monaco: ${effectiveCompareTarget.title} ↔ ${activeThread.title}`);
-                announce(`Opened Monaco diff comparing ${effectiveCompareTarget.title} and ${activeThread.title}`);
+                pushToast("info", `Opened diff: ${effectiveCompareTarget.title} vs ${activeThread.title}`);
+                announce(`Opened diff comparing ${effectiveCompareTarget.title} and ${activeThread.title}`);
                 restoreFocusRaf(() => threadMenuBtnRef.current, () => composerRef.current);
               }}
             >
               <FileDiff size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>Diff in Monaco</span>
+              <span>Compare diff</span>
             </button>
           </div>
         </div>
@@ -4411,7 +4385,6 @@ export const AgentDock: React.FC<{
               options={PROVIDER_PRESETS.map((p) => ({
                 value: p.id,
                 label: p.name,
-                badge: p.id === "lyber" ? "DEFAULT" : p.supportsZdr ? "ZDR" : undefined,
               }))}
               ariaLabel="Model Provider"
             />
@@ -4627,14 +4600,14 @@ export const AgentDock: React.FC<{
               <div id="agent-config-advanced" style={{ display: "flex", flexDirection: "column", gap: 7, paddingTop: 2 }}>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(112px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 6 }}>
                   <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                    <span className="eyebrow">API Wire Format</span>
+                    <span className="eyebrow">API format</span>
                     <Dropdown
                       value={cfg.wireFormat}
                       onChange={(wireFormat) => updateActiveAgentConfig({ wireFormat })}
                       options={WIRE_FORMAT_OPTIONS.filter((opt) =>
                         providerPreset.supportedWireFormats.includes(opt.value)
                       )}
-                      ariaLabel="API Wire Format"
+                      ariaLabel="API format"
                     />
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
@@ -4989,10 +4962,10 @@ export const AgentDock: React.FC<{
           </div>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <span className="eyebrow">chat_template_kwargs (Optional JSON)</span>
+            <span className="eyebrow">Custom request parameters (JSON)</span>
             <input
               type="text"
-              className="field-input"
+              className="field-input mono"
               placeholder='e.g. {"thinking": false}'
               aria-invalid={chatKwargsError ? "true" : undefined}
               aria-describedby={chatKwargsError ? "chat-kwargs-error" : undefined}
@@ -5012,7 +4985,7 @@ export const AgentDock: React.FC<{
             )}
           </label>
 
-          {/* Sleek Toggle Switches for Privacy, Replay Parity & Operator Hardening */}
+          {/* Toggle Switches */}
           <div
             style={{
               display: "flex",
@@ -5025,31 +4998,31 @@ export const AgentDock: React.FC<{
             <ToggleSwitch
               checked={cfg.autoCompactEnabled}
               onChange={(autoCompactEnabled) => updateActiveAgentConfig({ autoCompactEnabled })}
-              label={`Auto-Compact at ${cfg.autoCompactThresholdPct}% Max Context`}
+              label={`Auto-compact at ${cfg.autoCompactThresholdPct}% context`}
               accent="gold"
             />
             <ToggleSwitch
               checked={cfg.preserveReasoningInHistory}
               onChange={(preserveReasoningInHistory) => updateActiveAgentConfig({ preserveReasoningInHistory })}
-              label="Preserve reasoning_content in Tool Loops"
+              label="Keep reasoning across tool steps"
               accent="gold"
             />
             <ToggleSwitch
               checked={cfg.includeStreamUsage}
               onChange={(includeStreamUsage) => updateActiveAgentConfig({ includeStreamUsage })}
-              label="Include Exact Stream Usage Accounting"
+              label="Track stream token usage"
               accent="gold"
             />
             <ToggleSwitch
               checked={cfg.zdrEnabled}
               onChange={(zdrEnabled) => updateActiveAgentConfig({ zdrEnabled })}
-              label="Zero Data Retention (ZDR)"
+              label="Zero data retention"
               accent="gold"
             />
             <ToggleSwitch
               checked={cfg.sendStoreFalse}
               onChange={(sendStoreFalse) => updateActiveAgentConfig({ sendStoreFalse })}
-              label="Send store: false Compatibility Hint"
+              label="Opt out of provider storage"
               accent="gold"
             />
             <ToggleSwitch
@@ -5217,35 +5190,6 @@ export const AgentDock: React.FC<{
               gap: harnessCenterStage ? 14 : 10,
             }}
           >
-            <svg
-              width={harnessCenterStage ? 44 : 32}
-              height={harnessCenterStage ? 44 : 32}
-              viewBox="0 0 40 40"
-              fill="none"
-              aria-hidden="true"
-              style={{ opacity: 0.28, color: "var(--ink-primary)", flexShrink: 0 }}
-            >
-              <path
-                d="M20 4L34 12V28L20 36L6 28V12L20 4Z"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M20 12L27.5 26H12.5L20 12Z"
-                fill="currentColor"
-              />
-            </svg>
-            <div
-              style={{
-                color: "var(--ink-muted)",
-                fontSize: harnessCenterStage ? "var(--fs-base)" : "var(--fs-sm)",
-                lineHeight: 1.55,
-                maxWidth: "42ch",
-              }}
-            >
-              Tell the agent what to build, audit, or test. Mention any target URL or host and it updates scope automatically.
-            </div>
             <div
               style={{
                 display: "flex",
@@ -5449,17 +5393,9 @@ export const AgentDock: React.FC<{
                         : harnessCenterStage
                           ? "none"
                           : "1px solid var(--border-hairline)",
-                  borderLeft: isActiveMatch
-                    ? "2px solid var(--accent-gold)"
-                    : isMatched
-                      ? "2px solid var(--accent-gold-edge)"
-                      : isUser
-                        ? "1px solid var(--border-hairline)"
-                        : "none",
                 }}
               >
                 <div
-                  className="mono"
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -5474,8 +5410,12 @@ export const AgentDock: React.FC<{
                   <span
                     title={
                       isUser
-                        ? "You"
-                        : `${msg.providerUsed?.toUpperCase() ?? "AGENT"} · ${msg.modelUsed ?? ""}`
+                        ? `You (${msg.timestamp})`
+                        : `${msg.providerUsed ?? "Assistant"} ${msg.modelUsed ?? ""}${msg.timestamp ? ` (${msg.timestamp})` : ""}${
+                            !isUser && (msg.promptTokens || msg.completionTokens || msg.ttftMs || msg.tokensPerSec)
+                              ? ` — ${msg.reasoningEffortUsed ? `Effort ${msg.reasoningEffortUsed}, ` : ""}Prompt ${(msg.promptTokens ?? 0).toLocaleString()} (${(msg.cachedTokens ?? 0).toLocaleString()} cached), Output ${(msg.completionTokens ?? 0).toLocaleString()}${msg.ttftMs ? `, TTFT ${msg.ttftMs}ms` : ""}${msg.tokensPerSec ? `, ${msg.tokensPerSec} tok/s` : ""}`
+                              : ""
+                          }`
                     }
                     style={{
                       overflow: "hidden",
@@ -5483,7 +5423,7 @@ export const AgentDock: React.FC<{
                       whiteSpace: "nowrap",
                       minWidth: 0,
                       flex: "1 1 min(calc(110px * var(--ui-zoom, 1)), 100%)",
-                      fontWeight: isUser ? 600 : 500,
+                      fontWeight: 500,
                       color: isUser ? "var(--ink-secondary)" : "var(--ink-muted)",
                     }}
                   >
@@ -5492,16 +5432,6 @@ export const AgentDock: React.FC<{
                       : msg.modelUsed || msg.providerUsed || "Assistant"}
                   </span>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", justifyContent: "flex-end", minWidth: 0, maxWidth: "100%", marginLeft: "auto" }}>
-                    <span
-                      title={
-                        !isUser && (msg.promptTokens || msg.completionTokens || msg.ttftMs || msg.tokensPerSec)
-                          ? `${msg.reasoningEffortUsed ? `Effort: ${msg.reasoningEffortUsed} · ` : ""}Prompt: ${(msg.promptTokens ?? 0).toLocaleString()} (${(msg.cachedTokens ?? 0).toLocaleString()} cached) · Output: ${(msg.completionTokens ?? 0).toLocaleString()}${msg.ttftMs ? ` · TTFT: ${msg.ttftMs}ms` : ""}${msg.tokensPerSec ? ` · ${msg.tokensPerSec} tok/s` : ""}${msg.effectiveMaxTokens ? ` · MaxOut cap: ${msg.effectiveMaxTokens}` : ""}`
-                          : undefined
-                      }
-                      style={{ whiteSpace: "nowrap", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}
-                    >
-                      {msg.timestamp}
-                    </span>
                     <span
                       className={`msg-hover-actions ${
                         copiedKey === `msg:${msg.id}` ? "pinned-visible" : ""
@@ -5965,9 +5895,8 @@ export const AgentDock: React.FC<{
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                               {renderToolCategoryIcon(pres.category, tc.status === "running")}
                               <span
-                                className="mono"
                                 style={{
-                                  fontWeight: 600,
+                                  fontWeight: 500,
                                   color:
                                     tc.status === "error" || tc.status === "blocked"
                                       ? "var(--sev-critical)"
@@ -5982,6 +5911,7 @@ export const AgentDock: React.FC<{
                                 {pres.verb}
                               </span>
                               <span
+                                className="mono"
                                 style={{
                                   color: "var(--ink-muted)",
                                   overflow: "hidden",
@@ -6343,7 +6273,7 @@ export const AgentDock: React.FC<{
                                     restoreFocusRaf(() => composerRef.current);
                                   }}
                                 >
-                                  Send
+                                  Deny &amp; steer
                                 </button>
                               </div>
                             )}
@@ -6585,7 +6515,7 @@ export const AgentDock: React.FC<{
                                     {
                                       id: "toggle-think",
                                       label: rOpen ? "Collapse Reasoning" : "Expand Reasoning",
-                                      icon: <Sparkles size={12} />,
+                                      icon: <Brain size={12} />,
                                       onSelect: () => toggleTimelineExpanded(rKey, false),
                                     },
                                     {
@@ -6619,7 +6549,7 @@ export const AgentDock: React.FC<{
                             >
                               <button
                                 type="button"
-                                className={`think-trace-trigger mono ${seg.block.streaming ? "streaming" : ""}`}
+                                className={`think-trace-trigger ${seg.block.streaming ? "streaming" : ""}`}
                                 aria-expanded={rOpen}
                                 aria-controls={rOpen ? rDomId : undefined}
                                 onClick={() => toggleTimelineExpanded(rKey, false)}
@@ -6633,7 +6563,7 @@ export const AgentDock: React.FC<{
                                   {seg.block.streaming ? (
                                     <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6 }} />
                                   ) : (
-                                    <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.78 }} />
+                                    <Brain size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.72 }} />
                                   )}
                                   <LiveReasoningLabel
                                     streaming={seg.block.streaming}
@@ -7153,10 +7083,10 @@ export const AgentDock: React.FC<{
                           }}
                         >
                           <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
-                            Revert <strong>{turnChanges.revertibleCheckpointIdsLifo.length}</strong> checkpoint
+                            Revert <strong>{turnChanges.revertibleCheckpointIdsLifo.length}</strong> edit
                             {turnChanges.revertibleCheckpointIdsLifo.length === 1 ? "" : "s"} across{" "}
                             <strong>{turnChanges.revertibleFileCount}</strong> file
-                            {turnChanges.revertibleFileCount === 1 ? "" : "s"} (LIFO)?
+                            {turnChanges.revertibleFileCount === 1 ? "" : "s"}?
                           </span>
                           <div
                             style={{
@@ -7212,13 +7142,6 @@ export const AgentDock: React.FC<{
                           }}
                         >
                           {turnChanges.files.map((f) => {
-                            const tagText = f.allReverted
-                              ? "REV"
-                              : f.actionKind === "created"
-                                ? "NEW"
-                                : f.actionKind === "deleted"
-                                  ? "DEL"
-                                  : "MOD";
                             const tagLabel = f.allReverted
                               ? "Reverted"
                               : f.actionKind === "created"
@@ -7226,6 +7149,7 @@ export const AgentDock: React.FC<{
                                 : f.actionKind === "deleted"
                                   ? "Deleted"
                                   : "Modified";
+                            const tagText = tagLabel;
                             const tagColor = f.allReverted
                               ? "var(--ink-muted)"
                               : f.actionKind === "created"
@@ -7394,8 +7318,8 @@ export const AgentDock: React.FC<{
                         fontSize: "var(--fs-2xs)",
                       }}
                     >
-                      <span className="mono" style={{ color: "var(--sev-critical)", fontWeight: 600 }}>
-                        ERR · Turn failed
+                      <span style={{ color: "var(--sev-critical)", fontWeight: 500 }}>
+                        Turn failed
                       </span>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                         <button
@@ -7449,7 +7373,7 @@ export const AgentDock: React.FC<{
         {showJumpLatest && !contextMenuOpen && !ctxBreakdownOpen && !turnOutlineOpen && !slashOpen && !mentionOpen && activeThread.messages.length > 0 && (
           <button
             type="button"
-            className="pill-btn gold jump-latest-btn"
+            className="pill-btn jump-latest-btn"
             onClick={scrollToLatest}
             aria-label={activeRunId ? "Follow live stream" : "Jump to latest message"}
             style={{
@@ -7606,7 +7530,7 @@ export const AgentDock: React.FC<{
                       }}
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                        <Sparkles size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                        <Code2 size={11} aria-hidden="true" color="var(--ink-secondary)" style={{ flexShrink: 0 }} />
                         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           Selection: {activeEditorSelection.title} (L{activeEditorSelection.startLine}
                           {activeEditorSelection.endLine !== activeEditorSelection.startLine ? `–L${activeEditorSelection.endLine}` : ""})
@@ -7988,7 +7912,7 @@ export const AgentDock: React.FC<{
               </span>
               <span
                 style={{
-                  fontWeight: ctxHealth.level !== "ok" ? 600 : 400,
+                  fontWeight: 500,
                   fontVariantNumeric: "tabular-nums",
                   color:
                     ctxHealth.level === "critical"
@@ -8000,7 +7924,7 @@ export const AgentDock: React.FC<{
               >
                 {effectiveDisplayTokens > 0
                   ? `${isPreRunEstimate ? "~" : ""}${formatTokenCount(effectiveDisplayTokens)}/${formatTokenCount(activeThread.maxContextTokens)} (${pctUsed}%)`
-                  : `${isPreRunEstimate ? "~" : ""}${pctUsed}% ctx`}
+                  : `${isPreRunEstimate ? "~" : ""}${pctUsed}% context`}
               </span>
             </button>
             {activeThread.lastCompactionNotice && (
@@ -8337,8 +8261,8 @@ export const AgentDock: React.FC<{
                     {item.label}
                   </span>
                   {item.isCustom && (
-                    <span className="sev-badge sev-info" style={{ flexShrink: 0 }}>
-                      CUSTOM
+                    <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                      Custom
                     </span>
                   )}
                 </button>
@@ -8410,7 +8334,7 @@ export const AgentDock: React.FC<{
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, maxWidth: "60%" }}>
                     {item.kind === "selection" ? (
-                      <Sparkles size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+                      <Code2 size={10} aria-hidden="true" color="var(--ink-secondary)" style={{ flexShrink: 0 }} />
                     ) : item.kind === "git-diff" ? (
                       <GitBranch size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
                     ) : item.kind === "finding" ? (
@@ -8700,9 +8624,9 @@ export const AgentDock: React.FC<{
                     color: "var(--ink-primary)",
                   }}
                 >
-                  <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                    <span style={{ color: "var(--accent-gold)", fontWeight: 700, flexShrink: 0 }}>
-                      PLAN {doneCount}/{items.length}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <span style={{ color: "var(--ink-primary)", fontWeight: 500, flexShrink: 0 }}>
+                      Plan <span className="mono">{doneCount}/{items.length}</span>
                     </span>
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--ink-secondary)" }}>
                       {activeItem
@@ -9117,12 +9041,10 @@ export const AgentDock: React.FC<{
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
               <span
-                className="mono"
                 style={{
                   fontSize: "var(--fs-2xs)",
-                  fontWeight: 700,
-                  color: "var(--accent-gold)",
-                  textTransform: "uppercase",
+                  fontWeight: 500,
+                  color: "var(--ink-secondary)",
                 }}
               >
                 Queued ({activeQueuedItems.length})
@@ -9340,7 +9262,7 @@ export const AgentDock: React.FC<{
           }}
           style={
             composerDragOver
-              ? { borderColor: "var(--accent-gold)", boxShadow: "0 0 0 1px var(--accent-gold)" }
+              ? { borderColor: "var(--border-strong)" }
               : undefined
           }
         >
@@ -9628,7 +9550,7 @@ export const AgentDock: React.FC<{
                         }}
                         title="Inject live mid-turn steering note into the running agent at the next round boundary (does not cancel)"
                       >
-                        <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <CornerDownRight size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                         <span>{steeringBusy ? `${tI18n("agent.steer")}…` : tI18n("agent.steer")}</span>
                       </button>
                       <button

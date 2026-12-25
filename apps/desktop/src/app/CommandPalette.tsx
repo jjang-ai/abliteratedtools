@@ -860,7 +860,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               if (f) {
                 cur.openSpecialTab("finding", `finding:${f.id}`, f.title, {
                   findingId: f.id,
-                  subtitle: `${f.severity.toUpperCase()} · ${f.status}`,
+                  subtitle: `${f.severity.charAt(0).toUpperCase() + f.severity.slice(1)} (${f.status})`,
                 });
                 return;
               }
@@ -928,7 +928,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               if (f) {
                 cur.openSpecialTab("finding", `finding:${f.id}`, f.title, {
                   findingId: f.id,
-                  subtitle: `${f.severity.toUpperCase()} · ${f.status}`,
+                  subtitle: `${f.severity.charAt(0).toUpperCase() + f.severity.slice(1)} (${f.status})`,
                 });
                 return;
               }
@@ -1471,13 +1471,13 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:toggle-minimap",
         group: "View",
-        label: "View: Toggle Monaco Minimap",
+        label: "View: Toggle Editor Minimap",
         detail: settings.editorMinimap ? "On → Off" : "Off → On",
         restoreFocus: true,
         run: () => {
           const next = !settings.editorMinimap;
           updateSettings({ editorMinimap: next });
-          announce(`Monaco minimap ${next ? "enabled" : "disabled"}`);
+          announce(`Editor minimap ${next ? "enabled" : "disabled"}`);
         },
       },
       {
@@ -1872,7 +1872,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         id: "cmd:toggle-proxy",
         group: "Security",
         label: "Security: Start / Stop Local MITM HTTP Proxy",
-        detail: "HTTPQL Proxy",
+        detail: "Local Proxy",
         restoreFocus: true,
         run: () => dispatchWorkbenchMenuAction("sec:toggle-proxy"),
       },
@@ -1882,7 +1882,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: isMacPlatform()
           ? "Settings: System & macOS Permissions Diagnostics"
           : "Settings: System & OS Permissions Diagnostics",
-        detail: "Keychain · Sandbox · Shell",
+        detail: "Keychain, Sandbox, Shell",
         run: () => openSettingsAtSection("system"),
       },
       {
@@ -1895,8 +1895,8 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:settings-protocol-lab",
         group: "Command",
-        label: "Settings: Protocol & Parser Diagnostics Lab",
-        detail: "SSE · Parsers · TTFT",
+        label: "Settings: Model Benchmark & Protocol Lab",
+        detail: "Streaming & Parsers",
         run: () => openSettingsAtSection("protocol-lab"),
       },
       {
@@ -1916,7 +1916,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:settings-roe-sandbox",
         group: "Security",
-        label: "Settings: RoE Scope Broker, Sandbox Runtime & Hardening",
+        label: "Settings: Scope Rules, Sandbox Runtime & Security",
         detail: "Settings → Security",
         run: () => openSettingsAtSection("safety"),
       },
@@ -1999,7 +1999,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         id: `cmd:provider-${preset.id}`,
         group: "Agent",
         label: `Agent: Switch Provider to ${preset.name}${preset.id === "lyber" ? " (Default)" : ""}`,
-        detail: `${preset.wireFormat} · ${activeThreadProvider === preset.id ? "Active" : "Live Auto-Discovery"}`,
+        detail: activeThreadProvider === preset.id ? `${preset.wireFormat} (Active)` : preset.wireFormat,
         run: () => {
           const discovered = (remoteModelsByProvider[preset.id] ?? []).filter((m) => m.ready);
           const preferred = discovered[0];
@@ -2036,7 +2036,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       {
         id: "cmd:ops-db-health",
         group: "Operations",
-        label: "Database: Check SQLite Health & Integrity",
+        label: "Database: Check Local Database Health & Integrity",
         detail: "Diagnostics",
         run: () => {
           void useWorkbenchStore
@@ -2045,7 +2045,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             .then((h) => {
               pushToast(
                 h.ok ? "success" : "error",
-                h.ok ? "SQLite database healthy (WAL & schema verified)" : `SQLite issue: ${h.error ?? "degraded"}`
+                h.ok ? "Local database healthy" : `Database issue: ${h.error ?? "degraded"}`
               );
             });
         },
@@ -2090,7 +2090,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           id: `cmd:model:${prov}:${m.id}`,
           group: "Agent",
           label: `Agent: Switch Model → ${m.id}`,
-          detail: `${Math.round(m.contextLength / 1024)}k · ${m.recommendedWireFormat ?? "chat"} · LIVE`,
+          detail: `${Math.round(m.contextLength / 1024)}k context, ${m.recommendedWireFormat ?? "chat"}`,
           run: () => {
             updateActiveAgentConfig({ modelId: m.id, customModelOverride: "" });
             useWorkbenchStore.getState().focusAgentStage();
@@ -2963,7 +2963,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             </button>
           )}
           <kbd className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", flexShrink: 0 }}>
-            ESC
+            Esc
           </kbd>
         </div>
 
@@ -2997,7 +2997,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
                     ? globalFtsQuery.length < 2
                       ? "Type at least 2 characters after find: to search findings, threads & captured HTTP across workspaces."
                       : globalHitsLoading
-                        ? "Searching SQLite FTS5 global index…"
+                        ? "Searching across workspaces…"
                         : "No cross-workspace matches found."
                     : paletteMode === "shortcuts"
                       ? globalHitsLoading
@@ -3096,19 +3096,25 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
                   </span>
                 </span>
                 <span
-                  className="mono"
-                  title={`${item.group} · ${item.detail}`}
+                  title={item.detail ? `${item.group} — ${item.detail}` : item.group}
                   style={{
                     fontSize: "var(--fs-xs)",
                     color: idx === safeSelectedIdx ? "var(--ink-secondary)" : "var(--ink-muted)",
                     flexShrink: 0,
                     maxWidth: "52%",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
                     overflow: "hidden",
-                    textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
                   }}
                 >
-                  {item.group} · {item.detail}
+                  <span>{item.group}</span>
+                  {item.detail && (
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", opacity: 0.85 }}>
+                      {item.detail}
+                    </span>
+                  )}
                 </span>
               </button>
             ))}
@@ -3232,7 +3238,10 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               </button>
             )}
           </div>
-          <span className="mono">↑↓ Navigate · Enter Open</span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 10, color: "var(--ink-muted)", fontSize: "var(--fs-2xs)" }}>
+            <span><kbd className="mono">↑↓</kbd> Navigate</span>
+            <span><kbd className="mono">Enter</kbd> Open</span>
+          </span>
         </div>
       </div>
     </div>

@@ -376,6 +376,7 @@ export function Dropdown<T extends string = string>({
                     role="option"
                     aria-selected={isSel}
                     tabIndex={-1}
+                    title={opt.sublabel || opt.label}
                     className={`ui-dropdown-item ${isSel ? "selected" : ""} ${isFocused ? "focused" : ""}`}
                     onMouseEnter={() => setFocusedIdx(idx)}
                     onMouseDown={(e) => e.preventDefault()}
@@ -386,30 +387,13 @@ export function Dropdown<T extends string = string>({
                       restoreTriggerFocus();
                     }}
                   >
-                    <span style={{ display: "flex", flexDirection: "column", minWidth: 0, gap: 1, flex: 1 }}>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <span title={opt.label} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-                          {opt.label}
-                        </span>
-                        {opt.badge && (
-                          <span className="ui-mini-badge" style={{ flexShrink: 0 }}>
-                            {opt.badge}
-                          </span>
-                        )}
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                        {opt.label}
                       </span>
-                      {opt.sublabel && (
-                        <span
-                          className="mono"
-                          title={opt.sublabel}
-                          style={{
-                            fontSize: "var(--fs-2xs)",
-                            color: isSel || isFocused ? "var(--ink-secondary)" : "var(--ink-muted)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {opt.sublabel}
+                      {opt.badge && (
+                        <span className="ui-mini-badge" style={{ flexShrink: 0 }}>
+                          {opt.badge}
                         </span>
                       )}
                     </span>
@@ -446,21 +430,13 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
 }) => {
   const switchId = useId();
   const labelId = useId();
-  const descId = useId();
   return (
-    <div className={`ui-toggle-row ${disabled ? "disabled" : ""}`}>
-      {(label || description) && (
+    <div className={`ui-toggle-row ${disabled ? "disabled" : ""}`} title={description || undefined}>
+      {label && (
         <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, opacity: disabled ? 0.55 : 1 }}>
-          {label && (
-            <label id={labelId} htmlFor={switchId} className="ui-toggle-label">
-              {label}
-            </label>
-          )}
-          {description && (
-            <span id={descId} className="ui-toggle-desc">
-              {description}
-            </span>
-          )}
+          <label id={labelId} htmlFor={switchId} className="ui-toggle-label">
+            {label}
+          </label>
         </div>
       )}
       <button
@@ -471,7 +447,7 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
         aria-checked={checked}
         aria-label={ariaLabel ?? (!label ? "Toggle" : undefined)}
         aria-labelledby={label && !ariaLabel ? labelId : undefined}
-        aria-describedby={description ? descId : undefined}
+        aria-description={description || undefined}
         onClick={() => {
           if (!disabled) onChange(!checked);
         }}

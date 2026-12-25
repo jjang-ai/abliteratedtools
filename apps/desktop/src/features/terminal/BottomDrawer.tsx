@@ -34,7 +34,6 @@ import {
   Search,
   ShieldCheck,
   ShieldAlert,
-  Sparkles,
   Terminal,
   Trash2,
   Upload,
@@ -2339,7 +2338,7 @@ export const BottomDrawer: React.FC = () => {
                           {
                             id: "explain-sel-pty",
                             label: "Explain Selection with Agent",
-                            icon: <Sparkles size={12} />,
+                            icon: <MessageSquare size={12} />,
                             onSelect: () => {
                               const clipped =
                                 selectedTermText.length > 4000
@@ -3337,7 +3336,7 @@ export const BottomDrawer: React.FC = () => {
                         aria-pressed={problemsSev === sev}
                         onClick={() => setProblemsSev(sev)}
                       >
-                        {sev === "all" ? "All" : sev.toUpperCase()} ({sevCounts[sev]})
+                        {sev === "all" ? "All" : sev.charAt(0).toUpperCase() + sev.slice(1)} ({sevCounts[sev]})
                       </button>
                     ))}
                   </div>
@@ -3481,7 +3480,7 @@ export const BottomDrawer: React.FC = () => {
                     className="pill-btn"
                     disabled={!workspaceRoot}
                     onClick={() => void openOrCreateWorkspacePolicyFile("ignore")}
-                    title="Open or create .abliteratedignore suppression rules in Monaco (auto-rescans on save)"
+                    title="Open or create .abliteratedignore suppression rules (auto-rescans on save)"
                   >
                     <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                     <span>.abliteratedignore</span>
@@ -3542,7 +3541,7 @@ export const BottomDrawer: React.FC = () => {
                     className="pill-btn"
                     disabled={!workspaceRoot || importingSarif}
                     onClick={() => void handleImportProblemsSarif()}
-                    title="Import external SARIF 2.1.0 report (Semgrep, CodeQL, Trivy, Bandit) into Monaco markers & Problems ledger"
+                    title="Import external SARIF 2.1.0 report (Semgrep, CodeQL, Trivy, Bandit) into editor markers and Problems"
                   >
                     <Upload size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                     <span>{importingSarif ? "Importing…" : "Import SARIF"}</span>
@@ -4213,7 +4212,8 @@ export const BottomDrawer: React.FC = () => {
                                       borderRadius: 0,
                                       borderTop: "none",
                                       borderRight: "none",
-                                      borderLeft: isSel ? "2px solid var(--accent-gold)" : "2px solid transparent",
+                                      borderLeft: "none",
+                                      background: isSel ? "var(--accent-gold-wash)" : undefined,
                                       borderBottom: idx < items.length - 1 ? "1px solid var(--border-hairline)" : "none",
                                       flexShrink: 0,
                                     }}
@@ -4225,7 +4225,7 @@ export const BottomDrawer: React.FC = () => {
                                       </span>
                                       {sastBaseline && !baselinePart.baselineSet.has(sastDiagnosticFingerprint(d)) && (
                                         <span className="ui-mini-badge" style={{ flexShrink: 0 }} title="Introduced since saved baseline">
-                                          NEW
+                                          New
                                         </span>
                                       )}
                                       <span
@@ -4803,7 +4803,8 @@ export const BottomDrawer: React.FC = () => {
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                   <span className="eyebrow" style={{ color: "var(--sev-high)", minWidth: 0, overflowWrap: "anywhere", display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span>INTERCEPT QUEUE ({interceptQueue.length} HELD) · {activeIntercept.id}</span>
+                    <span>Intercept Queue ({interceptQueue.length} held)</span>
+                    <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>{activeIntercept.id}</span>
                     <InterceptCountdown
                       interceptId={activeIntercept.id}
                       receivedAtMs={activeIntercept.receivedAtMs}
@@ -4989,8 +4990,8 @@ export const BottomDrawer: React.FC = () => {
                 <input
                   type="text"
                   className="field-input mono"
-                  aria-label="Filter HTTP proxy stream with HTTPQL"
-                  placeholder='HTTPQL filter (e.g. req.method == "POST" && resp.code >= 400)'
+                  aria-label="Filter HTTP proxy stream"
+                  placeholder='Filter (e.g. req.method == "POST" && resp.code >= 400)'
                   value={proxyHttpql}
                   onChange={(e) => setProxyHttpql(e.target.value)}
                   onKeyDown={(e) => {
@@ -5046,7 +5047,7 @@ export const BottomDrawer: React.FC = () => {
             )}
             {proxyHttpqlError && (
               <div role="status" className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-high)" }}>
-                HTTPQL error: {proxyHttpqlError}
+                Filter error: {proxyHttpqlError}
               </div>
             )}
 
@@ -5107,12 +5108,12 @@ export const BottomDrawer: React.FC = () => {
                 <thead>
                   <tr>
                     <th scope="col">ID</th>
-                    <th scope="col">METHOD</th>
-                    <th scope="col">HOST & PATH</th>
-                    <th scope="col">STATUS</th>
-                    <th scope="col">TIME</th>
-                    <th scope="col">TAGS</th>
-                    <th scope="col">ACTION</th>
+                    <th scope="col">Method</th>
+                    <th scope="col">Host &amp; Path</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Tags</th>
+                    <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -5357,7 +5358,7 @@ export const BottomDrawer: React.FC = () => {
                           aria-pressed={toolRunsSev === sev}
                           onClick={() => setToolRunsSev(sev)}
                         >
-                          {sev === "all" ? `Sev:All` : sev.toUpperCase()}
+                          {sev === "all" ? "All" : sev.charAt(0).toUpperCase() + sev.slice(1)}
                         </button>
                       ))}
                     </div>
@@ -6102,11 +6103,11 @@ export const BottomDrawer: React.FC = () => {
                       <table className="ide-table">
                         <thead>
                           <tr>
-                            <th scope="col">TOOL</th>
-                            <th scope="col">SEV</th>
-                            <th scope="col">TITLE</th>
-                            <th scope="col">TARGET</th>
-                            <th scope="col">ACTIONS</th>
+                            <th scope="col">Tool</th>
+                            <th scope="col">Severity</th>
+                            <th scope="col">Title</th>
+                            <th scope="col">Target</th>
+                            <th scope="col">Actions</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -6288,21 +6289,30 @@ export const BottomDrawer: React.FC = () => {
                   flexShrink: 0,
                 }}
               >
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
                   <div role="group" aria-label="Filter audit log by category" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                    {(["all", "tool", "scope", "agent", "http", "pty"] as const).map((k) => (
-                      <button
-                        key={k}
-                        type="button"
-                        className="code-action-btn"
-                        aria-pressed={auditKindFilter === k}
-                        onClick={() => setAuditKindFilter(k)}
-                      >
-                        {k === "all" ? `All (${auditLogs.length})` : k.toUpperCase()}
-                      </button>
-                    ))}
+                    {(["all", "tool", "scope", "agent", "http", "pty"] as const).map((k) => {
+                      const label =
+                        k === "all"
+                          ? `All (${auditLogs.length})`
+                          : k === "http"
+                            ? "HTTP"
+                            : k === "pty"
+                              ? "Terminal"
+                              : k.charAt(0).toUpperCase() + k.slice(1);
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          className="code-action-btn"
+                          aria-pressed={auditKindFilter === k}
+                          onClick={() => setAuditKindFilter(k)}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
-                  <span aria-hidden="true" style={{ color: "var(--border-strong)", margin: "0 2px" }}>|</span>
                   <div role="group" aria-label="Filter audit log by verdict" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     {(["all", "allowed", "blocked", "info"] as const).map((v) => (
                       <button
@@ -6312,7 +6322,7 @@ export const BottomDrawer: React.FC = () => {
                         aria-pressed={auditVerdictFilter === v}
                         onClick={() => setAuditVerdictFilter(v)}
                       >
-                        {v === "all" ? "Any Verdict" : v.toUpperCase()}
+                        {v === "all" ? "Any verdict" : v.charAt(0).toUpperCase() + v.slice(1)}
                       </button>
                     ))}
                   </div>
@@ -6518,7 +6528,7 @@ export const BottomDrawer: React.FC = () => {
                             { id: "div-1", divider: true },
                             {
                               id: "open-roe",
-                              label: "Open Engagement & RoE Scope Rules",
+                              label: "Open Scope Rules",
                               icon: <ShieldCheck size={12} />,
                               onSelect: () => {
                                 useWorkbenchStore.getState().setLeftOpen(true);

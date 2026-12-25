@@ -17,7 +17,6 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Trash2,
   Wrench,
   X,
@@ -996,21 +995,6 @@ export const TelemetryHubView: React.FC = () => {
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, maxWidth: "100%" }}>
-            <div
-              style={{
-                width: "calc(30px * var(--ui-zoom, 1))",
-                height: "calc(30px * var(--ui-zoom, 1))",
-                borderRadius: 6,
-                background: "var(--accent-gold-wash)",
-                border: "1px solid var(--accent-gold-edge)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <Activity size={15} aria-hidden="true" color="var(--accent-gold)" />
-            </div>
             <div style={{ minWidth: 0 }}>
               <h1
                 style={{
@@ -1020,20 +1004,23 @@ export const TelemetryHubView: React.FC = () => {
                   color: "var(--ink-primary)",
                 }}
               >
-                Telemetry, Analytics &amp; Data Control Hub
+                Telemetry
               </h1>
               <div
-                className="mono"
                 style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
                   fontSize: "var(--fs-xs)",
                   color: "var(--ink-muted)",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
                 }}
-                title={`${workspaceRoot || "workspace"} · ${engagementName}`}
+                title={`${workspaceRoot || "workspace"} — ${engagementName}`}
               >
-                {workspaceRoot ? pathBasename(workspaceRoot) : "workspace"} · {engagementName}
+                <span className="mono">{workspaceRoot ? pathBasename(workspaceRoot) : "workspace"}</span>
+                <span>{engagementName}</span>
               </div>
             </div>
           </div>
@@ -1124,14 +1111,14 @@ export const TelemetryHubView: React.FC = () => {
             }}
           >
             <div className="eyebrow" style={{ display: "flex", alignItems: "center", gap: 5 }}>
-              <Sparkles size={10} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
-              <span>Total Tokens</span>
+              <span>Total tokens</span>
             </div>
             <div className="mono" style={{ fontSize: "var(--fs-lg)", fontWeight: 700, color: "var(--ink-primary)", marginTop: 4, overflowWrap: "anywhere" }}>
               {summary.totalTokens.toLocaleString()}
             </div>
-            <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", marginTop: 2, overflowWrap: "anywhere" }}>
-              {summary.totalTurns} turn{summary.totalTurns === 1 ? "" : "s"} · {summary.totalThreads} thread{summary.totalThreads === 1 ? "" : "s"}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", marginTop: 2 }}>
+              <span>{summary.totalTurns} turn{summary.totalTurns === 1 ? "" : "s"}</span>
+              <span>{summary.totalThreads} chat{summary.totalThreads === 1 ? "" : "s"}</span>
             </div>
           </div>
 
@@ -1305,7 +1292,10 @@ export const TelemetryHubView: React.FC = () => {
                         : "1px solid color-mix(in srgb, var(--sev-ok) 42%, var(--border-hairline))",
                 }}
               >
-                {postureReport.status.toUpperCase()} · {postureReport.score}/100
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span>{postureReport.status.charAt(0).toUpperCase() + postureReport.status.slice(1)}</span>
+                  <span>{postureReport.score}/100</span>
+                </span>
               </span>
               <span
                 className="mono"
@@ -1399,8 +1389,8 @@ export const TelemetryHubView: React.FC = () => {
                 onClick={handleDraftPostureRemediation}
                 title="Attach @POSTURE and draft a defensive remediation plan in Agent Dock"
               >
-                <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>Draft Plan</span>
+                <Wrench size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>Draft remediation plan</span>
               </button>
             </div>
           </div>
@@ -1470,7 +1460,7 @@ export const TelemetryHubView: React.FC = () => {
                 findings: "Findings",
                 sbom: "SBOM",
                 policy: "Policy",
-                scope: "RoE Scope",
+                scope: "Scope",
               };
               const cardTitle = shortLabelMap[check.id] ?? check.label;
               const statusColor =
@@ -1527,7 +1517,7 @@ export const TelemetryHubView: React.FC = () => {
                         flexShrink: 0,
                       }}
                     >
-                      {check.status.toUpperCase()}
+                      {check.status.charAt(0).toUpperCase() + check.status.slice(1)}
                       {check.penalty > 0 ? ` -${check.penalty}` : ""}
                     </span>
                   </div>
@@ -1648,9 +1638,11 @@ export const TelemetryHubView: React.FC = () => {
                     <span
                       title={`${prov.sharePct}% share, ${prov.totalTokens.toLocaleString()} tokens, ${prov.turns} turn${prov.turns === 1 ? "" : "s"}${cachePct !== null && cachePct > 0 ? `, ${cachePct}% cache hit` : ""}`}
                     >
-                      <span aria-hidden="true">
-                        {prov.sharePct}% · {prov.totalTokens.toLocaleString()} tok · {prov.turns}t
-                        {cachePct !== null && cachePct > 0 ? ` · ${cachePct}% cache` : ""}
+                      <span aria-hidden="true" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <span>{prov.sharePct}%</span>
+                        <span>{prov.totalTokens.toLocaleString()} tok</span>
+                        <span>{prov.turns}t</span>
+                        {cachePct !== null && cachePct > 0 && <span>{cachePct}% cache</span>}
                       </span>
                       <span className="sr-only">
                         {prov.sharePct}% share, {prov.totalTokens.toLocaleString()} tokens, {prov.turns} turn{prov.turns === 1 ? "" : "s"}
@@ -1681,7 +1673,7 @@ export const TelemetryHubView: React.FC = () => {
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                <span className="eyebrow">Model Benchmark · Speed, TTFT &amp; Prompt Cache</span>
+                <span className="eyebrow">Model Benchmark</span>
                 <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
                   {sortedModels.length > 10
                     ? `Top 10 of ${sortedModels.length} models`
@@ -1810,20 +1802,24 @@ export const TelemetryHubView: React.FC = () => {
                       <span
                         className="mono"
                         style={{
+                          display: "inline-flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: "2px 10px",
                           fontSize: "var(--fs-2xs)",
                           color: "var(--ink-secondary)",
                           maxWidth: "100%",
-                          overflowWrap: "anywhere",
                         }}
                       >
-                        {m.turns}t · {m.totalTokens.toLocaleString()} tok ({m.sharePct}%)
-                        {m.avgTokensPerSec !== null ? ` · ${m.avgTokensPerSec} tok/s` : ""}
-                        {m.avgTtftMs !== null
-                          ? ` · TTFT ${m.avgTtftMs}ms${m.p95TtftMs !== null && m.turns > 1 ? ` (p95 ${m.p95TtftMs}ms)` : ""}`
-                          : ""}
+                        <span>{m.turns}t</span>
+                        <span>{m.totalTokens.toLocaleString()} tok ({m.sharePct}%)</span>
+                        {m.avgTokensPerSec !== null && <span>{m.avgTokensPerSec} tok/s</span>}
+                        {m.avgTtftMs !== null && (
+                          <span>TTFT {m.avgTtftMs}ms{m.p95TtftMs !== null && m.turns > 1 ? ` (p95 ${m.p95TtftMs}ms)` : ""}</span>
+                        )}
                         {m.cacheHitPct !== null && (
                           <span style={{ color: cacheColor, fontWeight: m.cacheHitPct >= 15 ? 600 : 400 }}>
-                            {` · ${m.cacheHitPct}% cache`}
+                            {m.cacheHitPct}% cache
                           </span>
                         )}
                       </span>
@@ -1892,7 +1888,7 @@ export const TelemetryHubView: React.FC = () => {
                           {
                             id: "attach",
                             label: "Attach Telemetry to Agent",
-                            icon: <Sparkles size={12} />,
+                            icon: <Bot size={12} />,
                             onSelect: () => {
                               attachContextChip({
                                 id: `telemetry:model:${m.modelId}`,
@@ -2522,7 +2518,7 @@ export const TelemetryHubView: React.FC = () => {
                 style={{ maxWidth: "100%", minWidth: 0, overflow: "hidden" }}
                 disabled={!workspaceRoot}
                 onClick={() => void openOrCreateWorkspacePolicyFile("rules")}
-                title="Open or create .abliteratedrules workspace agent policy in Monaco"
+                title="Open or create .abliteratedrules workspace agent policy"
               >
                 <FileCode size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span className="pill-btn-label">.abliteratedrules</span>
@@ -2533,7 +2529,7 @@ export const TelemetryHubView: React.FC = () => {
                 style={{ maxWidth: "100%", minWidth: 0, overflow: "hidden" }}
                 disabled={!workspaceRoot}
                 onClick={() => void openOrCreateWorkspacePolicyFile("ignore")}
-                title="Open or create .abliteratedignore SAST suppressions in Monaco"
+                title="Open or create .abliteratedignore SAST suppressions"
               >
                 <FileCode size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span className="pill-btn-label">.abliteratedignore</span>
@@ -2561,9 +2557,9 @@ export const TelemetryHubView: React.FC = () => {
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <Package size={13} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+              <Package size={13} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0 }} />
               <span className="eyebrow" style={{ color: "var(--ink-primary)" }}>
-                Supply-Chain Inventory &amp; CycloneDX 1.5 SBOM
+                Dependencies &amp; SBOM
               </span>
             </div>
             <span
@@ -2812,7 +2808,7 @@ export const TelemetryHubView: React.FC = () => {
                             void openWorkspaceFileRef(m.relativePath, 1);
                             announce(`Opened ${m.relativePath} in editor`);
                           }}
-                          title={`Open ${m.relativePath} in Monaco (${m.componentCount} dependencies, ${m.riskCount} hygiene flag${m.riskCount === 1 ? "" : "s"})`}
+                          title={`Open ${m.relativePath} (${m.componentCount} dependencies, ${m.riskCount} hygiene flag${m.riskCount === 1 ? "" : "s"})`}
                           style={{
                             width: "100%",
                             minWidth: 0,
@@ -2859,7 +2855,7 @@ export const TelemetryHubView: React.FC = () => {
                               flexShrink: 0,
                             }}
                           >
-                            <span className="sev-badge sev-info">{m.ecosystem}</span>
+                            <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>{m.ecosystem}</span>
                             <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
                               {m.componentCount} dep{m.componentCount === 1 ? "" : "s"}
                             </span>
@@ -3030,7 +3026,7 @@ export const TelemetryHubView: React.FC = () => {
                                 type="button"
                                 className="ide-card-btn"
                                 aria-label={`Jump to ${c.name} version ${c.version} in ${c.manifestPath} line ${c.lineNumber}${c.riskFlags.length > 0 ? `, flagged: ${c.riskFlags.join(", ")}` : ""}`}
-                                title={`${c.purl} — Open ${c.manifestPath}:${c.lineNumber} in Monaco`}
+                                title={`${c.purl} — Open ${c.manifestPath}:${c.lineNumber}`}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
@@ -3058,7 +3054,7 @@ export const TelemetryHubView: React.FC = () => {
                                       {
                                         id: "ask-agent-dep",
                                         label: "Audit Dependency in Agent",
-                                        icon: <Sparkles size={12} />,
+                                        icon: <Bot size={12} />,
                                         onSelect: () => {
                                           attachContextChip({
                                             id: `sbom-dep:${c.ecosystem}:${c.name}:${c.version}`,
@@ -3140,7 +3136,7 @@ export const TelemetryHubView: React.FC = () => {
                                     flexShrink: 0,
                                   }}
                                 >
-                                  <span className="sev-badge sev-info">{c.ecosystem}</span>
+                                  <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>{c.ecosystem}</span>
                                   <span
                                     className="mono"
                                     style={{
@@ -3155,7 +3151,7 @@ export const TelemetryHubView: React.FC = () => {
                                     {c.manifestPath}:{c.lineNumber}
                                   </span>
                                   {c.isLocalWorkspace && (
-                                    <span className="ui-mini-badge">LOCAL</span>
+                                    <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>Local</span>
                                   )}
                                   {c.riskFlags.map((flag) => (
                                     <span key={flag} className="sev-badge sev-high">
@@ -3283,7 +3279,7 @@ export const TelemetryHubView: React.FC = () => {
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <HardDrive size={13} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
               <span className="eyebrow" style={{ color: "var(--ink-primary)" }}>
-                SQLite Storage, WAL &amp; Log Hygiene
+                Local Storage &amp; Log Hygiene
               </span>
             </div>
             <span
@@ -3298,7 +3294,7 @@ export const TelemetryHubView: React.FC = () => {
                   ? storageLoading
                     ? "Measuring storage…"
                     : "Storage stats unavailable"
-                  : "Desktop SQLite stats available in Tauri runtime"}
+                  : "Storage stats available in desktop app"}
             </span>
           </div>
 
@@ -3311,12 +3307,12 @@ export const TelemetryHubView: React.FC = () => {
               }}
             >
               {[
-                { label: "SQLite DB", value: formatBytes(storageStats.dbBytes) },
+                { label: "Database", value: formatBytes(storageStats.dbBytes) },
                 { label: "WAL Sidecar", value: formatBytes(storageStats.walBytes) },
                 { label: "Checkpoints", value: `${storageStats.checkpointCount} (${formatBytes(storageStats.checkpointPayloadBytes)})` },
                 { label: "Reverted Checkpoints", value: String(storageStats.revertedCheckpointCount) },
                 { label: "Workspaces Saved", value: String(storageStats.workspaceCount) },
-                { label: "In-Memory Logs", value: `${httpRecords.length} HTTP · ${auditLogs.length} Audit` },
+                { label: "In-Memory Logs", value: `${httpRecords.length} HTTP, ${auditLogs.length} Audit` },
               ].map((tile) => (
                 <div
                   key={tile.label}
@@ -3384,7 +3380,7 @@ export const TelemetryHubView: React.FC = () => {
             >
               <span style={{ color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
                 {pendingHygieneAction === "prune"
-                  ? "Permanently prune reverted file checkpoints from SQLite?"
+                  ? "Permanently prune reverted file checkpoints?"
                   : pendingHygieneAction === "http"
                     ? `Clear all ${httpRecords.length} captured HTTP session record(s)?`
                     : `Clear all ${auditLogs.length} agent & scope audit log entries?`}
@@ -3443,12 +3439,12 @@ export const TelemetryHubView: React.FC = () => {
               type="button"
               className="pill-btn gold-outline"
               disabled={!isTauriRuntime() || storageBusyAction !== null}
-              title="Compact local SQLite database and truncate write-ahead log (WAL)"
+              title="Compact local database and reclaim unused disk space"
               onClick={() => void handleCompactDb()}
             >
               <Database size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span className="pill-btn-label">
-                {storageBusyAction === "compact" ? "Compacting…" : "Compact SQLite & Truncate WAL"}
+                {storageBusyAction === "compact" ? "Compacting…" : "Compact Database"}
               </span>
             </button>
             <button
@@ -3458,7 +3454,7 @@ export const TelemetryHubView: React.FC = () => {
               aria-expanded={pendingHygieneAction === "prune"}
               aria-controls={pendingHygieneAction === "prune" ? "telemetry-hygiene-confirm" : undefined}
               disabled={!isTauriRuntime() || storageBusyAction !== null || !storageStats || storageStats.revertedCheckpointCount === 0}
-              title="Prune already-reverted agent file edit checkpoints from local SQLite"
+              title="Prune already-reverted agent file edit checkpoints"
               onClick={() => setPendingHygieneAction((cur) => (cur === "prune" ? null : "prune"))}
             >
               <Trash2 size={11} aria-hidden="true" style={{ flexShrink: 0 }} />

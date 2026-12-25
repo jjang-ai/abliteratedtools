@@ -95,16 +95,13 @@ const ToastCard: React.FC<{
         justifyContent: "space-between",
         gap: 8,
         padding: "7px 10px",
-        borderRadius: 5,
+        borderRadius: 6,
         background: "var(--bg-elevated)",
-        borderTop: "1px solid var(--border-strong)",
-        borderRight: "1px solid var(--border-strong)",
-        borderBottom: "1px solid var(--border-strong)",
-        borderLeft: `2.5px solid ${accent}`,
+        border: "1px solid var(--border-strong)",
         boxShadow: "var(--shadow-popover)",
         fontSize: "var(--fs-sm)",
         color: "var(--ink-primary)",
-        animation: reducedMotion ? undefined : "popIn 0.12s cubic-bezier(0.2, 0, 0, 1)",
+        animation: reducedMotion ? undefined : "popIn 0.14s var(--ease-out)",
       }}
     >
       <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>

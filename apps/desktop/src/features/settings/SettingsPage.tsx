@@ -29,7 +29,6 @@ import {
   Search,
   Shield,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Trash2,
   X,
@@ -2770,9 +2769,6 @@ export const SettingsPage: React.FC = () => {
               <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
                 {t("settings.sec.appearance")}
               </h2>
-              <p style={{ margin: "3px 0 0", color: "var(--ink-secondary)", fontSize: "var(--fs-sm)" }}>
-                Flat matte Carbon Obsidian &amp; architectural Carbon Polar monochrome themes, with Lyber Obsidian &amp; Gold available as secondary themes, plus automatic OS language detection across 6 languages.
-              </p>
             </div>
 
             {/* Default Startup Workspace Mode */}
@@ -2789,11 +2785,8 @@ export const SettingsPage: React.FC = () => {
                 flexWrap: "wrap",
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <span className="eyebrow">Startup Workspace Mode</span>
-                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", marginTop: 2 }}>
-                  Choose whether fresh launches open in serene Pure Harness Mode, Full IDE Mode, or your last active shell.
-                </div>
+              <div style={{ minWidth: 0 }} title="Choose whether fresh launches open in Harness, IDE, or your last active workspace mode.">
+                <span className="eyebrow">Startup mode</span>
               </div>
               <div
                 className="segmented-control"
@@ -2801,9 +2794,9 @@ export const SettingsPage: React.FC = () => {
                 aria-label="Default startup workspace mode"
               >
                 {[
-                  { id: "harness" as const, label: "Pure Harness" },
-                  { id: "remember" as const, label: "Remember Last" },
-                  { id: "ide" as const, label: "Full IDE" },
+                  { id: "harness" as const, label: "Harness" },
+                  { id: "remember" as const, label: "Last used" },
+                  { id: "ide" as const, label: "IDE" },
                 ].map((opt) => {
                   const active = (settings.defaultStartupMode ?? "remember") === opt.id;
                   return (
@@ -2842,24 +2835,6 @@ export const SettingsPage: React.FC = () => {
                     <Globe size={11} aria-hidden="true" color="var(--accent-gold)" />
                     <span>{t("settings.language.heading")}</span>
                   </div>
-                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
-                    {t("settings.language.desc")}
-                  </div>
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span className="sev-badge sev-ok mono">
-                    {t("settings.language.active", { lang: getLanguageMeta(activeUiLang).nativeLabel })}
-                  </span>
-                  <span
-                    className="sev-badge mono"
-                    style={{
-                      color: "var(--ink-secondary)",
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-hairline)",
-                    }}
-                  >
-                    {t("settings.language.detected", { lang: getLanguageMeta(detectedSystemLang).nativeLabel })}
-                  </span>
                 </div>
               </div>
               <div
@@ -2879,7 +2854,7 @@ export const SettingsPage: React.FC = () => {
                     <button
                       key={opt.id}
                       type="button"
-                      className={`pill-btn ${selected ? "gold" : ""}`}
+                      className={`pill-btn ${selected ? "gold-outline" : ""}`}
                       aria-pressed={selected}
                       onClick={() => {
                         updateSettings({ uiLanguage: opt.id });
@@ -2896,9 +2871,6 @@ export const SettingsPage: React.FC = () => {
                       }}
                       title={`${opt.englishLabel}${opt.id === "auto" && isAutoLanguage ? " (active)" : ""}`}
                     >
-                      <span className="mono" style={{ fontSize: "var(--fs-2xs)", opacity: 0.8 }}>
-                        {opt.code}
-                      </span>
                       <span>{label}</span>
                     </button>
                   );
@@ -2920,11 +2892,8 @@ export const SettingsPage: React.FC = () => {
                 flexWrap: "wrap",
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <div className="eyebrow">1-Click Visual Presets</div>
-                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 1 }}>
-                  Apply balanced typography, zoom, borders, and focus ergonomics instantaneously.
-                </div>
+              <div style={{ minWidth: 0 }} title="Apply balanced typography, zoom, border, and focus presets.">
+                <div className="eyebrow">Display presets</div>
               </div>
               <div
                 role="group"
@@ -3037,26 +3006,12 @@ export const SettingsPage: React.FC = () => {
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 7 }}>
-                      <div style={{ height: 3, width: 32, borderRadius: 2, background: th.tokens.accentGradient }} />
+                      <div style={{ height: 3, width: 32, borderRadius: 2, background: th.tokens.accentGold }} />
                       {active && (
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: "var(--fs-2xs)",
-                            fontWeight: 700,
-                            padding: "1px 5px",
-                            borderRadius: 3,
-                            background: th.tokens.btnPrimaryBg,
-                            color: th.tokens.accentInk,
-                            letterSpacing: "0.04em",
-                            flexShrink: 0,
-                          }}
-                        >
-                          ACTIVE
-                        </span>
+                        <CheckCircle2 size={13} aria-hidden="true" color={th.tokens.accentGold} style={{ flexShrink: 0 }} />
                       )}
                     </div>
-                    <div style={{ fontWeight: 700, fontSize: "var(--fs-base)" }}>{th.name}</div>
+                    <div style={{ fontWeight: 500, fontSize: "var(--fs-base)" }}>{th.name}</div>
                     <div style={{ fontSize: "var(--fs-xs)", color: th.tokens.inkSecondary, marginTop: 3, lineHeight: 1.4 }}>
                       {th.description}
                     </div>
@@ -3193,7 +3148,7 @@ export const SettingsPage: React.FC = () => {
               <ToggleSwitch
                 checked={settings.editorMinimap}
                 onChange={(editorMinimap) => updateSettings({ editorMinimap })}
-                label="Show Monaco Minimap"
+                label="Show Editor Minimap"
                 description="Overview rail on the right edge of code tabs"
               />
               <ToggleSwitch
@@ -3218,7 +3173,7 @@ export const SettingsPage: React.FC = () => {
                 checked={settings.editorInsertSpaces ?? true}
                 onChange={(editorInsertSpaces) => updateSettings({ editorInsertSpaces })}
                 label="Insert Spaces on Tab"
-                description="Uses spaces instead of hard tab characters in Monaco"
+                description="Uses spaces instead of hard tab characters in the editor"
               />
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(168px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 10 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
@@ -3546,17 +3501,14 @@ export const SettingsPage: React.FC = () => {
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
               <div style={{ minWidth: 0, flex: "1 1 min(calc(220px * var(--ui-zoom, 1)), 100%)" }}>
                 <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-                  Providers, Live Model Catalog &amp; Vault
+                  Providers &amp; Models
                 </h2>
-                <p style={{ margin: "2px 0 0", color: "var(--ink-secondary)", fontSize: "var(--fs-sm)" }}>
-                  Lyber.ai is the recommended #1 default frontier &amp; open-weight gateway; API keys live in an owner-only (0600) vault mirrored to OS Keychain.
-                </p>
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                 <button
                   ref={syncLyberTopBtnRef}
                   type="button"
-                  className="pill-btn gold-outline"
+                  className="pill-btn"
                   onClick={() => handleSyncCatalog("lyber", { restoreTarget: () => syncLyberTopBtnRef.current })}
                   disabled={syncingCatalog === "lyber" || !!syncingProviders.lyber}
                 >
@@ -3566,42 +3518,44 @@ export const SettingsPage: React.FC = () => {
                     className={syncingCatalog === "lyber" || syncingProviders.lyber ? "spin" : undefined}
                     style={{ flexShrink: 0 }}
                   />
-                  <span>{syncingCatalog === "lyber" || syncingProviders.lyber ? "Syncing…" : "Sync Lyber /v1/models"}</span>
+                  <span>{syncingCatalog === "lyber" || syncingProviders.lyber ? "Refreshing…" : "Refresh models"}</span>
                 </button>
               </div>
             </div>
 
-            {/* Featured #1 Recommended Lyber.ai Account & 1-Click Sign-In Hero Card */}
+            {/* Lyber.ai Account Connection Card */}
             <div
               style={{
                 padding: 12,
                 borderRadius: 6,
                 background: "var(--bg-surface)",
-                border: "1px solid var(--accent-gold-edge)",
+                border: "1px solid var(--border-strong)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 8,
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-                  <Sparkles size={14} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
-                  <strong style={{ fontSize: "var(--fs-base)", color: "var(--ink-primary)" }}>
-                    Lyber.ai Account Connection
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                  <KeyRound size={14} aria-hidden="true" color="var(--ink-secondary)" style={{ flexShrink: 0 }} />
+                  <strong style={{ fontSize: "var(--fs-base)", fontWeight: 600, color: "var(--ink-primary)" }}>
+                    Lyber.ai
                   </strong>
-                  <span className="sev-badge sev-info">#1 RECOMMENDED</span>
                   {lyberAccountStatus?.connected ? (
-                    <span className="sev-badge sev-ok">
-                      <CheckCircle2 size={9} aria-hidden="true" style={{ flexShrink: 0 }} /> CONNECTED
-                      {lyberAccountStatus.maskedHint ? ` · ${lyberAccountStatus.maskedHint}` : ""}
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--fs-xs)", color: "var(--sev-ok)" }}>
+                      <CheckCircle2 size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span>Connected</span>
+                      {lyberAccountStatus.maskedHint && (
+                        <span className="mono" style={{ color: "var(--ink-muted)" }}>{lyberAccountStatus.maskedHint}</span>
+                      )}
                     </span>
                   ) : lyberAccountStatus?.detectedLocalHint ? (
-                    <span className="sev-badge sev-medium">
-                      LOCAL KEY FOUND ({lyberAccountStatus.detectedLocalHint})
+                    <span style={{ fontSize: "var(--fs-xs)", color: "var(--sev-medium)" }}>
+                      Local key detected ({lyberAccountStatus.detectedLocalHint})
                     </span>
                   ) : null}
                   {lyberAccountStatus?.plan && (
-                    <span className="mono ui-mini-badge" style={{ textTransform: "uppercase" }}>
+                    <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
                       {lyberAccountStatus.plan}
                     </span>
                   )}
@@ -3868,21 +3822,21 @@ export const SettingsPage: React.FC = () => {
                   role="region"
                   aria-label={`Live ${preset.name} discovered model catalog`}
                 >
-                  <table className="ide-table mono" style={{ fontSize: "var(--fs-xs)" }}>
+                  <table className="ide-table" style={{ fontSize: "var(--fs-xs)" }}>
                     <thead>
                       <tr>
-                        <th scope="col">MODEL ID</th>
-                        <th scope="col">STATE</th>
-                        <th scope="col">CTX / OUT</th>
-                        <th scope="col">WIRE &amp; PARSERS</th>
-                        <th scope="col">EFFORTS</th>
-                        <th scope="col">ACTION</th>
+                        <th scope="col">Model</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Context / Output</th>
+                        <th scope="col">Parsers</th>
+                        <th scope="col">Reasoning</th>
+                        <th scope="col">Action</th>
                       </tr>
                     </thead>
                     <tbody>
                       {models.map((m) => (
                         <tr key={m.id}>
-                          <td className="ide-table-cell-clip" title={m.id} style={{ color: "var(--ink-primary)", maxWidth: "calc(220px * var(--ui-zoom, 1))" }}>
+                          <td className="ide-table-cell-clip mono" title={m.id} style={{ color: "var(--ink-primary)", maxWidth: "calc(220px * var(--ui-zoom, 1))" }}>
                             <span>{m.id}</span>
                             {m.imageInput === true && (
                               <span className="ui-mini-badge" style={{ marginLeft: 5 }}>
@@ -3911,13 +3865,13 @@ export const SettingsPage: React.FC = () => {
                               {m.ready ? "Ready" : "Paused"}
                             </span>
                           </td>
-                          <td style={{ color: "var(--ink-secondary)", whiteSpace: "nowrap" }}>
+                          <td className="mono" style={{ color: "var(--ink-secondary)", whiteSpace: "nowrap" }}>
                             {Math.round(m.contextLength / 1024)}k / {Math.round(m.maxOutputTokens / 1024)}k
                           </td>
-                          <td style={{ color: "var(--ink-secondary)", whiteSpace: "normal", overflowWrap: "anywhere", maxWidth: "calc(240px * var(--ui-zoom, 1))" }}>
-                            {m.recommendedWireFormat ?? preset.wireFormat} · {m.reasoningParser ?? "auto"} · {m.toolParser ?? "auto"}
+                          <td className="mono" style={{ color: "var(--ink-secondary)", whiteSpace: "normal", overflowWrap: "anywhere", maxWidth: "calc(240px * var(--ui-zoom, 1))" }}>
+                            {[m.recommendedWireFormat ?? preset.wireFormat, m.reasoningParser ?? "auto", m.toolParser ?? "auto"].join(", ")}
                           </td>
-                          <td style={{ color: "var(--accent-gold)" }}>{(m.reasoningEffortOptions ?? []).join(", ") || "default"}</td>
+                          <td className="mono" style={{ color: "var(--accent-gold)" }}>{(m.reasoningEffortOptions ?? []).join(", ") || "default"}</td>
                           <td style={{ whiteSpace: "nowrap" }}>
                             <button
                               type="button"
@@ -3982,7 +3936,7 @@ export const SettingsPage: React.FC = () => {
                     <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", flexWrap: "wrap", columnGap: 8, rowGap: 2 }}>
                       <strong style={{ color: "var(--ink-primary)", fontSize: "var(--fs-base)" }}>{p.name}</strong>
                       <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
-                        {p.supportedWireFormats ? p.supportedWireFormats.join(" · ") : p.wireFormat}
+                        {p.supportedWireFormats ? p.supportedWireFormats.join(", ") : p.wireFormat}
                       </span>
                     </div>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
@@ -4419,7 +4373,7 @@ export const SettingsPage: React.FC = () => {
         {section === "agent-defaults" && (
           <div id="settings-anchor-agent-defaults" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-              Agent Protocol Wiring & Budget Controls
+              Agent &amp; Budgets
             </h2>
             <div
               style={{
@@ -4760,8 +4714,8 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  {rulesTruncated && <span className="sev-badge sev-medium">TRUNCATED &gt; 16K</span>}
-                  {rulesDirty && !rulesTruncated && <span className="sev-badge sev-medium">UNSAVED</span>}
+                  {rulesTruncated && <span className="sev-badge sev-medium">Truncated &gt; 16K</span>}
+                  {rulesDirty && !rulesTruncated && <span className="sev-badge sev-medium">Unsaved</span>}
                   <span className="meta-chip">
                     <span className={`status-dot ${rulesExists ? "ok" : "muted"}`} aria-hidden="true" />
                     {rulesExists ? "Active" : "Not created"}
@@ -4777,7 +4731,7 @@ export const SettingsPage: React.FC = () => {
 
               {rulesTruncated && (
                 <div role="alert" style={{ fontSize: "var(--fs-xs)", color: "var(--sev-medium)" }}>
-                  Your on-disk .abliteratedrules exceeds 16,384 characters. Inline saving is locked to prevent accidental truncation — open it in Monaco Editor to edit the full file.
+                  Your on-disk .abliteratedrules exceeds 16,384 characters. Inline saving is locked to prevent accidental truncation — open it in the editor to edit the full file.
                 </div>
               )}
 
@@ -4994,16 +4948,12 @@ export const SettingsPage: React.FC = () => {
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ minWidth: 0 }}>
-                  <div className="eyebrow" style={{ color: "var(--accent-gold)", display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <Sparkles size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <span>Custom Slash Prompt Snippets (/)</span>
-                  </div>
-                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", marginTop: 2 }}>
-                    Reusable prompt templates available instantly in the Agent Dock when typing <code className="inline-code">/</code>. Included in portable IDE Settings Profiles.
+                  <div className="eyebrow" style={{ color: "var(--ink-primary)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <span>Custom slash snippets (/)</span>
                   </div>
                 </div>
-                <span className="sev-badge sev-info" style={{ flexShrink: 0 }}>
-                  {customSnippets.length} / {MAX_CUSTOM_SNIPPETS}
+                <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
+                  {customSnippets.length}/{MAX_CUSTOM_SNIPPETS}
                 </span>
               </div>
 
@@ -5586,7 +5536,7 @@ export const SettingsPage: React.FC = () => {
         {section === "safety" && (
           <div id="settings-anchor-safety" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-              RoE Scope Broker & Anti-Reverse-Compromise Hardening
+              Scope &amp; Security
             </h2>
             {/* Canonical Rules of Engagement Scope Rules Editor & Live Rust Tester */}
             <div
@@ -5602,19 +5552,16 @@ export const SettingsPage: React.FC = () => {
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                 <div style={{ minWidth: 0 }}>
-                  <div className="eyebrow">Rules of Engagement (RoE) Scope Allowlist &amp; Denylist</div>
-                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
-                    Enforced centrally across HTTP tools, Repeater, local proxy, and autonomous scanners.
-                  </div>
+                  <div className="eyebrow">Scope Allowlist &amp; Denylist</div>
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   {workspaceRoot && (
                     <span className="meta-chip mono" title={`Scope applies to workspace: ${workspaceRoot}`}>
-                      Workspace: {workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || workspaceRoot}
+                      {workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || workspaceRoot}
                     </span>
                   )}
                   <span className="meta-chip">
-                    {scopeRules.filter((r) => r.enabled && r.mode === "allow").length} allow ·{" "}
+                    {scopeRules.filter((r) => r.enabled && r.mode === "allow").length} allow,{" "}
                     {scopeRules.filter((r) => r.enabled && r.mode === "deny").length} deny
                   </span>
                 </div>
@@ -5625,7 +5572,7 @@ export const SettingsPage: React.FC = () => {
                   ref={scopeInputRef}
                   type="text"
                   className="field-input mono"
-                  aria-label="New RoE scope rule pattern"
+                  aria-label="New scope rule pattern"
                   placeholder="e.g. 127.0.0.1, *.staging.local, 10.0.0.0/24"
                   value={newScopePattern}
                   onChange={(e) => setNewScopePattern(e.target.value)}
@@ -5643,12 +5590,12 @@ export const SettingsPage: React.FC = () => {
                 />
                 <div style={{ width: 108, flexShrink: 0 }}>
                   <Dropdown
-                    ariaLabel="New RoE scope rule mode"
+                    ariaLabel="New scope rule mode"
                     value={newScopeMode}
                     onChange={(v) => setNewScopeMode(v as "allow" | "deny")}
                     options={[
-                      { value: "allow", label: "ALLOW" },
-                      { value: "deny", label: "DENY" },
+                      { value: "allow", label: "Allow" },
+                      { value: "deny", label: "Deny" },
                     ]}
                   />
                 </div>
@@ -5672,7 +5619,7 @@ export const SettingsPage: React.FC = () => {
 
               {scopeRules.length === 0 ? (
                 <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                  No active RoE scope rules for this workspace yet. Add target hostnames, wildcards, or CIDRs above.
+                  No active scope rules for this workspace yet. Add target hostnames, wildcards, or CIDRs above.
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -5958,7 +5905,7 @@ export const SettingsPage: React.FC = () => {
                 checked={settings.mandatoryScopeAttestation}
                 onChange={(mandatoryScopeAttestation) => updateSettings({ mandatoryScopeAttestation })}
                 accent="gold"
-                label="Strict Pre-Attested RoE Scope Allowlist"
+                label="Require Explicit Scope Allowlist"
                 description="Off by default (lax mode): agent can add targets mentioned in your prompt and probe immediately while always honoring explicit DENY rules. Turn on to block probes until targets are manually allowlisted."
               />
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(155px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 10, alignItems: "end" }}>
@@ -6038,7 +5985,7 @@ export const SettingsPage: React.FC = () => {
         {section === "proxy" && (
           <div id="settings-anchor-proxy" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-              HTTP Proxy & Local Root CA Certificate
+              HTTP Proxy &amp; Local CA
             </h2>
             {/* Canonical Live Proxy Controls (moved from Titlebar) */}
             <div
@@ -7334,11 +7281,8 @@ export const SettingsPage: React.FC = () => {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <div style={{ minWidth: 0 }}>
                 <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-                  Multi-Workspace SQLite Sessions &amp; Bundle Export
+                  Sessions &amp; Data
                 </h2>
-                <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 3 }}>
-                  Switch between saved project sessions or export/import sanitized JSON bundles (API keys and raw HTTP cookies are never exported).
-                </div>
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}>
                 <button
@@ -7370,7 +7314,7 @@ export const SettingsPage: React.FC = () => {
                 </div>
               ) : sessions.length === 0 ? (
                 <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: 10 }}>
-                  No saved SQLite snapshots yet. Click &ldquo;Save Current Snapshot&rdquo; to persist your active workspace session.
+                  No saved snapshots yet. Click &ldquo;Save Current Snapshot&rdquo; to persist your active workspace session.
                 </div>
               ) : (
                 sessions.map((s, sIdx) => {
@@ -7760,16 +7704,16 @@ export const SettingsPage: React.FC = () => {
                   className="pill-btn gold-outline"
                   disabled={storageBusy || !storageStats}
                   onClick={() => void handleCompactStorage()}
-                  title="Checkpoint WAL log and run SQLite VACUUM to reclaim disk space"
+                  title="Compact local database and reclaim disk space"
                 >
                   <Database size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>Compact SQLite (VACUUM)</span>
+                  <span>Compact Database</span>
                 </button>
                 <button
                   type="button"
                   className="pill-btn"
                   disabled={storageBusy || !storageStats}
-                  title="Write a hot, WAL-consistent SQLite backup snapshot (.db) via VACUUM INTO"
+                  title="Write a consistent local database backup (.db)"
                   onClick={async () => {
                     if (storageBusyRef.current || storageBusy) return;
                     storageBusyRef.current = true;
@@ -7778,16 +7722,16 @@ export const SettingsPage: React.FC = () => {
                       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
                       const dest = await ipc.pickSaveReportPath(
                         `abliterated-backup-${stamp}.db`,
-                        "Save Hot SQLite Database Backup"
+                        "Save Database Backup"
                       );
                       if (!dest) return;
                       const bytes = await ipc.backupDatabase(dest);
                       if (mountedRef.current) {
-                        pushToast("success", `Saved SQLite backup (${formatBytes(bytes)})`);
+                        pushToast("success", `Saved database backup (${formatBytes(bytes)})`);
                       }
                     } catch (err) {
                       if (mountedRef.current) {
-                        pushToast("error", `SQLite backup failed: ${String(err)}`);
+                        pushToast("error", `Database backup failed: ${String(err)}`);
                       }
                     } finally {
                       storageBusyRef.current = false;
@@ -7796,7 +7740,7 @@ export const SettingsPage: React.FC = () => {
                   }}
                 >
                   <Database size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>Hot Backup DB…</span>
+                  <span>Back Up Database…</span>
                 </button>
                 {confirmQuarantineDb ? (
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -8515,11 +8459,8 @@ export const SettingsPage: React.FC = () => {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <div style={{ minWidth: 0 }}>
                 <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-                  Live Protocol, Reasoning &amp; Multi-Model Benchmark Lab
+                  Model Benchmark
                 </h2>
-                <p style={{ margin: "2px 0 0", color: "var(--ink-secondary)", fontSize: "var(--fs-sm)" }}>
-                  Benchmark any live Lyber.ai or custom provider model across wire formats, reasoning_effort, chat_template_kwargs, and structured tool-call parsing with real TTFT and tok/s telemetry.
-                </p>
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}>
                 {matrixProgress && (
@@ -9019,11 +8960,8 @@ export const SettingsPage: React.FC = () => {
           <div id="settings-anchor-about" style={{ display: "flex", flexDirection: "column", gap: 16, marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--border-hairline)" }}>
             <div>
               <h2 style={{ margin: 0, fontSize: "var(--fs-lg)", fontFamily: "var(--font-display)" }}>
-                About &amp; Credits
+                About
               </h2>
-              <p style={{ margin: "3px 0 0", color: "var(--ink-secondary)", fontSize: "var(--fs-sm)" }}>
-                Product authorship, proprietary licensing, and official project channels.
-              </p>
             </div>
 
             <div
@@ -9031,14 +8969,13 @@ export const SettingsPage: React.FC = () => {
                 padding: "16px 18px",
                 borderRadius: 8,
                 background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 14,
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                <svg width="42" height="42" viewBox="0 0 24 24" aria-hidden="true" style={{ flexShrink: 0 }}>
+                <svg width="36" height="36" viewBox="0 0 24 24" aria-hidden="true" style={{ flexShrink: 0 }}>
                   <rect x="1" y="1" width="22" height="22" rx="5.2" fill="var(--bg-elevated)" stroke="var(--border-strong)" strokeWidth="1.2" />
                   <path d="M12.1 5.1H13.5L15.7 10.4L13.5 11.3L11.7 6.9L12.1 5.1Z" fill="var(--ink-secondary)" />
                   <path d="M14.4 13.6L16.6 12.7L18.8 18.4H16.2L14.4 13.6Z" fill="var(--ink-secondary)" />
@@ -9048,17 +8985,19 @@ export const SettingsPage: React.FC = () => {
                   <circle cx="12" cy="11.9" r="1.2" fill="var(--bg-void)" stroke="var(--accent-gold)" strokeWidth="0.9" />
                 </svg>
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: "var(--fs-md)", fontWeight: 700, fontFamily: "var(--font-display)", color: "var(--ink-primary)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: "var(--fs-md)", fontWeight: 600, fontFamily: "var(--font-display)", color: "var(--ink-primary)" }}>
                       abliterated.tools
                     </span>
-                    <span className="mono ui-mini-badge">
+                    <span className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
                       {`v${appUpdateInfo?.currentVersion ?? APP_VERSION}`}
                     </span>
-                    <span className="mono ui-mini-badge">Proprietary &middot; All Rights Reserved</span>
+                    <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                      Proprietary, all rights reserved
+                    </span>
                   </div>
                   <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", marginTop: 2 }}>
-                    Agent-first security engineering, smart-contract audit &amp; autonomous harness IDE — Tauri v2 + Rust + React 19.
+                    Desktop IDE and autonomous agent for security engineering and smart-contract audits.
                   </div>
                 </div>
               </div>
@@ -9068,7 +9007,6 @@ export const SettingsPage: React.FC = () => {
                   padding: "12px 14px",
                   borderRadius: 6,
                   background: "var(--bg-canvas)",
-                  border: "1px solid var(--border-hairline)",
                   display: "flex",
                   flexDirection: "column",
                   gap: 10,

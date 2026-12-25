@@ -9,6 +9,7 @@ import {
   ArrowUpRight,
   BarChart3,
   Bot,
+  Brain,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -32,7 +33,6 @@ import {
   Search,
   Send,
   Shield,
-  Sparkles,
   Square,
   Trash2,
   Wrench,
@@ -174,29 +174,29 @@ function laneStatusTone(
   awaitingApproval = false
 ): { color: string; label: string } {
   if (awaitingApproval) {
-    return { color: "var(--sev-medium)", label: "APPROVAL" };
+    return { color: "var(--sev-medium)", label: "Approval" };
   }
   if (isRunning || status === "running") {
-    return { color: "var(--accent-gold)", label: "RUNNING" };
+    return { color: "var(--accent-gold)", label: "Running" };
   }
   if (status === "completed") {
-    return { color: "var(--sev-ok)", label: "DONE" };
+    return { color: "var(--sev-ok)", label: "Done" };
   }
   if (status === "error") {
-    return { color: "var(--sev-critical)", label: "ERROR" };
+    return { color: "var(--sev-critical)", label: "Error" };
   }
   if (status === "paused") {
-    return { color: "var(--sev-medium)", label: "PAUSED" };
+    return { color: "var(--sev-medium)", label: "Paused" };
   }
-  return { color: "var(--sev-low)", label: "QUEUED" };
+  return { color: "var(--sev-low)", label: "Queued" };
 }
 
 function sessionStatusTone(status: SwarmSession["status"]): { color: string; label: string } {
-  if (status === "planning") return { color: "var(--agent-think)", label: "PLANNING" };
-  if (status === "running") return { color: "var(--accent-gold)", label: "RUNNING" };
-  if (status === "synthesizing") return { color: "var(--agent-think)", label: "SYNTHESIZING" };
-  if (status === "completed") return { color: "var(--sev-ok)", label: "COMPLETED" };
-  return { color: "var(--sev-medium)", label: "PAUSED" };
+  if (status === "planning") return { color: "var(--agent-think)", label: "Planning" };
+  if (status === "running") return { color: "var(--accent-gold)", label: "Running" };
+  if (status === "synthesizing") return { color: "var(--agent-think)", label: "Synthesizing" };
+  if (status === "completed") return { color: "var(--sev-ok)", label: "Completed" };
+  return { color: "var(--sev-medium)", label: "Paused" };
 }
 
 const LiveLaneElapsedTimer: React.FC<{ runKey: string; startedAtMs?: number }> = React.memo(
@@ -1161,7 +1161,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 }}
               >
                 <Layers size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>DAG Canvas</span>
+                <span>Graph</span>
               </button>
             </div>
 
@@ -1170,11 +1170,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
               title={`Swarm will spawn lanes using active model: ${activeModelLabel}`}
               style={{
                 fontSize: "var(--fs-2xs)",
-                color: "var(--ink-secondary)",
-                padding: "2px 6px",
-                borderRadius: 4,
-                background: "var(--bg-elevated)",
-                border: "1px solid var(--border-hairline)",
+                color: "var(--ink-muted)",
                 maxWidth: "min(calc(230px * var(--ui-zoom, 1)), 100%)",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -1192,7 +1188,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 <button
                   ref={launcherToggleBtnRef}
                   type="button"
-                  className={`pill-btn ${launcherOpen ? "gold" : "gold-outline"}`}
+                  className={`pill-btn ${launcherOpen ? "gold-outline" : ""}`}
                   aria-expanded={launcherOpen}
                   aria-controls={launcherOpen ? "swarm-launcher-panel" : undefined}
                   onClick={() => {
@@ -1202,10 +1198,10 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       restoreFocusRaf(() => objectiveInputRef.current, () => launcherToggleBtnRef.current);
                     }
                   }}
-                  title="Show or hide new multi-lane swarm launcher"
+                  title="Show or hide new swarm launcher"
                 >
                   <Plus size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>{launcherOpen ? "Hide Launcher" : "New Swarm"}</span>
+                  <span>{launcherOpen ? "Hide launcher" : "New swarm"}</span>
                 </button>
               )}
               <div style={{ flex: "1 1 min(calc(140px * var(--ui-zoom, 1)), 100%)", minWidth: 0, maxWidth: "min(calc(230px * var(--ui-zoom, 1)), 100%)" }}>
@@ -1217,8 +1213,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                   options={swarmSessions.map((sw) => ({
                     value: sw.id,
                     label: sw.title,
-                    sublabel: `${sw.lanes.length}L · ${sw.providerId}/${sw.modelId}`,
-                    badge: sw.status === "running" ? "LIVE" : undefined,
+                    sublabel: `${sw.lanes.length} lanes (${sw.providerId}/${sw.modelId})`,
                   }))}
                 />
               </div>
@@ -1374,8 +1369,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 onClick={() => void handleLaunch()}
                 style={{ flexShrink: 0, marginLeft: "auto" }}
               >
-                <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>{launching ? "Planning…" : "Spawn Swarm"}</span>
+                <Play size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{launching ? "Planning…" : "Spawn swarm"}</span>
               </button>
             </div>
           </div>
@@ -1440,7 +1435,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                   Compare Swarm Lanes Side-by-Side
                 </div>
                 <div role="status" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-                  Launch a multi-lane Agent Swarm to compare per-lane outputs, token &amp; cache efficiency, tool calls, and shared vs unique workspace files side-by-side — or open outputs directly in Monaco Diff.
+                  Launch a multi-lane Agent Swarm to compare per-lane outputs, token &amp; cache efficiency, tool calls, and shared vs unique workspace files side-by-side.
                 </div>
                 <button
                   type="button"
@@ -1869,7 +1864,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                     <button
                       type="button"
                       className="pill-btn gold-outline"
-                      title="Open Lane A vs Lane B outputs in Monaco Side-by-Side Diff Editor"
+                      title="Open Lane A vs Lane B outputs in side-by-side Diff Editor"
                       onClick={() => {
                         const tabTitle = `Swarm: ${effectiveCompareLeft.shortLabel.slice(0, 18)} ↔ ${effectiveCompareRight.shortLabel.slice(0, 18)}`;
                         const safeL = effectiveCompareLeft.threadId.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -1881,12 +1876,12 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           buildSwarmDiffDocument(effectiveCompareLeft),
                           buildSwarmDiffDocument(effectiveCompareRight)
                         );
-                        pushToast("info", `Opened Monaco diff: ${effectiveCompareLeft.shortLabel} ↔ ${effectiveCompareRight.shortLabel}`);
-                        announce(`Opened Monaco diff comparing ${effectiveCompareLeft.label} and ${effectiveCompareRight.label}`);
+                        pushToast("info", `Opened diff: ${effectiveCompareLeft.shortLabel} ↔ ${effectiveCompareRight.shortLabel}`);
+                        announce(`Opened diff comparing ${effectiveCompareLeft.label} and ${effectiveCompareRight.label}`);
                       }}
                     >
                       <FileDiff size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                      <span>Diff in Monaco</span>
+                      <span>Compare Diff</span>
                     </button>
                     <button
                       type="button"
@@ -2014,7 +2009,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 key={`shared:${fp}`}
                                 type="button"
                                 className="chat-file-link"
-                                title={`Open ${fp} in Monaco Editor`}
+                                title={`Open ${fp} in editor`}
                                 onClick={() => void openWorkspaceFileRef(fp)}
                               >
                                 <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -2033,7 +2028,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 key={`left:${fp}`}
                                 type="button"
                                 className="chat-file-link"
-                                title={`Open ${fp} in Monaco Editor`}
+                                title={`Open ${fp} in editor`}
                                 onClick={() => void openWorkspaceFileRef(fp)}
                               >
                                 <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -2052,7 +2047,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 key={`right:${fp}`}
                                 type="button"
                                 className="chat-file-link"
-                                title={`Open ${fp} in Monaco Editor`}
+                                title={`Open ${fp} in editor`}
                                 onClick={() => void openWorkspaceFileRef(fp)}
                               >
                                 <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -2167,7 +2162,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                     restoreFocusRaf(() => objectiveInputRef.current, () => lanesTabRef.current);
                   }}
                 >
-                  <Sparkles size={12} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <Layers size={12} aria-hidden="true" color="var(--ink-muted)" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                     <span style={{ fontSize: "var(--fs-xs)", fontWeight: 600, color: "var(--ink-primary)", lineHeight: 1.3 }}>
                       {preset.label} ({preset.lanes}L)
@@ -2498,7 +2493,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 }}
                 title="Merge all lane outputs into a context-budgeted synthesis report"
               >
-                <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <Layers size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span>{stats.coordinatorRunning ? "Synthesizing…" : "Synthesize"}</span>
               </button>
               {isAnyLaneActive && (
@@ -3002,9 +2997,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         borderRadius: 6,
                         background: "var(--bg-surface)",
                         border: isSelected
-                          ? "1px solid var(--accent-gold)"
+                          ? "1px solid var(--border-strong)"
                           : "1px solid var(--border-hairline)",
-                        boxShadow: isSelected ? "0 0 0 1px var(--accent-gold-edge)" : undefined,
                         padding: 10,
                         display: "flex",
                         flexDirection: "column",
@@ -3038,23 +3032,22 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             flex: 1,
                           }}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                            <span className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 700, color: "var(--accent-gold)" }}>
-                              LANE {displayLaneIdx}
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: "var(--fs-2xs)", fontWeight: 500, color: "var(--ink-secondary)" }}>
+                              Lane {displayLaneIdx}
                             </span>
                             <span
-                              className="mono"
                               style={{
                                 fontSize: "var(--fs-2xs)",
-                                fontWeight: 700,
+                                fontWeight: 500,
                                 color: tone.color,
                               }}
                             >
                               {tone.label}
                             </span>
                             {lane.readOnly && (
-                              <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
-                                RO
+                              <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                                Read-only
                               </span>
                             )}
                           </div>
@@ -3255,9 +3248,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         borderRadius: 6,
                         background: "var(--bg-surface)",
                         border: isSel
-                          ? "1px solid var(--accent-gold)"
+                          ? "1px solid var(--border-strong)"
                           : "1px dashed var(--border-strong)",
-                        boxShadow: isSel ? "0 0 0 1px var(--accent-gold-edge)" : undefined,
                         padding: 10,
                         display: "flex",
                         flexDirection: "column",
@@ -3283,10 +3275,13 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           outlineOffset: 2,
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                          <Sparkles size={11} aria-hidden="true" color="var(--agent-think)" style={{ flexShrink: 0 }} />
-                          <span className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 700, color: "var(--agent-think)" }}>
-                            SYNTHESIS · {isRunning ? "RUNNING" : lastSynth ? "READY" : "WAITING"}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <Layers size={11} aria-hidden="true" color="var(--agent-think)" style={{ flexShrink: 0 }} />
+                          <span style={{ fontSize: "var(--fs-2xs)", fontWeight: 500, color: "var(--agent-think)" }}>
+                            Synthesis
+                          </span>
+                          <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                            {isRunning ? "Running" : lastSynth ? "Ready" : "Waiting"}
                           </span>
                         </div>
                         <div style={{ fontWeight: 600, fontSize: "var(--fs-sm)", color: "var(--ink-primary)", marginTop: 2 }}>
@@ -3735,9 +3730,10 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           : "Swarm Synthesis Coordinator"}
                     </span>
                     {inspectedLaneMetrics && (
-                      <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
-                        Ctx {inspectedLaneMetrics.health.pct}% · {formatTokenCount(inspectedLaneMetrics.totalTokens)} tok
-                        {inspectedLaneMetrics.toolCalls > 0 ? ` · ${inspectedLaneMetrics.toolCalls} tools` : ""}
+                      <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
+                        <span>Ctx {inspectedLaneMetrics.health.pct}%</span>
+                        <span>{formatTokenCount(inspectedLaneMetrics.totalTokens)} tok</span>
+                        {inspectedLaneMetrics.toolCalls > 0 && <span>{inspectedLaneMetrics.toolCalls} tools</span>}
                       </span>
                     )}
                     {inspectedLivePhase && (
@@ -3803,7 +3799,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       return (
                         <>
                           {!isInspectedRunning && laneModels.length > 0 && (
-                            <div style={{ width: "min(calc(132px * var(--ui-zoom, 1)), 100%)", flexShrink: 0 }}>
+                            <div style={{ width: "min(calc(116px * var(--ui-zoom, 1)), 100%)", flexShrink: 0 }}>
                               <Dropdown
                                 compact
                                 disabled={isInspectedCompacting}
@@ -3818,8 +3814,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 options={laneModels.map((m) => ({
                                   value: m.id,
                                   label: m.label || m.id,
-                                  sublabel: `${Math.round(m.contextLength / 1024)}k · ${m.recommendedWireFormat ?? "chat"}`,
-                                  badge: "LIVE",
+                                  sublabel: `${Math.round(m.contextLength / 1024)}k (${m.recommendedWireFormat ?? "chat"})`,
                                 }))}
                               />
                             </div>
@@ -3859,7 +3854,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             </button>
                           )}
                           {!isInspectedRunning && (
-                            <div style={{ width: "min(calc(88px * var(--ui-zoom, 1)), 100%)", flexShrink: 0 }}>
+                            <div style={{ width: "min(calc(74px * var(--ui-zoom, 1)), 100%)", flexShrink: 0 }}>
                               <Dropdown
                                 compact
                                 disabled={isInspectedCompacting}
@@ -3894,7 +3889,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       }}
                     >
                       <Minimize2 size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                      <span>{isInspectedCompacting ? "Compacting…" : "Compact Lane"}</span>
+                      <span>{isInspectedCompacting ? "Compacting…" : "Compact"}</span>
                     </button>
                     {isInspectedRunning || isInspectedCompacting ? (
                       <button
@@ -4132,7 +4127,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                             {blk.streaming ? (
                                               <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6 }} />
                                             ) : (
-                                              <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.78 }} />
+                                              <Brain size={10} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.72 }} />
                                             )}
                                             <span>
                                               {blk.streaming

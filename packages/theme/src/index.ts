@@ -58,7 +58,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     id: "carbon-obsidian",
     name: "Carbon Obsidian",
     appearance: "dark",
-    description: "Primary dark theme: ultra-clean matte obsidian black, refined zinc hairlines, crisp white ink, and pure monochrome focus.",
+    description: "Dark neutral canvas.",
     tokens: {
       bgVoid: "#09090B",
       bgCanvas: "#09090B",
@@ -107,7 +107,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     id: "carbon-polar",
     name: "Carbon Polar",
     appearance: "light",
-    description: "Primary light theme: architectural pure-white stage, soft alabaster sidebar, subtle hairlines, and crisp solid obsidian actions.",
+    description: "Light canvas with dark controls.",
     tokens: {
       bgVoid: "#F7F8FA",
       bgCanvas: "#FFFFFF",
@@ -156,7 +156,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     id: "carbon-oled",
     name: "Carbon Pure OLED",
     appearance: "dark",
-    description: "True #000000 matte OLED black canvas with ultra-fine hairlines and crisp pure #FFFFFF monochrome actions.",
+    description: "True black OLED canvas.",
     tokens: {
       bgVoid: "#000000",
       bgCanvas: "#000000",
@@ -205,7 +205,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     id: "lyber-obsidian",
     name: "Lyber Obsidian",
     appearance: "dark",
-    description: "Secondary theme: warm obsidian layers, marble alabaster ink, and burnished gold light-band.",
+    description: "Dark canvas with gold accent.",
     tokens: {
       bgVoid: "#0B0B0A",
       bgCanvas: "#111110",
@@ -254,7 +254,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
     id: "lyber-oled",
     name: "Lyber Pure OLED",
     appearance: "dark",
-    description: "Secondary OLED theme: true black (#000) canvas paired with signature #FFD700 gold.",
+    description: "True black with gold accent.",
     tokens: {
       bgVoid: "#000000",
       bgCanvas: "#050505",
@@ -264,8 +264,8 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       borderHairline: "#262620",
       borderStrong: "#5A5A4E",
       borderHc: "#828270",
-      shadowPopover: "0 14px 36px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 215, 0, 0.14)",
-      shadowModal: "0 24px 64px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(255, 215, 0, 0.18)",
+      shadowPopover: "0 14px 36px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.08)",
+      shadowModal: "0 24px 64px rgba(0, 0, 0, 0.88), 0 0 0 1px rgba(255, 255, 255, 0.12)",
       backdropScrim: "rgba(0, 0, 0, 0.72)",
       inkPrimary: "#FFFFFF",
       inkSecondary: "#CECEC8",

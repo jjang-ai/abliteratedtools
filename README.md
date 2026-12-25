@@ -1,24 +1,22 @@
 <div align="center">
-  <img src="apps/desktop/public/logo.svg" alt="abliterated.tools logo" width="116" height="116" />
+  <img src="apps/desktop/public/logo.svg" alt="abliterated.tools logo" width="84" height="84" />
 
   <h1>abliterated.tools</h1>
 
   <p>
-    <strong>Agent-First Security Engineering, Smart-Contract Audit &amp; Autonomous Harness IDE</strong><br />
-    Native Tauri v2 + Rust core · Live <code>IDE ⇄ Pure Harness</code> Mode · Universal Open-Weight &amp; Frontier Streaming · SAST, Web3 &amp; Risk-Engine Suite, Attack-Surface Radar, HTTPQL Workbench, SARIF 2.1.0 &amp; CycloneDX 1.5 SBOM
+    Security audit, smart-contract review, and autonomous coding desktop app built with Rust and Tauri v2.
   </p>
 
   <p>
-    <a href="https://github.com/jjang-ai/abliteratedtools/releases/latest"><img src="https://img.shields.io/badge/download-Latest%20macOS%20DMG-E4E7EE?style=flat-square&logo=apple&logoColor=09090B" alt="Download Latest macOS Signed DMG" /></a>
-    <img src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon%20%7C%20Windows%20(Source)-15161A?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS Apple Silicon (Signed DMG) & Windows (Build from Source)" />
-    <img src="https://img.shields.io/badge/core-Rust%20%2B%20Tauri%20v2-272A32?style=flat-square&logo=rust&logoColor=white" alt="Rust + Tauri v2" />
-    <img src="https://img.shields.io/badge/ui-React%2019%20%2B%20Monaco%20%2B%20xterm.js-3A3E48?style=flat-square&logo=react&logoColor=white" alt="React 19 + Monaco + xterm.js" />
-    <img src="https://img.shields.io/badge/i18n-EN%20%7C%20ES%20%7C%20%E4%B8%AD%E6%96%87%20%7C%20KR%20%7C%20JP%20%7C%20RU-15161A?style=flat-square" alt="Languages: EN, ES, ZH, KO, JA, RU" />
-    <img src="https://img.shields.io/badge/WCAG%202.1-AA%2B%20Verified-166534?style=flat-square" alt="WCAG 2.1 AA+ Verified" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Proprietary%20%C2%B7%20All%20Rights%20Reserved-272A32?style=flat-square" alt="Proprietary — All Rights Reserved" /></a>
-    <a href="https://abliterated.tools"><img src="https://img.shields.io/badge/web-abliterated.tools-E4E7EE?style=flat-square&logoColor=09090B" alt="abliterated.tools" /></a>
-    <a href="https://dealign.ai"><img src="https://img.shields.io/badge/by-Eric%20Jang%20%C2%B7%20dealign.ai-15161A?style=flat-square" alt="By Eric Jang · dealign.ai" /></a>
-    <a href="https://x.com/dealignai"><img src="https://img.shields.io/badge/X-%40dealignai-09090B?style=flat-square&logo=x&logoColor=white" alt="X: @dealignai" /></a>
+    <a href="https://abliterated.tools/downloads/abliterated.tools-latest-arm64.dmg"><strong>Download for macOS</strong></a>
+    &nbsp;&nbsp;&nbsp;
+    <a href="https://abliterated.tools">Website</a>
+    &nbsp;&nbsp;&nbsp;
+    <a href="https://github.com/jjang-ai/abliteratedtools/releases">Releases</a>
+    &nbsp;&nbsp;&nbsp;
+    <a href="SECURITY.md">Security</a>
+    &nbsp;&nbsp;&nbsp;
+    <a href="https://dealign.ai">dealign.ai</a>
   </p>
 </div>
 

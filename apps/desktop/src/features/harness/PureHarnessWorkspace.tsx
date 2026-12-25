@@ -738,39 +738,22 @@ export const PureHarnessWorkspace: React.FC = () => {
     {
       id: "trajectory",
       label: tI18n("harness.tabSteps"),
-      hint: "Live Tool Trajectory & Approvals",
-      badge: trajectorySteps.length > 0 ? trajectorySteps.length : undefined,
+      hint: "Live tool steps and approvals",
     },
     {
       id: "plan",
       label: tI18n("harness.tabPlan"),
-      hint: "Autonomous Todo Plan & Durable Memory",
-      badge:
-        todoItems.length > 0
-          ? `${completedTodos}/${todoItems.length}`
-          : workspaceMemories.length > 0
-            ? workspaceMemories.length
-            : undefined,
+      hint: "Plan steps and workspace notes",
     },
     {
       id: "changes",
       label: tI18n("harness.tabFiles"),
-      hint: "Modified Files & Managed Background Processes",
-      badge:
-        runningBgCount > 0
-          ? `${runningBgCount} BG`
-          : threadCheckpoints.length > 0
-            ? threadCheckpoints.length
-            : undefined,
+      hint: "Modified files and background processes",
     },
     {
       id: "swarm",
       label: tI18n("harness.tabSwarm"),
-      hint: "Multi-Lane Swarms & Verified Findings Ledger",
-      badge:
-        swarmSessions.length + findings.length > 0
-          ? swarmSessions.length + findings.length
-          : undefined,
+      hint: "Swarms, scope rules, and findings",
     },
   ];
 
@@ -832,7 +815,7 @@ export const PureHarnessWorkspace: React.FC = () => {
           aria-valuemax={harnessDynMaxLeft}
           aria-valuetext={`${harnessLeftW} pixels`}
           aria-label="Resize Harness Missions sidebar (Drag or Arrow keys; double-click to reset)"
-          title="Drag to resize Missions rail · Double-click to reset"
+          title="Drag to resize rail, double-click to reset"
           onMouseDown={(e) => {
             if (e.button !== 0) return;
             e.preventDefault();
@@ -912,7 +895,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                           setHarnessPeekOpen(true);
                         }
                       }}
-                      title={`Toggle Inline Workbench Peek (${activePeekTab?.title ?? "Workbench"} · ${openTabs.length} open${dirtyTabsCount > 0 ? `, ${dirtyTabsCount} unsaved` : ""})`}
+                      title={`Toggle Inline Workbench Peek (${activePeekTab?.title ?? "Workbench"}, ${openTabs.length} open${dirtyTabsCount > 0 ? `, ${dirtyTabsCount} unsaved` : ""})`}
                     >
                       <FileCode size={11} aria-hidden="true" color="var(--accent-gold)" />
                       <span className="pill-btn-label">
@@ -1082,7 +1065,7 @@ export const PureHarnessWorkspace: React.FC = () => {
           aria-valuemax={harnessDynMaxRight}
           aria-valuetext={`${harnessRightW} pixels`}
           aria-label="Resize Harness Inspector sidebar (Drag or Arrow keys; double-click to reset)"
-          title="Drag to resize Inspector rail · Double-click to reset"
+          title="Drag to resize Inspector rail, double-click to reset"
           onMouseDown={(e) => {
             if (e.button !== 0) return;
             e.preventDefault();
@@ -1187,7 +1170,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                     aria-selected={active}
                     aria-controls={active ? `harness-panel-${t.id}` : undefined}
                     aria-label={`${t.label}${t.badge !== undefined ? ` (${t.badge})` : ""}${unseen ? ", updated by agent" : ""}`}
-                    title={`${t.hint}${unseen ? " · Updated by agent" : ""}`}
+                    title={`${t.hint}${unseen ? " (Updated by agent)" : ""}`}
                     onClick={() => setInspectorTab(t.id)}
                     onKeyDown={(e) => handleInspectorTabKeyDown(e, idx)}
                     style={{
@@ -1203,7 +1186,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                         : "transparent",
                       color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
                       fontSize: "var(--fs-2xs)",
-                      fontWeight: active ? 600 : 500,
+                      fontWeight: 500,
                       cursor: "pointer",
                       display: "inline-flex",
                       alignItems: "center",
@@ -1474,7 +1457,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                             )}
                             {tc.status === "awaiting-approval" && (
                               <span className="meta-chip" style={{ color: "var(--sev-medium)", borderColor: "var(--sev-medium)" }}>
-                                WAIT
+                                Waiting
                               </span>
                             )}
                             {tc.status !== "awaiting-approval" &&
@@ -1485,7 +1468,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   style={{ color: "var(--sev-medium)", borderColor: "var(--sev-medium)" }}
                                   title="Child sub-agent is awaiting tool approval"
                                 >
-                                  APPROVAL
+                                  Approval
                                 </span>
                               )}
                           </button>
@@ -1504,8 +1487,9 @@ export const PureHarnessWorkspace: React.FC = () => {
                               }}
                             >
                               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-                                <span className="mono" style={{ color: "var(--ink-muted)", fontSize: "var(--fs-2xs)" }}>
-                                  {tc.toolName} · {tc.status}
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--ink-muted)", fontSize: "var(--fs-2xs)" }}>
+                                  <span className="mono">{tc.toolName}</span>
+                                  <span>{tc.status}</span>
                                 </span>
                                 <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                                   {tc.subThreadId && threads.some((t) => t.id === tc.subThreadId) && (() => {
@@ -1619,7 +1603,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                                     <button
                                       type="button"
-                                      className="pill-btn gold"
+                                      className="pill-btn gold-outline"
                                       onClick={() => {
                                         resolveToolApproval(tc.approvalId!, true);
                                         setDenyFeedbackApprovalId(null);
@@ -1628,7 +1612,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       }}
                                     >
                                       <Check size={10} aria-hidden="true" />
-                                      <span>Allow Once</span>
+                                      <span>Allow once</span>
                                     </button>
                                     <button
                                       type="button"
@@ -1735,7 +1719,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                           restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
                                         }}
                                       >
-                                        Send
+                                        Deny &amp; steer
                                       </button>
                                     </div>
                                   )}
@@ -1906,13 +1890,13 @@ export const PureHarnessWorkspace: React.FC = () => {
                         disabled={!todoDraft.trim()}
                       >
                         <Plus size={10} aria-hidden="true" />
-                        <span>Add</span>
+                        <span>Add step</span>
                       </button>
                     </form>
                   )}
                   {todoItems.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", lineHeight: 1.45 }}>
-                      Add steps above or let the agent invoke <code className="inline-code">agent_todo_plan</code>; both sync bi-directionally across restarts and autonomous continuations.
+                      No steps yet.
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -2023,7 +2007,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                         disabled={!workspaceRoot}
                       >
                         <Plus size={10} aria-hidden="true" />
-                        <span>Add</span>
+                        <span>Add note</span>
                       </button>
                       <button
                         type="button"
@@ -2113,7 +2097,7 @@ export const PureHarnessWorkspace: React.FC = () => {
 
                   {workspaceMemories.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", lineHeight: 1.45 }}>
-                      Durable architectural facts and invariants saved via <code className="inline-code">agent_memory</code> survive context compaction and app restarts without touching Git.
+                      No saved notes yet.
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -2389,7 +2373,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                   </div>
                   {threadCheckpoints.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                      Every file created or edited by the agent is automatically snapshot-checkpointed in SQLite for instant diff inspection or rollback.
+                      Every file created or edited by the agent is automatically checkpointed for instant diff inspection or rollback.
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -2582,7 +2566,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                         }
                                       }}
                                     >
-                                      {revertingChkId === chk.id ? "…" : "Confirm"}
+                                      {revertingChkId === chk.id ? "Reverting…" : "Revert file"}
                                     </button>
                                     <button
                                       type="button"
@@ -2699,9 +2683,11 @@ export const PureHarnessWorkspace: React.FC = () => {
                             {pathBasename(m.path) || m.path}
                           </span>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                            <span className={`sev-badge ${m.writable ? "sev-medium" : "sev-info"}`}>
-                              {m.writable ? "RW" : "RO"}
-                            </span>
+                            {m.writable && (
+                              <span className="sev-badge sev-medium">
+                                Writable
+                              </span>
+                            )}
                             <button
                               type="button"
                               className="code-action-btn"
@@ -2826,7 +2812,7 @@ export const PureHarnessWorkspace: React.FC = () => {
 
                   {bgProcesses.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                      No active background processes. Agents can start dev servers, validators, or test watchers autonomously via <code className="inline-code">bg_process_start</code>.
+                      No background processes running.
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -2948,7 +2934,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   title={`Running in external workspace: ${proc.cwd} — click to switch workspace`}
                                   onClick={() => void openWorkspace(proc.cwd)}
                                 >
-                                  EXT:{pathBasename(proc.cwd) || "other"}
+                                  External: {pathBasename(proc.cwd) || "other"}
                                 </button>
                               )}
                             </div>
@@ -3351,19 +3337,19 @@ export const PureHarnessWorkspace: React.FC = () => {
                     const refutedCount = intentNodes.filter((n) => n.status === "refuted").length;
                     if (assetCount === 0 && refutedCount === 0) return null;
                     return (
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: "var(--fs-2xs)" }} className="mono">
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: "var(--fs-2xs)" }}>
                         {assetCount > 0 && (
-                          <span style={{ color: "var(--agent-think)" }}>Assets · {assetCount}</span>
+                          <span style={{ color: "var(--agent-think)" }}>Assets {assetCount}</span>
                         )}
                         {refutedCount > 0 && (
-                          <span style={{ color: "var(--ink-muted)" }}>Refuted · {refutedCount}</span>
+                          <span style={{ color: "var(--ink-muted)" }}>Refuted {refutedCount}</span>
                         )}
                       </div>
                     );
                   })()}
                   {swarmSessions.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                      Launch a multi-lane swarm to fan out parallel read-only or autonomous workers across modules and synthesize findings.
+                      No swarms in this workspace yet.
                     </div>
                   ) : (
                     <>
@@ -3462,8 +3448,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                             {sw.title}
                           </button>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                            <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--accent-gold)" }}>
-                              {sw.status.toUpperCase()}
+                            <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)" }}>
+                              {sw.status.charAt(0).toUpperCase() + sw.status.slice(1)}
                             </span>
                             {isSwarmLive && (
                               <button
@@ -3616,7 +3602,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     }}
                                   >
                                     L{lane.index}: {lane.title}
-                                    {laneApproval ? " · Approval" : ""}
+                                    {laneApproval ? " (Approval)" : ""}
                                   </span>
                                 </button>
                                 {laneRunning && (
@@ -3816,14 +3802,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                             }
                           }}
                         >
-                          {postingBbNote ? "Posting…" : "Post"}
+                          {postingBbNote ? "Posting…" : "Post note"}
                         </button>
                       </div>
                     </div>
                   )}
                   {blackboardEntries.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                      Discoveries &amp; handoffs from spawned sub-agents and parallel Swarm lanes appear here live for cross-lane sharing.
+                      No shared notes yet.
                     </div>
                   ) : (
                     <>
@@ -3968,7 +3954,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                               aria-label={`Merge blackboard entry ${entry.title} into active thread`}
                               onClick={mergeBlackboardEntry}
                             >
-                              Merge
+                              Attach to chat
                             </button>
                             <button
                               type="button"
@@ -4066,11 +4052,11 @@ export const PureHarnessWorkspace: React.FC = () => {
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                     <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                      <Shield size={11} aria-hidden="true" color="var(--accent-gold)" />
-                      <span>RoE Scope ({scopeRules.filter((r) => r.enabled).length})</span>
+                      <Shield size={11} aria-hidden="true" color="var(--ink-muted)" />
+                      <span>Scope ({scopeRules.filter((r) => r.enabled).length})</span>
                     </span>
-                    <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: settings.mandatoryScopeAttestation ? "var(--sev-medium)" : "var(--sev-ok)" }}>
-                      {settings.mandatoryScopeAttestation ? "STRICT ALLOWLIST" : "OPEN LAB"}
+                    <span style={{ fontSize: "var(--fs-2xs)", color: settings.mandatoryScopeAttestation ? "var(--sev-medium)" : "var(--ink-muted)" }}>
+                      {settings.mandatoryScopeAttestation ? "Strict allowlist" : "Open"}
                     </span>
                   </div>
                   <form
@@ -4080,7 +4066,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                       if (!pat) return;
                       addScopeRule(pat, scopeModeDraft);
                       setScopePatternDraft("");
-                      announce(`Added ${scopeModeDraft.toUpperCase()} scope rule ${pat}`);
+                      announce(`Added ${scopeModeDraft} scope rule ${pat}`);
                     }}
                     style={{ display: "flex", gap: 4, alignItems: "center" }}
                   >
@@ -4088,10 +4074,10 @@ export const PureHarnessWorkspace: React.FC = () => {
                       type="button"
                       className={`code-action-btn ${scopeModeDraft === "deny" ? "danger" : "gold"}`}
                       onClick={() => setScopeModeDraft((m) => (m === "allow" ? "deny" : "allow"))}
-                      title="Toggle ALLOW / DENY rule mode"
+                      title="Toggle Allow or Deny rule mode"
                       style={{ flexShrink: 0 }}
                     >
-                      {scopeModeDraft.toUpperCase()}
+                      {scopeModeDraft === "deny" ? "Deny" : "Allow"}
                     </button>
                     <input
                       type="text"
@@ -4151,10 +4137,10 @@ export const PureHarnessWorkspace: React.FC = () => {
                             title={r.enabled ? "Click to disable rule" : "Click to enable rule"}
                             style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1, padding: 0, textAlign: "left" }}
                           >
-                            <span style={{ color: r.mode === "deny" ? "var(--sev-critical)" : "var(--sev-ok)", fontWeight: 700, flexShrink: 0 }}>
-                              {r.mode.toUpperCase()}
+                            <span style={{ color: r.mode === "deny" ? "var(--sev-critical)" : "var(--sev-ok)", fontWeight: 500, flexShrink: 0 }}>
+                              {r.mode === "deny" ? "Deny" : "Allow"}
                             </span>
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.pattern}</span>
+                            <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.pattern}</span>
                           </button>
                           {confirmDeleteScopeRuleId === r.id ? (
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
@@ -4167,7 +4153,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                   removeScopeRule(r.id);
                                 }}
                               >
-                                Confirm
+                                Remove rule
                               </button>
                               <button
                                 type="button"
@@ -4223,12 +4209,12 @@ export const PureHarnessWorkspace: React.FC = () => {
                       }}
                     >
                       <Plus size={10} aria-hidden="true" />
-                      <span>New</span>
+                      <span>New finding</span>
                     </button>
                   </div>
                   {findings.length === 0 ? (
                     <div role="status" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                      Verified vulnerabilities recorded via <code className="inline-code">engagement_upsert_finding</code> stream here live.
+                      No findings yet.
                     </div>
                   ) : (
                     <>
@@ -4317,11 +4303,12 @@ export const PureHarnessWorkspace: React.FC = () => {
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                           <span
-                            className="mono"
                             style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
                               fontSize: "var(--fs-2xs)",
-                              fontWeight: 700,
-                              textTransform: "uppercase",
+                              fontWeight: 500,
                               color:
                                 f.severity === "critical"
                                   ? "var(--sev-critical)"
@@ -4332,7 +4319,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                                       : "var(--sev-low)",
                             }}
                           >
-                            {f.severity} · CVSS {f.cvss.toFixed(1)}
+                            <span>{f.severity.charAt(0).toUpperCase() + f.severity.slice(1)}</span>
+                            <span className="mono" style={{ color: "var(--ink-secondary)" }}>CVSS {f.cvss.toFixed(1)}</span>
                           </span>
                           {f.filePath && (
                             <button

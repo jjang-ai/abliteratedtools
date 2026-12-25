@@ -37,6 +37,8 @@ import {
   Pin,
   PinOff,
   Play,
+  Bot,
+  MessageSquare,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -46,7 +48,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Trash2,
   Wrench,
@@ -1038,7 +1039,7 @@ const RepeaterAndDecoderView: React.FC = () => {
               alignItems: "center",
               gap: 5,
               color: proxyRunning ? "var(--sev-ok)" : "var(--ink-muted)",
-              fontWeight: proxyRunning ? 600 : 500,
+              fontWeight: 500,
             }}
           >
             <span
@@ -1282,15 +1283,15 @@ const RepeaterAndDecoderView: React.FC = () => {
           style={{ flexShrink: 0 }}
           title={
             mandatoryScopeLocked
-              ? "Mandatory RoE Scope Allowlist is locked ON in Settings → Security & Scope"
-              : "Enforce workspace Rules of Engagement scope rules"
+              ? "Mandatory Scope Allowlist is locked on in Settings"
+              : "Enforce workspace scope rules"
           }
         >
           <ToggleSwitch
             checked={effectiveEnforceScope}
             disabled={mandatoryScopeLocked}
             onChange={setEnforceScope}
-            label={mandatoryScopeLocked ? "RoE Lock" : "RoE"}
+            label={mandatoryScopeLocked ? "Scope Lock" : "Scope"}
             accent="ok"
           />
         </div>
@@ -1309,7 +1310,7 @@ const RepeaterAndDecoderView: React.FC = () => {
 
         <div
           style={{ flexShrink: 0 }}
-          title="Follow HTTP 3xx redirects (each hop re-validated against RoE scope)"
+          title="Follow HTTP 3xx redirects (each hop re-validated against scope rules)"
         >
           <ToggleSwitch
             checked={followRedirects}
@@ -2038,12 +2039,15 @@ const RepeaterAndDecoderView: React.FC = () => {
                 {response && (
                   response.blockedByScope ? (
                     <span className="sev-badge sev-critical">
-                      <ShieldAlert size={10} aria-hidden="true" style={{ flexShrink: 0 }} /> BLOCKED BY ROE
+                      <ShieldAlert size={10} aria-hidden="true" style={{ flexShrink: 0 }} /> Blocked by scope
                     </span>
                   ) : response.ok ? (
                     <>
-                      <span className="sev-badge sev-ok">
-                        <ShieldCheck size={10} aria-hidden="true" style={{ flexShrink: 0 }} /> {response.status} · {response.durationMs}ms · {response.sizeBytes}B
+                      <span className="sev-badge sev-ok" style={{ gap: 6 }}>
+                        <ShieldCheck size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                        <span className="mono">{response.status}</span>
+                        <span className="mono">{response.durationMs}ms</span>
+                        <span className="mono">{response.sizeBytes}B</span>
                       </span>
                       {response.viaProxy && (
                         <span
@@ -2135,7 +2139,7 @@ const RepeaterAndDecoderView: React.FC = () => {
           >
             <Wrench size={11} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
             <span className="eyebrow" style={{ color: "var(--ink-primary)" }}>
-              Rust Decoder & JWT Inspector
+              Decoder &amp; JWT Inspector
             </span>
             {decoderOpen ? <ChevronDown size={12} aria-hidden="true" style={{ flexShrink: 0 }} /> : <ChevronUp size={12} aria-hidden="true" style={{ flexShrink: 0 }} />}
           </button>
@@ -3089,10 +3093,10 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
               </div>
               <div style={{ maxWidth: "min(100%, calc(420px * var(--ui-zoom, 1)))" }}>
                 <div style={{ fontWeight: 700, fontSize: "var(--fs-md)", color: "var(--ink-primary)" }}>
-                  Exploration &amp; Intent DAG
+                  Exploration &amp; Intent Graph
                 </div>
                 <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)", marginTop: 4, lineHeight: 1.5 }}>
-                  Launch a live Planner → Workers objective above, or build a custom workflow DAG manually. Drag nodes to rearrange, export to Mermaid/JSON, and auto-persist per workspace in SQLite.
+                  Launch a live Planner → Workers objective above, or build a workflow graph manually. Drag nodes to rearrange, export to Mermaid or JSON, and persist per workspace.
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
@@ -3187,18 +3191,22 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                   const endY = node.y + GRAPH_NODE_H / 2;
                   const forwardSpan = endX - startX;
                   const childAbove = node.y + GRAPH_NODE_H < parent.y;
-                  const d =
+                  const midX = Math.round((startX + endX) / 2);
+                  const midY = childAbove
+                    ? Math.round((parent.y + node.y + GRAPH_NODE_H) / 2)
+                    : Math.round((parent.y + GRAPH_NODE_H + node.y) / 2);
+                  const points =
                     forwardSpan >= 16
-                      ? `M ${startX} ${startY} C ${startX + Math.min(90, forwardSpan * 0.55)} ${startY}, ${endX - Math.min(90, forwardSpan * 0.55)} ${endY}, ${endX} ${endY}`
+                      ? `${startX},${startY} ${midX},${startY} ${midX},${endY} ${endX},${endY}`
                       : childAbove
-                        ? `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y + GRAPH_NODE_H}`
-                        : `M ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H} C ${parent.x + GRAPH_NODE_W / 2} ${parent.y + GRAPH_NODE_H + 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y - 46}, ${node.x + GRAPH_NODE_W / 2} ${node.y}`;
+                        ? `${parent.x + GRAPH_NODE_W / 2},${parent.y} ${parent.x + GRAPH_NODE_W / 2},${midY} ${node.x + GRAPH_NODE_W / 2},${midY} ${node.x + GRAPH_NODE_W / 2},${node.y + GRAPH_NODE_H}`
+                        : `${parent.x + GRAPH_NODE_W / 2},${parent.y + GRAPH_NODE_H} ${parent.x + GRAPH_NODE_W / 2},${midY} ${node.x + GRAPH_NODE_W / 2},${midY} ${node.x + GRAPH_NODE_W / 2},${node.y}`;
                   const isBlocked = node.status === "blocked";
                   const isRefuted = node.status === "refuted";
                   return (
-                    <path
+                    <polyline
                       key={`${parent.id}->${node.id}`}
-                      d={d}
+                      points={points}
                       fill="none"
                       stroke={isBlocked ? "var(--sev-critical)" : "var(--ink-muted)"}
                       strokeWidth={1.6}
@@ -3282,11 +3290,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                     cursor: isDraggingThis ? "grabbing" : "grab",
                     opacity: matched ? 1 : 0.34,
                     background: "var(--bg-elevated)",
-                    borderTop: `1px solid ${borderCol}`,
-                    borderRight: `1px solid ${borderCol}`,
-                    borderBottom: `1px solid ${borderCol}`,
-                    borderLeft: `3px solid ${accent}`,
-                    boxShadow: isSel ? "0 0 0 2px var(--accent-gold-edge)" : "var(--shadow-popover)",
+                    border: `1px solid ${borderCol}`,
                     outlineOffset: 2,
                     display: "flex",
                     flexDirection: "column",
@@ -3295,10 +3299,18 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                     userSelect: "none",
                   }}
                 >
-                  <div className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 600, color: accent }}>
-                    {node.role === "asset" && node.assetKind
-                      ? `ASSET · ${node.assetKind.toUpperCase()}`
-                      : `${node.role.toUpperCase()} · ${node.status.toUpperCase()}`}
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "var(--fs-2xs)", fontWeight: 500, color: accent }}>
+                    {node.role === "asset" && node.assetKind ? (
+                      <>
+                        <span>Asset</span>
+                        <span style={{ color: "var(--ink-secondary)" }}>{node.assetKind}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{node.role.charAt(0).toUpperCase() + node.role.slice(1)}</span>
+                        <span style={{ color: "var(--ink-secondary)" }}>{node.status}</span>
+                      </>
+                    )}
                   </div>
                   <div
                     style={{
@@ -3418,7 +3430,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                     whiteSpace: "nowrap",
                   }}
                 >
-                  NODE · {selected.role.toUpperCase()} ({selected.status.toUpperCase()})
+                  {selected.role.charAt(0).toUpperCase() + selected.role.slice(1)} ({selected.status.charAt(0).toUpperCase() + selected.status.slice(1)})
                 </span>
                 {selected.model && (
                   <span
@@ -8641,7 +8653,7 @@ export const CenterWorkbench: React.FC = () => {
                 }}
                 title="Inline Quick-Ask Agent on Selection"
               >
-                <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <MessageSquare size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <span>Ask</span>
               </button>
               <button
@@ -9168,7 +9180,7 @@ export const CenterWorkbench: React.FC = () => {
                   })
                 }
               >
-                Open Swarm &amp; DAG
+                Open Swarm
               </button>
               {shellMode !== "harness" && (
                 <button
@@ -9176,8 +9188,8 @@ export const CenterWorkbench: React.FC = () => {
                   className="pill-btn gold-outline"
                   onClick={() => useWorkbenchStore.getState().setShellMode("harness")}
                 >
-                  <Sparkles size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>Pure Harness</span>
+                  <Bot size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>Harness</span>
                 </button>
               )}
               <button
@@ -10739,8 +10751,8 @@ export const CenterWorkbench: React.FC = () => {
                               announce(`Seeded defensive fix for ${safeRule} in Agent`);
                             }}
                           >
-                            <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                            <span>Fix @SAST</span>
+                            <Wrench size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                            <span>Fix issue</span>
                           </button>
 
                           {canSuppressInline && (
@@ -11239,7 +11251,7 @@ export const CenterWorkbench: React.FC = () => {
                   type="button"
                   className="pill-btn"
                   onClick={() => jumpToSastDiagnostic(sastCursorIdx)}
-                  title="Jump Monaco editor cursor to diagnostic line"
+                  title="Jump editor cursor to diagnostic line"
                 >
                   Jump
                 </button>
@@ -11257,7 +11269,7 @@ export const CenterWorkbench: React.FC = () => {
                   onClick={handleAskAgentPatchSast}
                   title="Ask active API model to draft a surgical patch"
                 >
-                  <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <Wrench size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span>Patch with Agent</span>
                 </button>
               </div>
@@ -11415,7 +11427,7 @@ export const CenterWorkbench: React.FC = () => {
                 alignItems: "center",
               }}
             >
-              <Sparkles size={12} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+              <MessageSquare size={12} aria-hidden="true" color="var(--ink-secondary)" style={{ flexShrink: 0 }} />
               <input
                 type="text"
                 className="field-input"
@@ -11816,10 +11828,9 @@ export const CenterWorkbench: React.FC = () => {
                             className="mono"
                             style={{
                               fontSize: "var(--fs-2xs)",
-                              fontWeight: 700,
+                              fontWeight: 500,
                               color: badgeColor,
                               flexShrink: 0,
-                              textTransform: "uppercase",
                             }}
                           >
                             {badgeLabel}

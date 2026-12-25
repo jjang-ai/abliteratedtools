@@ -13,12 +13,11 @@ import {
   GitBranch,
   Layers,
   Loader2,
+  PanelLeft,
   Radio,
   Save,
   Settings,
   Shield,
-  ShieldAlert,
-  Sparkles,
   X,
 } from "lucide-react";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
@@ -402,7 +401,7 @@ export const StatusBar: React.FC = () => {
       {
         id: "toggle-mode",
         label: shellMode === "harness" ? t("harness.ideWorkbench") : t("titlebar.modeHarness"),
-        icon: <Sparkles size={12} />,
+        icon: <PanelLeft size={12} />,
         onSelect: () => toggleShellMode(),
       },
       {
@@ -494,10 +493,10 @@ export const StatusBar: React.FC = () => {
                 : "Scope: Lax";
           const tip =
             enabledRules.length > 0
-              ? `Active workspace RoE scope: ${allowCount} allow, ${denyCount} deny — click to manage scope rules`
+              ? `Active workspace scope: ${allowCount} allow, ${denyCount} deny — click to manage scope rules`
               : settings.mandatoryScopeAttestation
-                ? "Strict RoE attestation enabled (0 allow rules) — click to configure scope"
-                : "Lax RoE scope (agent can add target scope automatically from prompts; deny rules always enforced) — click to manage scope";
+                ? "Strict scope allowlist enabled (0 allow rules) — click to configure scope"
+                : "Open scope (agent can add target scope automatically from prompts; deny rules always enforced) — click to manage scope";
           return (
             <button
               type="button"
@@ -513,7 +512,7 @@ export const StatusBar: React.FC = () => {
               }}
             >
               <Shield size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span className="mono">{label}</span>
+              <span>{label}</span>
             </button>
           );
         })()}
@@ -523,12 +522,12 @@ export const StatusBar: React.FC = () => {
             type="button"
             className="status-item"
             onClick={() => openSettingsAtSection("safety")}
-            aria-label={`Optional sandbox_exec runtime enabled (${settings.sandboxMode === "container" ? "OCI Container" : "macOS Seatbelt"}; host pty_exec remains active). Click to configure`}
-            title={`Optional sandbox_exec runtime: ${settings.sandboxMode === "container" ? "OCI Container" : "macOS Seatbelt"} (host pty_exec still runs on workspace) — click to configure`}
+            aria-label={`Sandbox runtime enabled (${settings.sandboxMode === "container" ? "Container" : "macOS"}). Click to configure`}
+            title={`Sandbox runtime: ${settings.sandboxMode === "container" ? "Container" : "macOS"} — click to configure`}
             style={{ color: "var(--sev-ok)" }}
           >
-            <span className="mono">
-              {settings.sandboxMode === "container" ? "sandbox_exec: OCI" : "sandbox_exec: Seatbelt"}
+            <span>
+              {settings.sandboxMode === "container" ? "Sandbox: Container" : "Sandbox: macOS"}
             </span>
           </button>
         )}
@@ -589,22 +588,22 @@ export const StatusBar: React.FC = () => {
                   ? `Local ${proxyMitmEnabled ? "MITM" : "HTTP"} proxy intercept armed on ${activeProxyAddr ?? `:${settings.proxyPort}`}`
                   : `Local ${proxyMitmEnabled ? "MITM" : "HTTP"} proxy listening on ${activeProxyAddr ?? `:${settings.proxyPort}`}`
             }
-            title={`Local ${proxyMitmEnabled ? "HTTPS MITM" : "HTTP"} Proxy ${activeProxyAddr ?? `127.0.0.1:${settings.proxyPort}`}${proxyIntercepting ? " · INTERCEPT ARMED" : ""}${interceptQueueCount > 0 ? ` · ${interceptQueueCount} held` : ""}`}
+            title={`Local ${proxyMitmEnabled ? "HTTPS MITM" : "HTTP"} proxy ${activeProxyAddr ?? `127.0.0.1:${settings.proxyPort}`}${proxyIntercepting ? " (intercept armed)" : ""}${interceptQueueCount > 0 ? ` (${interceptQueueCount} held)` : ""}`}
             style={{
               color:
                 interceptQueueCount > 0 || proxyIntercepting
                   ? "var(--sev-high)"
                   : "var(--sev-ok)",
-              fontWeight: interceptQueueCount > 0 || proxyIntercepting ? 600 : 500,
+              fontWeight: 500,
             }}
           >
             <Radio size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span className="mono">
+            <span>
               {interceptQueueCount > 0
-                ? `INTERCEPT ${interceptQueueCount}`
+                ? `Intercept ${interceptQueueCount}`
                 : proxyIntercepting
-                  ? "INTERCEPT ON"
-                  : `${proxyMitmEnabled ? "MITM" : "PROXY"} :${activeProxyAddr ? activeProxyAddr.slice(activeProxyAddr.lastIndexOf(":") + 1) : settings.proxyPort}`}
+                  ? "Intercept on"
+                  : `${proxyMitmEnabled ? "MITM" : "Proxy"} :${activeProxyAddr ? activeProxyAddr.slice(activeProxyAddr.lastIndexOf(":") + 1) : settings.proxyPort}`}
             </span>
           </button>
         )}
@@ -627,56 +626,44 @@ export const StatusBar: React.FC = () => {
               aria-label={poolTooltip}
               style={{
                 color: allDead ? "var(--sev-high)" : "var(--sev-ok)",
-                fontWeight: allDead ? 600 : 500,
+                fontWeight: 500,
               }}
             >
               <span className="mono">
                 {allDead
                   ? `Pool 0/${proxyPoolSnapshot.enabledCount}`
-                  : `Pool:${proxyPoolSnapshot.enabledCount}`}
+                  : `Pool ${proxyPoolSnapshot.enabledCount}`}
               </span>
             </button>
           );
         })()}
 
-        {pendingApprovalCount > 0 && (
-          <button
-            type="button"
-            className="status-item"
-            onClick={() => {
-              useWorkbenchStore.getState().focusNextAwaitingApproval();
-            }}
-            aria-label={`${pendingApprovalCount} tool call${pendingApprovalCount === 1 ? "" : "s"} awaiting approval. Click to review`}
-            title={`${pendingApprovalCount} pending tool approval(s) — click to jump to thread`}
-            style={{ color: "var(--sev-high)", fontWeight: 600 }}
-          >
-            <ShieldAlert size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span>{pendingApprovalCount} approval{pendingApprovalCount === 1 ? "" : "s"}</span>
-          </button>
-        )}
-
         {(() => {
           const probeParts: string[] = [];
-          if (activeRuntimeProbes.sandbox > 0) probeParts.push(`SBX×${activeRuntimeProbes.sandbox}`);
-          if (activeRuntimeProbes.browser > 0) probeParts.push(`CDP×${activeRuntimeProbes.browser}`);
-          if (activeRuntimeProbes.mcp > 0) probeParts.push(`MCP×${activeRuntimeProbes.mcp}`);
-          if (activeRuntimeProbes.proxyPool > 0) probeParts.push(`PX×${activeRuntimeProbes.proxyPool}`);
+          if (activeRuntimeProbes.sandbox > 0) probeParts.push(`Sandbox ${activeRuntimeProbes.sandbox}`);
+          if (activeRuntimeProbes.browser > 0) probeParts.push(`Browser ${activeRuntimeProbes.browser}`);
+          if (activeRuntimeProbes.mcp > 0) probeParts.push(`MCP ${activeRuntimeProbes.mcp}`);
+          if (activeRuntimeProbes.proxyPool > 0) probeParts.push(`Proxy ${activeRuntimeProbes.proxyPool}`);
           if (probeParts.length === 0) return null;
           return (
             <button
               type="button"
-              className="status-item mono"
+              className="status-item"
               onClick={() => {
                 useWorkbenchStore
                   .getState()
                   .focusAgentStage(probeFocusThreadId ? { threadId: probeFocusThreadId } : undefined);
               }}
-              aria-label={`Active runtime tool probes: ${probeParts.join(", ")}. Click to view active stream`}
-              title={`Active runtime tool probes: ${probeParts.join(", ")} — click to view active stream`}
-              style={{ color: "var(--accent-gold)", fontWeight: 600 }}
+              aria-label={`Active tools: ${probeParts.join(", ")}. Click to view active chat`}
+              title={`Active tools: ${probeParts.join(", ")} — click to view active chat`}
+              style={{ color: "var(--accent-gold)", fontWeight: 500 }}
             >
               <Loader2 size={10} className="spin" aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>{probeParts.join(" · ")}</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {probeParts.map((part) => (
+                  <span key={part}>{part}</span>
+                ))}
+              </span>
             </button>
           );
         })()}
@@ -728,9 +715,9 @@ export const StatusBar: React.FC = () => {
                 .focusAgentStage(nextRunningThreadId ? { threadId: nextRunningThreadId } : undefined);
             }}
             title={`${standaloneRunningCount} active agent turn(s) — click to jump to running stream`}
-            style={{ color: "var(--accent-gold)", fontWeight: 600 }}
+            style={{ color: "var(--accent-gold)", fontWeight: 500 }}
           >
-            <span className="streaming-dot" aria-hidden="true" style={{ width: 6, height: 6, flexShrink: 0 }} />
+            <Loader2 size={10} className="spin" aria-hidden="true" style={{ flexShrink: 0 }} />
             <span>{t("status.running", { count: standaloneRunningCount })}</span>
           </button>
         )}
@@ -951,14 +938,14 @@ export const StatusBar: React.FC = () => {
                   ? `${Math.round(b / 1024)} KiB`
                   : `${b} B`;
             const rows: Array<{ label: string; value: string; hot?: boolean }> = [
-              { label: "Agent Runs / Swarms", value: `${runningThreadCount} runs · ${activeSwarmCount} swarms`, hot: runningThreadCount > 0 || activeSwarmCount > 0 },
+              { label: "Agent runs and swarms", value: `${runningThreadCount} runs, ${activeSwarmCount} swarms`, hot: runningThreadCount > 0 || activeSwarmCount > 0 },
               {
-                label: "Scanners & SAST / Web3",
+                label: "Scanners",
                 value: [
                   stNow.scannerRunning ? "Scanner" : null,
-                  stNow.sastScanRunning ? "SAST" : null,
+                  stNow.sastScanRunning ? "Static analysis" : null,
                   stNow.web3ScanRunning ? "Web3" : null,
-                  stNow.auditRadarRunning ? "Radar" : null,
+                  stNow.auditRadarRunning ? "Audit radar" : null,
                   stNow.lyberWorkflowRunning ? "Lyber" : null,
                 ]
                   .filter(Boolean)
@@ -966,30 +953,30 @@ export const StatusBar: React.FC = () => {
                 hot: stNow.scannerRunning || stNow.sastScanRunning || stNow.web3ScanRunning || stNow.auditRadarRunning || stNow.lyberWorkflowRunning,
               },
               {
-                label: "HTTP Repeater / Fuzz",
-                value: stNow.fuzzRunning ? "§FUZZ§ running" : stNow.repeaterSending ? "Sending" : "Idle",
+                label: "HTTP repeater and fuzzing",
+                value: stNow.fuzzRunning ? "Fuzzing" : stNow.repeaterSending ? "Sending" : "Idle",
                 hot: stNow.fuzzRunning || stNow.repeaterSending,
               },
               {
-                label: "MITM Proxy / Intercepts",
+                label: "Proxy and intercepts",
                 value: proxyRunning
-                  ? `${activeProxyAddr ?? `:${settings.proxyPort}`} · ${interceptQueueCount} held`
+                  ? `${activeProxyAddr ?? `:${settings.proxyPort}`}, ${interceptQueueCount} held`
                   : "Stopped",
                 hot: proxyRunning || interceptQueueCount > 0,
               },
               {
-                label: "BG Processes / PTYs",
-                value: `${liveTelemetry?.runningBgCount ?? runningBgCount} bg · ${liveTelemetry?.activePtyCount ?? 0} PTY`,
+                label: "Background processes",
+                value: `${liveTelemetry?.runningBgCount ?? runningBgCount} running, ${liveTelemetry?.activePtyCount ?? 0} terminals`,
                 hot: (liveTelemetry?.runningBgCount ?? runningBgCount) > 0,
               },
               {
-                label: "MCP Servers / Browsers",
-                value: `${liveTelemetry?.mcpServerCount ?? 0} MCP · ${activeRuntimeProbes.browser} CDP active`,
+                label: "MCP and browsers",
+                value: `${liveTelemetry?.mcpServerCount ?? 0} MCP, ${activeRuntimeProbes.browser} browser active`,
                 hot: (liveTelemetry?.mcpServerCount ?? 0) > 0 || activeRuntimeProbes.browser > 0,
               },
               {
-                label: "Temp Artifacts (CDP + Shots)",
-                value: `${fmtBytes(tempBytes)} (${liveTelemetry?.tempCdpDirCount ?? 0} dirs)`,
+                label: "Temporary files",
+                value: `${fmtBytes(tempBytes)} (${liveTelemetry?.tempCdpDirCount ?? 0} folders)`,
                 hot: tempBytes > 50 * 1024 * 1024,
               },
             ];
@@ -1011,8 +998,7 @@ export const StatusBar: React.FC = () => {
                   >
                     <span style={{ color: "var(--ink-secondary)" }}>{row.label}</span>
                     <span
-                      className="mono"
-                      style={{ color: row.hot ? "var(--accent-gold)" : "var(--ink-muted)", fontWeight: row.hot ? 600 : 400 }}
+                      style={{ color: row.hot ? "var(--ink-primary)" : "var(--ink-muted)", fontWeight: 400 }}
                     >
                       {row.value}
                     </span>

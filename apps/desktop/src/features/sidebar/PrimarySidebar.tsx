@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   Archive,
   Bookmark,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -41,7 +42,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Trash2,
   X,
@@ -1716,7 +1716,7 @@ const ExplorerView: React.FC = () => {
             title={workspaceRoot ? `${workspaceRoot} — right-click files for actions` : "Workspace"}
             style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
           >
-            {(workspaceRoot ? pathBasename(workspaceRoot) : "WORKSPACE").toUpperCase()}
+            {workspaceRoot ? pathBasename(workspaceRoot) : "Workspace"}
           </span>
         </div>
         {workspaceRoot &&
@@ -4271,7 +4271,7 @@ const GitView: React.FC = () => {
                     options={branches.map((b) => ({
                       value: b.name,
                       label: b.name,
-                      badge: b.current ? "HEAD" : undefined,
+                      badge: b.current ? "Current" : undefined,
                     }))}
                   />
                 </div>
@@ -4304,11 +4304,10 @@ const GitView: React.FC = () => {
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 4, fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
             <span>
               {gitSummary.ahead > 0 || gitSummary.behind > 0 ? (
-                <>
-                  <span aria-hidden="true">↑</span>
-                  {gitSummary.ahead} ahead · <span aria-hidden="true">↓</span>
-                  {gitSummary.behind} behind
-                </>
+                <span style={{ display: "inline-flex", gap: 6 }}>
+                  <span>↑{gitSummary.ahead} ahead</span>
+                  <span>↓{gitSummary.behind} behind</span>
+                </span>
               ) : gitSummary.isRepo ? (
                 `${branches.length} local branch${branches.length === 1 ? "" : "es"}`
               ) : (
@@ -4345,18 +4344,18 @@ const GitView: React.FC = () => {
               />
               <button
                 type="button"
-                className="pill-btn gold"
+                className="pill-btn gold-outline"
                 style={{ flexShrink: 0 }}
                 disabled={switchingBranch || gitBusy || !createBranchDraft.trim()}
                 onClick={() => void handleCheckoutBranch(createBranchDraft, true)}
               >
-                Create
+                Create branch
               </button>
             </div>
           )}
         </div>
 
-        {/* Commit Box with 1-Click AI Message */}
+        {/* Commit Box with AI Message */}
         {gitSummary.isRepo && (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <input
@@ -4405,8 +4404,8 @@ const GitView: React.FC = () => {
                 onClick={handleAiCommitMsg}
                 title="Generate commit message via active API model"
               >
-                <Sparkles size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>{generatingMsg ? "…" : "AI Msg"}</span>
+                <Bot size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>{generatingMsg ? "…" : "Generate"}</span>
               </button>
             </div>
 
@@ -4554,16 +4553,14 @@ const GitView: React.FC = () => {
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4, minWidth: 0 }}>
                             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0, flex: 1 }}>
                               <span
-                                className="mono"
                                 style={{
                                   fontSize: "var(--fs-2xs)",
-                                  fontWeight: 700,
+                                  fontWeight: 600,
                                   color: sevColor,
-                                  textTransform: "uppercase",
                                   flexShrink: 0,
                                 }}
                               >
-                                {finding.severity}
+                                {finding.severity.charAt(0).toUpperCase() + finding.severity.slice(1)}
                               </span>
                               <span
                                 className="mono"
@@ -5542,7 +5539,7 @@ const GitView: React.FC = () => {
                               {
                                 id: "audit-commit",
                                 label: `Audit Commit ${c.shortHash} with Agent`,
-                                icon: <Sparkles size={12} />,
+                                icon: <Bot size={12} />,
                                 onSelect: () => {
                                   setRightOpen(true);
                                   seedComposerDraft(
@@ -6207,7 +6204,7 @@ const GitView: React.FC = () => {
                             </span>
                             {item.isNewFile && (
                               <span className="ui-mini-badge" style={{ flexShrink: 0 }} title="Checkpoint created a new file">
-                                NEW
+                                New
                               </span>
                             )}
                           </span>
@@ -6241,8 +6238,8 @@ const GitView: React.FC = () => {
                               {isReverting ? "Reverting…" : "Revert"}
                             </button>
                           ) : (
-                            <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", alignSelf: "center" }}>
-                              REVERTED
+                            <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", alignSelf: "center" }}>
+                              Reverted
                             </span>
                           )}
                           <span
@@ -6557,30 +6554,14 @@ const EngagementView: React.FC = () => {
   return (
     <>
       <div className="sidebar-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <span className="eyebrow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            Engagement &amp; RoE
-          </span>
-          {workspaceRoot && (
-            <span
-              className="meta-chip mono"
-              title={`Active workspace scope: ${workspaceRoot}`}
-              style={{
-                maxWidth: "calc(110px * var(--ui-zoom, 1))",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {pathBasename(workspaceRoot)}
-            </span>
-          )}
-        </div>
+        <span className="eyebrow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          Scope &amp; Findings
+        </span>
         <button
           type="button"
           className="icon-btn"
-          aria-label="Configure RoE Scope Rules and Hardening in Settings"
-          title="Configure RoE Scope Rules & Hardening in Settings"
+          aria-label="Configure Scope Rules and Security in Settings"
+          title="Configure Scope Rules & Security in Settings"
           onClick={() => useWorkbenchStore.getState().openSettingsAtSection("safety")}
         >
           <SlidersHorizontal size={12} aria-hidden="true" />
@@ -6661,10 +6642,10 @@ const EngagementView: React.FC = () => {
           </div>
         </div>
 
-        {/* RoE Scope Rules */}
+        {/* Scope Rules */}
         <div>
           <div className="eyebrow" style={{ marginBottom: 6 }}>
-            RoE Scope Broker Rules
+            Scope Rules
           </div>
           <div style={{ display: "flex", gap: 4, marginBottom: 6, flexWrap: "wrap", alignItems: "center" }}>
             <div style={{ flexShrink: 0, maxWidth: "100%" }}>
@@ -6674,8 +6655,8 @@ const EngagementView: React.FC = () => {
                 value={newMode}
                 onChange={setNewMode}
                 options={[
-                  { value: "allow", label: "ALLOW" },
-                  { value: "deny", label: "DENY" },
+                  { value: "allow", label: "Allow" },
+                  { value: "deny", label: "Deny" },
                 ]}
                 ariaLabel="Scope rule mode"
               />
@@ -6832,7 +6813,7 @@ const EngagementView: React.FC = () => {
                     }}
                   >
                     <span style={{ color: "var(--ink-primary)", overflowWrap: "anywhere" }}>
-                      Remove RoE {rule.mode.toUpperCase()} rule <strong>{rule.pattern}</strong>?
+                      Remove {rule.mode === "allow" ? "Allow" : "Deny"} rule <strong>{rule.pattern}</strong>?
                     </span>
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 5, flexWrap: "wrap" }}>
                       <button
@@ -6872,15 +6853,15 @@ const EngagementView: React.FC = () => {
             ))}
           </div>
 
-          {/* Live Rust Scope Tester */}
+          {/* Live Scope Tester */}
           <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-            <span className="eyebrow">Test URL / Host Against Rust Broker</span>
+            <span className="eyebrow">Test Target URL or Host</span>
             <div style={{ display: "flex", gap: 4 }}>
               <input
                 type="text"
                 className="field-input"
                 style={{ minWidth: 0, flex: 1 }}
-                aria-label="Target URL or hostname to test against RoE Scope Broker"
+                aria-label="Target URL or hostname to test against scope rules"
                 placeholder="https://target.internal/api or host"
                 value={testTarget}
                 onChange={(e) => setTestTarget(e.target.value)}
@@ -7315,7 +7296,7 @@ const HttpSidebarView: React.FC = () => {
   return (
     <>
       <div className="sidebar-header">
-        <span className="eyebrow">HTTPQL Workbench</span>
+        <span className="eyebrow">HTTP Traffic</span>
         <button
           type="button"
           className="pill-btn gold-outline"
@@ -7347,8 +7328,8 @@ const HttpSidebarView: React.FC = () => {
             title={`Start / Stop Local ${proxyMitmEnabled ? "HTTPS MITM" : "HTTP"} Proxy Listener`}
           >
             {proxyRunning
-              ? `${proxyMitmEnabled ? "MITM" : "Proxy"} ${activeProxyAddr ? activeProxyAddr.slice(activeProxyAddr.lastIndexOf(":")) : `:${settings.proxyPort}`} · ON`
-              : `${proxyMitmEnabled ? "MITM" : "Proxy"} :${settings.proxyPort} · OFF`}
+              ? `${proxyMitmEnabled ? "MITM" : "Proxy"} ${activeProxyAddr ? activeProxyAddr.slice(activeProxyAddr.lastIndexOf(":")) : `:${settings.proxyPort}`} On`
+              : `${proxyMitmEnabled ? "MITM" : "Proxy"} :${settings.proxyPort} Off`}
           </button>
           {(() => {
             const enabledEntries = proxyPoolSnapshot.entries.filter((e) => e.enabled);
@@ -7391,16 +7372,16 @@ const HttpSidebarView: React.FC = () => {
                 setHttpql("");
               }
             }}
-            placeholder='HTTPQL: req.method == "POST" && resp.status >= 400'
-            aria-label="HTTPQL traffic filter"
+            placeholder='Filter: req.method == "POST" && resp.status >= 400'
+            aria-label="HTTP traffic filter"
             style={{ width: "100%", paddingRight: httpql ? "calc(22px * var(--ui-zoom, 1))" : 6 }}
           />
           {httpql && (
             <button
               type="button"
               className="icon-btn"
-              aria-label="Clear HTTPQL filter"
-              title="Clear HTTPQL filter"
+              aria-label="Clear traffic filter"
+              title="Clear traffic filter"
               onClick={() => {
                 setHttpql("");
                 restoreSidebarFocusSafe(() => httpqlInputRef.current);
@@ -7430,10 +7411,10 @@ const HttpSidebarView: React.FC = () => {
               overflowWrap: "anywhere",
             }}
           >
-            HTTPQL syntax error: {httpqlError}
+            Filter syntax error: {httpqlError}
           </div>
         )}
-        <div role="group" aria-label="HTTPQL filter presets" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+        <div role="group" aria-label="Traffic filter presets" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
           {HTTPQL_PRESETS.map((p) => (
             <button
               key={p.label}
@@ -7472,8 +7453,8 @@ const HttpSidebarView: React.FC = () => {
                 <>
                   <span>
                     {httpqlError
-                      ? "Fix the HTTPQL syntax error above to filter captured requests."
-                      : `No captured requests match your active HTTPQL filter (${httpRecords.length} total captured).`}
+                      ? "Fix the filter syntax error above to filter captured requests."
+                      : `No captured requests match your active filter (${httpRecords.length} total captured).`}
                   </span>
                   <div>
                     <button
@@ -7484,7 +7465,7 @@ const HttpSidebarView: React.FC = () => {
                         restoreSidebarFocusSafe(() => httpqlInputRef.current);
                       }}
                     >
-                      Clear HTTPQL Filter
+                      Clear Filter
                     </button>
                   </div>
                 </>
@@ -7527,8 +7508,10 @@ const HttpSidebarView: React.FC = () => {
                     {rec.status}
                   </span>
                 </div>
-                <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                  {rec.host} · {rec.durationMs}ms · {rec.tags.join(", ")}
+                <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: "2px 8px", fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                  <span>{rec.host}</span>
+                  <span>{rec.durationMs}ms</span>
+                  {rec.tags.length > 0 && <span>{rec.tags.join(", ")}</span>}
                 </div>
                 <div style={{ display: "flex", gap: 4, marginTop: 2, flexWrap: "wrap" }}>
                   <button type="button" className="code-action-btn" onClick={() => loadIntoRepeater(rec)}>
@@ -8124,7 +8107,7 @@ const ScannersView: React.FC = () => {
             title="Prepare autonomous Smart-Contract / Web3 Protocol Audit (EVM, Solana, Move, Cairo, Kani/Foundry)"
             onClick={() => dispatchWorkbenchMenuAction("agent:web3-audit")}
           >
-            <Sparkles size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <Shield size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span className="pill-btn-label">Smart-Contract / Web3 Audit</span>
           </button>
           <button
@@ -8194,7 +8177,7 @@ const ScannersView: React.FC = () => {
             title="Run Lyber /v1/workflows/security-review"
             onClick={handleLyberSecurityWorkflow}
           >
-            <Sparkles size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <ShieldCheck size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
             <span className="pill-btn-label">
               {runningLyberWf ? "Running Lyber Workflow…" : "Lyber Security Review API"}
             </span>
@@ -8206,7 +8189,7 @@ const ScannersView: React.FC = () => {
               style={{ justifyContent: "center", minWidth: 0, maxWidth: "100%", overflow: "hidden" }}
               disabled={!workspaceRoot}
               onClick={() => void openOrCreateWorkspacePolicyFile("rules")}
-              title="Open or create .abliteratedrules workspace agent policy in Monaco"
+              title="Open or create .abliteratedrules workspace agent policy"
             >
               <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span className="pill-btn-label">.abliteratedrules</span>
@@ -8217,7 +8200,7 @@ const ScannersView: React.FC = () => {
               style={{ justifyContent: "center", minWidth: 0, maxWidth: "100%", overflow: "hidden" }}
               disabled={!workspaceRoot}
               onClick={() => void openOrCreateWorkspacePolicyFile("ignore")}
-              title="Open or create .abliteratedignore SAST suppressions in Monaco (auto-rescans on save)"
+              title="Open or create .abliteratedignore SAST suppressions (auto-rescans on save)"
             >
               <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span className="pill-btn-label">.abliteratedignore</span>
@@ -8535,7 +8518,7 @@ const ScannersView: React.FC = () => {
                               {
                                 id: "trace",
                                 label: "Audit Sink with Agent (@AUDIT)",
-                                icon: <Sparkles size={12} />,
+                                icon: <Radar size={12} />,
                                 onSelect: () => {
                                   const { chip, tracePrompt } = buildAuditRadarTracePayload(item);
                                   focusAgentStage();
@@ -8598,10 +8581,9 @@ const ScannersView: React.FC = () => {
                           });
                         }}
                         style={{
-                          padding: "5px 6px",
+                          padding: "6px 6px",
                           borderRadius: 4,
                           background: "var(--bg-surface)",
-                          border: "1px solid var(--border-hairline)",
                           display: "flex",
                           flexDirection: "column",
                           gap: 3,
@@ -8616,9 +8598,9 @@ const ScannersView: React.FC = () => {
                             </span>
                           </span>
                           {item.reviewState === "reviewed" ? (
-                            <span className="explorer-heat-pill sev-ok">VERIFIED</span>
+                            <span className="explorer-heat-pill sev-ok">Verified</span>
                           ) : item.reviewState === "flagged" ? (
-                            <span className="explorer-heat-pill sev-high">FLAGGED</span>
+                            <span className="explorer-heat-pill sev-high">Flagged</span>
                           ) : null}
                         </div>
 
@@ -8726,8 +8708,8 @@ const ScannersView: React.FC = () => {
                               announce(`Attached ${item.displayFileName} line ${item.lineNumber} to Agent composer`, "verbose");
                             }}
                           >
-                            <Sparkles size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                            <span>Trace → Agent</span>
+                            <Bot size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                            <span>Trace with Agent</span>
                           </button>
                         </div>
                       </div>
@@ -8801,14 +8783,13 @@ const ScannersView: React.FC = () => {
                   <div className="eyebrow">Structured CLI Scanner Profile</div>
                   {selectedToolMeta && (
                     <span
-                      className="mono"
-                      title={selectedToolMeta.resolvedPath ?? "Not detected on $PATH"}
+                      title={selectedToolMeta.resolvedPath ?? "Scanner binary not installed"}
                       style={{
                         fontSize: "var(--fs-2xs)",
                         color: selectedToolMeta.installed ? "var(--sev-ok)" : "var(--sev-medium)",
                       }}
                     >
-                      {selectedToolMeta.installed ? "Installed" : "Not on $PATH"}
+                      {selectedToolMeta.installed ? "Installed" : "Not installed"}
                     </span>
                   )}
                 </div>
@@ -8818,17 +8799,17 @@ const ScannersView: React.FC = () => {
                   value={scannerProfile}
                   onChange={(v) => setScannerProfile(v as typeof scannerProfile)}
                   options={[
-                    { value: "semgrep", label: badgeFor("semgrep", "Semgrep (--json · SAST)") },
-                    { value: "gitleaks", label: badgeFor("gitleaks", "Gitleaks (secrets · local repo)") },
-                    { value: "trivy", label: badgeFor("trivy", "Trivy (SCA & IaC · local repo)") },
+                    { value: "semgrep", label: badgeFor("semgrep", "Semgrep (SAST)") },
+                    { value: "gitleaks", label: badgeFor("gitleaks", "Gitleaks (secrets)") },
+                    { value: "trivy", label: badgeFor("trivy", "Trivy (dependencies & IaC)") },
                     { value: "slither", label: badgeFor("slither", "Slither (Solidity / EVM)") },
                     { value: "aderyn", label: badgeFor("aderyn", "Aderyn (Solidity AST)") },
                     { value: "forge", label: badgeFor("forge", "Forge Test (Foundry fuzz/inv)") },
-                    { value: "nmap", label: badgeFor("nmap", "Nmap (ports · RoE-gated)") },
-                    { value: "nuclei", label: badgeFor("nuclei", "Nuclei (-jsonl · RoE-gated)") },
-                    { value: "httpx", label: badgeFor("httpx", "httpx (HTTP probe · RoE-gated)") },
-                    { value: "subfinder", label: badgeFor("subfinder", "Subfinder (subdomains · RoE)") },
-                    { value: "katana", label: badgeFor("katana", "Katana (web crawl · RoE-gated)") },
+                    { value: "nmap", label: badgeFor("nmap", "Nmap (port scan)") },
+                    { value: "nuclei", label: badgeFor("nuclei", "Nuclei (templates)") },
+                    { value: "httpx", label: badgeFor("httpx", "httpx (HTTP probe)") },
+                    { value: "subfinder", label: badgeFor("subfinder", "Subfinder (subdomains)") },
+                    { value: "katana", label: badgeFor("katana", "Katana (web crawl)") },
                   ]}
                 />
                 {isNetworkScannerProfile && (

@@ -759,7 +759,7 @@ export const App: React.FC = () => {
                       st.attachContextChip({
                         id: `img:${filePath}`,
                         kind: "image",
-                        label: `IMG ${pathBasename(filePath)}`,
+                        label: pathBasename(filePath),
                         detail: rel,
                         imageDataUrl: dataUrl,
                         payload: `[Dropped image: ${rel}]`,
@@ -1586,8 +1586,8 @@ export const App: React.FC = () => {
         >
           <span>
             {!dbHealth.ok
-              ? `SQLite database boot error — session changes are in-memory only: ${dbHealth.error ?? "unavailable"}`
-              : `Autosave paused: malformed SQLite snapshot column${sqliteCorruptColumns.length === 1 ? "" : "s"} (${sqliteCorruptColumns.join(", ")}) detected to protect stored data.`}
+              ? `Session database error — changes are in-memory only: ${dbHealth.error ?? "unavailable"}`
+              : `Autosave paused: corrupted saved session data (${sqliteCorruptColumns.join(", ")}) detected to protect existing sessions.`}
           </span>
           {!dbHealth.ok && (
             <button
@@ -1676,7 +1676,7 @@ export const App: React.FC = () => {
               aria-valuemax={dynMaxLeft}
               aria-valuetext={`${leftWidth} pixels`}
               aria-label="Resize left sidebar (Arrow keys or drag; double-click to reset)"
-              title="Drag to resize · Double-click to reset"
+              title="Drag to resize, double-click to reset"
               onMouseDown={(e) => startDrag("left", e)}
               onDoubleClick={() => {
                 setLeftWidth(clampLeftWidth(264));
@@ -1713,7 +1713,7 @@ export const App: React.FC = () => {
               aria-valuemax={dynMaxBottom}
               aria-valuetext={`${bottomHeight} pixels`}
               aria-label="Resize bottom panel (Arrow keys or drag; double-click to reset)"
-              title="Drag to resize · Double-click to reset"
+              title="Drag to resize, double-click to reset"
               onMouseDown={(e) => startDrag("bottom", e)}
               onDoubleClick={() => {
                 setBottomHeight(clampBottomHeight(235));
@@ -1749,7 +1749,7 @@ export const App: React.FC = () => {
               aria-valuemax={dynMaxRight}
               aria-valuetext={`${rightWidth} pixels`}
               aria-label="Resize right agent dock (Arrow keys or drag; double-click to reset)"
-              title="Drag to resize · Double-click to reset"
+              title="Drag to resize, double-click to reset"
               onMouseDown={(e) => startDrag("right", e)}
               onDoubleClick={() => {
                 setRightWidth(clampRightWidth(416));
@@ -1790,7 +1790,6 @@ export const App: React.FC = () => {
           }}
         >
           <div
-            className="modal-card"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: "min(440px, calc(100vw - 32px))",
@@ -1801,7 +1800,7 @@ export const App: React.FC = () => {
               background: "var(--bg-elevated)",
               border: "1px solid var(--border-strong)",
               borderRadius: 10,
-              boxShadow: "var(--shadow-popover)",
+              boxShadow: "var(--shadow-modal)",
             }}
           >
             <h2
@@ -1838,9 +1837,9 @@ export const App: React.FC = () => {
                   items.push("local MITM proxy listener active");
                 }
                 if (items.length === 0) {
-                  return "All pending work has been resolved. Ready to close and flush session state to SQLite.";
+                  return "All pending work has been resolved. Ready to close and save your session.";
                 }
-                return `Active work in progress: ${items.join(", ")}. Closing will stop active tasks and flush session state to SQLite.`;
+                return `Active work in progress: ${items.join(", ")}. Closing will stop active tasks and save your session.`;
               })()}
             </p>
             {closeGuardPrompt.heldInterceptCount > 0 && (

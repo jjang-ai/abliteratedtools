@@ -9,6 +9,7 @@ import {
   Crosshair,
   Files,
   GitBranch,
+  GitFork,
   Globe,
   Layers,
   Palette,
@@ -16,7 +17,6 @@ import {
   RotateCcw,
   Search,
   Settings,
-  Sparkles,
 } from "lucide-react";
 import { THEMES } from "@abliterated/theme";
 import type { ActivityViewId, ThemeId } from "@abliterated/contracts";
@@ -129,8 +129,8 @@ export const ActivityRail: React.FC = () => {
         : []),
       {
         id: "open-swarm",
-        label: "Open Agent Swarm & Intent DAG",
-        icon: <Sparkles size={12} />,
+        label: "Open Agent Swarm",
+        icon: <GitFork size={12} />,
         onSelect: () => dispatchWorkbenchMenuAction("tab:graph"),
       },
       {
@@ -208,7 +208,7 @@ export const ActivityRail: React.FC = () => {
               onContextMenu={(e) => openRailContextMenu(e, id, label)}
               aria-label={`${label}${shortcutSuffix}${updatedSuffix}`}
               aria-pressed={isActive}
-              title={`${label}${shortcutSuffix}${unseen ? " · Updated by agent" : ""}`}
+              title={`${label}${shortcutSuffix}${unseen ? " (Updated by agent)" : ""}`}
             >
               <Icon size={17} aria-hidden={true} />
               {unseen && (
@@ -251,7 +251,7 @@ export const ActivityRail: React.FC = () => {
               onContextMenu={(e) => openRailContextMenu(e, id, label)}
               aria-label={`${label} (${shortcut})${updatedSuffix}`}
               aria-pressed={isActive}
-              title={`${label} (${shortcut})${unseen ? " · Updated by agent" : ""}`}
+              title={`${label} (${shortcut})${unseen ? " (Updated by agent)" : ""}`}
             >
               <Icon size={17} aria-hidden={true} />
               {unseen && (
