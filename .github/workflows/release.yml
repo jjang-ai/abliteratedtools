@@ -40,7 +40,7 @@ concurrency:
 jobs:
   release-macos:
     name: Build, Sign, Notarize & Publish (macOS Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       MACOS_TARGET: aarch64-apple-darwin
