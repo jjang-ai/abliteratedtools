@@ -601,6 +601,8 @@ export interface ReplaceResult {
   filesModified: number;
   replacements: number;
   modifiedPaths: string[];
+  skippedReadOnlyMounts?: number;
+  mountErrors?: string[];
 }
 
 export interface WorkspaceSymbol {
@@ -819,7 +821,9 @@ export const ipc = {
     isRegex: boolean,
     caseSensitive: boolean,
     includeGlob?: string,
-    excludeGlob?: string
+    excludeGlob?: string,
+    wholeWord = false,
+    maxResults = 250
   ): Promise<SearchMatch[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("search_workspace", {
@@ -828,7 +832,8 @@ export const ipc = {
         pattern,
         isRegex,
         caseSensitive,
-        maxResults: 250,
+        wholeWord,
+        maxResults,
         includeGlob: includeGlob?.trim() || null,
         excludeGlob: excludeGlob?.trim() || null,
       },
@@ -841,11 +846,12 @@ export const ipc = {
     replacement: string;
     isRegex: boolean;
     caseSensitive: boolean;
+    wholeWord?: boolean;
     includeGlob?: string;
     excludeGlob?: string;
   }): Promise<ReplaceResult> {
     if (!isTauriRuntime()) {
-      return { filesModified: 0, replacements: 0, modifiedPaths: [] };
+      return { filesModified: 0, replacements: 0, modifiedPaths: [], skippedReadOnlyMounts: 0, mountErrors: [] };
     }
     return tauriInvoke("replace_in_workspace", {
       req: {
@@ -854,6 +860,7 @@ export const ipc = {
         replacement: req.replacement,
         isRegex: req.isRegex,
         caseSensitive: req.caseSensitive,
+        wholeWord: req.wholeWord ?? false,
         includeGlob: req.includeGlob?.trim() || null,
         excludeGlob: req.excludeGlob?.trim() || null,
       },
@@ -942,6 +949,46 @@ export const ipc = {
       return { isRepo: true, branch: branchName, files: [], ahead: 0, behind: 0 };
     }
     return tauriInvoke("checkout_git_branch", { rootPath, branchName, create });
+  },
+
+  async gitInitRepo(rootPath: string): Promise<GitSummary> {
+    if (!isTauriRuntime()) {
+      return { isRepo: true, branch: "main", files: [], ahead: 0, behind: 0 };
+    }
+    return tauriInvoke("git_init_repo", { rootPath });
+  },
+
+  async gitFetchRemotes(rootPath: string): Promise<string> {
+    if (!isTauriRuntime()) return "Fetched remotes cleanly";
+    return tauriInvoke("git_fetch_remotes", { rootPath });
+  },
+
+  async gitPullChanges(rootPath: string, rebase = false): Promise<string> {
+    if (!isTauriRuntime()) return "Already up to date";
+    return tauriInvoke("git_pull_changes", { rootPath, rebase });
+  },
+
+  async gitPushChanges(rootPath: string, setUpstream = false): Promise<string> {
+    if (!isTauriRuntime()) return "Pushed successfully";
+    return tauriInvoke("git_push_changes", { rootPath, setUpstream });
+  },
+
+  async gitDeleteBranch(rootPath: string, branchName: string, force = false): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return tauriInvoke("git_delete_branch", { rootPath, branchName, force });
+  },
+
+  async commitGitAmend(rootPath: string, message?: string | null): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return tauriInvoke("commit_git_amend", {
+      rootPath,
+      message: message && message.trim() ? message.trim() : null,
+    });
+  },
+
+  async getGitIndexFile(rootPath: string, relativePath: string): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return tauriInvoke("get_git_index_file", { rootPath, relativePath });
   },
 
   async discardGitFile(rootPath: string, relativePath: string): Promise<GitSummary> {
@@ -1132,10 +1179,11 @@ export const ipc = {
     });
   },
 
-  async listBgProcesses(workspaceRoot?: string | null): Promise<BgProcessInfo[]> {
+  async listBgProcesses(workspaceRoot?: string | null, allWorkspaces = false): Promise<BgProcessInfo[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("list_bg_processes", {
       workspaceRoot: workspaceRoot ?? null,
+      allWorkspaces,
     });
   },
 
@@ -1500,13 +1548,15 @@ export const ipc = {
   async resolveToolApproval(
     approvalId: string,
     approved: boolean,
-    feedback?: string | null
+    feedback?: string | null,
+    alwaysAllowTool = false
   ): Promise<boolean> {
     if (!isTauriRuntime()) return true;
     return tauriInvoke("resolve_tool_approval", {
       approvalId,
       approved,
       feedback: feedback?.trim() ? feedback.trim() : null,
+      alwaysAllowTool,
     });
   },
 
@@ -1619,16 +1669,35 @@ export const ipc = {
     return typeof selected === "string" ? selected : null;
   },
 
+  async pickOpenFile(opts?: {
+    title?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: opts?.title ?? "Select File",
+      filters: opts?.filters,
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
   async runHttpBatch(
     req: {
       method: string;
       urlTemplate: string;
       headers: Record<string, string>;
+      orderedHeaders?: [string, string][];
       bodyTemplate: string | null;
       payloads: string[];
       enforceScope: boolean;
       scopeRules: ScopeRule[];
       insecureTls?: boolean;
+      followRedirects?: boolean;
+      preserveRawPath?: boolean;
+      http1Only?: boolean;
     },
     mandatoryScopeAttestation?: boolean,
     maxRps?: number | null
@@ -1903,6 +1972,11 @@ export const ipc = {
     return tauriInvoke("set_active_proxy_workspace", { workspaceRoot });
   },
 
+  async clearLiveProxyCaptures(workspaceRoot: string): Promise<void> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return;
+    return tauriInvoke("clear_live_proxy_captures", { workspaceRoot });
+  },
+
   async listPendingIntercepts(): Promise<InterceptedRequest[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("list_pending_intercepts");
@@ -2020,6 +2094,11 @@ export const ipc = {
   async listMcpServers(): Promise<McpServerConfig[]> {
     if (!isTauriRuntime()) return [];
     return tauriInvoke("list_mcp_servers");
+  },
+
+  async listMcpCachedTools(): Promise<Record<string, McpToolInfo[]>> {
+    if (!isTauriRuntime()) return {};
+    return tauriInvoke("list_mcp_cached_tools");
   },
 
   async setMcpServerEnabled(id: string, enabled: boolean): Promise<McpServerConfig[]> {

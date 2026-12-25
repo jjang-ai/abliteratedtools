@@ -6186,6 +6186,7 @@ pub async fn execute_tool(
                     max_results: Some(limit.saturating_add(1)),
                     include_glob,
                     exclude_glob,
+                    whole_word: false,
                 };
                 match search::search_workspace(&q) {
                     Ok(mut hits) => {
@@ -8697,6 +8698,7 @@ pub async fn execute_tool(
                         insecure_tls,
                         timeout_secs,
                         use_proxy_pool,
+                        ..Default::default()
                     },
                     Some(batch_cancel),
                     extras.max_agent_rps,

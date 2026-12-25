@@ -3,7 +3,7 @@
 
 import { normalizePathDedupKey } from "./agentSecurity";
 import { parseFileReferenceToken } from "./chatFileLinks";
-import { relativeToRoot, resolvePathWithinWorkspace } from "./pathUtils";
+import { pathBasename, relativeToRoot, resolvePathWithinWorkspaceOrMounts } from "./pathUtils";
 
 export const MAX_TERM_LINK_LINE_CHARS = 2048;
 export const MAX_TERM_LINKS_PER_LINE = 16;
@@ -103,13 +103,30 @@ function buildResolvedLink(
   rawColumn: number | undefined,
   startIndex: number,
   endIndex: number,
-  lineText: string
+  lineText: string,
+  mountedFolders?: readonly { path: string; writable?: boolean }[]
 ): TerminalFileLinkSpan | null {
   if (!isSafeCandidatePath(candidatePath)) return null;
-  const confinedPath = resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, candidatePath);
+  const confinedPath = resolvePathWithinWorkspaceOrMounts(
+    workspaceRoot,
+    canonicalWorkspaceRoot,
+    mountedFolders ?? [],
+    candidatePath
+  );
   if (!confinedPath) return null;
-  const relativePath = normalizeRelPosix(workspaceRoot, confinedPath);
-  if (!relativePath || relativePath === "." || relativePath === "..") return null;
+  let relativePath = normalizeRelPosix(workspaceRoot, confinedPath);
+  if (!relativePath || relativePath === "." || relativePath === ".." || relativePath.startsWith("../")) {
+    const matchedMount = (mountedFolders ?? []).find((m) => {
+      const mr = normalizeRelPosix(m.path, confinedPath);
+      return mr && mr !== "." && !mr.startsWith("../");
+    });
+    if (matchedMount) {
+      const mRel = normalizeRelPosix(matchedMount.path, confinedPath);
+      relativePath = `${pathBasename(matchedMount.path)}/${mRel}`;
+    } else {
+      return null;
+    }
+  }
 
   const hasExplicitLine = typeof rawLine === "number" && Number.isFinite(rawLine) && rawLine >= 1;
   const line = hasExplicitLine ? Math.min(1_000_000, Math.trunc(rawLine!)) : 1;
@@ -145,7 +162,8 @@ function buildResolvedLink(
 export function extractTerminalFileLinks(
   lineText: string,
   workspaceRoot: string,
-  canonicalWorkspaceRoot?: string | null
+  canonicalWorkspaceRoot?: string | null,
+  mountedFolders?: readonly { path: string; writable?: boolean }[]
 ): TerminalFileLinkSpan[] {
   if (!lineText || !workspaceRoot.trim()) return [];
   const bounded =
@@ -196,7 +214,8 @@ export function extractTerminalFileLinks(
       1,
       startIndex,
       endIndex,
-      bounded
+      bounded,
+      mountedFolders
     );
     if (resolved) {
       links.push(resolved);
@@ -285,7 +304,8 @@ export function extractTerminalFileLinks(
       effCol,
       start,
       end,
-      bounded
+      bounded,
+      mountedFolders
     );
     if (resolved) {
       links.push(resolved);
@@ -303,12 +323,18 @@ export function extractTerminalFileLinks(
 export function extractUniqueOutputFileLinks(
   multiLineText: string,
   workspaceRoot: string,
-  opts?: { maxLinks?: number; direction?: "top-down" | "bottom-up"; canonicalWorkspaceRoot?: string | null }
+  opts?: {
+    maxLinks?: number;
+    direction?: "top-down" | "bottom-up";
+    canonicalWorkspaceRoot?: string | null;
+    mountedFolders?: readonly { path: string; writable?: boolean }[];
+  }
 ): TerminalFileLinkSpan[] {
   if (!multiLineText || !workspaceRoot.trim()) return [];
   const maxLinks = Math.max(1, Math.min(50, opts?.maxLinks ?? 10));
   const direction = opts?.direction ?? "top-down";
   const canonicalRoot = opts?.canonicalWorkspaceRoot ?? null;
+  const mountedFolders = opts?.mountedFolders;
 
   const bounded =
     multiLineText.length > MAX_TERM_MULTILINE_SCAN_CHARS
@@ -324,7 +350,7 @@ export function extractUniqueOutputFileLinks(
 
   const visitLine = (line: string) => {
     if (!line.trim() || out.length >= maxLinks) return;
-    const spans = extractTerminalFileLinks(line, workspaceRoot, canonicalRoot);
+    const spans = extractTerminalFileLinks(line, workspaceRoot, canonicalRoot, mountedFolders);
     for (const sp of spans) {
       const key = `${normalizePathDedupKey(sp.confinedPath)}:${sp.line}:${sp.column}`;
       if (seen.has(key)) continue;
@@ -382,7 +408,8 @@ export function mapLogicalTerminalRowLinks(
   bufferLineNumber: number,
   cols: number,
   workspaceRoot: string,
-  canonicalWorkspaceRoot?: string | null
+  canonicalWorkspaceRoot?: string | null,
+  mountedFolders?: readonly { path: string; writable?: boolean }[]
 ): MappedTerminalBufferLink[] {
   const targetRow0 = bufferLineNumber - 1;
   if (targetRow0 < 0 || targetRow0 >= buf.length || !workspaceRoot.trim()) {
@@ -429,7 +456,7 @@ export function mapLogicalTerminalRowLinks(
   const trimmed = text.replace(/ +$/, "");
   if (!trimmed) return [];
 
-  const spans = extractTerminalFileLinks(trimmed, workspaceRoot, canonicalWorkspaceRoot);
+  const spans = extractTerminalFileLinks(trimmed, workspaceRoot, canonicalWorkspaceRoot, mountedFolders);
   if (spans.length === 0) return [];
 
   const out: MappedTerminalBufferLink[] = [];

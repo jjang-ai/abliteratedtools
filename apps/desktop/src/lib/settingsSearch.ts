@@ -139,9 +139,9 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchEntry[] = [
     id: "agent.sampling",
     section: "agent-defaults",
     sectionLabel: "Agent & Harness",
-    title: "Sampling Parameters & Unlimited Max Tool Rounds (∞)",
+    title: "Unlimited Max Tool Rounds (∞) & Per-Thread Sampling",
     description:
-      "Configure default temperature, top_p, top_k, max_tokens, tool_choice, response format, and Unlimited (0 = ∞) max tool rounds.",
+      "Configure Unlimited (0 = ∞) default max tool rounds here; per-thread temperature, top_p, top_k, max_tokens, tool_choice, and response format live in the Agent composer's Advanced Parameters drawer.",
     keywords: [
       "temperature",
       "top_p",
@@ -178,9 +178,9 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchEntry[] = [
     id: "agent.workspace-rules",
     section: "agent-defaults",
     sectionLabel: "Agent & Harness",
-    title: "Workspace Rules (.abliteratedrules) Persistent Prompt Contract",
-    description: "Edit workspace-specific coding, pentesting, and compliance instructions injected automatically into every Agent and Swarm turn.",
-    keywords: ["abliteratedrules", ".abliteratedrules", "rules", "workspace rules", "instructions", "system prompt", "policy"],
+    title: "Workspace Rules (.abliteratedrules) & SAST Ignore (.abliteratedignore)",
+    description: "Edit workspace-specific coding, pentesting, and compliance instructions (.abliteratedrules) and SAST/Web3 suppression rules (.abliteratedignore).",
+    keywords: ["abliteratedrules", ".abliteratedrules", "abliteratedignore", ".abliteratedignore", "ignore", "suppress", "rules", "workspace rules", "instructions", "system prompt", "policy"],
   },
   {
     id: "agent.zdr-reasoning",

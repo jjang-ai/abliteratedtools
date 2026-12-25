@@ -333,6 +333,8 @@ export interface AgentMessage {
   effectiveMaxTokens?: number;
   retryNotice?: string;
   isCompactionBriefing?: boolean;
+  /** Archived pre-compaction messages retained for local read-only inspection (excluded from LLM prompts). */
+  compactedArchive?: AgentMessage[];
 }
 
 export interface BlackboardEntry {
@@ -536,6 +538,8 @@ export interface GitFileStatus {
   path: string;
   status: string;
   staged: boolean;
+  indexStatus?: string;
+  worktreeStatus?: string;
 }
 
 export interface GitSummary {
@@ -598,6 +602,7 @@ export interface DetectedTool {
   installed: boolean;
   resolvedPath: string | null;
   description: string;
+  installHint?: string;
 }
 
 export interface SastDiagnostic {

@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatAsCurl, formatAsJsFetch, parseHeadersText } from "../httpExport";
+import { formatAsCurl, formatAsJsFetch, formatAsRawHttp, parseHeadersText } from "../httpExport";
 import { sanitizeBaselineMap, sastDiagnosticFingerprint } from "../sastBaseline";
 import { buildInlineSastIgnoreComment } from "../sastQuickFix";
 import {
@@ -295,4 +295,20 @@ test("finite token guards, chip truncation parity, live turn phase, and settings
     assert.equal(prof.patch.keybindingOverrides, undefined);
     assert.equal(prof.patch.customPromptSnippets, undefined);
   }
+});
+
+test("formatAsRawHttp formats valid wire HTTP/1.1 requests and scrubs CR/LF header injection", () => {
+  const raw = formatAsRawHttp(
+    "POST",
+    "https://api.target.local:8443/v2/orders?limit=5",
+    {
+      Authorization: "Bearer tok\r\nX-Injected: evil",
+      "Content-Type": "application/json",
+    },
+    '{"amount":10}'
+  );
+  assert.ok(raw.startsWith("POST /v2/orders?limit=5 HTTP/1.1\r\n"));
+  assert.ok(raw.includes("Host: api.target.local:8443\r\n"));
+  assert.ok(!raw.includes("\r\nX-Injected:"));
+  assert.ok(raw.endsWith('\r\n\r\n{"amount":10}'));
 });

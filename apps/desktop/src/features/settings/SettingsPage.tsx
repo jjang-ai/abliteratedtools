@@ -64,13 +64,14 @@ import {
   type LocalCaStatus,
   type McpDiscoveryResult,
   type McpServerConfig,
+  type McpToolInfo,
   type ProviderKeyStatus,
   type StorageStats,
 } from "@/lib/ipc";
 import { formatBytes } from "@/lib/chatFileLinks";
 import { isMacPlatform, modKey } from "@/lib/platform";
 import { isImeComposing } from "@/lib/ime";
-import { pathBasename, pathsEqualCrossPlatform } from "@/lib/pathUtils";
+import { joinPath, pathBasename, pathsEqualCrossPlatform } from "@/lib/pathUtils";
 import {
   MAX_COST_MICRO_USDC,
   MAX_THINKING_TOKEN_BUDGET,
@@ -564,8 +565,20 @@ export const SettingsPage: React.FC = () => {
   const [mcpName, setMcpName] = useState("");
   const [mcpCmd, setMcpCmd] = useState("npx");
   const [mcpArgs, setMcpArgs] = useState("-y @modelcontextprotocol/server-filesystem /tmp");
+  const [mcpEnvDraft, setMcpEnvDraft] = useState("");
+  const [mcpStartupTimeoutDraft, setMcpStartupTimeoutDraft] = useState("");
+  const [mcpCallTimeoutDraft, setMcpCallTimeoutDraft] = useState("");
+  const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
+  const [mcpCachedTools, setMcpCachedTools] = useState<Record<string, McpToolInfo[]>>({});
   const [mcpDiscoveries, setMcpDiscoveries] = useState<Record<string, McpDiscoveryResult>>({});
   const [mcpConnecting, setMcpConnecting] = useState(false);
+  const [showPublicLyberCatalog, setShowPublicLyberCatalog] = useState(false);
+  const [ignoreDraft, setIgnoreDraft] = useState("");
+  const [ignoreSaved, setIgnoreSaved] = useState("");
+  const [ignoreSaving, setIgnoreSaving] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
   const mcpNameInputRef = useRef<HTMLInputElement>(null);
   const mcpRemoveBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const mcpTestBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -1206,6 +1219,11 @@ export const SettingsPage: React.FC = () => {
       !stNow.compactingThreads[stNow.activeThreadId];
     if (activeIdle) {
       const threadPatch: Partial<AgentConfig> = {};
+      if (parsed.patch.defaultProvider !== undefined) {
+        threadPatch.provider = parsed.patch.defaultProvider;
+        const importedModel = parsed.patch.defaultModelByProvider?.[parsed.patch.defaultProvider];
+        if (importedModel) threadPatch.modelId = importedModel;
+      }
       if (parsed.patch.defaultPersona !== undefined) threadPatch.persona = parsed.patch.defaultPersona;
       if (parsed.patch.defaultOrchestrationMode !== undefined) {
         threadPatch.orchestrationMode = parsed.patch.defaultOrchestrationMode;
@@ -1213,8 +1231,19 @@ export const SettingsPage: React.FC = () => {
       if (parsed.patch.defaultMaxToolRounds !== undefined) {
         threadPatch.maxToolRounds = parsed.patch.defaultMaxToolRounds;
       }
+      if (parsed.patch.defaultIncludeStreamUsage !== undefined) {
+        threadPatch.includeStreamUsage = parsed.patch.defaultIncludeStreamUsage;
+      }
+      if (parsed.patch.defaultSendStoreFalse !== undefined) threadPatch.sendStoreFalse = parsed.patch.defaultSendStoreFalse;
+      if (parsed.patch.defaultZdrEnabled !== undefined) threadPatch.zdrEnabled = parsed.patch.defaultZdrEnabled;
+      if (parsed.patch.defaultScrubWorkerEnv !== undefined) threadPatch.scrubWorkerEnv = parsed.patch.defaultScrubWorkerEnv;
+      if (parsed.patch.defaultQuarantineUntrusted !== undefined) threadPatch.quarantineTargetData = parsed.patch.defaultQuarantineUntrusted;
+      if (parsed.patch.defaultAutoCompactEnabled !== undefined) threadPatch.autoCompactEnabled = parsed.patch.defaultAutoCompactEnabled;
+      if (parsed.patch.defaultAutoCompactThresholdPct !== undefined) threadPatch.autoCompactThresholdPct = parsed.patch.defaultAutoCompactThresholdPct;
+      if (parsed.patch.defaultPreserveReasoningInHistory !== undefined) threadPatch.preserveReasoningInHistory = parsed.patch.defaultPreserveReasoningInHistory;
+      if (parsed.patch.defaultMaxCostMicroUsdc !== undefined) threadPatch.maxCostMicroUsdc = parsed.patch.defaultMaxCostMicroUsdc;
       if (Object.keys(threadPatch).length > 0) {
-        stNow.updateActiveAgentConfig(threadPatch);
+        stNow.updateActiveAgentConfig(threadPatch, { syncDefault: false });
       }
     }
     setProfileImportJson("");
@@ -1446,7 +1475,14 @@ export const SettingsPage: React.FC = () => {
           if (!cancelled) setCaStatus(st);
         })
         .catch(() => {});
-      void refreshProxyPool();
+      void refreshProxyPool().then(() => {
+        if (!cancelled) {
+          const snap = useWorkbenchStore.getState().proxyPoolSnapshot;
+          if (snap.total > 0 || snap.strategy !== "off") {
+            setProxyPoolExpanded(true);
+          }
+        }
+      });
       void refreshSandboxBrowserStatus();
     }
     if (section === "safety") {
@@ -1459,6 +1495,31 @@ export const SettingsPage: React.FC = () => {
           if (!cancelled) setMcpServers(list);
         })
         .catch(() => {});
+      ipc
+        .listMcpCachedTools()
+        .then((cached) => {
+          if (!cancelled) setMcpCachedTools(cached);
+        })
+        .catch(() => {});
+      if (workspaceRoot) {
+        ipc
+          .readFileText(joinPath(workspaceRoot, ".abliteratedignore"))
+          .then((txt) => {
+            if (!cancelled) {
+              setIgnoreDraft(txt);
+              setIgnoreSaved(txt);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setIgnoreDraft("");
+              setIgnoreSaved("");
+            }
+          });
+      } else {
+        setIgnoreDraft("");
+        setIgnoreSaved("");
+      }
       // Preserve unsaved .abliteratedrules drafts across internal Settings section switches;
       // only reload from disk when the workspace changes or no local edits exist!
       const workspaceChanged = rulesLoadedRootRef.current !== workspaceRoot;
@@ -1499,17 +1560,48 @@ export const SettingsPage: React.FC = () => {
     };
   }, [section, workspaceRoot]);
 
+  // Keep Local CA status fresh when HTTPS MITM is toggled on
+  useEffect(() => {
+    if (section !== "proxy") return;
+    let cancelled = false;
+    ipc
+      .getLocalCaStatus()
+      .then((st) => {
+        if (!cancelled) setCaStatus(st);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [section, proxyMitmEnabled]);
+
   const handleAddAndDiscoverMcp = async () => {
     const cleanName = mcpName.trim() || mcpCmd.trim();
     if (!cleanName || !mcpCmd.trim() || mcpConnecting) return;
     const startRoot = workspaceRoot;
     setMcpConnecting(true);
     try {
+      const envEntries: Record<string, string> = {};
+      for (const rawLine of mcpEnvDraft.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq > 0) {
+          const k = line.slice(0, eq).trim();
+          const v = line.slice(eq + 1).trim();
+          if (k) envEntries[k] = v;
+        }
+      }
+      const startupSecs = Number.parseInt(mcpStartupTimeoutDraft.trim(), 10);
+      const callSecs = Number.parseInt(mcpCallTimeoutDraft.trim(), 10);
       const cfg: McpServerConfig = {
-        id: cleanName.toLowerCase().replace(/[^a-z0-9_-]/g, "-"),
+        id: editingMcpId || cleanName.toLowerCase().replace(/[^a-z0-9_-]/g, "-"),
         name: cleanName,
         command: mcpCmd.trim(),
         args: parseShellArgsQuoteAware(mcpArgs),
+        env: Object.keys(envEntries).length > 0 ? envEntries : undefined,
+        startupTimeoutSecs: Number.isFinite(startupSecs) && startupSecs >= 1 ? startupSecs : undefined,
+        callTimeoutSecs: Number.isFinite(callSecs) && callSecs >= 1 ? callSecs : undefined,
         enabled: true,
       };
       const res = await ipc.discoverMcpServer(cfg, workspaceRoot || null);
@@ -1525,6 +1617,12 @@ export const SettingsPage: React.FC = () => {
       const list = await refreshMcpServers();
       if (!mountedRef.current) return;
       setMcpServers(list);
+      ipc
+        .listMcpCachedTools()
+        .then((cached) => {
+          if (mountedRef.current) setMcpCachedTools(cached);
+        })
+        .catch(() => {});
       if (res.ok && useWorkbenchStore.getState().workspaceRoot === startRoot) {
         const curThread = useWorkbenchStore.getState().threads.find(
           (t) => t.id === useWorkbenchStore.getState().activeThreadId
@@ -1537,7 +1635,7 @@ export const SettingsPage: React.FC = () => {
       pushToast(
         res.ok ? "success" : "error",
         res.ok
-          ? `MCP '${cfg.name}' connected & enabled for active thread (${res.tools.length} tools)`
+          ? `MCP '${cfg.name}' ${editingMcpId ? "updated" : "connected"} & enabled (${res.tools.length} tools)`
           : `MCP error: ${res.error}`
       );
       announce(
@@ -1546,7 +1644,13 @@ export const SettingsPage: React.FC = () => {
           : `MCP server ${cfg.name} connection failed`,
         res.ok ? "verbose" : "essential"
       );
-      if (res.ok) setMcpName("");
+      if (res.ok) {
+        setMcpName("");
+        setMcpEnvDraft("");
+        setMcpStartupTimeoutDraft("");
+        setMcpCallTimeoutDraft("");
+        setEditingMcpId(null);
+      }
     } catch (e) {
       if (mountedRef.current) {
         pushToast("error", `MCP discovery failed: ${String(e)}`);
@@ -3512,16 +3616,26 @@ export const SettingsPage: React.FC = () => {
                   ref={syncLyberTopBtnRef}
                   type="button"
                   className="pill-btn"
-                  onClick={() => handleSyncCatalog("lyber", { restoreTarget: () => syncLyberTopBtnRef.current })}
-                  disabled={syncingCatalog === "lyber" || !!syncingProviders.lyber}
+                  onClick={() => {
+                    const targetPid: ProviderId = activeThreadConfig?.provider ?? (settings.defaultProvider ?? "lyber");
+                    void handleSyncCatalog(targetPid, { restoreTarget: () => syncLyberTopBtnRef.current });
+                  }}
+                  disabled={
+                    syncingCatalog !== null ||
+                    Boolean(syncingProviders[activeThreadConfig?.provider ?? (settings.defaultProvider ?? "lyber")])
+                  }
                 >
                   <RefreshCw
                     size={10}
                     aria-hidden="true"
-                    className={syncingCatalog === "lyber" || syncingProviders.lyber ? "spin" : undefined}
+                    className={syncingCatalog !== null ? "spin" : undefined}
                     style={{ flexShrink: 0 }}
                   />
-                  <span>{syncingCatalog === "lyber" || syncingProviders.lyber ? "Refreshing…" : "Refresh models"}</span>
+                  <span>
+                    {syncingCatalog !== null
+                      ? "Refreshing…"
+                      : `Refresh ${(PROVIDER_PRESETS.find((pr) => pr.id === (activeThreadConfig?.provider ?? settings.defaultProvider ?? "lyber"))?.name ?? "Models")}`}
+                  </span>
                 </button>
               </div>
             </div>
@@ -3805,8 +3919,40 @@ export const SettingsPage: React.FC = () => {
               </div>
             )}
 
-            {/* Live Discovered Model & Parser Capability Tables (Lyber + any synced custom URL) */}
-            {discoveredCatalogEntries.map(({ preset, models }) => (
+            {/* Live Discovered Model & Parser Capability Tables (collapsed when Lyber isn't signed in yet) */}
+            {discoveredCatalogEntries.map(({ preset, models }) => {
+              const isUnauthLyber = preset.id === "lyber" && !keyStatuses.lyber?.hasKey && !lyberAccountStatus?.connected;
+              if (isUnauthLyber && !showPublicLyberCatalog) {
+                return (
+                  <div
+                    key={`cat-${preset.id}`}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 5,
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      fontSize: "var(--fs-xs)",
+                    }}
+                  >
+                    <span style={{ color: "var(--ink-secondary)" }}>
+                      Lyber public catalog available ({models.length} ready models) — sign in above or preview models
+                    </span>
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() => setShowPublicLyberCatalog(true)}
+                    >
+                      Show Catalog ({models.length})
+                    </button>
+                  </div>
+                );
+              }
+              return (
               <div
                 key={`cat-${preset.id}`}
                 style={{
@@ -3816,8 +3962,19 @@ export const SettingsPage: React.FC = () => {
                   border: "1px solid var(--border-strong)",
                 }}
               >
-                <div className="eyebrow" style={{ marginBottom: 6, color: "var(--accent-gold)" }}>
-                  Live {preset.name} Discovered Catalog ({models.length} Models)
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 6 }}>
+                  <div className="eyebrow" style={{ color: "var(--accent-gold)" }}>
+                    Live {preset.name} Discovered Catalog ({models.length} Models)
+                  </div>
+                  {isUnauthLyber && (
+                    <button
+                      type="button"
+                      className="code-action-btn"
+                      onClick={() => setShowPublicLyberCatalog(false)}
+                    >
+                      Hide
+                    </button>
+                  )}
                 </div>
                 <div
                   className="ide-table-wrap"
@@ -3903,7 +4060,8 @@ export const SettingsPage: React.FC = () => {
                   </table>
                 </div>
               </div>
-            ))}
+              );
+            })}
 
             {PROVIDER_PRESETS.map((p) => {
               const st = keyStatuses[p.id];
@@ -3949,7 +4107,21 @@ export const SettingsPage: React.FC = () => {
                           Keychain {st.maskedHint}
                         </span>
                       )}
-                      {isDefaultProvider && <span className="meta-chip">Default</span>}
+                      {isDefaultProvider ? (
+                        <span className="meta-chip">Default</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          title={`Make ${p.name} the default provider for new threads`}
+                          onClick={() => {
+                            updateSettings({ defaultProvider: p.id });
+                            pushToast("success", `${p.name} set as default provider for new threads`);
+                          }}
+                        >
+                          Set Default
+                        </button>
+                      )}
                       {isActiveProvider ? (
                         <span className="meta-chip" style={{ borderColor: "var(--accent-gold)", color: "var(--accent-gold)" }}>
                           Active
@@ -4049,12 +4221,13 @@ export const SettingsPage: React.FC = () => {
                       aria-label={`${p.name} API Key`}
                     />
                     <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", flexShrink: 0 }}>
-                      {isKeylessProvider && !(keyDrafts[p.id] ?? "").trim() ? (
+                      {((isKeylessProvider || (p.id in baseUrlDrafts && baseUrlDrafts[p.id] !== (providerBaseUrls[p.id] ?? p.baseUrl))) &&
+                        !(keyDrafts[p.id] ?? "").trim()) ? (
                         <button
                           type="button"
                           className="pill-btn gold-outline"
                           disabled={syncingCatalog === p.id || !!syncingProviders[p.id]}
-                          title={`Save ${p.name} Base URL and discover live models without requiring an API key`}
+                          title={`Save ${p.name} Base URL and discover live models`}
                           onClick={() => void handleSaveUrlAndTest(p.id)}
                         >
                           <RefreshCw
@@ -4066,7 +4239,7 @@ export const SettingsPage: React.FC = () => {
                           <span>
                             {syncingCatalog === p.id || syncingProviders[p.id]
                               ? "Testing…"
-                              : "Save URL & Test Connection"}
+                              : "Save URL & Test"}
                           </span>
                         </button>
                       ) : (
@@ -4137,6 +4310,61 @@ export const SettingsPage: React.FC = () => {
                       )}
                     </div>
                   </div>
+                  {p.id === "custom" && (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(180px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 6 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                        <span className="eyebrow">Custom Endpoint Model ID</span>
+                        <input
+                          type="text"
+                          className="field-input mono"
+                          placeholder="e.g. deepseek-chat or my-vllm-model"
+                          value={
+                            activeThreadConfig?.provider === "custom"
+                              ? activeThreadConfig.customModelOverride || activeThreadConfig.modelId
+                              : (settings.defaultModelByProvider?.custom ?? "")
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            updateSettings({
+                              defaultModelByProvider: {
+                                ...(settings.defaultModelByProvider ?? {}),
+                                custom: val.trim(),
+                              },
+                            });
+                            if (activeThreadConfig?.provider === "custom") {
+                              updateActiveAgentConfig({ customModelOverride: val, modelId: val.trim() });
+                            }
+                          }}
+                        />
+                      </label>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                        <span className="eyebrow">Wire Format</span>
+                        <Dropdown
+                          ariaLabel="Custom endpoint wire format"
+                          value={
+                            activeThreadConfig?.provider === "custom"
+                              ? activeThreadConfig.wireFormat
+                              : "openai-chat"
+                          }
+                          onChange={(v) => {
+                            const wf = v as WireFormat;
+                            if (activeThreadConfig?.provider === "custom") {
+                              updateActiveAgentConfig({ wireFormat: wf });
+                            } else {
+                              activateProviderOnThread("custom");
+                              updateActiveAgentConfig({ wireFormat: wf });
+                            }
+                          }}
+                          options={[
+                            { value: "openai-chat", label: "OpenAI Chat Completions" },
+                            { value: "openai-responses", label: "OpenAI Responses API" },
+                            { value: "anthropic-messages", label: "Anthropic Messages API" },
+                            { value: "gemini", label: "Gemini GenerateContent" },
+                          ]}
+                        />
+                      </div>
+                    </div>
+                  )}
                   {openHeaderEditorProvider === p.id && (
                     <div
                       style={{
@@ -4289,7 +4517,11 @@ export const SettingsPage: React.FC = () => {
                               if (!mountedRef.current) return;
                               deleted = true;
                               setProviderKeyStatus(cleared);
-                              setRemoteModels(p.id, []);
+                              if (isKeylessProvider) {
+                                void handleSyncCatalog(p.id);
+                              } else {
+                                setRemoteModels(p.id, []);
+                              }
                               if (p.id === "lyber") {
                                 try {
                                   localStorage.setItem(LYBER_AUTO_IMPORT_DISMISSED_KEY, "1");
@@ -4937,6 +5169,78 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
 
+            {/* Workspace Ignore Rules (.abliteratedignore) */}
+            <div
+              id="settings-anchor-abliteratedignore"
+              style={{
+                padding: 12,
+                borderRadius: 6,
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-hairline)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="eyebrow" style={{ color: "var(--ink-primary)" }}>
+                    Scanner &amp; Radar Ignore (.abliteratedignore)
+                  </div>
+                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
+                    Suppress false-positive paths or CWE rules (e.g. <code>vendor/**</code> or <code>CWE-798</code>) across SAST &amp; Audit Radar.
+                  </div>
+                </div>
+              </div>
+              <textarea
+                rows={4}
+                className="field-textarea mono"
+                aria-label="Workspace .abliteratedignore rules"
+                readOnly={!workspaceRoot}
+                placeholder={"# Ignore paths or CWE IDs (one per line)\ntest/**\nfixtures/**\nCWE-798:mocks/sample.env"}
+                value={ignoreDraft}
+                onChange={(e) => setIgnoreDraft(e.target.value)}
+                style={{ fontSize: "var(--fs-xs)", lineHeight: 1.45 }}
+              />
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                {workspaceRoot && ignoreSaved.length > 0 && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => {
+                      const p = joinPath(workspaceRoot, ".abliteratedignore");
+                      openFileTab(p, ignoreDraft);
+                    }}
+                  >
+                    Open in Editor
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pill-btn gold"
+                  disabled={!workspaceRoot || ignoreSaving || ignoreDraft === ignoreSaved}
+                  onClick={async () => {
+                    if (!workspaceRoot || ignoreSaving) return;
+                    setIgnoreSaving(true);
+                    try {
+                      const p = joinPath(workspaceRoot, ".abliteratedignore");
+                      await ipc.writeFileText(p, ignoreDraft);
+                      if (!mountedRef.current) return;
+                      setIgnoreSaved(ignoreDraft);
+                      void reloadOpenTabFromDisk(p, true);
+                      pushToast("success", "Saved .abliteratedignore");
+                    } catch (e) {
+                      if (mountedRef.current) pushToast("error", `Failed saving .abliteratedignore: ${String(e)}`);
+                    } finally {
+                      if (mountedRef.current) setIgnoreSaving(false);
+                    }
+                  }}
+                >
+                  {ignoreSaving ? "Saving…" : "Save .abliteratedignore"}
+                </button>
+              </div>
+            </div>
+
             {/* Custom Slash Prompt Snippets Manager */}
             <div
               style={{
@@ -5291,7 +5595,61 @@ export const SettingsPage: React.FC = () => {
                   />
                 </label>
               </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: 7 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <span className="eyebrow">Environment Variables (KEY=VALUE)</span>
+                  <textarea
+                    rows={2}
+                    className="field-textarea mono"
+                    placeholder={"GITHUB_TOKEN=ghp_...\nAPI_BASE=https://..."}
+                    value={mcpEnvDraft}
+                    onChange={(e) => setMcpEnvDraft(e.target.value)}
+                    style={{ fontSize: "var(--fs-2xs)" }}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <span className="eyebrow">Startup Timeout (s)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={300}
+                    className="field-input"
+                    placeholder="15"
+                    value={mcpStartupTimeoutDraft}
+                    onChange={(e) => setMcpStartupTimeoutDraft(e.target.value)}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                  <span className="eyebrow">Call Timeout (s)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={600}
+                    className="field-input"
+                    placeholder="45"
+                    value={mcpCallTimeoutDraft}
+                    onChange={(e) => setMcpCallTimeoutDraft(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                {editingMcpId && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => {
+                      setEditingMcpId(null);
+                      setMcpName("");
+                      setMcpCmd("npx");
+                      setMcpArgs("-y @modelcontextprotocol/server-filesystem /tmp");
+                      setMcpEnvDraft("");
+                      setMcpStartupTimeoutDraft("");
+                      setMcpCallTimeoutDraft("");
+                    }}
+                  >
+                    Cancel Edit
+                  </button>
+                )}
                 <button
                   ref={mcpConnectBtnRef}
                   type="button"
@@ -5300,7 +5658,13 @@ export const SettingsPage: React.FC = () => {
                   disabled={mcpConnecting || !mcpCmd.trim()}
                 >
                   <Plug size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>{mcpConnecting ? "Discovering…" : "Connect & Discover Tools"}</span>
+                  <span>
+                    {mcpConnecting
+                      ? "Discovering…"
+                      : editingMcpId
+                        ? "Update & Re-Discover"
+                        : "Connect & Discover Tools"}
+                  </span>
                 </button>
               </div>
             </div>
@@ -5345,6 +5709,32 @@ export const SettingsPage: React.FC = () => {
                           )}
                         </div>
                         <div style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            disabled={mcpConnecting}
+                            aria-label={`Edit MCP server ${srv.name}`}
+                            title="Load server config into editor above"
+                            onClick={() => {
+                              setEditingMcpId(srv.id);
+                              setMcpName(srv.name);
+                              setMcpCmd(srv.command);
+                              setMcpArgs(srv.args.join(" "));
+                              setMcpEnvDraft(
+                                srv.env
+                                  ? Object.entries(srv.env)
+                                      .map(([k, v]) => `${k}=${v}`)
+                                      .join("\n")
+                                  : ""
+                              );
+                              setMcpStartupTimeoutDraft(srv.startupTimeoutSecs ? String(srv.startupTimeoutSecs) : "");
+                              setMcpCallTimeoutDraft(srv.callTimeoutSecs ? String(srv.callTimeoutSecs) : "");
+                              mcpNameInputRef.current?.focus();
+                            }}
+                          >
+                            <Pencil size={10} aria-hidden="true" />
+                            <span>Edit</span>
+                          </button>
                           <button
                             type="button"
                             className="code-action-btn"
@@ -5519,6 +5909,10 @@ export const SettingsPage: React.FC = () => {
                           {disc.ok
                             ? `Discovered ${disc.tools.length} tool(s): ${disc.tools.map((t) => t.name).join(", ")}`
                             : `Error: ${disc.error}`}
+                        </div>
+                      ) : (mcpCachedTools[srv.id]?.length ?? 0) > 0 ? (
+                        <div className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--sev-ok)", overflowWrap: "anywhere" }}>
+                          Cached {mcpCachedTools[srv.id].length} tool(s): {mcpCachedTools[srv.id].map((t) => t.name).join(", ")}
                         </div>
                       ) : persistedHealth ? (
                         <div className="mono" style={{ fontSize: "var(--fs-xs)", color: persistedHealth.ok ? "var(--sev-ok)" : "var(--sev-critical)", overflowWrap: "anywhere" }}>
@@ -5857,9 +6251,14 @@ export const SettingsPage: React.FC = () => {
                         {m.path}
                       </span>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                        <span className={`sev-badge ${m.writable ? "sev-medium" : "sev-info"}`}>
-                          {m.writable ? "RW" : "RO"}
-                        </span>
+                        <button
+                          type="button"
+                          className="code-action-btn"
+                          title={m.writable ? "Switch mount to Read-Only" : "Switch mount to Read-Write"}
+                          onClick={() => void mountExternalFolder(m.path, !m.writable)}
+                        >
+                          {m.writable ? "RW → RO" : "RO → RW"}
+                        </button>
                         <button
                           type="button"
                           className="code-action-btn"
@@ -7963,7 +8362,32 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 </div>
               )}
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  disabled={!workspaceRoot}
+                  onClick={async () => {
+                    const picked = await ipc.pickOpenFile({
+                      title: "Select Session Bundle (.json)",
+                      filters: [{ name: "JSON Files", extensions: ["json"] }],
+                    });
+                    if (!picked || !mountedRef.current) return;
+                    try {
+                      const txt = await ipc.readFileText(picked);
+                      if (!mountedRef.current) return;
+                      setImportBundleJson(txt);
+                      setConfirmImportBundle(false);
+                      pushToast("info", `Loaded ${pathBasename(picked)} — click Import Bundle to apply`);
+                    } catch (e) {
+                      if (mountedRef.current) pushToast("error", `Failed reading file: ${String(e)}`);
+                    }
+                  }}
+                >
+                  <FolderOpen size={10} aria-hidden="true" />
+                  <span>Open .json File…</span>
+                </button>
+                <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className="pill-btn"
@@ -7987,6 +8411,7 @@ export const SettingsPage: React.FC = () => {
                 >
                   Import Bundle
                 </button>
+                </div>
               </div>
             </div>
 
@@ -8119,7 +8544,32 @@ export const SettingsPage: React.FC = () => {
                 </div>
               )}
 
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={async () => {
+                    const picked = await ipc.pickOpenFile({
+                      title: "Select Preferences Profile (.json)",
+                      filters: [{ name: "JSON Files", extensions: ["json"] }],
+                    });
+                    if (!picked || !mountedRef.current) return;
+                    try {
+                      const txt = await ipc.readFileText(picked);
+                      if (!mountedRef.current) return;
+                      setProfileImportJson(txt);
+                      setProfileImportError(null);
+                      setConfirmImportProfile(false);
+                      pushToast("info", `Loaded ${pathBasename(picked)} — click Apply Profile to import`);
+                    } catch (e) {
+                      if (mountedRef.current) pushToast("error", `Failed reading file: ${String(e)}`);
+                    }
+                  }}
+                >
+                  <FolderOpen size={10} aria-hidden="true" />
+                  <span>Open .json File…</span>
+                </button>
+                <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className="pill-btn"
@@ -8153,6 +8603,7 @@ export const SettingsPage: React.FC = () => {
                 >
                   Import Profile
                 </button>
+                </div>
               </div>
             </div>
           </div>
@@ -8270,20 +8721,47 @@ export const SettingsPage: React.FC = () => {
               )}
               {detectedTools.length > 0 && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                  {detectedTools.map((tool) => (
-                    <span
-                      key={tool.id}
-                      className="meta-chip mono"
-                      title={tool.resolvedPath ? `${tool.description} — ${tool.resolvedPath}` : tool.description}
-                      style={{
-                        borderColor: tool.installed ? "var(--sev-ok)" : "var(--border-hairline)",
-                        color: tool.installed ? "var(--ink-primary)" : "var(--ink-muted)",
-                      }}
-                    >
-                      {tool.installed ? "✓ " : "○ "}
-                      {tool.name}
-                    </span>
-                  ))}
+                  {detectedTools.map((tool) =>
+                    !tool.installed && tool.installHint ? (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        className="meta-chip mono"
+                        title={`${tool.description} — Click to copy install command: ${tool.installHint}`}
+                        style={{
+                          borderColor: "var(--border-hairline)",
+                          color: "var(--ink-muted)",
+                          cursor: "pointer",
+                          background: "transparent",
+                        }}
+                        onClick={() => {
+                          void copyTextToClipboard(tool.installHint!).then((ok) => {
+                            if (mountedRef.current) {
+                              pushToast(
+                                ok ? "info" : "error",
+                                ok ? `Copied install command for ${tool.name}: ${tool.installHint}` : "Copy failed"
+                              );
+                            }
+                          });
+                        }}
+                      >
+                        ○ {tool.name}
+                      </button>
+                    ) : (
+                      <span
+                        key={tool.id}
+                        className="meta-chip mono"
+                        title={tool.resolvedPath ? `${tool.description} — ${tool.resolvedPath}` : tool.description}
+                        style={{
+                          borderColor: tool.installed ? "var(--sev-ok)" : "var(--border-hairline)",
+                          color: tool.installed ? "var(--ink-primary)" : "var(--ink-muted)",
+                        }}
+                      >
+                        {tool.installed ? "✓ " : "○ "}
+                        {tool.name}
+                      </span>
+                    )
+                  )}
                 </div>
               )}
             </div>
@@ -9079,22 +9557,64 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 </div>
 
-                <ToggleSwitch
-                  checked={settings.desktopNotificationsEnabled !== false}
-                  onChange={(next) => {
-                    updateSettings({ desktopNotificationsEnabled: next });
-                    if (
-                      next &&
-                      typeof Notification !== "undefined" &&
-                      Notification.permission === "default"
-                    ) {
-                      void Notification.requestPermission().catch(() => {});
-                    }
-                    announce(next ? "Unfocused desktop notifications enabled" : "Desktop notifications muted", "essential");
-                  }}
-                  label="Desktop notifications when window is unfocused"
-                  description="Notify natively when an autonomous agent awaits tool approval or finishes a long turn while the app is in the background."
-                />
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <ToggleSwitch
+                    checked={settings.desktopNotificationsEnabled !== false}
+                    onChange={(next) => {
+                      updateSettings({ desktopNotificationsEnabled: next });
+                      if (
+                        next &&
+                        typeof Notification !== "undefined" &&
+                        Notification.permission === "default"
+                      ) {
+                        void Notification.requestPermission()
+                          .then((perm) => {
+                            if (mountedRef.current) setNotifPerm(perm);
+                          })
+                          .catch(() => {});
+                      }
+                      announce(next ? "Unfocused desktop notifications enabled" : "Desktop notifications muted", "essential");
+                    }}
+                    label="Desktop notifications when window is unfocused"
+                    description="Notify natively when an autonomous agent awaits tool approval or finishes a long turn while the app is in the background."
+                  />
+                  {settings.desktopNotificationsEnabled !== false && typeof Notification !== "undefined" && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                      <span>
+                        OS Permission:{" "}
+                        <strong style={{ color: notifPerm === "granted" ? "var(--sev-ok)" : notifPerm === "denied" ? "var(--sev-critical)" : "var(--ink-primary)" }}>
+                          {notifPerm === "granted" ? "Granted" : notifPerm === "denied" ? "Blocked in OS Settings" : "Not requested"}
+                        </strong>
+                      </span>
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        onClick={async () => {
+                          try {
+                            const perm =
+                              Notification.permission === "granted"
+                                ? "granted"
+                                : await Notification.requestPermission();
+                            if (mountedRef.current) setNotifPerm(perm);
+                            if (perm === "granted") {
+                              new Notification("abliterated.tools", {
+                                body: "Desktop notifications are active.",
+                                silent: true,
+                              });
+                              pushToast("success", "Sent test desktop notification");
+                            } else {
+                              pushToast("warning", "Notifications are blocked — allow abliterated.tools in System Settings → Notifications");
+                            }
+                          } catch (e) {
+                            pushToast("error", `Notification test failed: ${String(e)}`);
+                          }
+                        }}
+                      >
+                        {notifPerm === "granted" ? "Send Test Notification" : "Enable & Test"}
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <ToggleSwitch
                   checked={settings.autoCheckUpdates !== false}

@@ -3,7 +3,7 @@
 
 import type { AgentThread, ToolCallCard } from "@abliterated/contracts";
 import { sanitizeMarkdownTableCell } from "@/lib/agentSecurity";
-import { isVirtualDiffPath, resolvePathWithinRoot } from "@/lib/pathUtils";
+import { isVirtualDiffPath, resolvePathWithinWorkspaceOrMounts } from "@/lib/pathUtils";
 
 export const MAX_WATERFALL_ENTRIES = 500;
 export const MAX_WATERFALL_TOOL_STATS = 8;
@@ -117,7 +117,8 @@ export function formatDurationCompact(ms: number | null | undefined): string {
 
 export function resolveSafeToolFilePath(
   workspaceRoot: string | null | undefined,
-  filePath: string | undefined
+  filePath: string | undefined,
+  mountedFolders?: readonly { path: string; writable?: boolean }[]
 ): string | null {
   if (!workspaceRoot || !filePath) return null;
   const trimmed = filePath.trim();
@@ -126,7 +127,7 @@ export function resolveSafeToolFilePath(
   if (isVirtualDiffPath(trimmed) || /^[A-Za-z][A-Za-z0-9+.-]+:/.test(trimmed)) {
     return null;
   }
-  return resolvePathWithinRoot(workspaceRoot, trimmed);
+  return resolvePathWithinWorkspaceOrMounts(workspaceRoot, null, mountedFolders, trimmed);
 }
 
 function sanitizeMarkdownInlineCodeCell(raw: string): string {

@@ -61,6 +61,8 @@ export const Titlebar: React.FC = () => {
     setCommandPaletteOpen,
     openWorkspace,
     addWorkspaceFolders,
+    relocateSavedWorkspace,
+    removeWorkspaceFromList,
     refreshWorkspaceCatalog,
     setActiveBottomTab,
     openSettingsAtSection,
@@ -101,6 +103,8 @@ export const Titlebar: React.FC = () => {
       setCommandPaletteOpen: s.setCommandPaletteOpen,
       openWorkspace: s.openWorkspace,
       addWorkspaceFolders: s.addWorkspaceFolders,
+      relocateSavedWorkspace: s.relocateSavedWorkspace,
+      removeWorkspaceFromList: s.removeWorkspaceFromList,
       refreshWorkspaceCatalog: s.refreshWorkspaceCatalog,
       setActiveBottomTab: s.setActiveBottomTab,
       openSettingsAtSection: s.openSettingsAtSection,
@@ -443,8 +447,18 @@ export const Titlebar: React.FC = () => {
                   {workspaceMenuEntries.map((ws) => {
                     const isCurrent = Boolean(workspaceRoot && pathsEqualCrossPlatform(ws.workspaceRoot, workspaceRoot));
                     return (
-                      <button
+                      <div
                         key={ws.workspaceRoot}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 4,
+                          width: "100%",
+                          borderRadius: 5,
+                          background: isCurrent ? "var(--bg-canvas)" : "transparent",
+                        }}
+                      >
+                      <button
                         type="button"
                         className="search-hit-row"
                         disabled={switchingWs || pickingFolder || !ws.existsOnDisk}
@@ -479,12 +493,13 @@ export const Titlebar: React.FC = () => {
                         style={{
                           padding: "6px 8px",
                           borderRadius: 5,
-                          background: isCurrent ? "var(--bg-canvas)" : "transparent",
+                          background: "transparent",
                           display: "flex",
                           flexDirection: "column",
                           gap: 2,
                           textAlign: "left",
-                          width: "100%",
+                          flex: 1,
+                          minWidth: 0,
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
@@ -521,6 +536,32 @@ export const Titlebar: React.FC = () => {
                           {ws.workspaceRoot}
                         </span>
                       </button>
+                      {!ws.existsOnDisk && (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 3, paddingRight: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            title="Locate moved workspace folder on disk"
+                            onClick={() => {
+                              setWsOpen(false);
+                              void relocateSavedWorkspace(ws.workspaceRoot);
+                            }}
+                          >
+                            Locate…
+                          </button>
+                          <button
+                            type="button"
+                            className="code-action-btn danger"
+                            title="Remove missing workspace from list"
+                            onClick={() => {
+                              void removeWorkspaceFromList(ws.workspaceRoot, { deleteSnapshot: false });
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      )}
+                      </div>
                     );
                   })}
                 </div>

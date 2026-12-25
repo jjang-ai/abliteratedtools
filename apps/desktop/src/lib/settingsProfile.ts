@@ -455,6 +455,8 @@ export interface PortableSettingsProfile {
     terminalVisibleToAgentByDefault: boolean;
     defaultPersona?: AgentPersonaId;
     defaultOrchestrationMode?: OrchestrationMode;
+    defaultProvider?: ProviderId;
+    defaultModelByProvider?: Partial<Record<ProviderId, string>>;
     autoCheckUpdates?: boolean;
     includeBetaUpdates?: boolean;
     customThemeName?: string | null;
@@ -497,6 +499,10 @@ export function exportSanitizedSettingsProfile(settings: AppSettings): string {
       terminalVisibleToAgentByDefault: settings.terminalVisibleToAgentByDefault,
       defaultPersona: settings.defaultPersona,
       defaultOrchestrationMode: settings.defaultOrchestrationMode,
+      defaultProvider: settings.defaultProvider,
+      defaultModelByProvider: settings.defaultModelByProvider
+        ? { ...settings.defaultModelByProvider }
+        : undefined,
       autoCheckUpdates: settings.autoCheckUpdates ?? true,
       includeBetaUpdates: settings.includeBetaUpdates ?? false,
       customThemeName: settings.customThemeOverrides ? (settings.customThemeName ?? null) : null,
@@ -630,6 +636,34 @@ export function parseSanitizedSettingsProfile(
     VALID_ORCHESTRATION_MODES.has(p.defaultOrchestrationMode as OrchestrationMode)
   ) {
     patch.defaultOrchestrationMode = p.defaultOrchestrationMode as OrchestrationMode;
+  }
+  const VALID_PROFILE_PROVIDERS = new Set<ProviderId>([
+    "lyber",
+    "openai",
+    "anthropic",
+    "gemini",
+    "deepseek",
+    "openrouter",
+    "ollama",
+    "lmstudio",
+    "custom",
+  ]);
+  if (typeof p.defaultProvider === "string" && VALID_PROFILE_PROVIDERS.has(p.defaultProvider as ProviderId)) {
+    patch.defaultProvider = p.defaultProvider as ProviderId;
+  }
+  if (p.defaultModelByProvider && typeof p.defaultModelByProvider === "object" && !Array.isArray(p.defaultModelByProvider)) {
+    const cleanMap: Partial<Record<ProviderId, string>> = {};
+    for (const [prov, model] of Object.entries(p.defaultModelByProvider as Record<string, unknown>)) {
+      if (VALID_PROFILE_PROVIDERS.has(prov as ProviderId) && typeof model === "string") {
+        const cleanModel = model.trim().slice(0, 200);
+        if (cleanModel) {
+          cleanMap[prov as ProviderId] = cleanModel;
+        }
+      }
+    }
+    if (Object.keys(cleanMap).length > 0) {
+      patch.defaultModelByProvider = cleanMap;
+    }
   }
   if (typeof p.autoCheckUpdates === "boolean") {
     patch.autoCheckUpdates = p.autoCheckUpdates;

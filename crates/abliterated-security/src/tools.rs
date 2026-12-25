@@ -11,42 +11,50 @@ use std::path::{Path, PathBuf};
 pub struct DetectedTool {
     pub id: String,
     pub name: String,
-    pub category: String, // "scanner" | "recon" | "sast" | "agent-cli" | "runtime"
+    pub category: String, // "scanner" | "recon" | "sast" | "web3" | "agent-cli" | "runtime"
     pub installed: bool,
     pub resolved_path: Option<String>,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
 }
 
-const TOOL_CATALOG: &[(&str, &str, &str, &str)] = &[
-    ("nmap", "Nmap", "recon", "Network port & service discovery"),
-    ("nuclei", "Nuclei", "scanner", "Template-based vulnerability scanner"),
-    ("ffuf", "ffuf", "recon", "Fast web fuzzer & directory discovery"),
-    ("subfinder", "Subfinder", "recon", "Passive subdomain enumeration"),
-    ("httpx", "httpx", "recon", "Fast multi-purpose HTTP prober"),
-    ("katana", "Katana", "recon", "Fast headless/standard web crawler & endpoint discovery"),
-    ("sqlmap", "sqlmap", "scanner", "Automated SQL injection detection"),
-    ("semgrep", "Semgrep", "sast", "Static code analysis & SARIF rules"),
-    ("gitleaks", "Gitleaks", "sast", "Git history secret scanner"),
-    ("trivy", "Trivy", "sast", "Container, IaC & dependency vulnerability scanner"),
-    ("slither", "Slither", "web3", "Solidity static analysis & detector suite"),
-    ("aderyn", "Aderyn", "web3", "Rust-native Solidity/Foundry AST security analyzer"),
-    ("forge", "Foundry (forge)", "web3", "Solidity test, fuzz & invariant verification runner"),
-    ("halmos", "Halmos", "web3", "Symbolic testing for EVM smart contracts"),
-    ("echidna", "Echidna", "web3", "Property-based EVM smart-contract fuzzer"),
-    ("medusa", "Medusa", "web3", "Parallel coverage-guided Solidity fuzzer"),
-    ("solana", "Solana CLI", "web3", "Solana/SVM validator & program inspection CLI"),
-    ("anchor", "Anchor", "web3", "Solana Anchor smart-contract framework & test runner"),
-    ("kani", "Kani", "web3", "Bit-precise Rust formal model checker"),
-    ("solc", "solc", "web3", "Solidity compiler"),
-    ("docker", "Docker / Lab", "runtime", "Isolated container sandbox runtime"),
-    ("podman", "Podman / Lab", "runtime", "Rootless container sandbox runtime"),
+const TOOL_CATALOG: &[(&str, &str, &str, &str, &str)] = &[
+    ("nmap", "Nmap", "recon", "Network port & service discovery", "brew install nmap  # or apt/winget install nmap"),
+    ("nuclei", "Nuclei", "scanner", "Template-based vulnerability scanner", "brew install nuclei  # or go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"),
+    ("ffuf", "ffuf", "recon", "Fast web fuzzer & directory discovery", "brew install ffuf  # or go install github.com/ffuf/ffuf/v2@latest"),
+    ("subfinder", "Subfinder", "recon", "Passive subdomain enumeration", "brew install subfinder  # or go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"),
+    ("httpx", "httpx", "recon", "Fast multi-purpose HTTP prober", "brew install httpx  # or go install github.com/projectdiscovery/httpx/cmd/httpx@latest"),
+    ("katana", "Katana", "recon", "Fast headless/standard web crawler & endpoint discovery", "go install github.com/projectdiscovery/katana/cmd/katana@latest"),
+    ("sqlmap", "sqlmap", "scanner", "Automated SQL injection detection", "brew install sqlmap  # or pipx install sqlmap"),
+    ("semgrep", "Semgrep", "sast", "Static code analysis & SARIF rules", "brew install semgrep  # or pipx install semgrep"),
+    ("gitleaks", "Gitleaks", "sast", "Git history secret scanner", "brew install gitleaks"),
+    ("trivy", "Trivy", "sast", "Container, IaC & dependency vulnerability scanner", "brew install trivy"),
+    ("slither", "Slither", "web3", "Solidity static analysis & detector suite", "pipx install slither-analyzer"),
+    ("aderyn", "Aderyn", "web3", "Rust-native Solidity/Foundry AST security analyzer", "cargo install aderyn"),
+    ("forge", "Foundry (forge)", "web3", "Solidity test, fuzz & invariant verification runner", "curl -L https://foundry.paradigm.xyz | bash && foundryup"),
+    ("halmos", "Halmos", "web3", "Symbolic testing for EVM smart contracts", "pipx install halmos"),
+    ("echidna", "Echidna", "web3", "Property-based EVM smart-contract fuzzer", "brew install echidna"),
+    ("medusa", "Medusa", "web3", "Parallel coverage-guided Solidity fuzzer", "go install github.com/crytic/medusa@latest"),
+    ("solana", "Solana CLI", "web3", "Solana/SVM validator & program inspection CLI", "sh -c \"$(curl -sSfL https://release.anza.xyz/stable/install)\""),
+    ("anchor", "Anchor", "web3", "Solana Anchor smart-contract framework & test runner", "cargo install --git https://github.com/coral-xyz/anchor avm --force"),
+    ("kani", "Kani", "web3", "Bit-precise Rust formal model checker", "cargo install --locked kani-verifier && cargo kani setup"),
+    ("solc", "solc", "web3", "Solidity compiler", "brew install solidity  # or pipx install solc-select"),
+    ("sui", "Sui CLI", "web3", "Sui Move compiler, test & package audit CLI", "brew install sui"),
+    ("aptos", "Aptos CLI", "web3", "Aptos Move compiler, prover & package audit CLI", "brew install aptos"),
+    ("snforge", "Starknet Foundry", "web3", "Cairo / Starknet smart-contract test & fuzz runner", "curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh"),
+    ("cosmwasm-check", "CosmWasm Check", "web3", "CosmWasm Wasm contract static verifier", "cargo install cosmwasm-check"),
+    ("nargo", "Noir (nargo)", "web3", "Noir ZK circuit compiler & constraint test runner", "curl -L https://raw.githubusercontent.com/noir-lang/noirup/main/install | bash && noirup"),
+    ("lean", "Lean 4", "web3", "Formal theorem prover for protocol invariants", "curl https://elan.lean-lang.org/elan-init.sh -sSf | sh"),
+    ("docker", "Docker / Lab", "runtime", "Isolated container sandbox runtime", "brew install --cask docker  # or orbstack"),
+    ("podman", "Podman / Lab", "runtime", "Rootless container sandbox runtime", "brew install podman"),
 ];
 
 pub fn discover_local_tools() -> Vec<DetectedTool> {
     let search_dirs = augmented_safe_path_dirs();
     TOOL_CATALOG
         .iter()
-        .map(|(bin, name, cat, desc)| {
+        .map(|(bin, name, cat, desc, hint)| {
             let resolved = find_binary_in_dirs(bin, &search_dirs);
             DetectedTool {
                 id: (*bin).to_string(),
@@ -55,6 +63,7 @@ pub fn discover_local_tools() -> Vec<DetectedTool> {
                 installed: resolved.is_some(),
                 resolved_path: resolved,
                 description: (*desc).to_string(),
+                install_hint: Some((*hint).to_string()),
             }
         })
         .collect()

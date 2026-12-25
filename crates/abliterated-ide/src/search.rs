@@ -310,7 +310,7 @@ fn read_regular_text_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     read_regular_text_bounded_with_id(path, max_bytes).map(|(text, _)| text)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchQuery {
     pub root_path: String,
@@ -322,6 +322,8 @@ pub struct SearchQuery {
     pub include_glob: Option<String>,
     #[serde(default)]
     pub exclude_glob: Option<String>,
+    #[serde(default)]
+    pub whole_word: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,7 +336,7 @@ pub struct SearchMatch {
     pub line_preview: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceRequest {
     pub root_path: String,
@@ -346,6 +348,8 @@ pub struct ReplaceRequest {
     pub include_glob: Option<String>,
     #[serde(default)]
     pub exclude_glob: Option<String>,
+    #[serde(default)]
+    pub whole_word: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +358,10 @@ pub struct ReplaceResult {
     pub files_modified: usize,
     pub replacements: usize,
     pub modified_paths: Vec<String>,
+    #[serde(default)]
+    pub skipped_read_only_mounts: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_errors: Vec<String>,
 }
 
 const MAX_GLOB_PATTERNS: usize = 32;
@@ -465,10 +473,15 @@ pub fn search_workspace(query: &SearchQuery) -> Result<Vec<SearchMatch>, String>
         return Err("Refusing to search protected credential directory".into());
     }
 
-    let regex_str = if query.is_regex {
+    let base_regex = if query.is_regex {
         query.pattern.clone()
     } else {
         regex::escape(&query.pattern)
+    };
+    let regex_str = if query.whole_word {
+        format!(r"\b(?:{base_regex})\b")
+    } else {
+        base_regex
     };
 
     let re: Regex = RegexBuilder::new(&regex_str)
@@ -603,10 +616,15 @@ pub fn replace_in_workspace(req: &ReplaceRequest) -> Result<ReplaceResult, Strin
         );
     }
 
-    let regex_str = if req.is_regex {
+    let base_regex = if req.is_regex {
         req.pattern.clone()
     } else {
         regex::escape(&req.pattern)
+    };
+    let regex_str = if req.whole_word {
+        format!(r"\b(?:{base_regex})\b")
+    } else {
+        base_regex
     };
     let re: Regex = RegexBuilder::new(&regex_str)
         .case_insensitive(!req.case_sensitive)
@@ -726,6 +744,8 @@ pub fn replace_in_workspace(req: &ReplaceRequest) -> Result<ReplaceResult, Strin
         files_modified,
         replacements,
         modified_paths,
+        skipped_read_only_mounts: 0,
+        mount_errors: Vec::new(),
     })
 }
 
@@ -755,6 +775,7 @@ mod tests {
             case_sensitive: true,
             include_glob: Some("*.ts".into()),
             exclude_glob: None,
+            whole_word: false,
         })
         .expect("replace");
 
@@ -790,6 +811,7 @@ mod tests {
             include_glob: None,
             exclude_glob: None,
             max_results: Some(20),
+            whole_word: false,
         })
         .expect("search");
         assert_eq!(hits.len(), 1, "Expected 1 match in src/main.ts, skipping inner dist/: {hits:?}");
@@ -806,6 +828,7 @@ mod tests {
             include_glob: None,
             exclude_glob: None,
             max_results: Some(20),
+            whole_word: false,
         })
         .expect("search2");
         assert!(!hits2.iter().any(|h| h.relative_path.ends_with("bin.dat")));
@@ -825,6 +848,7 @@ mod tests {
             include_glob: None,
             exclude_glob: None,
             max_results: Some(0),
+            whole_word: false,
         })
         .expect("zero limit");
         assert!(zero_hits.is_empty());
@@ -841,6 +865,7 @@ mod tests {
             case_sensitive: true,
             include_glob: Some("bomb.txt".into()),
             exclude_glob: None,
+            whole_word: false,
         });
         assert!(bomb_err.is_err(), "Expansion bomb exceeding 8 MiB must fail cleanly");
         assert_eq!(fs::read_to_string(&bomb_file).unwrap(), original_bomb);
@@ -858,6 +883,7 @@ mod tests {
                 include_glob: None,
                 exclude_glob: None,
                 max_results: Some(10),
+                whole_word: false,
             })
             .is_err(),
             "search_workspace must fail closed on protected credential dir"
@@ -883,6 +909,7 @@ mod tests {
             case_sensitive: true,
             include_glob: None,
             exclude_glob: None,
+            whole_word: false,
         })
         .expect("replace succeeds");
         assert_eq!(rep_res.files_modified, 1);
@@ -948,6 +975,50 @@ mod tests {
         let protected = abliterated_platform::protected_credential_dirs();
         assert!(write_file_atomic(&canon.join(".git"), "gitdir: /tmp/evil\n", &norm_root, &protected, None).is_err());
         assert!(write_file_atomic(&canon.join(".GIT:stream"), "evil", &norm_root, &protected, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whole_word_filters_substring_matches_in_search_and_replace() {
+        let dir = std::env::temp_dir().join(format!("abliterated-ww-search-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("auth.ts");
+        fs::write(&file, "const token = 1;\nconst tokenValue = 2;\nreturn token + my_token;\n").unwrap();
+
+        let root_str = dir.to_string_lossy().to_string();
+        let ww_hits = search_workspace(&SearchQuery {
+            root_path: root_str.clone(),
+            pattern: "token".into(),
+            is_regex: false,
+            case_sensitive: true,
+            max_results: Some(50),
+            include_glob: None,
+            exclude_glob: None,
+            whole_word: true,
+        })
+        .expect("whole word search");
+        assert_eq!(ww_hits.len(), 2, "expected lines 1 and 3 only: {ww_hits:?}");
+        assert_eq!(ww_hits[0].line_number, 1);
+        assert_eq!(ww_hits[1].line_number, 3);
+
+        let rep = replace_in_workspace(&ReplaceRequest {
+            root_path: root_str,
+            pattern: "token".into(),
+            replacement: "session".into(),
+            is_regex: false,
+            case_sensitive: true,
+            include_glob: None,
+            exclude_glob: None,
+            whole_word: true,
+        })
+        .expect("whole word replace");
+        assert_eq!(rep.files_modified, 1);
+        assert_eq!(rep.replacements, 2);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "const session = 1;\nconst tokenValue = 2;\nreturn session + my_token;\n"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

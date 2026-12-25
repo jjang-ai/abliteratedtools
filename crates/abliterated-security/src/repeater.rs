@@ -208,7 +208,7 @@ pub struct RepeaterResponse {
     pub via_proxy: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchTestRequest {
     pub method: String,
@@ -226,6 +226,14 @@ pub struct BatchTestRequest {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub use_proxy_pool: Option<bool>,
+    #[serde(default)]
+    pub follow_redirects: bool,
+    #[serde(default)]
+    pub preserve_raw_path: bool,
+    #[serde(default)]
+    pub http1_only: bool,
+    #[serde(default)]
+    pub ordered_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -380,6 +388,34 @@ pub async fn run_repeater_batch_with_control(
                 }
             }
         }
+        let mut expanded_ordered_headers: Vec<(String, String)> =
+            Vec::with_capacity(req.ordered_headers.len());
+        if !req.ordered_headers.is_empty() {
+            let mut ord_bytes = 0usize;
+            for (k, v) in &req.ordered_headers {
+                let rem_k = MAX_REPEATER_TOTAL_HEADER_BYTES.saturating_sub(ord_bytes);
+                let ek = match bounded_replace_marker(k, "§FUZZ§", &payload, rem_k) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
+                        break;
+                    }
+                };
+                let rem_v = MAX_REPEATER_TOTAL_HEADER_BYTES
+                    .saturating_sub(ord_bytes)
+                    .saturating_sub(ek.len());
+                match bounded_replace_marker(v, "§FUZZ§", &payload, rem_v) {
+                    Ok(ev) => {
+                        ord_bytes = ord_bytes.saturating_add(ek.len()).saturating_add(ev.len());
+                        expanded_ordered_headers.push((ek, ev));
+                    }
+                    Err(_) => {
+                        hdr_err = Some("Expanded headers exceed 64 KiB safety limit".to_string());
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(err) = hdr_err {
             rows.push(BatchResultRow {
                 payload: payload.chars().take(120).collect(),
@@ -450,18 +486,21 @@ pub async fn run_repeater_batch_with_control(
         let req_body_for_row = body.clone();
         let resp_opt = tokio::select! {
             _ = cancel_tok.cancelled() => None,
-            r = send_repeater_request_with_pool(RepeaterRequest {
+            r = send_repeater_request_with_redirects(RepeaterRequest {
                 method: req.method.clone(),
                 url: url.clone(),
                 headers,
+                ordered_headers: expanded_ordered_headers,
                 body,
                 enforce_scope: req.enforce_scope,
                 scope_rules: req.scope_rules.clone(),
                 mandatory_scope_attestation: req.mandatory_scope_attestation,
                 insecure_tls: req.insecure_tls,
                 timeout_secs: req.timeout_secs,
+                preserve_raw_path: req.preserve_raw_path,
+                http1_only: req.http1_only,
                 ..Default::default()
-            }, use_pool) => Some(r),
+            }, use_pool, req.follow_redirects) => Some(r),
         };
         let Some(resp) = resp_opt else {
             rows.push(BatchResultRow {
@@ -1869,6 +1908,7 @@ mod tests {
             insecure_tls: false,
             timeout_secs: None,
             use_proxy_pool: None,
+            ..Default::default()
         })
         .await;
         assert_eq!(oversized_batch.len(), 1);
@@ -1887,6 +1927,7 @@ mod tests {
             insecure_tls: false,
             timeout_secs: None,
             use_proxy_pool: None,
+            ..Default::default()
         })
         .await;
         assert_eq!(url_bomb.len(), 1);
@@ -1906,6 +1947,7 @@ mod tests {
             insecure_tls: false,
             timeout_secs: None,
             use_proxy_pool: None,
+            ..Default::default()
         })
         .await;
         assert_eq!(hdr_bomb.len(), 1);
@@ -1923,6 +1965,7 @@ mod tests {
             insecure_tls: false,
             timeout_secs: None,
             use_proxy_pool: None,
+            ..Default::default()
         })
         .await;
         assert_eq!(body_bomb.len(), 1);
@@ -1941,6 +1984,7 @@ mod tests {
             insecure_tls: false,
             timeout_secs: None,
             use_proxy_pool: None,
+            ..Default::default()
         })
         .await;
         assert_eq!(scope_echo.len(), 1);
@@ -1964,6 +2008,7 @@ mod tests {
                 insecure_tls: false,
                 timeout_secs: None,
                 use_proxy_pool: None,
+                ..Default::default()
             },
             Some(cancelled_tok),
             None,

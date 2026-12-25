@@ -809,7 +809,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             dispatchWorkbenchMenuAction("agent:new-thread");
             return;
           case "stopAgentRun":
-            useWorkbenchStore.getState().stopActiveRun();
+            dispatchWorkbenchMenuAction("agent:stop");
             return;
           case "toggleLocalProxy":
             useWorkbenchStore.getState().toggleProxyRunning();
@@ -1091,6 +1091,19 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       if (!activeEditorTab) {
         pushToast("info", "Open an editor file to run buffer transforms");
         announce("No active editor file to transform");
+        return;
+      }
+      const curSt = useWorkbenchStore.getState();
+      if (
+        activeEditorTab.filePath &&
+        curSt.mountedFolders.some(
+          (m) =>
+            !m.writable &&
+            (pathsEqualCrossPlatform(activeEditorTab.filePath!, m.path) ||
+              activeEditorTab.filePath!.replace(/\\/g, "/").toLowerCase().startsWith(`${m.path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`))
+        )
+      ) {
+        pushToast("warning", "Cannot transform a file inside a Read-Only mount — switch mount to Read-Write first.");
         return;
       }
       const res = transform(activeEditorTab.content ?? "");
@@ -2010,21 +2023,168 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
       ...PROVIDER_PRESETS.map((preset) => ({
         id: `cmd:provider-${preset.id}`,
         group: "Agent",
-        label: `Agent: Switch Provider to ${preset.name}${preset.id === "lyber" ? " (Default)" : ""}`,
+        label: `Agent: Switch Provider to ${preset.name}${preset.id === (settings.defaultProvider ?? "lyber") ? " (Default)" : ""}`,
         detail: activeThreadProvider === preset.id ? `${preset.wireFormat} (Active)` : preset.wireFormat,
         run: () => {
           const discovered = (remoteModelsByProvider[preset.id] ?? []).filter((m) => m.ready);
-          const preferred = discovered[0];
+          const rememberedId = settings.defaultModelByProvider?.[preset.id];
+          const preferred =
+            (rememberedId ? discovered.find((m) => m.id === rememberedId) : undefined) ?? discovered[0];
           updateActiveAgentConfig({
             provider: preset.id,
             wireFormat: preferred?.recommendedWireFormat ?? preset.wireFormat,
-            modelId: preferred?.id ?? "",
-            customModelOverride: "",
+            modelId: preferred?.id ?? rememberedId ?? "",
+            customModelOverride: !preferred && rememberedId ? rememberedId : "",
           });
           useWorkbenchStore.getState().focusAgentStage();
           announce(`Switched active provider to ${preset.name}`);
         },
       })),
+      {
+        id: "cmd:proxy-intercept-toggle",
+        group: "Security",
+        label: "Proxy: Arm / Disarm Live Breakpoint Intercept",
+        detail: "MITM Queue",
+        run: () => {
+          useWorkbenchStore.getState().toggleProxyIntercepting();
+        },
+      },
+      {
+        id: "cmd:proxy-launch-browser",
+        group: "Security",
+        label: "Proxy: Launch Isolated Lab Browser through Local Proxy",
+        detail: "Chromium CDP",
+        run: () => {
+          const st = useWorkbenchStore.getState();
+          void ipc
+            .launchLabBrowser(st.settings.proxyHost, st.settings.proxyPort)
+            .then((res) => {
+              if (res.ok) pushToast("success", `Launched ${res.browserName} routed via ${res.proxyUrl}`);
+              else pushToast("error", res.error || "Failed launching lab browser");
+            })
+            .catch((e) => pushToast("error", `Lab browser error: ${String(e)}`));
+        },
+      },
+      {
+        id: "cmd:web3-static-scan",
+        group: "Security",
+        label: "Web3: Run Static Multi-Chain Security Scan (EVM/Solana/Move/Cairo/CosmWasm)",
+        detail: "abliterated-web3",
+        run: () => {
+          void useWorkbenchStore
+            .getState()
+            .runWeb3SecurityScanInStore({ family: "all" })
+            .then((diags) => {
+              pushToast(diags.length > 0 ? "info" : "success", `Web3 static scan finished: ${diags.length} findings`);
+            });
+        },
+      },
+      {
+        id: "cmd:mount-external-folder",
+        group: "Workspace",
+        label: "Workspace: Mount External Folder…",
+        detail: "Read-Only / Read-Write",
+        run: () => {
+          void useWorkbenchStore.getState().mountExternalFolder();
+        },
+      },
+      {
+        id: "cmd:close-all-tabs",
+        group: "Workbench",
+        label: "Tabs: Close All Unpinned Tabs",
+        detail: "Editor",
+        run: () => {
+          useWorkbenchStore.getState().closeAllTabs();
+        },
+      },
+      {
+        id: "cmd:clear-intent-graph",
+        group: "Agent",
+        label: "Graph: Clear Exploration & Intent Graph",
+        detail: "Dual-Graph",
+        run: () => {
+          useWorkbenchStore.getState().clearIntentGraph();
+          pushToast("info", "Cleared Exploration & Intent Graph");
+        },
+      },
+      {
+        id: "cmd:git-fetch",
+        group: "Git",
+        label: "Git: Fetch Remotes (--prune)",
+        detail: "Source Control",
+        run: () => {
+          if (!workspaceRoot) return;
+          void ipc
+            .gitFetchRemotes(workspaceRoot)
+            .then(() => {
+              void useWorkbenchStore.getState().refreshGitSummary();
+              pushToast("success", "Fetched Git remotes");
+            })
+            .catch((e) => pushToast("error", `Git fetch failed: ${String(e)}`));
+        },
+      },
+      {
+        id: "cmd:git-pull",
+        group: "Git",
+        label: "Git: Pull Remote Changes (--ff-only)",
+        detail: "Source Control",
+        run: () => {
+          if (!workspaceRoot) return;
+          void ipc
+            .gitPullChanges(workspaceRoot)
+            .then(() => {
+              void useWorkbenchStore.getState().refreshGitSummary();
+              useWorkbenchStore.getState().bumpExplorerRefresh();
+              pushToast("success", "Pulled latest changes");
+            })
+            .catch((e) => pushToast("error", `Git pull failed: ${String(e)}`));
+        },
+      },
+      {
+        id: "cmd:git-push",
+        group: "Git",
+        label: "Git: Push Current Branch to Remote",
+        detail: "Source Control",
+        run: () => {
+          if (!workspaceRoot) return;
+          void ipc
+            .gitPushChanges(workspaceRoot, false)
+            .then(() => {
+              void useWorkbenchStore.getState().refreshGitSummary();
+              pushToast("success", "Pushed branch to remote");
+            })
+            .catch((e) => pushToast("error", `Git push failed: ${String(e)}`));
+        },
+      },
+      {
+        id: "cmd:git-init",
+        group: "Git",
+        label: "Git: Initialize Repository in Active Workspace",
+        detail: "Source Control",
+        run: () => {
+          if (!workspaceRoot) return;
+          void ipc
+            .gitInitRepo(workspaceRoot)
+            .then(() => {
+              void useWorkbenchStore.getState().refreshGitSummary();
+              pushToast("success", "Initialized Git repository");
+            })
+            .catch((e) => pushToast("error", `Git init failed: ${String(e)}`));
+        },
+      },
+      {
+        id: "cmd:open-github-repo",
+        group: "About",
+        label: "Visit GitHub Repository (jjang-ai/abliteratedtools)",
+        detail: "GitHub",
+        restoreFocus: true,
+        run: () => {
+          ipc
+            .openExternalUrl("https://github.com/jjang-ai/abliteratedtools")
+            .then(() => announce("Opened GitHub repository"))
+            .catch((err) => pushToast("error", `Failed opening link: ${String(err)}`));
+        },
+      },
       {
         id: "cmd:ops-sweep-temp",
         group: "Operations",
@@ -2682,12 +2842,12 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
 
     if (paletteMode === "command") {
       const cmdQ = trimmedStart.slice(1).trim();
-      if (!cmdQ) return promoteRecentCommands(commands).slice(0, 32);
+      if (!cmdQ) return promoteRecentCommands(commands);
       return commands
         .map((c) => ({ item: c, score: fuzzyScore(cmdQ, `${c.label} ${c.group}`) }))
         .filter((x): x is { item: PaletteItem; score: number } => x.score !== null)
         .sort((a, b) => b.score - a.score)
-        .slice(0, 32)
+        .slice(0, 64)
         .map((x) => x.item);
     }
 

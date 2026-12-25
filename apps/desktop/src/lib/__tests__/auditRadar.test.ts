@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import type { SearchMatch } from "@abliterated/contracts";
 import {
   AUDIT_RADAR_CATEGORIES,
+  AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB,
   MAX_AUDIT_RADAR_ITEMS,
   auditItemFingerprint,
   buildAuditRadarItems,
@@ -219,4 +220,19 @@ test("bounded long-path fingerprints, anti-starvation cap, LRU workspace evictio
   }
   assert.equal(loadWorkspaceAuditReviews("/ws/project-55", lruStore)["entrypoints|a.ts|fn_55"], "reviewed");
   assert.equal(loadWorkspaceAuditReviews("/ws/project-1", lruStore)["entrypoints|a.ts|fn_1"], undefined);
+});
+
+test("AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB excludes Foundry tests/libs and Web3 pattern covers Move, Cairo, and CosmWasm", () => {
+  assert.ok(AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB.includes("**/*.t.sol"));
+  assert.ok(AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB.includes("**/*.s.sol"));
+  assert.ok(AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB.includes("**/lib/**"));
+
+  const web3Spec = AUDIT_RADAR_CATEGORIES.find((c) => c.id === "web3-evm-econ");
+  assert.ok(web3Spec);
+  const re = new RegExp(web3Spec.pattern);
+  assert.ok(re.test("public entry fun withdraw(account: &signer)"));
+  assert.ok(re.test("transfer::public_transfer(coin, recipient)"));
+  assert.ok(re.test("#[l1_handler]\nfn handle_deposit()"));
+  assert.ok(re.test("replace_class_syscall(new_class_hash)"));
+  assert.ok(re.test("CosmosMsg::Wasm(WasmMsg::Execute { contract_addr })"));
 });

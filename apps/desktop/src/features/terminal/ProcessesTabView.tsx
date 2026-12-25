@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   AtSign,
   Copy,
+  ExternalLink,
   Globe,
   Play,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
 import type { BgProcessInfo, BgProcessLogPayload } from "@abliterated/contracts";
 import { ContextMenu, type ContextMenuItem } from "@/components/ui/ContextMenu";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
+import { extractUniqueOutputFileLinks } from "@/lib/terminalFileLinks";
 import { ipc } from "@/lib/ipc";
 import { isImeComposing } from "@/lib/ime";
 import {
@@ -105,6 +107,9 @@ export const ProcessesTabView: React.FC = () => {
 
   const [cmdInput, setCmdInput] = useState("");
   const [labelInput, setLabelInput] = useState("");
+  const [selectedCwd, setSelectedCwd] = useState("");
+  const [allWorkspaces, setAllWorkspaces] = useState(false);
+  const [globalBgList, setGlobalBgList] = useState<BgProcessInfo[] | null>(null);
   const [logFilter, setLogFilter] = useState("");
   const [stdinInput, setStdinInput] = useState("");
   const [autoFollow, setAutoFollow] = useState(true);
@@ -131,8 +136,27 @@ export const ProcessesTabView: React.FC = () => {
     };
   }, [refreshBgProcesses]);
 
+  useEffect(() => {
+    if (!allWorkspaces) {
+      setGlobalBgList(null);
+      return;
+    }
+    let cancelled = false;
+    ipc
+      .listBgProcesses(workspaceRoot || undefined, true)
+      .then((list) => {
+        if (!cancelled) setGlobalBgList(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [allWorkspaces, workspaceRoot, bgProcesses, bgLogRefreshNonce]);
+
+  const displayedProcesses = allWorkspaces && globalBgList ? globalBgList : bgProcesses;
+
   const selectedProc =
-    bgProcesses.find((p) => p.id === selectedBgProcessId) ?? bgProcesses[0] ?? null;
+    displayedProcesses.find((p) => p.id === selectedBgProcessId) ?? displayedProcesses[0] ?? null;
   const selectedId = selectedProc?.id ?? null;
   const selectedStatus = selectedProc?.status ?? null;
   const isVisiblePane =
@@ -208,6 +232,7 @@ export const ProcessesTabView: React.FC = () => {
     try {
       const created = await startBgProcess(trimmed, {
         label: labelInput.trim() || undefined,
+        cwd: selectedCwd || undefined,
       });
       if (created && mountedRef.current) {
         setCmdInput("");
@@ -428,6 +453,32 @@ export const ProcessesTabView: React.FC = () => {
           }}
           style={{ width: "calc(104px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0 }}
         />
+        {mountedFolders.length > 0 && (
+          <select
+            className="field-input mono"
+            aria-label="Working directory for background process"
+            value={selectedCwd}
+            onChange={(e) => setSelectedCwd(e.target.value)}
+            style={{ width: "calc(120px * var(--ui-zoom, 1))", maxWidth: "100%", flexShrink: 0, fontSize: "var(--fs-2xs)" }}
+          >
+            <option value="">Workspace Root</option>
+            {mountedFolders.map((m) => (
+              <option key={m.path} value={m.path}>
+                Mount: {pathBasename(m.path) || m.path}
+              </option>
+            ))}
+          </select>
+        )}
+        <button
+          type="button"
+          className={`code-action-btn ${allWorkspaces ? "gold" : ""}`}
+          aria-pressed={allWorkspaces}
+          title="Show background processes across all workspaces"
+          onClick={() => setAllWorkspaces((v) => !v)}
+          style={{ flexShrink: 0 }}
+        >
+          All Workspaces
+        </button>
         <button
           type="button"
           className="pill-btn gold"
@@ -476,13 +527,13 @@ export const ProcessesTabView: React.FC = () => {
           minHeight: 0,
           display: "grid",
           gridTemplateColumns:
-            bgProcesses.length > 0
+            displayedProcesses.length > 0
               ? "minmax(min(calc(200px * var(--ui-zoom, 1)), 45%), 36%) 1fr"
               : "1fr",
           overflow: "hidden",
         }}
       >
-        {bgProcesses.length === 0 ? (
+        {displayedProcesses.length === 0 ? (
           <div
             style={{
               padding: 18,
@@ -518,7 +569,7 @@ export const ProcessesTabView: React.FC = () => {
                 gap: 4,
               }}
             >
-              {bgProcesses.map((proc) => {
+              {displayedProcesses.map((proc) => {
                 const selected = selectedProc?.id === proc.id;
                 const isRunning = proc.status === "running";
                 const inCurrentWorkspace = isProcessInWorkspace(
@@ -628,15 +679,29 @@ export const ProcessesTabView: React.FC = () => {
                         <span>{proc.id}</span>
                         {proc.pid && <span>PID {proc.pid}</span>}
                         {proc.detectedPorts.map((port) => (
-                          <button
-                            key={port}
-                            type="button"
-                            className="code-action-btn gold"
-                            title={`Open http://127.0.0.1:${port}/ in HTTP Repeater`}
-                            onClick={() => openPortInRepeater(port)}
-                          >
-                            :{port}
-                          </button>
+                          <span key={port} style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                            <button
+                              type="button"
+                              className="code-action-btn gold"
+                              title={`Open http://127.0.0.1:${port}/ in HTTP Repeater`}
+                              onClick={() => openPortInRepeater(port)}
+                            >
+                              :{port}
+                            </button>
+                            <button
+                              type="button"
+                              className="code-action-btn"
+                              aria-label={`Open http://127.0.0.1:${port}/ in external browser`}
+                              title={`Open http://127.0.0.1:${port}/ in browser`}
+                              onClick={() => {
+                                void ipc.openUserConfirmedUrl(`http://127.0.0.1:${port}/`).catch((e) => {
+                                  pushToast("error", `Failed opening browser: ${String(e)}`);
+                                });
+                              }}
+                            >
+                              <ExternalLink size={9} aria-hidden="true" />
+                            </button>
+                          </span>
                         ))}
                       </div>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
@@ -764,6 +829,46 @@ export const ProcessesTabView: React.FC = () => {
                       Log read failed: {logError}
                     </div>
                   )}
+
+                  {logPayload?.output && workspaceRoot && (() => {
+                    const links = extractUniqueOutputFileLinks(logPayload.output, workspaceRoot, {
+                      maxLinks: 8,
+                      direction: "bottom-up",
+                      canonicalWorkspaceRoot,
+                      mountedFolders,
+                    });
+                    if (links.length === 0) return null;
+                    return (
+                      <div
+                        style={{
+                          padding: "3px 8px",
+                          borderBottom: "1px solid var(--border-hairline)",
+                          background: "var(--bg-void)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 4,
+                          flexWrap: "wrap",
+                          fontSize: "var(--fs-2xs)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <span className="eyebrow">Files:</span>
+                        {links.map((lnk) => (
+                          <button
+                            key={`${lnk.confinedPath}:${lnk.line}`}
+                            type="button"
+                            className="code-action-btn mono"
+                            title={`Open ${lnk.displayLabel}`}
+                            onClick={() =>
+                              void useWorkbenchStore.getState().openFileAtLine(lnk.confinedPath, lnk.line, lnk.column)
+                            }
+                          >
+                            {lnk.displayLabel}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
 
                   <pre
                     ref={logPreRef}

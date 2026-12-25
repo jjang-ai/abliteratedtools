@@ -69,8 +69,136 @@ pub fn run_transform(operation: &str, input: &str) -> DecodeResult {
             ok(operation, hex::encode(hasher.finalize()))
         }
         "jwt_decode" => decode_jwt(input),
+        "html_encode" => ok(
+            operation,
+            input
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#x27;"),
+        ),
+        "html_decode" => ok(operation, decode_html_entities(input)),
+        "unicode_escape" => {
+            let mut out = String::with_capacity(input.len() * 2);
+            for ch in input.chars() {
+                let cp = ch as u32;
+                if !(0x20..=0x7e).contains(&cp) {
+                    if cp <= 0xffff {
+                        let _ = write!(&mut out, "\\u{cp:04x}");
+                    } else {
+                        let adj = cp - 0x10000;
+                        let hi = 0xd800 + (adj >> 10);
+                        let lo = 0xdc00 + (adj & 0x3ff);
+                        let _ = write!(&mut out, "\\u{hi:04x}\\u{lo:04x}");
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            ok(operation, out)
+        }
+        "unicode_unescape" => ok(operation, unescape_unicode_sequences(input)),
         _ => err(operation, format!("Unsupported operation: {operation}")),
     }
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i > 0 && i <= 12) {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                "nbsp" => Some("\u{00a0}".to_string()),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(d) = decoded {
+                out.push_str(&d);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn unescape_unicode_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 2 < chars.len() && (chars[i + 1] == 'u' || chars[i + 1] == 'U') {
+            // Support ES6/Rust braced escapes like `\u{1F680}`
+            if chars[i + 2] == '{' {
+                if let Some(rel_close) = chars[i + 3..].iter().take(7).position(|&c| c == '}') {
+                    if (1..=6).contains(&rel_close) {
+                        let hex_s: String = chars[i + 3..i + 3 + rel_close].iter().collect();
+                        if let Ok(cp) = u32::from_str_radix(&hex_s, 16) {
+                            if let Some(c) = char::from_u32(cp) {
+                                out.push(c);
+                                i += 4 + rel_close;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if i + 5 < chars.len() {
+                let hex_s: String = chars[i + 2..i + 6].iter().collect();
+                if let Ok(code) = u16::from_str_radix(&hex_s, 16) {
+                    if (0xd800..=0xdbff).contains(&code)
+                        && i + 11 < chars.len()
+                        && chars[i + 6] == '\\'
+                        && (chars[i + 7] == 'u' || chars[i + 7] == 'U')
+                    {
+                        let lo_s: String = chars[i + 8..i + 12].iter().collect();
+                        if let Ok(lo) = u16::from_str_radix(&lo_s, 16) {
+                            if (0xdc00..=0xdfff).contains(&lo) {
+                                let cp = 0x10000
+                                    + (((code as u32) - 0xd800) << 10)
+                                    + ((lo as u32) - 0xdc00);
+                                if let Some(c) = char::from_u32(cp) {
+                                    out.push(c);
+                                    i += 12;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(c) = char::from_u32(code as u32) {
+                        out.push(c);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 const MAX_DECODER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -434,5 +562,33 @@ mod tests {
             "JWT output must stay within 4 MiB cap (got {} bytes)",
             bounded.output.len()
         );
+    }
+
+    #[test]
+    fn roundtrips_html_entities_and_unicode_escapes() {
+        let raw_html = r#"<script>alert("x&y'z")</script>"#;
+        let enc_html = run_transform("html_encode", raw_html);
+        assert!(enc_html.ok);
+        assert_eq!(
+            enc_html.output,
+            "&lt;script&gt;alert(&quot;x&amp;y&#x27;z&quot;)&lt;/script&gt;"
+        );
+        let dec_html = run_transform("html_decode", &enc_html.output);
+        assert!(dec_html.ok);
+        assert_eq!(dec_html.output, raw_html);
+        let numeric_html = run_transform("html_decode", "&#x3C;img&#62;&apos;&nbsp;ok");
+        assert!(numeric_html.ok);
+        assert_eq!(numeric_html.output, "<img>'\u{00a0}ok");
+
+        let raw_uni = "Hi naïve 🚀";
+        let enc_uni = run_transform("unicode_escape", raw_uni);
+        assert!(enc_uni.ok);
+        assert!(enc_uni.output.contains(r"\u00ef"));
+        let dec_uni = run_transform("unicode_unescape", &enc_uni.output);
+        assert!(dec_uni.ok);
+        assert_eq!(dec_uni.output, raw_uni);
+        let brace_uni = run_transform("unicode_unescape", r"A\u0042\u{1F680}C");
+        assert!(brace_uni.ok);
+        assert_eq!(brace_uni.output, "AB🚀C");
     }
 }

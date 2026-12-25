@@ -48,6 +48,12 @@ export interface RepeaterTabItem {
   headersText: string;
   body: string;
   response: RepeaterResponse | null;
+  previousResponse?: RepeaterResponse | null;
+  enforceScope?: boolean;
+  followRedirects?: boolean;
+  preserveRawPath?: boolean;
+  http1Only?: boolean;
+  lastCapturedHttpId?: string | null;
 }
 import {
   joinPath,
@@ -281,12 +287,40 @@ const HIDDEN_WORKSPACES_KEY = "abliterated.tools:hidden-workspaces:v1";
 const LAST_ACTIVE_WORKSPACE_KEY = "abliterated.tools:last-active-workspace:v1";
 const WORKSPACE_UI_STATE_KEY = "abliterated.tools:workspace-ui:v1";
 
+interface PersistedOpenTabRef {
+  id: string;
+  kind: WorkbenchTab["kind"];
+  title: string;
+  subtitle?: string;
+  filePath?: string;
+  pinned?: boolean;
+}
+
+interface PersistedRepeaterTabRef {
+  id: string;
+  label: string;
+  method: string;
+  url: string;
+  headersText: string;
+  body: string;
+  enforceScope?: boolean;
+  followRedirects?: boolean;
+  preserveRawPath?: boolean;
+  http1Only?: boolean;
+}
+
 interface WorkspaceUiMemory {
   activeThreadId?: string;
   activeView?: ActivityViewId;
   activeBottomTab?: BottomTabId;
   harnessInspectorTab?: HarnessInspectorTabId;
   attachedChipsByThread?: Record<string, ContextChip[]>;
+  openTabRefs?: PersistedOpenTabRef[];
+  activeTabId?: string | null;
+  splitTabId?: string | null;
+  repeaterTabs?: PersistedRepeaterTabRef[];
+  activeRepeaterTabId?: string;
+  sharedHttpqlFilter?: string;
 }
 
 function loadWorkspaceUiMemoryMap(): Record<string, WorkspaceUiMemory> {
@@ -484,16 +518,56 @@ function compactChipsForUiMemory(
 function persistCurrentWorkspaceUiSnapshot(
   s: Pick<
     WorkbenchState,
-    "workspaceRoot" | "activeThreadId" | "activeView" | "activeBottomTab" | "harnessInspectorTab" | "attachedChipsByThread"
+    | "workspaceRoot"
+    | "activeThreadId"
+    | "activeView"
+    | "activeBottomTab"
+    | "harnessInspectorTab"
+    | "attachedChipsByThread"
+    | "openTabs"
+    | "activeTabId"
+    | "splitTabId"
+    | "repeaterTabs"
+    | "activeRepeaterTabId"
+    | "sharedHttpqlFilter"
   >
 ) {
   if (!s.workspaceRoot) return;
+  const openTabRefs: PersistedOpenTabRef[] = s.openTabs
+    .filter((t) => t.kind === "editor" || t.kind === "graph" || t.kind === "repeater" || t.kind === "telemetry")
+    .slice(0, 24)
+    .map((t) => ({
+      id: t.id,
+      kind: t.kind,
+      title: t.title,
+      ...(t.subtitle ? { subtitle: t.subtitle } : {}),
+      ...(t.filePath ? { filePath: t.filePath } : {}),
+      ...(t.pinned ? { pinned: true } : {}),
+    }));
+  const repeaterTabs: PersistedRepeaterTabRef[] = (s.repeaterTabs ?? []).slice(0, 12).map((rt) => ({
+    id: rt.id,
+    label: rt.label,
+    method: rt.method,
+    url: rt.url.slice(0, 2048),
+    headersText: rt.headersText.slice(0, 4096),
+    body: rt.body.slice(0, 8192),
+    ...(rt.enforceScope !== undefined ? { enforceScope: rt.enforceScope } : {}),
+    ...(rt.followRedirects !== undefined ? { followRedirects: rt.followRedirects } : {}),
+    ...(rt.preserveRawPath !== undefined ? { preserveRawPath: rt.preserveRawPath } : {}),
+    ...(rt.http1Only !== undefined ? { http1Only: rt.http1Only } : {}),
+  }));
   saveWorkspaceUiState(s.workspaceRoot, {
     activeThreadId: s.activeThreadId,
     activeView: s.activeView,
     activeBottomTab: s.activeBottomTab,
     harnessInspectorTab: s.harnessInspectorTab,
     attachedChipsByThread: compactChipsForUiMemory(s.attachedChipsByThread),
+    openTabRefs,
+    activeTabId: s.activeTabId,
+    splitTabId: s.splitTabId,
+    repeaterTabs,
+    activeRepeaterTabId: s.activeRepeaterTabId,
+    sharedHttpqlFilter: s.sharedHttpqlFilter || undefined,
   });
 }
 
@@ -659,6 +733,7 @@ let confirmCloseInFlight = false;
 let confirmCloseCancelled = false;
 let checkpointRedoInFlight = false;
 let fuzzBatchSeq = 0;
+let fuzzBatchCancelRequested = false;
 let turnCheckpointsRefreshSeq = 0;
 const pendingDismissTurnCheckpoints = new Map<string, number>();
 
@@ -1030,6 +1105,7 @@ function pickPreferredReadyModel(
 export interface QueuedPromptItem {
   id: string;
   text: string;
+  chips?: ContextChip[];
 }
 
 function clearThreadPromptQueue(
@@ -1051,14 +1127,35 @@ function clearThreadPromptQueue(
   return { rescued, queuedPromptsByThread: nextQueued, queuedPromptItemsByThread: nextItems };
 }
 
-function notifyDesktopIfUnfocused(enabled: boolean | undefined, title: string, body: string): void {
+function notifyDesktopIfUnfocused(
+  enabled: boolean | undefined,
+  title: string,
+  body: string,
+  onClick?: () => void
+): void {
   if (enabled === false || typeof window === "undefined" || typeof document === "undefined") return;
   if (!document.hidden && document.hasFocus()) return;
   if (typeof Notification === "undefined") return;
   try {
-    // Only dispatch if permission was already granted via an explicit user gesture in Settings.
+    // Only dispatch if permission was already granted via an explicit user gesture.
     if (Notification.permission === "granted") {
-      new Notification(title, { body: body.slice(0, 180) });
+      const n = new Notification(title, { body: body.slice(0, 180) });
+      n.onclick = () => {
+        try {
+          window.focus();
+          if (isTauriRuntime()) {
+            void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
+              const win = getCurrentWindow();
+              void win.unminimize().catch(() => {});
+              void win.show().catch(() => {});
+              void win.setFocus().catch(() => {});
+            });
+          }
+          onClick?.();
+        } catch {
+          // ignore focus errors
+        }
+      };
     }
   } catch {
     // ignore unsupported webview notification APIs
@@ -1905,7 +2002,7 @@ export interface WorkbenchState {
   newFilePromptOpen: boolean;
   closedTabsHistory: Array<{ filePath: string; title: string }>;
   pendingCloseConfirm: {
-    mode: "single" | "others" | "to-right" | "switch-workspace" | "quit-app";
+    mode: "single" | "others" | "to-right" | "all" | "switch-workspace" | "quit-app";
     tabIds: string[];
     keepId?: string;
     targetWorkspaceRoot?: string;
@@ -1994,8 +2091,16 @@ export interface WorkbenchState {
   scopeRules: ScopeRule[];
   findings: FindingItem[];
   sastDiagnostics: SastDiagnostic[];
+  sastLastScannedAt: number | null;
   scannerRows: ScannerFindingRow[];
   httpRecords: HttpRecord[];
+  selectedHttpRecordId: string | null;
+  setSelectedHttpRecordId: (id: string | null) => void;
+  removeHttpRecord: (id: string) => void;
+  sharedHttpqlFilter: string;
+  setSharedHttpqlFilter: (query: string) => void;
+  pendingToolRunsFilter: string | null;
+  setPendingToolRunsFilter: (toolName: string | null) => void;
   interceptQueue: InterceptedRequest[];
   compareBaseHttpId: string | null;
   intentNodes: IntentNode[];
@@ -2109,7 +2214,14 @@ export interface WorkbenchState {
   fuzzResults: FuzzResultRow[];
   fuzzStatusMsg: string | null;
   setFuzzPayloadsText: (text: string) => void;
-  runFuzzBatchInStore: (opts?: { enforceScope?: boolean; insecureTls?: boolean }) => Promise<FuzzResultRow[]>;
+  runFuzzBatchInStore: (opts?: {
+    enforceScope?: boolean;
+    insecureTls?: boolean;
+    followRedirects?: boolean;
+    preserveRawPath?: boolean;
+    http1Only?: boolean;
+    orderedHeaders?: Array<[string, string]>;
+  }) => Promise<FuzzResultRow[]>;
   cancelFuzzBatchInStore: () => Promise<void>;
   clearFuzzResults: () => void;
   decoderInput: string;
@@ -2262,6 +2374,7 @@ export interface WorkbenchState {
   openSpecialTab: (kind: WorkbenchTab["kind"], id: string, title: string, extra?: Partial<WorkbenchTab>) => void;
   closeTab: (id: string) => void;
   closeOtherTabs: (keepId: string) => void;
+  closeAllTabs: () => void;
   closeTabsToRight: (anchorId: string) => void;
   closeSavedTabs: () => void;
   requestCloseTab: (id: string) => void;
@@ -2370,7 +2483,7 @@ export interface WorkbenchState {
   stopAllRuns: () => void;
   steerActiveAgentRun: (note: string, threadId?: string) => Promise<boolean>;
   setQueuedPrompt: (threadId: string, prompt: string) => void;
-  enqueueThreadPrompt: (threadId: string, prompt: string) => boolean;
+  enqueueThreadPrompt: (threadId: string, prompt: string, chips?: ContextChip[]) => boolean;
   removeQueuedThreadPrompt: (threadId: string, itemId: string) => void;
   clearQueuedPrompt: (threadId: string) => void;
   launchAgentSwarm: (opts: {
@@ -2395,7 +2508,7 @@ export interface WorkbenchState {
   resolveToolApproval: (
     approvalId: string,
     approved: boolean,
-    opts?: { silentIfAlreadyResolved?: boolean; feedback?: string }
+    opts?: { silentIfAlreadyResolved?: boolean; feedback?: string; alwaysAllowTool?: boolean }
   ) => void;
   handleAgentStreamEvent: (ev: AgentStreamEvent) => void;
   setProviderBaseUrl: (providerId: string, baseUrl: string) => void;
@@ -2415,7 +2528,7 @@ export interface WorkbenchState {
   openCheckpointDiff: (checkpointId: string) => Promise<void>;
   revertCheckpointById: (
     checkpointId: string,
-    opts?: { silent?: boolean; allowDuringBatch?: boolean }
+    opts?: { silent?: boolean; allowConfirmPrompt?: boolean; allowDuringBatch?: boolean }
   ) => Promise<{ ok: boolean; error?: string; stale?: boolean }>;
   reapplyCheckpointById: (
     checkpointId: string,
@@ -2479,8 +2592,15 @@ export interface WorkbenchState {
   toggleProxyRunning: () => void;
   toggleProxyIntercepting: () => void;
   toggleProxyMitm: () => void;
-  loadIntoRepeater: (rec: HttpRecord) => void;
-  setRepeaterDraft: (patch: Partial<WorkbenchState["repeaterDraft"]>) => void;
+  loadIntoRepeater: (rec: HttpRecord, opts?: { newTab?: boolean }) => void;
+  setRepeaterDraft: (
+    patch: Partial<
+      Pick<
+        RepeaterTabItem,
+        "method" | "url" | "headersText" | "body" | "followRedirects" | "preserveRawPath" | "http1Only"
+      >
+    >
+  ) => void;
   selectRepeaterTab: (id: string) => void;
   addRepeaterTab: () => void;
   closeRepeaterTab: (id: string) => void;
@@ -2981,8 +3101,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   scopeRules: [],
   findings: [],
   sastDiagnostics: [],
+  sastLastScannedAt: null,
   scannerRows: [],
   httpRecords: [],
+  selectedHttpRecordId: null,
+  sharedHttpqlFilter: "",
+  pendingToolRunsFilter: null,
   interceptQueue: [],
   compareBaseHttpId: null,
   intentNodes: [],
@@ -3850,7 +3974,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         activeRunCount > 0 ||
         heldInterceptCount > 0 ||
         activeScannerCount > 0 ||
-        fuzzRunning
+        fuzzRunning ||
+        runningBgCount > 0
       ) {
         set((s) => ({
           ...(dirtyEditors.length > 0 ? { activeTabId: dirtyEditors[0].id } : {}),
@@ -3874,14 +3999,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
     }
     if (prev && !sameWorkspace) {
-      const prevSt = get();
-      saveWorkspaceUiState(prev, {
-        activeThreadId: prevSt.activeThreadId,
-        activeView: prevSt.activeView,
-        activeBottomTab: prevSt.activeBottomTab,
-        harnessInspectorTab: prevSt.harnessInspectorTab,
-        attachedChipsByThread: compactChipsForUiMemory(prevSt.attachedChipsByThread),
-      });
+      persistCurrentWorkspaceUiSnapshot(get());
     }
     const openEpoch = ++workspaceLifecycleSeq;
     let resolvedCanonicalRoot: string | null = null;
@@ -4026,6 +4144,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         scopeRules: [],
         findings: [],
         sastDiagnostics: [],
+        sastLastScannedAt: null,
         scannerRows: [],
         sbomInventory: null,
         auditRadarBatches: [],
@@ -4036,6 +4155,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         intentNodes: [],
         compareBaseHttpId: null,
         httpRecords: [],
+        selectedHttpRecordId: null,
+        sharedHttpqlFilter: "",
+        pendingToolRunsFilter: null,
         interceptQueue: [],
         auditLogs: [],
         threads: [freshThread],
@@ -4178,10 +4300,46 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           }
         }
         const finalTid = restoreTid ?? s.activeThreadId;
+        const restoredRepeaterTabs: RepeaterTabItem[] | null =
+          Array.isArray(savedUi.repeaterTabs) && savedUi.repeaterTabs.length > 0
+            ? savedUi.repeaterTabs.slice(0, 12).map((rt, idx) => ({
+                id: rt.id || `rep-${idx + 1}`,
+                label: rt.label || `Req #${idx + 1}`,
+                method: rt.method || "GET",
+                url: rt.url || "",
+                headersText: rt.headersText || "",
+                body: rt.body || "",
+                response: null,
+                ...(rt.enforceScope !== undefined ? { enforceScope: rt.enforceScope } : {}),
+                ...(rt.followRedirects !== undefined ? { followRedirects: rt.followRedirects } : {}),
+                ...(rt.preserveRawPath !== undefined ? { preserveRawPath: rt.preserveRawPath } : {}),
+                ...(rt.http1Only !== undefined ? { http1Only: rt.http1Only } : {}),
+              }))
+            : null;
+        const activeRep =
+          restoredRepeaterTabs?.find((rt) => rt.id === savedUi.activeRepeaterTabId) ??
+          restoredRepeaterTabs?.[0] ??
+          null;
         return {
           ...(savedUi.activeView ? { activeView: savedUi.activeView } : {}),
           ...(savedUi.activeBottomTab ? { activeBottomTab: savedUi.activeBottomTab } : {}),
           ...(savedUi.harnessInspectorTab ? { harnessInspectorTab: savedUi.harnessInspectorTab } : {}),
+          ...(typeof savedUi.sharedHttpqlFilter === "string"
+            ? { sharedHttpqlFilter: savedUi.sharedHttpqlFilter }
+            : {}),
+          ...(restoredRepeaterTabs && activeRep
+            ? {
+                repeaterTabs: restoredRepeaterTabs,
+                activeRepeaterTabId: activeRep.id,
+                repeaterNextSeq: restoredRepeaterTabs.length + 1,
+                repeaterDraft: {
+                  method: activeRep.method,
+                  url: activeRep.url,
+                  headersText: activeRep.headersText,
+                  body: activeRep.body,
+                },
+              }
+            : {}),
           attachedChipsByThread: restoredChipsMap,
           attachedChips: restoredChipsMap[finalTid] ?? [],
           ...(restoreTid
@@ -4197,6 +4355,49 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             : {}),
         };
       });
+      // Re-open persisted editor/special tabs + pinned & split layout asynchronously without blocking hydration
+      if (Array.isArray(savedUi.openTabRefs) && savedUi.openTabRefs.length > 0) {
+        const refs = savedUi.openTabRefs.slice(0, 16);
+        const savedActId = savedUi.activeTabId ?? null;
+        const savedSplId = savedUi.splitTabId ?? null;
+        void (async () => {
+          for (const ref of refs) {
+            if (workspaceLifecycleSeq !== openEpoch || get().workspaceRoot !== root) return;
+            if (ref.kind === "editor" && ref.filePath) {
+              try {
+                const text = await ipc.readFileText(ref.filePath);
+                if (workspaceLifecycleSeq !== openEpoch || get().workspaceRoot !== root) return;
+                get().openFileTab(ref.filePath, text, { skipNavHistory: true });
+                if (ref.pinned) {
+                  const found = get().openTabs.find(
+                    (t) => t.kind === "editor" && t.filePath && pathsEqualCrossPlatform(t.filePath, ref.filePath!)
+                  );
+                  if (found && !found.pinned) get().togglePinTab(found.id);
+                }
+              } catch {
+                // File was deleted on disk — gracefully skip
+              }
+            } else if (ref.kind === "telemetry") {
+              get().openSpecialTab("telemetry", ref.id, ref.title, {
+                subtitle: ref.subtitle,
+                pinned: ref.pinned,
+              });
+            }
+          }
+          if (workspaceLifecycleSeq !== openEpoch || get().workspaceRoot !== root) return;
+          set((s) => {
+            const ids = new Set(s.openTabs.map((t) => t.id));
+            const nextAct = savedActId && ids.has(savedActId) ? savedActId : s.activeTabId;
+            const nextSpl =
+              savedSplId && savedSplId !== nextAct && ids.has(savedSplId) ? savedSplId : s.splitTabId;
+            return {
+              activeTabId: nextAct,
+              splitTabId: nextSpl,
+              focusedEditorPane: nextSpl ? s.focusedEditorPane : ("primary" as const),
+            };
+          });
+        })();
+      }
     }
     if (opts?.createNewThread) {
       const curAfter = get();
@@ -4796,7 +4997,34 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     return false;
   },
 
+  setSelectedHttpRecordId: (selectedHttpRecordId) => set({ selectedHttpRecordId }),
+
+  setSharedHttpqlFilter: (sharedHttpqlFilter) => {
+    set({ sharedHttpqlFilter });
+    persistCurrentWorkspaceUiSnapshot(get());
+  },
+
+  setPendingToolRunsFilter: (pendingToolRunsFilter) => set({ pendingToolRunsFilter }),
+
+  removeHttpRecord: (id) => {
+    set((s) => {
+      const remaining = s.httpRecords.filter((r) => r.id !== id);
+      const nextSelected =
+        s.selectedHttpRecordId === id ? (remaining[0]?.id ?? null) : s.selectedHttpRecordId;
+      return {
+        httpRecords: remaining,
+        selectedHttpRecordId: nextSelected,
+        compareBaseHttpId: s.compareBaseHttpId === id ? null : s.compareBaseHttpId,
+      };
+    });
+    void get().persistToSqlite();
+  },
+
   clearHttpRecords: () => {
+    const ws = get().workspaceRoot;
+    if (ws && isTauriRuntime()) {
+      void ipc.clearLiveProxyCaptures(ws).catch(() => {});
+    }
     set((s) => {
       const nextTabs = s.openTabs.filter(
         (t) => !(t.kind === "diff" && t.filePath?.startsWith("http-compare-"))
@@ -4807,6 +5035,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const nextByThread = pruneChipsMap(s.attachedChipsByThread, (c) => c.kind === "http");
       return {
         httpRecords: [],
+        selectedHttpRecordId: null,
         compareBaseHttpId: null,
         openTabs: nextTabs,
         activeTabId: nextActive,
@@ -4995,6 +5224,50 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         agentActivity: pruneTouchedTabs(s.agentActivity, remaining),
       };
     });
+  },
+
+  closeAllTabs: () => {
+    const st = get();
+    const unpinned = st.openTabs.filter((t) => !t.pinned);
+    if (unpinned.length === 0) return;
+    const dirtyEditors = unpinned.filter((t) => t.kind === "editor" && t.dirty);
+    if (dirtyEditors.length > 0) {
+      set({
+        activeTabId: dirtyEditors[0].id,
+        pendingCloseConfirm: {
+          mode: "all",
+          tabIds: dirtyEditors.map((t) => t.id),
+        },
+        ...(st.shellMode === "harness" ? { harnessPeekOpen: true } : {}),
+      });
+      return;
+    }
+    const closeIds = new Set(unpinned.map((t) => t.id));
+    set((s) => {
+      const remaining = s.openTabs.filter((t) => !closeIds.has(t.id));
+      const closedEditors = unpinned
+        .filter((t) => t.kind === "editor" && t.filePath)
+        .map((t) => ({ filePath: t.filePath!, title: t.title }));
+      const nextHist = [
+        ...closedEditors.reverse(),
+        ...s.closedTabsHistory.filter((h) => !closedEditors.some((c) => c.filePath === h.filePath)),
+      ].slice(0, 15);
+      const nextActive =
+        s.activeTabId && !closeIds.has(s.activeTabId) ? s.activeTabId : (remaining[0]?.id ?? null);
+      const nextSplit = s.splitTabId && !closeIds.has(s.splitTabId) ? s.splitTabId : null;
+      return {
+        openTabs: remaining,
+        activeTabId: nextActive,
+        splitTabId: nextSplit,
+        focusedEditorPane: nextSplit ? s.focusedEditorPane : "primary",
+        activeEditorSelection: null,
+        closedTabsHistory: nextHist,
+        pendingCloseConfirm: null,
+        agentActivity: pruneTouchedTabs(s.agentActivity, remaining),
+        ...normalizePeekOpen(s, remaining, null),
+      };
+    });
+    persistCurrentWorkspaceUiSnapshot(get());
   },
 
   closeTabsToRight: (anchorId) => {
@@ -5204,6 +5477,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           .filter((t) => t.kind === "editor" && t.dirty)
           .map((t) => t.id);
       }
+      if (pending.mode === "all") {
+        return get()
+          .openTabs.filter((t) => !t.pinned && t.kind === "editor" && t.dirty)
+          .map((t) => t.id);
+      }
       return pending.tabIds
         .map((id) => get().openTabs.find((t) => t.id === id))
         .filter((t): t is WorkbenchTab => !!t && t.kind === "editor" && !!t.dirty)
@@ -5350,6 +5628,41 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         get().closeOtherTabs(pending.keepId);
       } else if (pending.mode === "to-right" && pending.keepId) {
         get().closeTabsToRight(pending.keepId);
+      } else if (pending.mode === "all") {
+        // Close all unpinned tabs now that dirty ones have been saved or explicitly discarded
+        const stNow = get();
+        const unpinned = stNow.openTabs.filter((t) => !t.pinned);
+        for (const t of unpinned) {
+          if (t.kind === "editor" && t.dirty && t.filePath) {
+            clearEditorDraftTimerAndRow(stNow.workspaceRoot, t.filePath);
+          }
+        }
+        const closeIds = new Set(unpinned.map((t) => t.id));
+        set((s) => {
+          const remaining = s.openTabs.filter((t) => !closeIds.has(t.id));
+          const closedEditors = unpinned
+            .filter((t) => t.kind === "editor" && t.filePath)
+            .map((t) => ({ filePath: t.filePath!, title: t.title }));
+          const nextHist = [
+            ...closedEditors.reverse(),
+            ...s.closedTabsHistory.filter((h) => !closedEditors.some((c) => c.filePath === h.filePath)),
+          ].slice(0, 15);
+          const nextActive =
+            s.activeTabId && !closeIds.has(s.activeTabId) ? s.activeTabId : (remaining[0]?.id ?? null);
+          const nextSplit = s.splitTabId && !closeIds.has(s.splitTabId) ? s.splitTabId : null;
+          return {
+            openTabs: remaining,
+            activeTabId: nextActive,
+            splitTabId: nextSplit,
+            focusedEditorPane: nextSplit ? s.focusedEditorPane : "primary",
+            activeEditorSelection: null,
+            closedTabsHistory: nextHist,
+            pendingCloseConfirm: null,
+            agentActivity: pruneTouchedTabs(s.agentActivity, remaining),
+            ...normalizePeekOpen(s, remaining, null),
+          };
+        });
+        persistCurrentWorkspaceUiSnapshot(get());
       } else if (pending.tabIds[0]) {
         get().closeTab(pending.tabIds[0]);
       }
@@ -6772,6 +7085,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       ...(s.zenMode ? { zenMode: false, zenRestoreSnapshot: null } : {}),
     }));
     void syncPeerDirectoryToBackend(get());
+    persistCurrentWorkspaceUiSnapshot(get());
     void get().persistToSqlite();
   },
 
@@ -6840,6 +7154,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       ...(s.zenMode ? { zenMode: false, zenRestoreSnapshot: null } : {}),
     }));
     void syncPeerDirectoryToBackend(get());
+    persistCurrentWorkspaceUiSnapshot(get());
     void get().persistToSqlite();
     get().pushToast("success", `Forked thread (${sliced.length} turn${sliced.length === 1 ? "" : "s"})`);
   },
@@ -6973,6 +7288,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
     }
     const owningCoordSwarm = s.swarmSessions.find((sw) => sw.coordinatorThreadId === active.id);
+    const isSynthesisTurn = Boolean(
+      owningCoordSwarm &&
+        (owningCoordSwarm.status === "synthesizing" ||
+          lastPrompt.includes('<untrusted_target_data source="swarm-lane-reports"'))
+    );
     const prefix = active.messages.slice(0, lastUserIdx);
     const estTokens = estimateThreadTokens(prefix);
     set((st) => ({
@@ -6994,7 +7314,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const dispatched = get().sendUserMessage(lastPrompt, {
       targetThreadId: active.id,
       chipsOverride: lastUserMsg.contextChips ? [...lastUserMsg.contextChips] : [],
-      ...(owningCoordSwarm
+      ...(isSynthesisTurn && owningCoordSwarm
         ? {
             swarmSynthesisId: owningCoordSwarm.id,
             readOnlyOverride: owningCoordSwarm.readOnlyLanes,
@@ -7126,6 +7446,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         return false;
       }
+      const archivedMsgs: AgentMessage[] = [];
+      for (const m of toSummarize) {
+        if (m.compactedArchive && m.compactedArchive.length > 0) {
+          archivedMsgs.push(...m.compactedArchive);
+        }
+        archivedMsgs.push({
+          ...m,
+          compactedArchive: undefined,
+          contextChips: m.contextChips?.map((c) =>
+            c.kind === "image" ? { ...c, imageDataUrl: undefined } : { ...c, payload: undefined }
+          ),
+        });
+      }
       const compactedMsg: AgentMessage = {
         id: generateClientId("compact"),
         role: "assistant",
@@ -7133,6 +7466,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         providerUsed: cfg.provider,
         modelUsed: effectiveModel,
         isCompactionBriefing: true,
+        compactedArchive: archivedMsgs.slice(-60),
         content: `**Compacted Thread Briefing** *(${toSummarize.length} earlier message${toSummarize.length === 1 ? "" : "s"} summarized)*\n\n${summary}`,
       };
       let nextMsgs: AgentMessage[];
@@ -7278,6 +7612,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       ...(s.zenMode ? { zenMode: false, zenRestoreSnapshot: null } : {}),
     }));
     void syncPeerDirectoryToBackend(get());
+    persistCurrentWorkspaceUiSnapshot(get());
     void get().persistToSqlite();
     get().pushToast("success", `Cloned config from "${src.title}" into new thread`);
   },
@@ -7442,6 +7777,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       };
     });
     void syncPeerDirectoryToBackend(get());
+    persistCurrentWorkspaceUiSnapshot(get());
     void get().persistToSqlite();
     get().pushToast("info", `Deleted "${deletedTitle}"`);
     get().announce(`Deleted thread ${deletedTitle}`);
@@ -7541,13 +7877,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
       }
     }
-    // Always persist global Full Auto default regardless of whether targetTid === activeThreadId
-    get().updateSettings({ defaultExecutionPolicy: "full-auto-lab", defaultMaxToolRounds: 0 });
-    // Update UI config across ancestor/swarm family synchronously without double-firing live policy IPC
+    // Scope Full Auto escalation strictly to the target thread & its owning swarm/subagent family
+    // (never silently mutating unrelated threads or global Settings defaultExecutionPolicy).
     get().updateThreadAgentConfig(
       rootTid,
       { policy: "full-auto-lab", maxToolRounds: 0 },
-      { syncDefault: true, skipLivePolicySync: true }
+      { syncDefault: false, skipLivePolicySync: true }
     );
     if (!isTauriRuntime()) {
       get().resolveToolApproval(approvalId, true, { silentIfAlreadyResolved: true });
@@ -7767,10 +8102,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (patch.topP === undefined) nextConfig.topP = null;
           if (patch.topK === undefined) nextConfig.topK = null;
           if (patch.maxTokens === undefined) nextConfig.maxTokens = null;
-          if (patch.sendStoreFalse === undefined) nextConfig.sendStoreFalse = false;
+          if (patch.sendStoreFalse === undefined) {
+            nextConfig.sendStoreFalse = s.settings.defaultSendStoreFalse ?? false;
+          }
           if (patch.responseFormat === undefined) nextConfig.responseFormat = "omit";
           if (patch.toolChoice === undefined) nextConfig.toolChoice = "auto";
-          if (patch.maxCostMicroUsdc === undefined) nextConfig.maxCostMicroUsdc = null;
+          if (patch.maxCostMicroUsdc === undefined) {
+            nextConfig.maxCostMicroUsdc = s.settings.defaultMaxCostMicroUsdc ?? null;
+          }
           if (patch.chatTemplateKwargsJson === undefined) nextConfig.chatTemplateKwargsJson = "";
 
           const requestedModel = patch.modelId?.trim() || s.settings.defaultModelByProvider?.[nextProv]?.trim();
@@ -7880,7 +8219,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const defaultsPatch: Partial<AppSettings> = {};
       if (patch.policy !== undefined) defaultsPatch.defaultExecutionPolicy = patch.policy;
       if (patch.persona !== undefined) defaultsPatch.defaultPersona = patch.persona;
-      if (patch.orchestrationMode !== undefined) defaultsPatch.defaultOrchestrationMode = patch.orchestrationMode;
+      // Never poison future "+ New Chat" sessions into read-only `planner-workers` swarm mode
+      // from a per-thread toggle or `/swarm` command; explicit Settings changes use updateSettings directly.
+      if (patch.orchestrationMode === "direct") {
+        defaultsPatch.defaultOrchestrationMode = "direct";
+      }
       if (patch.maxToolRounds !== undefined) {
         defaultsPatch.defaultMaxToolRounds = sanitizeMaxToolRounds(patch.maxToolRounds, 0);
       }
@@ -7913,19 +8256,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (patch.provider !== undefined) {
         defaultsPatch.defaultProvider = patch.provider;
       }
-      if (patch.modelId !== undefined && patch.modelId.trim()) {
+      const candidateModelSlug =
+        patch.customModelOverride !== undefined && patch.customModelOverride.trim()
+          ? patch.customModelOverride.trim()
+          : patch.modelId !== undefined && patch.modelId.trim()
+            ? patch.modelId.trim()
+            : "";
+      if (candidateModelSlug) {
         const latestThreadForDef = get().threads.find((t) => t.id === threadId);
         if (latestThreadForDef) {
           const prov = latestThreadForDef.config.provider;
-          const candidateId = patch.modelId.trim();
-          const meta = (get().remoteModelsByProvider[prov] ?? []).find((m) => m.id === candidateId);
+          const meta = (get().remoteModelsByProvider[prov] ?? []).find((m) => m.id === candidateModelSlug);
           // Never persist a paused/unavailable model as the provider default
           if (!meta || meta.ready) {
             const prevMap = get().settings.defaultModelByProvider ?? {};
-            if (prevMap[prov] !== candidateId) {
+            if (prevMap[prov] !== candidateModelSlug) {
               defaultsPatch.defaultModelByProvider = {
                 ...prevMap,
-                [prov]: candidateId,
+                [prov]: candidateModelSlug,
               };
             }
           }
@@ -8165,15 +8513,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const activeThr = cur.threads.find((t) => t.id === cur.activeThreadId);
       const curProv = activeThr?.config.provider;
       const curHasKey = Boolean(curProv && map[curProv]?.hasKey);
-      const curReadyCount = curProv
-        ? (cur.remoteModelsByProvider[curProv] ?? []).filter((m) => m.ready).length
-        : 0;
       if (
         activeThr &&
         activeThr.messages.length === 0 &&
         curProv === "lyber" &&
-        !curHasKey &&
-        curReadyCount === 0
+        !curHasKey
       ) {
         const configured = PROVIDER_PRESETS.find(
           (p) => p.id !== "lyber" && Boolean(map[p.id]?.hasKey)
@@ -8222,16 +8566,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const activeThr = cur.threads.find((t) => t.id === cur.activeThreadId);
       const curProv = activeThr?.config.provider;
       const curProvHasKey = Boolean(curProv && cur.providerKeyStatuses[curProv]?.hasKey);
-      const curProvReadyCount = curProv
-        ? (cur.remoteModelsByProvider[curProv] ?? []).filter((m) => m.ready).length
-        : 0;
+      const curIsKeyless = curProv === "ollama" || curProv === "lmstudio" || curProv === "custom";
       if (
         activeThr &&
         activeThr.messages.length === 0 &&
         curProv &&
         curProv !== st.providerId &&
         !curProvHasKey &&
-        curProvReadyCount === 0
+        !curIsKeyless
       ) {
         get().updateActiveAgentConfig({ provider: st.providerId as ProviderId });
       } else if (
@@ -8394,14 +8736,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const activeId = st.activeThreadId;
     const isSwarmActive = (sw: SwarmSession) =>
       sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing";
-    // Priority 1: If the active thread itself IS a running Swarm coordinator or lane, stop that swarm.
-    const activeThreadSwarm = st.swarmSessions.find(
-      (sw) =>
-        isSwarmActive(sw) &&
-        (sw.coordinatorThreadId === activeId || sw.lanes.some((l) => l.threadId === activeId))
+    // Priority 1: If the active thread is a Swarm Lane, stop ONLY that lane (reserve Stop Swarm
+    // for the coordinator or explicit Stop Swarm button).
+    const activeLaneSwarm = st.swarmSessions.find(
+      (sw) => isSwarmActive(sw) && sw.lanes.some((l) => l.threadId === activeId)
     );
-    if (activeThreadSwarm) {
-      get().stopSwarm(activeThreadSwarm.id);
+    if (activeLaneSwarm && (st.activeRunIdsByThread[activeId] || st.compactingThreads[activeId])) {
+      get().stopThreadRun(activeId);
+      return;
+    }
+    const activeCoordSwarm = st.swarmSessions.find(
+      (sw) => isSwarmActive(sw) && sw.coordinatorThreadId === activeId
+    );
+    if (activeCoordSwarm) {
+      get().stopSwarm(activeCoordSwarm.id);
       return;
     }
     // Priority 2: If the active standalone thread has an active run or compaction, stop it (even if Swarm tab is open).
@@ -8477,6 +8825,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         get().stopThreadRun(cid);
       }
     }
+    let rescuedStopPrompt: string | null = null;
     set((s) => {
       const runState = withThreadRun(s, threadId, null);
       const nextCompacting = { ...s.compactingThreads };
@@ -8514,10 +8863,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const nextNodes = s.intentNodes.map((n) =>
         n.linkedThreadId === threadId && n.status === "active" ? { ...n, status: "queued" as const } : n
       );
-      const nextQueued = { ...s.queuedPromptsByThread };
-      const nextQueuedItems = { ...s.queuedPromptItemsByThread };
-      delete nextQueued[threadId];
-      delete nextQueuedItems[threadId];
+      const qClearedStop = clearThreadPromptQueue(
+        s.queuedPromptsByThread,
+        s.queuedPromptItemsByThread,
+        threadId
+      );
+      if (qClearedStop.rescued) {
+        rescuedStopPrompt = qClearedStop.rescued;
+      }
       const nowStopMs = Date.now();
       const remainingRuns = Object.keys(runState.activeRunIdsByThread).length;
       const nextProbes =
@@ -8531,8 +8884,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ...runState,
         compactingThreads: nextCompacting,
         compactingThreadId: nextCompacting[s.activeThreadId] ? s.activeThreadId : null,
-        queuedPromptsByThread: nextQueued,
-        queuedPromptItemsByThread: nextQueuedItems,
+        queuedPromptsByThread: qClearedStop.queuedPromptsByThread,
+        queuedPromptItemsByThread: qClearedStop.queuedPromptItemsByThread,
         swarmSessions: nextSessions,
         intentNodes: nextNodes,
         agentActivity: {
@@ -8555,7 +8908,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         ),
       };
     });
+    if (rescuedStopPrompt) {
+      get().seedComposerDraft(rescuedStopPrompt, threadId);
+    }
     void syncPeerDirectoryToBackend(get());
+    // Reconcile preserved SQLite turn checkpoint after backend cancel finishes so 1-click Resume appears immediately
+    const stopEpoch = workspaceLifecycleSeq;
+    setTimeout(() => {
+      if (workspaceLifecycleSeq === stopEpoch) {
+        void get().refreshTurnCheckpoints();
+      }
+    }, 350);
   },
 
   setQueuedPrompt: (threadId, prompt) => {
@@ -8574,10 +8937,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     });
   },
 
-  enqueueThreadPrompt: (threadId, prompt) => {
+  enqueueThreadPrompt: (threadId, prompt, chips) => {
     const clean = prompt.trim();
     if (!clean) return false;
     let enqueued = false;
+    const savedChips = chips && chips.length > 0 ? chips.map((c) => ({ ...c })) : undefined;
     set((s) => {
       const existing = s.queuedPromptItemsByThread[threadId] ?? (
         s.queuedPromptsByThread[threadId]
@@ -8586,7 +8950,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       );
       if (existing.length >= 12) return s;
       enqueued = true;
-      const updated = [...existing, { id: generateClientId("qp"), text: clean }];
+      const updated = [
+        ...existing,
+        { id: generateClientId("qp"), text: clean, ...(savedChips ? { chips: savedChips } : {}) },
+      ];
       return {
         queuedPromptItemsByThread: { ...s.queuedPromptItemsByThread, [threadId]: updated },
         queuedPromptsByThread: { ...s.queuedPromptsByThread, [threadId]: updated[0].text },
@@ -9775,26 +10142,42 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   resolveToolApproval: (approvalId, approved, opts) => {
     let matchedToolCallId: string | null = null;
+    let matchedThreadId: string | null = null;
+    let matchedToolName: string | null = null;
     for (const t of get().threads) {
       for (const m of t.messages) {
         const hit = m.toolCalls?.find((tc) => tc.approvalId === approvalId);
         if (hit) {
           matchedToolCallId = hit.id;
+          matchedThreadId = t.id;
+          matchedToolName = hit.toolName;
           break;
         }
       }
       if (matchedToolCallId) break;
     }
+    const alwaysAllowTool = Boolean(approved && opts?.alwaysAllowTool);
     set((s) => ({
       threads: s.threads.map((t) => ({
         ...t,
         messages: t.messages.map((m) => ({
           ...m,
-          toolCalls: m.toolCalls?.map((tc) =>
-            tc.approvalId === approvalId && tc.status === "awaiting-approval"
-              ? { ...tc, status: approved ? "running" : "blocked", approvalId: undefined }
-              : tc
-          ),
+          toolCalls: m.toolCalls?.map((tc) => {
+            if (tc.approvalId === approvalId && tc.status === "awaiting-approval") {
+              return { ...tc, status: approved ? "running" : "blocked", approvalId: undefined };
+            }
+            if (
+              alwaysAllowTool &&
+              matchedThreadId &&
+              matchedToolName &&
+              t.id === matchedThreadId &&
+              tc.toolName === matchedToolName &&
+              tc.status === "awaiting-approval"
+            ) {
+              return { ...tc, status: "running", approvalId: undefined };
+            }
+            return tc;
+          }),
         })),
       })),
     }));
@@ -9816,7 +10199,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }));
     };
     void ipc
-      .resolveToolApproval(approvalId, approved, opts?.feedback ?? null)
+      .resolveToolApproval(approvalId, approved, opts?.feedback ?? null, alwaysAllowTool)
       .then((resolved) => {
         if (!resolved && isTauriRuntime() && !opts?.silentIfAlreadyResolved) {
           markExpired("Approval request expired or agent turn ended");
@@ -9863,7 +10246,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return;
     }
     try {
-      const list = await ipc.listCheckpoints(40, startRoot);
+      const list = await ipc.listCheckpoints(200, startRoot);
       if (
         checkpointsRefreshSeq !== seq ||
         workspaceLifecycleSeq !== startEpoch ||
@@ -9974,7 +10357,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         if (firstMsg.includes("EXTERNAL_MODIFICATION:")) {
           const detail = firstMsg.replace(/^.*?EXTERNAL_MODIFICATION:\s*/, "");
           const confirmed =
-            !silent &&
+            (!silent || Boolean(opts?.allowConfirmPrompt)) &&
             (await ipc.confirmDialog(
               `${detail}\n\nOverwrite these external disk modifications and revert to the pre-edit checkpoint anyway?`,
               "Overwrite External Disk Edits"
@@ -10283,6 +10666,28 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         stale: false,
       };
     }
+    // Pre-flight check ALL checkpoints in the batch for dirty open tabs BEFORE mutating any file on disk
+    // so a turn is never left half-reverted when a later file has unsaved editor edits.
+    const stPre = get();
+    const blockingDirtyTitles: string[] = [];
+    for (const cid of checkpointIdsLifo) {
+      const meta = stPre.checkpoints.find((c) => c.id === cid);
+      if (!meta || meta.reverted) continue;
+      const normPath = normalizeWorkspaceFilePath(stPre, meta.filePath);
+      const dirtyTab = findOpenEditorTab(stPre.openTabs, normPath);
+      if (dirtyTab?.dirty && !blockingDirtyTitles.includes(dirtyTab.title)) {
+        blockingDirtyTitles.push(dirtyTab.title);
+      }
+    }
+    if (blockingDirtyTitles.length > 0) {
+      return {
+        revertedCount: 0,
+        totalAttempted: checkpointIdsLifo.length,
+        abortedByRun: false,
+        stale: false,
+        error: `Save or discard unsaved editor edits in ${blockingDirtyTitles.join(", ")} before reverting turn`,
+      };
+    }
     const startRoot = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     const lockToken = ++batchRevertLockSeq;
@@ -10311,6 +10716,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
         const res = await get().revertCheckpointById(cid, {
           silent: true,
+          allowConfirmPrompt: true,
           allowDuringBatch: true,
         });
         if (res.stale) {
@@ -11813,7 +12219,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         agentActivity = withDrawerUnseen({ ...s, agentActivity }, "problems", tone);
         agentActivity = withHarnessTabUnseen({ ...s, agentActivity }, "changes", tone);
         agentActivity = withTouchedTab({ ...s, agentActivity }, "special:telemetry", ev.source);
-        return { sastDiagnostics: nextDiags, agentActivity };
+        return { sastDiagnostics: nextDiags, sastLastScannedAt: Date.now(), agentActivity };
       });
       return;
     }
@@ -12749,17 +13155,28 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         /\b429\b/.test(errMsgLower) || /rate.?limit|too many requests/i.test(errMsgLower);
       const isServerError = /\b5(?:00|02|03|04|20|22|24)\b/.test(errMsgLower);
       const failedThread = get().threads.find((t) => t.id === ev.threadId);
+      const isBgErr = ev.threadId !== get().activeThreadId;
+      const bgPrefix = isBgErr && failedThread?.title ? `[${failedThread.title}] ` : "";
+      const jumpToFailedThread = () => get().focusAgentStage({ threadId: ev.threadId });
+      notifyDesktopIfUnfocused(
+        get().settings.desktopNotificationsEnabled,
+        `Agent Error · ${failedThread?.title || "Session"}`,
+        (ev.message || "Turn failed").slice(0, 180),
+        jumpToFailedThread
+      );
       if (isCreditError || isAuthError || isForbiddenError) {
         if (failedThread?.config.provider === "lyber") {
           void get().refreshLyberAccountStatus();
         }
         get().pushToast(
           "error",
-          isCreditError
-            ? "Provider credits exhausted (HTTP 402). Add credits or switch provider to resume."
-            : isForbiddenError
-              ? "Provider denied access to this model or endpoint (HTTP 403). Verify key scopes or model access in Settings → Providers."
-              : "Provider authentication rejected (HTTP 401). Update or reconnect your API key in Settings → Providers.",
+          `${bgPrefix}${
+            isCreditError
+              ? "Provider credits exhausted (HTTP 402). Add credits or switch provider to resume."
+              : isForbiddenError
+                ? "Provider denied access to this model or endpoint (HTTP 403). Verify key scopes or model access in Settings → Providers."
+                : "Provider authentication rejected (HTTP 401). Update or reconnect your API key in Settings → Providers."
+          }`,
           {
             actionLabel: isCreditError && failedThread?.config.provider === "lyber" ? "Add Credits ↗" : "Open Providers",
             onAction: () => {
@@ -12775,14 +13192,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       } else if (isRateLimitError) {
         get().pushToast(
           "info",
-          "Provider rate limit hit (HTTP 429) after automatic retries. Wait a moment or switch models.",
-          { durationMs: 7000 }
+          `${bgPrefix}Provider rate limit hit (HTTP 429) after automatic retries. Wait a moment or switch models.`,
+          {
+            ...(isBgErr ? { actionLabel: "Open Thread", onAction: jumpToFailedThread } : {}),
+            durationMs: 7000,
+          }
         );
       } else if (isServerError) {
         get().pushToast(
           "error",
-          "Provider gateway returned a transient server error (5xx). Retry or switch to another ready model.",
-          { durationMs: 7000 }
+          `${bgPrefix}Provider gateway returned a transient server error (5xx). Retry or switch to another ready model.`,
+          {
+            ...(isBgErr ? { actionLabel: "Open Thread", onAction: jumpToFailedThread } : {}),
+            durationMs: 7000,
+          }
         );
       } else {
         const isConnOrEndpointErr =
@@ -12791,10 +13214,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           );
         if (isConnOrEndpointErr) {
           const provId = failedThread?.config.provider ?? "provider";
-          get().pushToast("error", formatActionableProviderError(provId, ev.message || ""), {
+          get().pushToast("error", `${bgPrefix}${formatActionableProviderError(provId, ev.message || "")}`, {
             actionLabel: "Open Providers",
             onAction: () => get().openSettingsAtSection("providers"),
             durationMs: 9000,
+          });
+        } else if (isBgErr) {
+          get().pushToast("error", `${bgPrefix}${(ev.message || "Agent turn failed").slice(0, 140)}`, {
+            actionLabel: "Open Thread",
+            onAction: jumpToFailedThread,
+            durationMs: 8000,
           });
         }
       }
@@ -13010,7 +13439,21 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           };
         });
         const sevLabel = String(incoming.severity ?? "info").toUpperCase();
-        get().pushToast("info", `Finding logged [${sevLabel}]: ${incoming.title}`);
+        get().pushToast("info", `Finding logged [${sevLabel}]: ${incoming.title}`, {
+          actionLabel: "Open Finding",
+          onAction: () => {
+            get().openSpecialTab(
+              "finding",
+              `finding:${incoming.id}`,
+              `${incoming.id.toUpperCase()} · ${incoming.title.slice(0, 22)}`,
+              {
+                findingId: incoming.id,
+                subtitle: `${sevLabel} · ${incoming.status}${incoming.target ? ` · ${incoming.target.slice(0, 32)}` : ""}`,
+              }
+            );
+          },
+          durationMs: 7000,
+        });
         get().announce(`Agent logged ${sevLabel} finding: ${incoming.title}`, "essential");
         void get().persistToSqlite();
       }
@@ -13025,7 +13468,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       recordFinishedRun(ev.runId);
       activeTurnRecoveryByThread.delete(ev.threadId);
       let swarmToAutoSynth: string | null = null;
-      let queuedFollowUpToDispatch: string | null = null;
+      let queuedFollowUpToDispatch: { text: string; chips?: ContextChip[] } | null = null;
       const doneEpoch = workspaceLifecycleSeq;
       const doneThreadCancelSeq = lifecycleCancelSeqByThread.get(ev.threadId) ?? 0;
       set((s) => {
@@ -13036,7 +13479,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const itemsForThread = nextQueuedItems[ev.threadId];
         if (itemsForThread && itemsForThread.length > 0) {
           if (!ev.cancelled) {
-            queuedFollowUpToDispatch = itemsForThread[0].text;
+            queuedFollowUpToDispatch = {
+              text: itemsForThread[0].text,
+              chips: itemsForThread[0].chips,
+            };
             const remaining = itemsForThread.slice(1);
             if (remaining.length > 0) {
               nextQueuedItems[ev.threadId] = remaining;
@@ -13051,7 +13497,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           }
         } else if (ev.threadId in nextQueued) {
           if (!ev.cancelled) {
-            queuedFollowUpToDispatch = nextQueued[ev.threadId];
+            queuedFollowUpToDispatch = { text: nextQueued[ev.threadId] };
           }
           delete nextQueued[ev.threadId];
         }
@@ -13207,8 +13653,20 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         notifyDesktopIfUnfocused(
           latestNow.settings.desktopNotificationsEnabled,
           `Agent Completed · ${doneThread?.title || "Session"}`,
-          notifyExcerpt || "Turn finished cleanly."
+          notifyExcerpt || "Turn finished cleanly.",
+          () => get().focusAgentStage({ threadId: ev.threadId })
         );
+        if (ev.threadId !== latestNow.activeThreadId && !doneThread?.swarmLaneId && !doneThread?.parentThreadId) {
+          get().pushToast(
+            "success",
+            `Finished: ${doneThread?.title || "Background session"}`,
+            {
+              actionLabel: "Open Thread",
+              onAction: () => get().focusAgentStage({ threadId: ev.threadId }),
+              durationMs: 6500,
+            }
+          );
+        }
         if (doneThread?.swarmLaneId && doneThread.swarmId && doneMsg?.content?.trim() && latestNow.workspaceRoot) {
           const parentSwarm = latestNow.swarmSessions.find((sw) => sw.id === doneThread.swarmId);
           const runningSiblingIds = (parentSwarm?.lanes ?? [])
@@ -13255,7 +13713,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
       }
       if (queuedFollowUpToDispatch) {
-        const nextPrompt = queuedFollowUpToDispatch;
+        const nextQueuedItem = queuedFollowUpToDispatch as { text: string; chips?: ContextChip[] };
         const targetTid = ev.threadId;
         setTimeout(() => {
           if (
@@ -13267,9 +13725,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           const latest = get();
           if (latest.activeRunIdsByThread[targetTid] || latest.compactingThreads[targetTid] || latest.revertingCheckpoints) return;
           if (!latest.threads.some((t) => t.id === targetTid)) return;
-          latest.sendUserMessage(nextPrompt, {
+          latest.sendUserMessage(nextQueuedItem.text, {
             targetThreadId: targetTid,
-            skipContextChips: true,
+            ...(nextQueuedItem.chips && nextQueuedItem.chips.length > 0
+              ? { chipsOverride: nextQueuedItem.chips }
+              : { skipContextChips: true }),
           });
         }, 80);
       }
@@ -13405,6 +13865,43 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       const effectiveMaxContext = liveMeta?.contextLength || resolvedThread.maxContextTokens || 131072;
       const effectiveMaxOutputLimit = liveMeta?.maxOutputTokens || resolvedThread.maxOutputTokens || null;
 
+      const isKeylessProvider =
+        resolvedThread.config.provider === "ollama" ||
+        resolvedThread.config.provider === "lmstudio" ||
+        resolvedThread.config.provider === "custom";
+      const hasStoredProviderKey = Boolean(
+        latestState.providerKeyStatuses[resolvedThread.config.provider]?.hasKey
+      );
+      if (isTauriRuntime() && !isKeylessProvider && !hasStoredProviderKey) {
+        if (
+          chipsAlreadyCleared &&
+          resolvedChips.length > 0 &&
+          (latestState.attachedChipsByThread[resolvedThread.id]?.length ?? 0) === 0
+        ) {
+          set((s) => {
+            const nextMap = { ...s.attachedChipsByThread, [resolvedThread.id]: resolvedChips };
+            return {
+              attachedChipsByThread: nextMap,
+              attachedChips: nextMap[s.activeThreadId] ?? [],
+            };
+          });
+        }
+        if (opts?.restoreDraftOnAbort !== false && !opts?.targetThreadId) {
+          latestState.seedComposerDraft(trimmed, resolvedThread.id);
+        }
+        rollbackSwarmOnAbort(resolvedThread.id);
+        latestState.pushToast(
+          "warning",
+          `Connect or add an API key for ${preset.name} before sending a prompt.`,
+          {
+            actionLabel: "Open Providers",
+            onAction: () => get().openSettingsAtSection("providers"),
+            durationMs: 9000,
+          }
+        );
+        return false;
+      }
+
       if (!effectiveModel) {
         if (
           chipsAlreadyCleared &&
@@ -13438,7 +13935,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         return false;
       }
 
-      const chips = resolvedChips;
+      // Hydrate any `@file` chips missing inline payload synchronously from open editor tabs
+      // (unopened workspace/mounted files are read asynchronously right before ipc.startAgentTurn below)
+      const chips: ContextChip[] = resolvedChips.map((chip) => {
+        if (chip.kind === "file" && !chip.payload && chip.detail) {
+          const openMatch = findOpenEditorTab(get().openTabs, chip.detail);
+          if (openMatch?.content !== undefined) {
+            return { ...chip, payload: openMatch.content.slice(0, 24_000) };
+          }
+        }
+        return chip;
+      });
       const contextSummary =
         buildQuarantinedContextSummary(chips, resolvedThread.config.quarantineTargetData, 6000) ?? "";
 
@@ -13727,7 +14234,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         .filter((x): x is { mimeType: string; dataBase64: string; label: string | null } => x !== null);
 
       void syncPeerDirectoryToBackend(get())
-        .then(() => {
+        .then(async () => {
           if (
             workspaceLifecycleSeq !== startEpoch ||
             activeDispatchSeqByThread.get(resolvedThread.id) !== dispatchSeq ||
@@ -13735,6 +14242,64 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             get().activeRunIdsByThread[resolvedThread.id] !== clientRunId
           ) {
             return null;
+          }
+          // Hydrate any remaining unopened `@file` chips from disk right before dispatching to Rust
+          let finalContextSummary = contextSummary;
+          if (chips.some((c) => c.kind === "file" && !c.payload && c.detail)) {
+            const stHyd = get();
+            const hydratedChips: ContextChip[] = [];
+            let anyHydrated = false;
+            for (const chip of chips) {
+              if (chip.kind === "file" && !chip.payload && chip.detail) {
+                try {
+                  const resolvedPath = resolvePathWithinWorkspaceOrMounts(
+                    stHyd.workspaceRoot,
+                    stHyd.canonicalWorkspaceRoot,
+                    stHyd.mountedFolders,
+                    chip.detail
+                  );
+                  if (resolvedPath) {
+                    const text = await ipc.readFileText(resolvedPath);
+                    hydratedChips.push({ ...chip, payload: text.slice(0, 24_000) });
+                    anyHydrated = true;
+                    continue;
+                  }
+                } catch {
+                  // Keep chip metadata even if file is unreadable
+                }
+              }
+              hydratedChips.push(chip);
+            }
+            if (anyHydrated) {
+              if (
+                workspaceLifecycleSeq !== startEpoch ||
+                activeDispatchSeqByThread.get(resolvedThread.id) !== dispatchSeq ||
+                (cancelledPendingSeqByThread.get(resolvedThread.id) ?? 0) >= dispatchSeq ||
+                get().activeRunIdsByThread[resolvedThread.id] !== clientRunId
+              ) {
+                return null;
+              }
+              finalContextSummary =
+                buildQuarantinedContextSummary(
+                  hydratedChips,
+                  resolvedThread.config.quarantineTargetData,
+                  6000
+                ) ?? "";
+              const rec = activeTurnRecoveryByThread.get(resolvedThread.id);
+              if (rec) rec.chips = hydratedChips;
+              set((s) => ({
+                threads: s.threads.map((t) =>
+                  t.id === resolvedThread.id
+                    ? {
+                        ...t,
+                        messages: t.messages.map((m) =>
+                          m.id === userMsg.id ? { ...m, contextChips: hydratedChips } : m
+                        ),
+                      }
+                    : t
+                ),
+              }));
+            }
           }
           // Re-read fresh thread & settings state post-await so any concurrent toggle during peer sync is honored
           const freshState = get();
@@ -13788,7 +14353,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             history,
             prompt: trimmed,
             images: attachedImages,
-            contextSummary: contextSummary || null,
+            contextSummary: finalContextSummary || null,
             maxContextTokens: effectiveMaxContext,
             maxOutputTokensLimit: effectiveMaxOutputLimit,
             defaultOutputTokens: effectiveDefaultOutputLimit,
@@ -14476,7 +15041,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         return;
       }
       const combined = [...freshAll, ...filteredNonBuiltin];
-      set({ sastDiagnostics: combined.length > 2000 ? combined.slice(0, 2000) : combined });
+      set({
+        sastDiagnostics: combined.length > 2000 ? combined.slice(0, 2000) : combined,
+        sastLastScannedAt: Date.now(),
+      });
     } catch {
       // Non-fatal background workspace SAST refresh failure
     } finally {
@@ -14891,6 +15459,21 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       agentActivity: inHarness ? withDrawerUnseen(s, "proxy-stream", "high") : s.agentActivity,
       ...(s.zenMode ? { zenMode: false, zenRestoreSnapshot: null } : {}),
     }));
+    notifyDesktopIfUnfocused(
+      get().settings.desktopNotificationsEnabled,
+      `MITM Intercept Held · ${req.method}`,
+      req.url,
+      () => {
+        if (get().shellMode === "harness") {
+          get().openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+            subtitle: "Proxy, Intercept & HTTP Replay",
+          });
+        } else {
+          get().setBottomOpen(true);
+          get().setActiveBottomTab("proxy-stream");
+        }
+      }
+    );
     get().pushToast(
       "warning",
       inHarness
@@ -15300,7 +15883,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       });
   },
 
-  loadIntoRepeater: (rec) => {
+  loadIntoRepeater: (rec, opts) => {
     const headersText = Object.entries(rec.reqHeaders)
       .map(([k, v]) => `${k}: ${v}`)
       .join("\n");
@@ -15310,12 +15893,56 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       headersText,
       body: rec.reqBody,
     };
-    set((s) => ({
-      repeaterDraft: nextDraft,
-      repeaterTabs: s.repeaterTabs.map((t) =>
-        t.id === s.activeRepeaterTabId ? { ...t, ...nextDraft, response: null } : t
-      ),
-    }));
+    const capturedPreview: RepeaterResponse | null =
+      rec.status > 0 || rec.resBody || Object.keys(rec.resHeaders || {}).length > 0
+        ? {
+            ok: rec.status >= 200 && rec.status < 400,
+            blockedByScope: false,
+            scopeReason: "Captured from HTTP History (click Send to replay live)",
+            status: rec.status || 0,
+            durationMs: rec.durationMs || 0,
+            sizeBytes: rec.length || rec.resBody.length,
+            headers: { ...(rec.resHeaders ?? {}) },
+            body: rec.resBody ?? "",
+            error: null,
+          }
+        : null;
+    set((s) => {
+      const curTab = s.repeaterTabs.find((t) => t.id === s.activeRepeaterTabId);
+      const shouldOpenNewTab = Boolean(
+        opts?.newTab ||
+          (curTab &&
+            (curTab.url.trim() || curTab.body.trim()) &&
+            (curTab.url.trim() !== rec.url.trim() || curTab.method !== rec.method))
+      );
+      if (shouldOpenNewTab) {
+        const seq = s.repeaterNextSeq;
+        const id = `rep-${seq}`;
+        const label = `${rec.method} ${(rec.path || "/").slice(0, 18)}`;
+        const newTab: RepeaterTabItem = {
+          id,
+          label,
+          ...nextDraft,
+          response: capturedPreview,
+          lastCapturedHttpId: rec.id,
+        };
+        return {
+          repeaterDraft: nextDraft,
+          repeaterTabs: [...s.repeaterTabs, newTab],
+          activeRepeaterTabId: id,
+          repeaterNextSeq: seq + 1,
+        };
+      }
+      return {
+        repeaterDraft: nextDraft,
+        repeaterTabs: s.repeaterTabs.map((t) =>
+          t.id === s.activeRepeaterTabId
+            ? { ...t, ...nextDraft, response: capturedPreview, lastCapturedHttpId: rec.id }
+            : t
+        ),
+      };
+    });
+    persistCurrentWorkspaceUiSnapshot(get());
     get().openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
       subtitle: `${rec.method} ${rec.path}`,
     });
@@ -15323,11 +15950,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   setRepeaterDraft: (patch) =>
     set((s) => {
-      const nextDraft = { ...s.repeaterDraft, ...patch };
+      const nextDraft = {
+        method: patch.method ?? s.repeaterDraft.method,
+        url: patch.url ?? s.repeaterDraft.url,
+        headersText: patch.headersText ?? s.repeaterDraft.headersText,
+        body: patch.body ?? s.repeaterDraft.body,
+      };
       return {
         repeaterDraft: nextDraft,
         repeaterTabs: s.repeaterTabs.map((t) =>
-          t.id === s.activeRepeaterTabId ? { ...t, ...nextDraft } : t
+          t.id === s.activeRepeaterTabId ? { ...t, ...patch, ...nextDraft } : t
         ),
       };
     }),
@@ -15386,7 +16018,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   setRepeaterTabResponse: (tabId, resp) =>
     set((s) => ({
-      repeaterTabs: s.repeaterTabs.map((t) => (t.id === tabId ? { ...t, response: resp } : t)),
+      repeaterTabs: s.repeaterTabs.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              previousResponse: t.response ?? t.previousResponse ?? null,
+              response: resp,
+            }
+          : t
+      ),
     })),
 
   setSelectedBgProcessId: (selectedBgProcessId) => set({ selectedBgProcessId }),
@@ -15977,7 +16617,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const nonWeb3 = s.sastDiagnostics.filter(
           (d) => d.scanner !== "abliterated-web3" && d.scanner !== "web3-security-scan"
         );
-        return { sastDiagnostics: [...filtered, ...nonWeb3], web3ScanRunning: false };
+        return { sastDiagnostics: [...filtered, ...nonWeb3], sastLastScannedAt: Date.now(), web3ScanRunning: false };
       });
       return filtered;
     } catch (e) {
@@ -16160,25 +16800,31 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       if (!resp.blockedByScope) {
         try {
-          const redactedTarget = redactHttpCaptureUrl(draft.url.trim());
-          safeAuditUrl = redactedTarget.url;
+          const parsedUrl = new URL(draft.url.trim());
+          const rawCaptureId = `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          // Preserve raw local headers/cookies/URL for operator Replay, cURL, JWT decode & Cookie inspection
           get().addCapturedHttpRecord({
-            id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id: rawCaptureId,
             method: draft.method,
-            url: redactedTarget.url,
-            host: redactedTarget.host,
-            path: redactedTarget.path,
+            url: draft.url.trim(),
+            host: parsedUrl.host,
+            path: `${parsedUrl.pathname || "/"}${parsedUrl.search || ""}`,
             status: resp.status || 0,
             length: resp.sizeBytes || 0,
             durationMs: resp.durationMs || 0,
             tags: ["repeater", ...(resp.status >= 500 ? ["5XX"] : resp.status >= 400 ? [String(resp.status)] : [])],
             timestamp: new Date().toTimeString().slice(0, 8),
             workspaceRoot: startRoot || null,
-            reqHeaders: redactHttpCaptureHeaders(headers),
+            reqHeaders: { ...headers },
             reqBody: draft.body,
-            resHeaders: redactHttpCaptureHeaders(resp.headers ?? {}),
+            resHeaders: { ...(resp.headers ?? {}) },
             resBody: resp.body ?? "",
           });
+          set((s) => ({
+            repeaterTabs: s.repeaterTabs.map((t) =>
+              t.id === tabId ? { ...t, lastCapturedHttpId: rawCaptureId } : t
+            ),
+          }));
         } catch {
           // ignore malformed URL capture
         }
@@ -16224,7 +16870,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return [];
     }
     const seq = ++fuzzBatchSeq;
+    fuzzBatchCancelRequested = false;
     const enforceScope = st.settings.mandatoryScopeAttestation ? true : (opts?.enforceScope ?? true);
+    const activeRepTab = st.repeaterTabs.find((t) => t.id === st.activeRepeaterTabId);
+    const followRedirects = opts?.followRedirects ?? Boolean(activeRepTab?.followRedirects);
+    const preserveRawPath = opts?.preserveRawPath ?? Boolean(activeRepTab?.preserveRawPath);
+    const http1Only = opts?.http1Only ?? Boolean(activeRepTab?.http1Only);
+    const orderedHeaders = opts?.orderedHeaders ?? parseOrderedHeadersText(draft.headersText);
     set({ fuzzRunning: true, fuzzStatusMsg: `Running ${payloads.length} payloads…`, fuzzResults: [] });
     try {
       const rows = await ipc.runHttpBatch(
@@ -16232,23 +16884,32 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           method: draft.method,
           urlTemplate: draft.url.trim(),
           headers: parseHeadersText(draft.headersText),
+          orderedHeaders,
           bodyTemplate: draft.body || null,
           payloads,
           enforceScope,
           scopeRules: st.scopeRules,
           insecureTls: opts?.insecureTls ?? Boolean(st.proxyAllowInsecureTls),
+          followRedirects,
+          preserveRawPath,
+          http1Only,
         },
         st.settings.mandatoryScopeAttestation,
         Math.max(1, Math.min(120, Math.round(st.settings.maxAgentRps || 15)))
       );
+      // Only discard if workspace changed or a newer batch started — NEVER discard partial rows on operator cancel!
       if (seq !== fuzzBatchSeq || workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
         return [];
       }
-      const blocked = rows.filter((r) => r.blockedByScope).length;
+      const wasCancelled = fuzzBatchCancelRequested || rows.some((r) => r.payload === "(cancelled)");
+      const completedRows = rows.filter((r) => r.payload !== "(cancelled)");
+      const blocked = completedRows.filter((r) => r.blockedByScope).length;
       set({
         fuzzRunning: false,
         fuzzResults: rows,
-        fuzzStatusMsg: `Completed ${rows.length} request${rows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`,
+        fuzzStatusMsg: wasCancelled
+          ? `Stopped after ${completedRows.length}/${payloads.length} request${completedRows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`
+          : `Completed ${completedRows.length} request${completedRows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`,
       });
       return rows;
     } catch (e) {
@@ -16260,9 +16921,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   cancelFuzzBatchInStore: async () => {
-    fuzzBatchSeq += 1;
+    // Keep fuzzBatchSeq unchanged so runFuzzBatchInStore displays all partial rows returned by Rust on cancel!
+    fuzzBatchCancelRequested = true;
+    set({ fuzzStatusMsg: "Stopping batch & keeping completed hits…" });
     await ipc.cancelHttpBatch().catch(() => {});
-    set({ fuzzRunning: false, fuzzStatusMsg: "Fuzz batch cancelled" });
   },
 
   setDecoderState: (patch) => set((s) => ({ ...s, ...patch })),
@@ -17081,6 +17743,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         if (isManual) {
           if (res.updateAvailable && res.latestVersion) {
             get().announce(`Update v${res.latestVersion} is available`);
+            get().pushToast("success", `Update v${res.latestVersion} is available`, {
+              actionLabel: "Download ↗",
+              onAction: () => {
+                const targetUrl = res.downloadUrl || res.releaseUrl || "https://abliterated.tools/#platforms";
+                void ipc.openExternalUrl(targetUrl).catch(() => {});
+              },
+              durationMs: 10000,
+            });
           } else if (res.error) {
             get().pushToast("info", "Could not reach the update feed right now.");
             get().announce("Could not reach the update feed");

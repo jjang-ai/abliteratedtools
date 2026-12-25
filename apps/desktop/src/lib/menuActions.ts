@@ -237,28 +237,52 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
       st.setActiveBottomTab("terminal");
       return;
     case "drawer:problems":
-      ensureIdeMode();
-      st.setBottomOpen(true);
-      st.setActiveBottomTab("problems");
+      if (st.shellMode === "harness") {
+        st.focusHarnessInspectorTab("changes");
+      } else {
+        st.setBottomOpen(true);
+        st.setActiveBottomTab("problems");
+      }
       return;
     case "drawer:proxy":
-      ensureIdeMode();
-      st.setBottomOpen(true);
-      st.setActiveBottomTab("proxy-stream");
+      if (st.shellMode === "harness") {
+        st.openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
+          subtitle: "Scope-Brokered HTTP & Crypto",
+        });
+      } else {
+        st.setBottomOpen(true);
+        st.setActiveBottomTab("proxy-stream");
+      }
       return;
     case "drawer:tools":
-      ensureIdeMode();
-      st.setBottomOpen(true);
-      st.setActiveBottomTab("tool-runs");
+      if (st.shellMode === "harness") {
+        st.focusHarnessInspectorTab("trajectory");
+      } else {
+        st.setBottomOpen(true);
+        st.setActiveBottomTab("tool-runs");
+      }
       return;
-    case "agent:web3-audit":
+    case "agent:web3-audit": {
+      if (!st.workspaceRoot) {
+        st.pushToast("info", "Open a workspace folder first to run a Web3 / Smart-Contract audit");
+        return;
+      }
       st.updateActiveAgentConfig({ persona: "protocol-auditor" });
-      st.seedComposerDraft(
-        "Run web3_detect_stack and web3_security_scan across this workspace, verify critical smart-contract & fixed-point math invariants (rounding, access control, reentrancy, CPI/signer checks, oracle staleness), and scaffold invariant tests for any high-severity issues."
+      const web3Prompt =
+        "Run web3_detect_stack and web3_security_scan across this workspace, verify critical smart-contract & fixed-point math invariants (rounding, access control, reentrancy, CPI/signer checks, oracle staleness), and scaffold invariant tests for any high-severity issues.";
+      const isBusy = Boolean(
+        st.activeRunIdsByThread[st.activeThreadId] || st.compactingThreads[st.activeThreadId]
       );
-      st.focusAgentStage();
-      st.pushToast("info", "Prepared Smart-Contract / Web3 Protocol Audit prompt");
+      if (isBusy) {
+        st.seedComposerDraft(web3Prompt);
+        st.focusAgentStage();
+        st.pushToast("info", "Prepared Smart-Contract / Web3 Protocol Audit prompt in composer");
+      } else {
+        st.focusAgentStage();
+        void st.sendUserMessage(web3Prompt);
+      }
       return;
+    }
     case "agent:new-thread":
       st.createNewThread();
       return;
@@ -326,9 +350,17 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
       });
       return;
     case "sec:audit-radar":
-      ensureIdeMode();
-      st.setLeftOpen(true);
-      st.setActiveView("scanners");
+      if (!st.workspaceRoot) {
+        st.pushToast("info", "Open a workspace folder first to run Attack-Surface & Sink Radar");
+        return;
+      }
+      if (st.shellMode === "harness") {
+        st.focusHarnessInspectorTab("changes");
+      } else {
+        st.setLeftOpen(true);
+        st.setActiveView("scanners");
+      }
+      void st.runAuditRadarScanInStore();
       return;
     case "sec:toggle-proxy":
       st.toggleProxyRunning();

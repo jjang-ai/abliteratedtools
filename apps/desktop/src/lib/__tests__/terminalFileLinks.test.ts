@@ -202,3 +202,21 @@ test("mapLogicalTerminalRowLinks computes exact 1-based cell coordinates across 
   assert.equal(linksRow2.length, 1);
   assert.deepEqual(linksRow2[0].range, linksRow1[0].range);
 });
+
+test("extractUniqueOutputFileLinks resolves paths inside mountedFolders while rejecting external paths", () => {
+  const mounts = [{ path: "/mnt/shared-contracts", writable: false }];
+  const output = [
+    "error[E0308]: mismatched types",
+    " --> /mnt/shared-contracts/src/Vault.sol:88:12",
+    " --> /etc/passwd:1:1",
+    " --> /workspace/app/src/main.ts:14:3",
+  ].join("\n");
+  const links = extractUniqueOutputFileLinks(output, WS, {
+    maxLinks: 10,
+    mountedFolders: mounts,
+  });
+  const paths = links.map((l) => l.confinedPath);
+  assert.ok(paths.includes("/mnt/shared-contracts/src/Vault.sol"));
+  assert.ok(paths.includes("/workspace/app/src/main.ts"));
+  assert.ok(!paths.some((p) => p.includes("/etc/passwd")));
+});

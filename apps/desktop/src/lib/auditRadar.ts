@@ -47,7 +47,7 @@ export interface AuditRadarCategorySpec {
 }
 
 export const AUDIT_RADAR_DEFAULT_EXCLUDE_GLOB =
-  "**/__tests__/**, **/*.test.*, **/*.spec.*, **/target/**, **/dist/**, **/node_modules/**, **/*.lock, **/*.md";
+  "**/__tests__/**, **/*.test.*, **/*.spec.*, **/*.t.sol, **/*.s.sol, **/lib/**, **/out/**, **/cache/**, **/target/**, **/dist/**, **/node_modules/**, **/*.lock, **/*.md";
 
 export const AUDIT_RADAR_CATEGORIES: readonly AuditRadarCategorySpec[] = [
   {
@@ -173,14 +173,14 @@ export const AUDIT_RADAR_CATEGORIES: readonly AuditRadarCategorySpec[] = [
   },
   {
     id: "web3-evm-econ",
-    label: "Smart Contract, Margin & Oracle Sinks",
+    label: "Smart Contract, DeFi, Move, Cairo & CosmWasm Sinks",
     shortLabel: "Web3/DeFi",
     cwe: "CWE-682",
     severity: "high",
     pattern:
-      String.raw`\.delegatecall\s*\(|\.call\s*\{|\b(?:ecrecover|latestRoundData|getReserves|abi\.encodePacked|flashLoan|ERC4626|totalAssets|convertToShares|tx\.origin|selfdestruct|maintenance_margin|liquidate_position)\b|\bassembly\s*\{`,
+      String.raw`\.delegatecall\s*\(|\.call\s*\{|\b(?:ecrecover|latestRoundData|getReserves|abi\.encodePacked|flashLoan|ERC4626|totalAssets|convertToShares|tx\.origin|selfdestruct|maintenance_margin|liquidate_position|raw_call|replace_class_syscall)\b|\bassembly\s*\{|\bpublic\s+entry\s+fun\b|transfer::public_transfer\b|#\[l1_handler\]|WasmMsg::Execute\b`,
     auditGuidance:
-      "Verify CEI reentrancy safety, proxy initializer & storage-gap guards, signature replay fields, oracle staleness/confidence intervals, ERC-4626 inflation/rounding direction, and bad-debt/solvency gates.",
+      "Verify CEI reentrancy safety, proxy initializer & storage-gap guards, signature replay fields, oracle staleness/confidence intervals, ERC-4626 inflation/rounding direction, Move capability/signer checks, Cairo L1-handler auth, CosmWasm submessage auth, and bad-debt/solvency gates.",
   },
 ];
 

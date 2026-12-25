@@ -908,6 +908,8 @@ async fn replace_in_workspace(req: ReplaceRequest) -> Result<ReplaceResult, Stri
         let mut combined = search::replace_in_workspace(&req)?;
         for mount in abliterated_agent::tools::list_mounted_workspace_folders(&req.root_path) {
             if !mount.writable {
+                combined.skipped_read_only_mounts =
+                    combined.skipped_read_only_mounts.saturating_add(1);
                 continue;
             }
             let mount_str = mount.path.to_string_lossy().to_string();
@@ -915,14 +917,21 @@ async fn replace_in_workspace(req: ReplaceRequest) -> Result<ReplaceResult, Stri
                 continue;
             }
             let mut sub_req = req.clone();
-            sub_req.root_path = mount_str;
-            if let Ok(sub_res) = search::replace_in_workspace(&sub_req) {
-                combined.files_modified = combined.files_modified.saturating_add(sub_res.files_modified);
-                combined.replacements = combined.replacements.saturating_add(sub_res.replacements);
-                for p in sub_res.modified_paths {
-                    if !combined.modified_paths.contains(&p) {
-                        combined.modified_paths.push(p);
+            sub_req.root_path = mount_str.clone();
+            match search::replace_in_workspace(&sub_req) {
+                Ok(sub_res) => {
+                    combined.files_modified =
+                        combined.files_modified.saturating_add(sub_res.files_modified);
+                    combined.replacements =
+                        combined.replacements.saturating_add(sub_res.replacements);
+                    for p in sub_res.modified_paths {
+                        if !combined.modified_paths.contains(&p) {
+                            combined.modified_paths.push(p);
+                        }
                     }
+                }
+                Err(err) => {
+                    combined.mount_errors.push(format!("{mount_str}: {err}"));
                 }
             }
         }
@@ -1036,6 +1045,81 @@ async fn commit_git_changes(root_path: String, message: String) -> Result<String
     })
     .await
     .map_err(|e| format!("Git commit task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn commit_git_amend(root_path: String, message: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_commit_amend(&root_path, message.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Git amend task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_init_repo(root_path: String) -> Result<GitSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_init(&root_path)?;
+        Ok(git_ops::git_summary(&root_path))
+    })
+    .await
+    .map_err(|e| format!("Git init task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_fetch_remotes(root_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_fetch(&root_path)
+    })
+    .await
+    .map_err(|e| format!("Git fetch task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_pull_changes(root_path: String, rebase: Option<bool>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_pull(&root_path, rebase.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Git pull task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_push_changes(root_path: String, set_upstream: Option<bool>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_push(&root_path, set_upstream.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Git push task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn git_delete_branch(
+    root_path: String,
+    branch_name: String,
+    force: Option<bool>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_delete_branch(&root_path, &branch_name, force.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Git delete branch task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_git_index_file(root_path: String, relative_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        assert_not_protected_credential_path(&root_path)?;
+        git_ops::git_index_file_content(&root_path, &relative_path)
+    })
+    .await
+    .map_err(|e| format!("Git index read task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1397,9 +1481,13 @@ async fn start_bg_process(
 async fn list_bg_processes(
     state: State<'_, AppState>,
     workspace_root: Option<String>,
+    all_workspaces: Option<bool>,
 ) -> Result<Vec<BgProcessInfo>, String> {
     let mgr = Arc::clone(&state.bg_processes);
     tauri::async_runtime::spawn_blocking(move || {
+        if all_workspaces.unwrap_or(false) {
+            return mgr.list_for_workspace(None);
+        }
         let extra_mounts: Vec<std::path::PathBuf> = workspace_root
             .as_deref()
             .map(|ws| {
@@ -1868,9 +1956,29 @@ async fn discover_tools() -> Result<Vec<DetectedTool>, String> {
 
 #[tauri::command]
 async fn run_decoder(operation: String, input: String) -> Result<DecodeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || decoder::run_transform(&operation, &input))
-        .await
-        .map_err(|e| format!("Decoder task failed: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(web3_res) =
+            abliterated_agent::web3_tools::run_web3_decoder_transform(&operation, &input)
+        {
+            return match web3_res {
+                Ok(output) => DecodeResult {
+                    operation,
+                    output,
+                    ok: true,
+                    error: None,
+                },
+                Err(e) => DecodeResult {
+                    operation,
+                    output: String::new(),
+                    ok: false,
+                    error: Some(e),
+                },
+            };
+        }
+        decoder::run_transform(&operation, &input)
+    })
+    .await
+    .map_err(|e| format!("Decoder task failed: {e}"))
 }
 
 #[tauri::command]
@@ -1995,14 +2103,20 @@ async fn export_workspace_sbom_cyclonedx(
 #[tauri::command]
 async fn filter_httpql(records: Vec<HttpRecordSummary>, query: String) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        records
+        httpql::validate_httpql_syntax(&query)?;
+        Ok(records
             .iter()
             .filter(|r| httpql::matches_httpql(r, &query))
             .map(|r| r.id.clone())
-            .collect()
+            .collect())
     })
     .await
-    .map_err(|e| format!("HTTPQL filter task failed: {e}"))
+    .map_err(|e| format!("HTTPQL filter task failed: {e}"))?
+}
+
+#[tauri::command]
+fn clear_live_proxy_captures(workspace_root: String) {
+    abliterated_security::proxy::clear_live_proxy_captures_for_workspace(&workspace_root);
 }
 
 #[tauri::command]
@@ -2242,6 +2356,13 @@ async fn discover_mcp_server(
 #[tauri::command]
 fn list_mcp_servers(state: State<'_, AppState>) -> Vec<McpServerConfig> {
     state.mcp.list_servers()
+}
+
+#[tauri::command]
+fn list_mcp_cached_tools(
+    state: State<'_, AppState>,
+) -> std::collections::HashMap<String, Vec<abliterated_agent::mcp::McpToolInfo>> {
+    state.mcp.list_cached_tools()
 }
 
 #[tauri::command]
@@ -2609,10 +2730,14 @@ fn resolve_tool_approval(
     approval_id: String,
     approved: bool,
     feedback: Option<String>,
+    always_allow_tool: Option<bool>,
 ) -> bool {
-    state
-        .agent_runs
-        .resolve_approval_with_feedback(&approval_id, approved, feedback)
+    state.agent_runs.resolve_approval_with_options(
+        &approval_id,
+        approved,
+        feedback,
+        always_allow_tool.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -4823,6 +4948,13 @@ pub fn run() {
             stage_git_file,
             unstage_git_file,
             commit_git_changes,
+            commit_git_amend,
+            git_init_repo,
+            git_fetch_remotes,
+            git_pull_changes,
+            git_push_changes,
+            git_delete_branch,
+            get_git_index_file,
             list_git_log,
             show_git_commit_diff,
             list_git_file_log,
@@ -4896,6 +5028,7 @@ pub fn run() {
             inventory_workspace_sbom,
             export_workspace_sbom_cyclonedx,
             filter_httpql,
+            clear_live_proxy_captures,
             start_local_proxy,
             stop_local_proxy,
             update_proxy_scope_rules,
@@ -4916,6 +5049,7 @@ pub fn run() {
             export_local_ca_cert,
             discover_mcp_server,
             list_mcp_servers,
+            list_mcp_cached_tools,
             set_mcp_server_enabled,
             remove_mcp_server,
             set_provider_api_key,

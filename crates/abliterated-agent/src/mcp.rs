@@ -831,6 +831,13 @@ impl McpRegistry {
         drop(evicted);
     }
 
+    pub fn list_cached_tools(&self) -> HashMap<String, Vec<McpToolInfo>> {
+        self.inner
+            .lock()
+            .map(|g| g.cached_tools.clone())
+            .unwrap_or_default()
+    }
+
     pub fn shutdown_all_sessions(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);

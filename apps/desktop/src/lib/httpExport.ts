@@ -239,6 +239,40 @@ export function formatAsJsFetch(
   return `const res = await fetch(${JSON.stringify(safeUrl)}, ${JSON.stringify(init, null, 2)});\nconsole.log(res.status, await res.text());`;
 }
 
+export function formatAsRawHttp(
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  body?: string
+): string {
+  const safeMethod = sanitizeHttpMethod(method);
+  const safeUrl = sanitizeHttpUrl(url);
+  let hostHeader = "";
+  let requestTarget = "/";
+  try {
+    const parsed = new URL(safeUrl);
+    hostHeader = parsed.host;
+    requestTarget = `${parsed.pathname || "/"}${parsed.search || ""}`;
+  } catch {
+    requestTarget = safeUrl || "/";
+  }
+  const cleanHeaders = sanitizeHttpHeaders(headers);
+  const lines: string[] = [`${safeMethod} ${requestTarget} HTTP/1.1`];
+  const hasHost = Object.keys(cleanHeaders).some((k) => k.toLowerCase() === "host");
+  if (!hasHost && hostHeader) {
+    lines.push(`Host: ${hostHeader}`);
+  }
+  for (const [ck, cv] of Object.entries(cleanHeaders)) {
+    lines.push(`${ck}: ${cv}`);
+  }
+  const safeBody = typeof body === "string" ? body.replace(/\0/g, "") : "";
+  lines.push("");
+  if (safeBody.length > 0) {
+    lines.push(safeBody);
+  }
+  return lines.join("\r\n");
+}
+
 export function extractBearerJwt(headers: Record<string, string>): string | null {
   for (const [k, v] of Object.entries(headers)) {
     if (k.toLowerCase() === "authorization") {

@@ -387,9 +387,20 @@ const DECODER_OPS = [
   { value: "base64_encode", label: "Base64 Encode" },
   { value: "url_decode", label: "URL Decode" },
   { value: "url_encode", label: "URL Encode" },
+  { value: "html_decode", label: "HTML Entity Decode" },
+  { value: "html_encode", label: "HTML Entity Encode" },
+  { value: "unicode_unescape", label: "Unicode Unescape (\\uXXXX)" },
+  { value: "unicode_escape", label: "Unicode Escape (\\uXXXX)" },
   { value: "hex_decode", label: "Hex Decode" },
   { value: "hex_encode", label: "Hex Encode" },
   { value: "sha256", label: "SHA-256 Hash" },
+  { value: "keccak256", label: "Web3: Keccak-256 Hash" },
+  { value: "evm_selector", label: "Web3: EVM 4-Byte Selector" },
+  { value: "evm_decode_hex", label: "Web3: EVM Hex / ABI Word Decode" },
+  { value: "eip55_checksum", label: "Web3: EIP-55 Address Checksum" },
+  { value: "base58_decode", label: "Web3: Base58 Decode (Solana)" },
+  { value: "base58_encode", label: "Web3: Base58 Encode (Solana)" },
+  { value: "anchor_discriminator", label: "Web3: Anchor 8-Byte Discriminator" },
 ];
 
 function toSafeDomId(raw: string): string {
@@ -493,6 +504,11 @@ const RepeaterAndDecoderView: React.FC = () => {
     promoteAndOpenFinding,
     updateFinding,
     openSpecialTab,
+    openDiffTab,
+    httpRecords,
+    sharedHttpqlFilter,
+    setSharedHttpqlFilter,
+    loadIntoRepeater,
     attachContextChip,
     openSettingsAtSection,
     addAuditLog,
@@ -544,6 +560,11 @@ const RepeaterAndDecoderView: React.FC = () => {
       promoteAndOpenFinding: s.promoteAndOpenFinding,
       updateFinding: s.updateFinding,
       openSpecialTab: s.openSpecialTab,
+      openDiffTab: s.openDiffTab,
+      httpRecords: s.httpRecords,
+      sharedHttpqlFilter: s.sharedHttpqlFilter,
+      setSharedHttpqlFilter: s.setSharedHttpqlFilter,
+      loadIntoRepeater: s.loadIntoRepeater,
       attachContextChip: s.attachContextChip,
       openSettingsAtSection: s.openSettingsAtSection,
       addAuditLog: s.addAuditLog,
@@ -615,9 +636,23 @@ const RepeaterAndDecoderView: React.FC = () => {
 
   const [enforceScope, setEnforceScope] = useState(true);
   const [allowInsecureTls, setAllowInsecureTls] = useState(Boolean(settings.proxyAllowInsecureTls));
-  const [followRedirects, setFollowRedirects] = useState(false);
-  const [preserveRawPath, setPreserveRawPath] = useState(false);
-  const [http1Only, setHttp1Only] = useState(false);
+  const followRedirects = Boolean(activeRep?.followRedirects);
+  const preserveRawPath = Boolean(activeRep?.preserveRawPath);
+  const http1Only = Boolean(activeRep?.http1Only);
+  const setFollowRedirects = (v: boolean) => setRepeaterDraft({ followRedirects: v });
+  const setPreserveRawPath = (v: boolean) => setRepeaterDraft({ preserveRawPath: v });
+  const setHttp1Only = (v: boolean) => setRepeaterDraft({ http1Only: v });
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [historyViewMode, setHistoryViewMode] = useState<"raw" | "headers" | "body" | "hex">("raw");
+  const [editingInterceptId, setEditingInterceptId] = useState<string | null>(null);
+  const [interceptEditDraft, setInterceptEditDraft] = useState<{
+    method: string;
+    url: string;
+    headersText: string;
+    body: string;
+  }>({ method: "GET", url: "", headersText: "", body: "" });
+  const [fuzzResultFilter, setFuzzResultFilter] = useState("");
   const mandatoryScopeLocked = Boolean(settings.mandatoryScopeAttestation);
   const effectiveEnforceScope = mandatoryScopeLocked ? true : enforceScope;
   const sending = repeaterSending || fuzzRunning;
@@ -805,6 +840,9 @@ const RepeaterAndDecoderView: React.FC = () => {
       await runFuzzBatchInStore({
         enforceScope: effectiveEnforceScope,
         insecureTls: allowInsecureTls,
+        followRedirects,
+        preserveRawPath,
+        http1Only,
       });
     } finally {
       sendingRef.current = false;
@@ -1201,6 +1239,27 @@ const RepeaterAndDecoderView: React.FC = () => {
               )}
               <button
                 type="button"
+                className={`code-action-btn bordered ${editingInterceptId === front.id ? "gold" : ""}`}
+                onClick={() => {
+                  if (editingInterceptId === front.id) {
+                    setEditingInterceptId(null);
+                  } else {
+                    setEditingInterceptId(front.id);
+                    setInterceptEditDraft({
+                      method: front.method,
+                      url: front.url,
+                      headersText: Object.entries(front.headers ?? {})
+                        .map(([k, v]) => `${k}: ${v}`)
+                        .join("\n"),
+                      body: front.body ?? "",
+                    });
+                  }
+                }}
+              >
+                {editingInterceptId === front.id ? "Close Edit" : "Edit & Forward"}
+              </button>
+              <button
+                type="button"
                 className="code-action-btn bordered"
                 onClick={() => {
                   setRepeaterDraft({
@@ -1232,6 +1291,82 @@ const RepeaterAndDecoderView: React.FC = () => {
           );
         })()}
       </div>
+
+      {/* Inline Intercept Edit & Forward Drawer (works identically in Pure Harness & IDE modes) */}
+      {editingInterceptId && (() => {
+        const targetHeld = interceptQueue.find((q) => q.id === editingInterceptId);
+        if (!targetHeld) return null;
+        return (
+          <div
+            style={{
+              padding: "8px 10px",
+              borderBottom: "1px solid var(--border-hairline)",
+              background: "color-mix(in srgb, var(--sev-high) 8%, var(--bg-surface))",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className="eyebrow" style={{ color: "var(--sev-high)" }}>Modify Held Request</span>
+              <input
+                type="text"
+                className="field-input mono"
+                style={{ width: "calc(76px * var(--ui-zoom, 1))" }}
+                value={interceptEditDraft.method}
+                onChange={(e) => setInterceptEditDraft((d) => ({ ...d, method: e.target.value.toUpperCase() }))}
+                aria-label="Modified intercept method"
+              />
+              <input
+                type="text"
+                className="field-input mono"
+                style={{ flex: 1, minWidth: 180 }}
+                value={interceptEditDraft.url}
+                onChange={(e) => setInterceptEditDraft((d) => ({ ...d, url: e.target.value }))}
+                aria-label="Modified intercept URL"
+              />
+              <button
+                type="button"
+                className="pill-btn gold"
+                onClick={() => {
+                  const hdrs = parseHeadersText(interceptEditDraft.headersText);
+                  resolveInterceptedRequest(targetHeld.id, {
+                    action: "forward",
+                    method: interceptEditDraft.method.trim() || targetHeld.method,
+                    url: interceptEditDraft.url.trim() || targetHeld.url,
+                    headers: hdrs,
+                    body: interceptEditDraft.body,
+                  });
+                  setEditingInterceptId(null);
+                  pushToast("success", `Forwarded modified ${interceptEditDraft.method} request`);
+                }}
+              >
+                Forward Modified
+              </button>
+              <button type="button" className="pill-btn" onClick={() => setEditingInterceptId(null)}>
+                Cancel
+              </button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <textarea
+                rows={3}
+                className="field-textarea mono"
+                placeholder="Headers (Key: Value)"
+                value={interceptEditDraft.headersText}
+                onChange={(e) => setInterceptEditDraft((d) => ({ ...d, headersText: e.target.value }))}
+              />
+              <textarea
+                rows={3}
+                className="field-textarea mono"
+                placeholder="Request body"
+                value={interceptEditDraft.body}
+                onChange={(e) => setInterceptEditDraft((d) => ({ ...d, body: e.target.value }))}
+              />
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Slim Top Request Bar */}
       <div
@@ -1368,6 +1503,16 @@ const RepeaterAndDecoderView: React.FC = () => {
           title="Paste a raw HTTP/1.1 request or cURL command to populate Repeater"
         >
           <span>Paste HTTP/cURL</span>
+        </button>
+
+        <button
+          type="button"
+          className={`pill-btn ${historyOpen ? "gold-outline" : ""}`}
+          aria-expanded={historyOpen}
+          onClick={() => setHistoryOpen((v) => !v)}
+          title="Browse & inspect captured HTTP proxy/agent traffic directly inside Repeater"
+        >
+          <span>Traffic ({httpRecords.length})</span>
         </button>
 
         <button
@@ -1661,6 +1806,166 @@ const RepeaterAndDecoderView: React.FC = () => {
         </div>
       )}
 
+      {/* Captured Traffic Inspector (shared HTTPQL filter, accessible in both Pure Harness & IDE modes) */}
+      {historyOpen && (() => {
+        const q = sharedHttpqlFilter.trim().toLowerCase();
+        const filteredRecs = q
+          ? httpRecords.filter(
+              (r) =>
+                r.url.toLowerCase().includes(q) ||
+                r.method.toLowerCase().includes(q) ||
+                String(r.status).includes(q) ||
+                (r.reqBody ?? "").toLowerCase().includes(q) ||
+                (r.resBody ?? "").toLowerCase().includes(q)
+            )
+          : httpRecords;
+        const activeRec =
+          filteredRecs.find((r) => r.id === selectedHistoryId) ?? filteredRecs[0] ?? null;
+        const toHexDump = (str: string) => {
+          const bytes = new TextEncoder().encode(str.slice(0, 1024));
+          const lines: string[] = [];
+          for (let i = 0; i < bytes.length; i += 16) {
+            const slice = bytes.slice(i, i + 16);
+            const hex = Array.from(slice)
+              .map((b) => b.toString(16).padStart(2, "0"))
+              .join(" ")
+              .padEnd(47, " ");
+            const ascii = Array.from(slice)
+              .map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : "."))
+              .join("");
+            lines.push(`${i.toString(16).padStart(4, "0")}  ${hex}  ${ascii}`);
+          }
+          return lines.join("\n") || "(empty)";
+        };
+        const formatRecInspector = (r: (typeof httpRecords)[number]) => {
+          const reqHdrs = Object.entries(r.reqHeaders ?? {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+          const resHdrs = Object.entries(r.resHeaders ?? {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+          if (historyViewMode === "headers") {
+            return `--- REQUEST HEADERS ---\n${r.method} ${r.url}\n${reqHdrs || "(none)"}\n\n--- RESPONSE HEADERS (${r.status}) ---\n${resHdrs || "(none)"}`;
+          }
+          if (historyViewMode === "body") {
+            let body = r.resBody ?? "";
+            try {
+              body = JSON.stringify(JSON.parse(body), null, 2);
+            } catch {
+              // raw body
+            }
+            return `--- REQUEST BODY ---\n${r.reqBody || "(empty)"}\n\n--- RESPONSE BODY ---\n${body || "(empty)"}`;
+          }
+          if (historyViewMode === "hex") {
+            return toHexDump(r.resBody || r.reqBody || "");
+          }
+          return `${r.method} ${r.url}\n${reqHdrs}\n\n${r.reqBody ?? ""}\n\n=== HTTP ${r.status} (${r.durationMs}ms · ${r.length}B) ===\n${resHdrs}\n\n${r.resBody ?? ""}`;
+        };
+        return (
+          <div
+            style={{
+              padding: 8,
+              borderBottom: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              maxHeight: "38%",
+              overflow: "hidden",
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className="eyebrow">Captured Traffic ({filteredRecs.length}/{httpRecords.length})</span>
+              <input
+                type="text"
+                className="field-input mono"
+                style={{ flex: 1, minWidth: 160, fontSize: "var(--fs-2xs)" }}
+                placeholder="Filter traffic (URL, method, status, body)…"
+                value={sharedHttpqlFilter}
+                onChange={(e) => setSharedHttpqlFilter(e.target.value)}
+              />
+              {activeRec && (
+                <div style={{ display: "inline-flex", gap: 3 }}>
+                  {(["raw", "headers", "body", "hex"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`code-action-btn ${historyViewMode === m ? "gold" : ""}`}
+                      onClick={() => setHistoryViewMode(m)}
+                    >
+                      {m.toUpperCase()}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="code-action-btn gold"
+                    onClick={() => {
+                      loadIntoRepeater(activeRec, { newTab: true });
+                      setHistoryOpen(false);
+                    }}
+                  >
+                    Open in New Tab
+                  </button>
+                </div>
+              )}
+              <button type="button" className="code-action-btn" onClick={() => setHistoryOpen(false)}>
+                Close
+              </button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(200px, 1fr) minmax(260px, 1.4fr)", gap: 8, minHeight: 0, flex: 1 }}>
+              <div style={{ overflowY: "auto", maxHeight: "calc(160px * var(--ui-zoom, 1))", display: "flex", flexDirection: "column", gap: 2 }}>
+                {filteredRecs.length === 0 ? (
+                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: 6 }}>
+                    No captured requests match filter.
+                  </div>
+                ) : (
+                  filteredRecs.slice(0, 120).map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className="search-hit-row mono"
+                      onClick={() => setSelectedHistoryId(r.id)}
+                      onDoubleClick={() => {
+                        loadIntoRepeater(r, { newTab: true });
+                        setHistoryOpen(false);
+                      }}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "3px 6px",
+                        borderRadius: 3,
+                        fontSize: "var(--fs-2xs)",
+                        background: activeRec?.id === r.id ? "var(--accent-gold-wash)" : "transparent",
+                        textAlign: "left",
+                      }}
+                    >
+                      <span style={{ color: r.status >= 400 ? "var(--sev-high)" : "var(--sev-ok)", width: 28, flexShrink: 0 }}>{r.status}</span>
+                      <span style={{ color: "var(--accent-gold)", width: 42, flexShrink: 0 }}>{r.method}</span>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>{r.path || r.url}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+              <pre
+                className="mono selectable"
+                style={{
+                  margin: 0,
+                  padding: 6,
+                  borderRadius: 4,
+                  background: "var(--bg-canvas)",
+                  border: "1px solid var(--border-hairline)",
+                  fontSize: "var(--fs-2xs)",
+                  maxHeight: "calc(160px * var(--ui-zoom, 1))",
+                  overflow: "auto",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}
+              >
+                {activeRec ? formatRecInspector(activeRec) : "Select a captured request on the left to inspect."}
+              </pre>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Optional Automate / §FUZZ§ Batch Runner */}
       {batchOpen && (
         <div
@@ -1678,7 +1983,75 @@ const RepeaterAndDecoderView: React.FC = () => {
           }}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
-            <div className="eyebrow">Payloads (Replaces §FUZZ§)</div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+              <div className="eyebrow">Payloads (Replaces §FUZZ§)</div>
+              <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  title="Append §FUZZ§ marker to the request URL"
+                  onClick={() => {
+                    const cur = repeaterDraft.url;
+                    if (!cur.includes("§FUZZ§")) {
+                      setRepeaterDraft({ url: cur.includes("?") ? `${cur}&q=§FUZZ§` : `${cur.replace(/\/+$/, "")}/§FUZZ§` });
+                      pushToast("info", "Inserted §FUZZ§ marker into URL");
+                    } else {
+                      pushToast("info", "URL already contains §FUZZ§");
+                    }
+                  }}
+                >
+                  + §FUZZ§
+                </button>
+                <button
+                  type="button"
+                  className="code-action-btn"
+                  title="Load wordlist file from disk"
+                  onClick={async () => {
+                    const picked = await ipc.pickOpenFile({
+                      title: "Load Fuzz Wordlist",
+                      filters: [{ name: "Wordlists", extensions: ["txt", "lst", "csv"] }],
+                    });
+                    if (!picked || !mountedRef.current) return;
+                    try {
+                      const txt = await ipc.readFileText(picked);
+                      const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 500);
+                      setPayloadsText(lines.join("\n"));
+                      pushToast("success", `Loaded ${lines.length} payloads from ${pathBasename(picked)}`);
+                    } catch (e) {
+                      pushToast("error", `Failed reading wordlist: ${String(e)}`);
+                    }
+                  }}
+                >
+                  Wordlist…
+                </button>
+                <Dropdown
+                  compact
+                  ariaLabel="Load curated fuzz payload preset"
+                  value=""
+                  onChange={(presetKey) => {
+                    const presets: Record<string, string[]> = {
+                      idor: ["1", "2", "0", "-1", "999999", "admin", "me", "null"],
+                      traversal: ["../etc/passwd", "..%2f..%2fetc%2fpasswd", "..\\..\\windows\\win.ini", "/..;/admin"],
+                      sqli: ["'", "\"", "' OR '1'='1", "1' UNION SELECT NULL--", "1; WAITFOR DELAY '0:0:2'--"],
+                      xss: ["<script>alert(1)</script>", "\"><img src=x onerror=alert(1)>", "javascript:alert(1)"],
+                      paths: ["admin", "api/v1/users", "debug", "metrics", "graphql", ".env", "swagger.json", "health"],
+                    };
+                    if (presets[presetKey]) {
+                      setPayloadsText(presets[presetKey].join("\n"));
+                      pushToast("info", `Loaded ${presets[presetKey].length} ${presetKey.toUpperCase()} payloads`);
+                    }
+                  }}
+                  options={[
+                    { value: "", label: "Presets…" },
+                    { value: "idor", label: "IDOR / Object IDs" },
+                    { value: "traversal", label: "Path Traversal" },
+                    { value: "sqli", label: "SQLi Probes" },
+                    { value: "xss", label: "XSS Probes" },
+                    { value: "paths", label: "Common Endpoints" },
+                  ]}
+                />
+              </div>
+            </div>
             <textarea
               className="field-textarea selectable"
               aria-label="Batch fuzz payloads (one per line)"
@@ -1731,6 +2104,17 @@ const RepeaterAndDecoderView: React.FC = () => {
             )}
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+          {batchRows.length > 0 && (
+            <input
+              type="text"
+              className="field-input mono"
+              placeholder="Filter batch results (status, payload, response preview)…"
+              aria-label="Filter batch fuzz results"
+              value={fuzzResultFilter}
+              onChange={(e) => setFuzzResultFilter(e.target.value)}
+              style={{ fontSize: "var(--fs-2xs)" }}
+            />
+          )}
           <div
             role="region"
             tabIndex={0}
@@ -1780,7 +2164,18 @@ const RepeaterAndDecoderView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  sortedBatchRows.map(({ row, idx }) => {
+                  sortedBatchRows
+                    .filter(({ row }) => {
+                      const fq = fuzzResultFilter.trim().toLowerCase();
+                      if (!fq) return true;
+                      return (
+                        row.payload.toLowerCase().includes(fq) ||
+                        String(row.status).includes(fq) ||
+                        (row.responsePreview ?? "").toLowerCase().includes(fq) ||
+                        (row.error ?? "").toLowerCase().includes(fq)
+                      );
+                    })
+                    .map(({ row, idx }) => {
                     const isSel = selectedFuzzIdx === idx;
                     return (
                       <tr
@@ -1942,6 +2337,32 @@ const RepeaterAndDecoderView: React.FC = () => {
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", maxWidth: "100%" }}>
               {response?.ok && (
                 <>
+                  {activeRep?.previousResponse && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      title="Compare current HTTP response against the previous response in Monaco DiffEditor"
+                      onClick={() => {
+                        const prev = activeRep.previousResponse!;
+                        const fmt = (r: typeof response) => {
+                          const hdrs =
+                            r.orderedHeaders && r.orderedHeaders.length > 0
+                              ? r.orderedHeaders.map(([k, v]) => `${k}: ${v}`).join("\n")
+                              : Object.entries(r.headers).map(([k, v]) => `${k}: ${v}`).join("\n");
+                          return `HTTP ${r.status}\n${hdrs}\n\n${r.body}`;
+                        };
+                        openDiffTab(
+                          `Response Diff: ${repeaterDraft.method} ${activeRep.label}`,
+                          `repeater-diff:${activeRep.id}`,
+                          fmt(prev),
+                          fmt(response)
+                        );
+                      }}
+                    >
+                      <FileDiff size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span>Diff Prev</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`pill-btn ${prettyResponse ? "gold-outline" : ""}`}
@@ -1969,7 +2390,11 @@ const RepeaterAndDecoderView: React.FC = () => {
                     title="Promote this HTTP exchange into a new Security Finding"
                     onClick={() => {
                       const created = createFinding();
-                      const hdrBlock = Object.entries(response.headers)
+                      const hdrPairs =
+                        response.orderedHeaders && response.orderedHeaders.length > 0
+                          ? response.orderedHeaders
+                          : Object.entries(response.headers);
+                      const hdrBlock = hdrPairs
                         .slice(0, 24)
                         .map(([k, v]) => `${k}: ${v}`)
                         .join("\n");
@@ -1978,6 +2403,8 @@ const RepeaterAndDecoderView: React.FC = () => {
                         target: repeaterDraft.url,
                         severity: response.status >= 500 ? "high" : "medium",
                         description: `Captured via HTTP Repeater (${repeaterDraft.method} ${repeaterDraft.url}) returning HTTP ${response.status} (${response.sizeBytes} bytes in ${response.durationMs}ms).`,
+                        evidenceHttpIds: activeRep?.lastCapturedHttpId ? [activeRep.lastCapturedHttpId] : undefined,
+                        pocCommand: formatAsCurl(repeaterDraft.method, repeaterDraft.url, parsedHeaders, repeaterDraft.body),
                         poc: [
                           `Request:\n${repeaterDraft.method} ${repeaterDraft.url}`,
                           repeaterDraft.headersText.trim() ? `Headers:\n${repeaterDraft.headersText.trim()}` : "",
@@ -2096,7 +2523,10 @@ const RepeaterAndDecoderView: React.FC = () => {
                 ? `${response.error}\nReason: ${response.scopeReason}`
                 : response.error
                   ? `Error: ${response.error}`
-                  : `${Object.entries(response.headers)
+                  : `${(response.orderedHeaders && response.orderedHeaders.length > 0
+                      ? response.orderedHeaders
+                      : Object.entries(response.headers)
+                    )
                       .map(([k, v]) => `${k}: ${v}`)
                       .join("\n")}\n\n${formattedResponseBody}`}
           </pre>
@@ -2145,16 +2575,62 @@ const RepeaterAndDecoderView: React.FC = () => {
           </button>
 
           {decoderOpen && (
-            <Dropdown
-              compact
-              direction="up"
-              align="right"
-              width="min(calc(168px * var(--ui-zoom, 1)), 100%)"
-              value={decoderOp}
-              onChange={setDecoderOp}
-              options={DECODER_OPS}
-              ariaLabel="Decoder Transform"
-            />
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={!decoderOut || decoderOut.startsWith("ERROR:")}
+                title="Feed decoder output back into input for chained transforms"
+                onClick={() => setDecoderIn(decoderOut)}
+              >
+                Chain → In
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={!decoderOut}
+                onClick={() =>
+                  void copyTextToClipboard(decoderOut).then((ok) =>
+                    pushToast(ok ? "info" : "error", ok ? "Copied decoder output" : "Copy failed")
+                  )
+                }
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={!decoderOut || decoderOut.startsWith("ERROR:")}
+                title="Replace Repeater request body with decoder output"
+                onClick={() => {
+                  setRepeaterDraft({ body: decoderOut });
+                  pushToast("info", "Inserted decoder output into Repeater request body");
+                }}
+              >
+                → Body
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={!decoderIn && !decoderOut}
+                onClick={() => {
+                  setDecoderIn("");
+                  setDecoderOut("");
+                }}
+              >
+                Clear
+              </button>
+              <Dropdown
+                compact
+                direction="up"
+                align="right"
+                width="min(calc(190px * var(--ui-zoom, 1)), 100%)"
+                value={decoderOp}
+                onChange={setDecoderOp}
+                options={DECODER_OPS}
+                ariaLabel="Decoder Transform"
+              />
+            </div>
           )}
         </div>
 
@@ -2317,6 +2793,11 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
     threads,
     activeRunId,
     openSpecialTab,
+    openDiffTab,
+    httpRecords,
+    sharedHttpqlFilter,
+    setSharedHttpqlFilter,
+    loadIntoRepeater,
     attachContextChip,
     updateActiveAgentConfig,
     sendUserMessage,
@@ -2329,6 +2810,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
     deleteIntentNode,
     autoLayoutIntentGraph,
     loadStarterIntentGraph,
+    clearIntentGraph,
     pushToast,
     announce,
   } = useWorkbenchStore(
@@ -2339,6 +2821,11 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
       threads: s.threads,
       activeRunId: s.activeRunId,
       openSpecialTab: s.openSpecialTab,
+      openDiffTab: s.openDiffTab,
+      httpRecords: s.httpRecords,
+      sharedHttpqlFilter: s.sharedHttpqlFilter,
+      setSharedHttpqlFilter: s.setSharedHttpqlFilter,
+      loadIntoRepeater: s.loadIntoRepeater,
       attachContextChip: s.attachContextChip,
       updateActiveAgentConfig: s.updateActiveAgentConfig,
       sendUserMessage: s.sendUserMessage,
@@ -2351,6 +2838,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
       deleteIntentNode: s.deleteIntentNode,
       autoLayoutIntentGraph: s.autoLayoutIntentGraph,
       loadStarterIntentGraph: s.loadStarterIntentGraph,
+      clearIntentGraph: s.clearIntentGraph,
       pushToast: s.pushToast,
       announce: s.announce,
     }))
@@ -2359,6 +2847,8 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
   const nodeBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [objectiveInput, setObjectiveInput] = useState("");
   const [nodeFilter, setNodeFilter] = useState<"all" | "assets" | "active" | "blocked" | "refuted" | "finding">("all");
+  const [graphSearch, setGraphSearch] = useState("");
+  const [confirmClearGraph, setConfirmClearGraph] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
@@ -2704,12 +3194,21 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
       ],
     });
     updateIntentNode(selected.id, { linkedFindingId: item.id });
+    openSpecialTab("finding", `finding:${item.id}`, `${item.id.toUpperCase()} · ${selected.label.slice(0, 22)}`, {
+      findingId: item.id,
+      subtitle: "Finding & PoC",
+    });
     const msg = `Promoted graph node to Finding ${item.id.toUpperCase()}`;
     pushToast("success", msg);
     announce(msg, "verbose");
   };
 
   const matchesFilter = (node: IntentNode) => {
+    const sq = graphSearch.trim().toLowerCase();
+    if (sq) {
+      const hay = `${node.label} ${node.detail ?? ""} ${node.hypothesis ?? ""} ${node.observation ?? ""} ${(node.evidenceRefs ?? []).join(" ")}`.toLowerCase();
+      if (!hay.includes(sq)) return false;
+    }
     if (nodeFilter === "all") return true;
     if (nodeFilter === "assets") return node.role === "asset";
     if (nodeFilter === "finding") return node.role === "finding";
@@ -2895,13 +3394,68 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
             >
               JSON
             </button>
+            {intentNodes.length > 0 && (
+              confirmClearGraph ? (
+                <span style={{ display: "inline-flex", gap: 3, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="pill-btn danger"
+                    style={{ padding: "2px 6px", fontSize: "var(--fs-2xs)" }}
+                    onClick={() => {
+                      clearIntentGraph();
+                      setSelectedId(undefined);
+                      setConfirmClearGraph(false);
+                      pushToast("info", "Cleared Exploration & Intent Graph");
+                    }}
+                  >
+                    Confirm Clear
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    style={{ padding: "2px 6px", fontSize: "var(--fs-2xs)" }}
+                    onClick={() => setConfirmClearGraph(false)}
+                  >
+                    Cancel
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ padding: "2px 6px", fontSize: "var(--fs-2xs)" }}
+                  title="Clear all nodes from graph"
+                  onClick={() => setConfirmClearGraph(true)}
+                >
+                  Clear
+                </button>
+              )
+            )}
           </div>
+          <input
+            type="text"
+            className="field-input"
+            aria-label="Search graph nodes"
+            placeholder="Search nodes…"
+            value={graphSearch}
+            onChange={(e) => setGraphSearch(e.target.value)}
+            style={{ width: "calc(120px * var(--ui-zoom, 1))", padding: "2px 6px", fontSize: "var(--fs-2xs)" }}
+          />
           <div
             role="group"
             aria-label="Filter graph nodes"
             style={{ display: "inline-flex", alignItems: "center", gap: 3, flexWrap: "wrap" }}
           >
-            {(["all", "assets", "active", "blocked", "refuted", "finding"] as const).map((f) => (
+            {(["all", "assets", "active", "blocked", "refuted", "finding"] as const).map((f) => {
+              const count =
+                f === "all"
+                  ? intentNodes.length
+                  : f === "assets"
+                    ? intentNodes.filter((n) => n.role === "asset").length
+                    : f === "finding"
+                      ? intentNodes.filter((n) => n.role === "finding").length
+                      : intentNodes.filter((n) => n.status === f).length;
+              return (
               <button
                 key={f}
                 type="button"
@@ -2917,8 +3471,10 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                     : f === "finding"
                       ? "Findings"
                       : f[0].toUpperCase() + f.slice(1)}
+                {count > 0 ? ` (${count})` : ""}
               </button>
-            ))}
+              );
+            })}
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
             <button
@@ -2992,10 +3548,12 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
           if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
           if (e.key === "[" || e.key === "]") {
             e.preventDefault();
-            const curIdx = intentNodes.findIndex((n) => n.id === selectedId);
+            const pool = intentNodes.filter(matchesFilter);
+            const list = pool.length > 0 ? pool : intentNodes;
+            const curIdx = list.findIndex((n) => n.id === selectedId);
             const delta = e.key === "]" ? 1 : -1;
-            const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + intentNodes.length) % intentNodes.length;
-            const targetNode = intentNodes[nextIdx];
+            const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
+            const targetNode = list[nextIdx];
             if (targetNode) {
               setSelectedId(targetNode.id);
               announce(`Selected node ${targetNode.label} (${targetNode.role})`, "verbose");
@@ -3860,17 +4418,33 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                           Evidence:
                         </span>
                         {selected.evidenceRefs.map((refStr, idx) => {
-                          const isHttpUrl = /^https?:\/\//i.test(refStr.trim());
+                          const trimmed = refStr.trim();
+                          const isHttpUrl = /^https?:\/\//i.test(trimmed);
+                          const httpIdMatch = /^http[:-](.+)$/i.exec(trimmed);
+                          const matchedHttpRec = useWorkbenchStore
+                            .getState()
+                            .httpRecords.find(
+                              (r) =>
+                                r.id === trimmed ||
+                                (httpIdMatch && r.id === httpIdMatch[1])
+                            );
                           return (
                             <button
                               key={`${refStr}-${idx}`}
                               type="button"
                               className="code-action-btn mono"
-                              title={isHttpUrl ? `Copy / test ${refStr} in HTTP Repeater` : `Open ${refStr}`}
+                              title={
+                                matchedHttpRec
+                                  ? `Open captured HTTP ${matchedHttpRec.method} ${matchedHttpRec.path} in Repeater`
+                                  : isHttpUrl
+                                    ? `Test ${trimmed} in HTTP Repeater`
+                                    : `Open ${trimmed}`
+                              }
                               onClick={() => {
-                                const trimmed = refStr.trim();
-                                if (isHttpUrl) {
-                                  const st = useWorkbenchStore.getState();
+                                const st = useWorkbenchStore.getState();
+                                if (matchedHttpRec) {
+                                  st.loadIntoRepeater(matchedHttpRec, { newTab: true });
+                                } else if (isHttpUrl) {
                                   st.setRepeaterDraft({ method: "GET", url: trimmed });
                                   st.openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
                                     subtitle: trimmed,
@@ -3880,7 +4454,7 @@ const ExplorationGraphView: React.FC<{ onInspectLaneThread?: (threadId: string) 
                                   const match = trimmed.match(/^(.+?):(\d+)(?::\d+)?$/);
                                   const refPath = match ? match[1]! : trimmed;
                                   const refLine = match ? Number(match[2]) : undefined;
-                                  void useWorkbenchStore.getState().openWorkspaceFileRef(refPath, refLine);
+                                  void st.openWorkspaceFileRef(refPath, refLine);
                                 }
                               }}
                             >
@@ -4811,24 +5385,43 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
         />
       </label>
 
-      {finding.filePath && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            flexWrap: "wrap",
-            padding: "6px 8px",
-            borderRadius: 5,
-            background: "var(--bg-surface)",
-            border: "1px solid var(--border-hairline)",
-          }}
-        >
-          <span className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflowWrap: "anywhere" }}>
-            Source: {finding.filePath}
-            {finding.lineNumber ? `:${finding.lineNumber}` : ""}
-          </span>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "minmax(180px, 1fr) 90px auto",
+          alignItems: "end",
+          gap: 6,
+          padding: "6px 8px",
+          borderRadius: 5,
+          background: "var(--bg-surface)",
+          border: "1px solid var(--border-hairline)",
+        }}
+      >
+        <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+          <span className="eyebrow">Source File Path</span>
+          <input
+            type="text"
+            className="field-input mono"
+            placeholder="src/contracts/Vault.sol"
+            value={finding.filePath ?? ""}
+            onChange={(e) => updateFinding(finding.id, { filePath: e.target.value || undefined })}
+          />
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+          <span className="eyebrow">Line</span>
+          <input
+            type="number"
+            min={1}
+            className="field-input mono"
+            placeholder="1"
+            value={finding.lineNumber ?? ""}
+            onChange={(e) => {
+              const n = Number.parseInt(e.target.value, 10);
+              updateFinding(finding.id, { lineNumber: Number.isFinite(n) && n > 0 ? n : undefined });
+            }}
+          />
+        </label>
+        {finding.filePath ? (
           <button
             type="button"
             className="pill-btn gold-outline"
@@ -4847,10 +5440,12 @@ const FindingDetailView: React.FC<{ findingId: string }> = ({ findingId }) => {
             }}
           >
             <FileCode size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span>Open Source{finding.lineNumber ? ` :${finding.lineNumber}` : ""}</span>
+            <span>Open{finding.lineNumber ? ` :${finding.lineNumber}` : ""}</span>
           </button>
-        </div>
-      )}
+        ) : (
+          <span />
+        )}
+      </div>
 
       <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <span className="eyebrow">Technical Description</span>
@@ -5023,6 +5618,8 @@ export const CenterWorkbench: React.FC = () => {
     confirmPendingClose,
     reopenLastClosedTab,
     closeSavedTabs,
+    closeAllTabs,
+    mountExternalFolder,
     clearPendingJump,
     clearEditorInsert,
     clearEditorAction,
@@ -5047,6 +5644,7 @@ export const CenterWorkbench: React.FC = () => {
     activeRunId,
     activeRunIdsByThread,
     revertCheckpointById,
+    reapplyCheckpointById,
     sendUserMessage,
     seedComposerDraft,
     focusAgentStage,
@@ -5102,6 +5700,8 @@ export const CenterWorkbench: React.FC = () => {
       confirmPendingClose: s.confirmPendingClose,
       reopenLastClosedTab: s.reopenLastClosedTab,
       closeSavedTabs: s.closeSavedTabs,
+      closeAllTabs: s.closeAllTabs,
+      mountExternalFolder: s.mountExternalFolder,
       clearPendingJump: s.clearPendingJump,
       clearEditorInsert: s.clearEditorInsert,
       clearEditorAction: s.clearEditorAction,
@@ -5126,6 +5726,7 @@ export const CenterWorkbench: React.FC = () => {
       activeRunId: s.activeRunId,
       activeRunIdsByThread: s.activeRunIdsByThread,
       revertCheckpointById: s.revertCheckpointById,
+      reapplyCheckpointById: s.reapplyCheckpointById,
       sendUserMessage: s.sendUserMessage,
       seedComposerDraft: s.seedComposerDraft,
       focusAgentStage: s.focusAgentStage,
@@ -6949,6 +7550,10 @@ export const CenterWorkbench: React.FC = () => {
 
   const handleSuppressActiveProblemInline = () => {
     if (!resolvedActiveProblem || activeTab?.kind !== "editor" || !activeTab.filePath) return;
+    if (primaryReadOnlyMount) {
+      pushToast("warning", "Cannot insert inline suppression in a Read-Only mount — switch mount to Read-Write first.");
+      return;
+    }
     const diag = resolvedActiveProblem.diagnostic;
     const ed = editorRef.current;
     const model = ed?.getModel?.() ?? null;
@@ -7561,6 +8166,12 @@ export const CenterWorkbench: React.FC = () => {
         label: "Close Saved Tabs",
         disabled: getCloseSavedCandidates(openTabs).length === 0,
         onSelect: () => closeSavedTabs(),
+      },
+      {
+        id: "close-all",
+        label: "Close All Tabs",
+        disabled: openTabs.every((t) => t.pinned),
+        onSelect: () => closeAllTabs(),
       },
       { id: "div-move", divider: true },
       {
@@ -8313,10 +8924,10 @@ export const CenterWorkbench: React.FC = () => {
             detail: `${diag.relativePath}:${diag.lineNumber} — ${diag.title}`,
             payload: `Rule: ${diag.ruleId}\nTitle: ${diag.title}\nLine ${diag.lineNumber}: ${diag.snippet}\nRemediation: ${diag.remediation}`,
           });
-          st.focusAgentStage();
-          st.sendUserMessage(
+          st.seedComposerDraft(
             `Audit and propose a minimal, safe defensive patch for SAST ${diag.ruleId} (${diag.title}) in ${diag.relativePath}:${diag.lineNumber}.`
           );
+          st.focusAgentStage();
         })
       );
       disposables.push(
@@ -8481,6 +9092,13 @@ export const CenterWorkbench: React.FC = () => {
                   icon: <X size={12} />,
                   disabled: getCloseSavedCandidates(openTabs).length === 0,
                   onSelect: () => closeSavedTabs(),
+                },
+                {
+                  id: "tb-close-all",
+                  label: "Close All Tabs",
+                  icon: <X size={12} />,
+                  disabled: openTabs.every((t) => t.pinned),
+                  onSelect: () => closeAllTabs(),
                 },
               ],
             });
@@ -8974,14 +9592,14 @@ export const CenterWorkbench: React.FC = () => {
         const heldInterceptCount = isWorkspaceSwitch || isQuitApp ? (pendingCloseConfirm.heldInterceptCount ?? 0) : 0;
         const activeScannerCount = isWorkspaceSwitch || isQuitApp ? (pendingCloseConfirm.activeScannerCount ?? 0) : 0;
         const fuzzRunningFlag = (isWorkspaceSwitch || isQuitApp) && Boolean(pendingCloseConfirm.fuzzRunning);
-        const runningBgCount = isQuitApp ? (pendingCloseConfirm.runningBgCount ?? 0) : 0;
+        const runningBgCount = isWorkspaceSwitch || isQuitApp ? (pendingCloseConfirm.runningBgCount ?? 0) : 0;
         const hasNonEditorBlockers =
           (isWorkspaceSwitch || isQuitApp) &&
           (activeRunCount > 0 ||
             heldInterceptCount > 0 ||
             activeScannerCount > 0 ||
             fuzzRunningFlag ||
-            (isQuitApp && runningBgCount > 0));
+            runningBgCount > 0);
         if (dirtyTabs.length === 0 && !hasNonEditorBlockers) return null;
         const switchTargetName = pendingCloseConfirm.targetWorkspaceRoot
           ? pathBasename(pendingCloseConfirm.targetWorkspaceRoot)
@@ -9005,7 +9623,7 @@ export const CenterWorkbench: React.FC = () => {
         if (fuzzRunningFlag) {
           blockerParts.push("an active HTTP fuzz batch");
         }
-        if (isQuitApp && runningBgCount > 0) {
+        if (runningBgCount > 0) {
           blockerParts.push(`${runningBgCount} running background process${runningBgCount === 1 ? "" : "es"}`);
         }
         const blockerLabel =
@@ -11396,6 +12014,42 @@ export const CenterWorkbench: React.FC = () => {
             </div>
           )}
 
+          {/* Read-Only Mounted Folder Banner with 1-Click Read-Write Upgrade */}
+          {primaryReadOnlyMount && activePrimaryEditorPath && (() => {
+            const roMountObj = isPathInReadOnlyMount(
+              { workspaceRoot, canonicalWorkspaceRoot, mountedFolders },
+              activePrimaryEditorPath
+            );
+            if (!roMountObj) return null;
+            return (
+              <div
+                role="status"
+                style={{
+                  padding: "4px 10px",
+                  borderBottom: "1px solid var(--border-hairline)",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  fontSize: "var(--fs-2xs)",
+                  flexShrink: 0,
+                }}
+              >
+                <span style={{ color: "var(--ink-secondary)" }}>
+                  Read-Only Mount (<span className="mono">{pathBasename(roMountObj.path) || roMountObj.path}</span>) — editing is disabled.
+                </span>
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  onClick={() => void mountExternalFolder(roMountObj.path, true)}
+                >
+                  Switch to Read-Write
+                </button>
+              </div>
+            );
+          })()}
+
           {/* Live Workspace Policy Linter Bar (.abliteratedignore / .abliteratedrules) */}
           {activePolicyLint && (
             <div
@@ -13066,22 +13720,28 @@ export const CenterWorkbench: React.FC = () => {
                   ref={revertDiffChkBtnRef}
                   type="button"
                   className="pill-btn gold-outline"
-                  disabled={busyDiffAction !== null || anyAgentRunning || isDiffCheckpointReverted}
-                  aria-expanded={isConfirmingDiffRevert}
-                  aria-controls={isConfirmingDiffRevert ? "diff-action-confirm" : undefined}
+                  disabled={busyDiffAction !== null || anyAgentRunning}
+                  aria-expanded={!isDiffCheckpointReverted ? isConfirmingDiffRevert : undefined}
+                  aria-controls={!isDiffCheckpointReverted && isConfirmingDiffRevert ? "diff-action-confirm" : undefined}
                   title={
                     isDiffCheckpointReverted
-                      ? "Checkpoint already reverted"
+                      ? "Re-apply this reverted checkpoint edit"
                       : anyAgentRunning
                         ? "Wait for active agent run to finish before reverting"
                         : "Revert file to pre-edit checkpoint snapshot"
                   }
-                  onClick={() => setPendingDiffAction((cur) => (cur === "revert" ? null : "revert"))}
+                  onClick={() => {
+                    if (isDiffCheckpointReverted) {
+                      void useWorkbenchStore.getState().reapplyCheckpointById(activeTab.checkpointId!);
+                    } else {
+                      setPendingDiffAction((cur) => (cur === "revert" ? null : "revert"));
+                    }
+                  }}
                 >
                   <RotateCcw size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span>
                     {isDiffCheckpointReverted
-                      ? "Reverted"
+                      ? "Re-apply Checkpoint"
                       : busyDiffAction === "revert"
                         ? "Reverting…"
                         : "Revert Checkpoint"}

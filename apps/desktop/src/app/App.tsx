@@ -434,7 +434,14 @@ export const App: React.FC = () => {
             tab.filePath &&
             doesWatchedEventMatchTab(targetRoot, ev.paths, tab.filePath)
           ) {
-            st.closeTab(tab.id);
+            const rel = relativeToRoot(targetRoot, tab.filePath);
+            void Promise.all([
+              ipc.getGitHeadFile(targetRoot, rel).catch(() => tab.diffOriginal ?? ""),
+              ipc.readFileText(tab.filePath).catch(() => ""),
+            ]).then(([orig, mod]) => {
+              if (cancelled || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
+              useWorkbenchStore.getState().openDiffTab(tab.title, tab.filePath!, orig, mod);
+            });
           }
         }
         if (ev.paths.length > 12) {
@@ -829,6 +836,16 @@ export const App: React.FC = () => {
               void (async () => {
                 for (const filePath of pathsToHandle) {
                   if (disposed || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                  const dirCheck = await ipc.checkWorkspaceDir(filePath).catch(() => null);
+                  if (dirCheck?.exists) {
+                    const cur = useWorkbenchStore.getState();
+                    if (!cur.workspaceRoot) {
+                      await cur.openWorkspace(filePath);
+                    } else {
+                      await cur.mountExternalFolder(filePath, false);
+                    }
+                    continue;
+                  }
                   await useWorkbenchStore.getState().openFileAtLine(filePath, 1);
                 }
               })();
@@ -1315,30 +1332,8 @@ export const App: React.FC = () => {
         e.preventDefault();
         dispatchWorkbenchMenuAction("agent:new-thread");
       } else if (matches("stopAgentRun")) {
-        const activeThr = st.threads.find((t) => t.id === st.activeThreadId);
-        const isSwarmActive = (sw: (typeof st.swarmSessions)[number]) =>
-          sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing";
-        const activeSwarmForThr = activeThr?.swarmId
-          ? st.swarmSessions.find((sw) => sw.id === activeThr.swarmId && isSwarmActive(sw))
-          : null;
-        const anyActiveSwarm =
-          activeSwarmForThr ??
-          st.swarmSessions.find((sw) => sw.id === st.activeSwarmId && isSwarmActive(sw)) ??
-          st.swarmSessions.find(isSwarmActive) ??
-          null;
-        if (
-          st.activeRunIdsByThread[st.activeThreadId] ||
-          st.compactingThreads[st.activeThreadId]
-        ) {
-          e.preventDefault();
-          const wasRunning = Boolean(st.activeRunIdsByThread[st.activeThreadId]);
-          st.stopActiveRun();
-          st.announce(wasRunning ? "Stopped active agent stream" : "Cancelled thread compaction", "verbose");
-        } else if (anyActiveSwarm) {
-          e.preventDefault();
-          st.stopAllActiveSwarms();
-          st.announce(`Stopped swarm ${anyActiveSwarm.title}`, "verbose");
-        }
+        e.preventDefault();
+        dispatchWorkbenchMenuAction("agent:stop");
       } else if (matches("toggleLocalProxy")) {
         e.preventDefault();
         st.toggleProxyRunning();

@@ -5450,6 +5450,7 @@ async fn exec_audit_surface_radar(
                 max_results: Some(per_cat_cap),
                 include_glob: None,
                 exclude_glob: exclude.clone(),
+                whole_word: false,
             };
             let mut cat_matches: Vec<Value> = Vec::new();
             if let Ok(matches) = search::search_workspace(&q) {
@@ -5987,8 +5988,10 @@ async fn exec_proxy_query_traffic(
             Err(reason) => return blocked_with_scope("local", reason, started),
         };
         // 1. Live in-process workspace-scoped capture ring FIRST (zero lag vs SQLite flush, zero cross-workspace leak!)
+        // Redact sensitive session headers/cookies/query params before handing captured traffic to an LLM tool.
         let mut records: Vec<Value> = abliterated_security::proxy::recent_live_proxy_captures_for_workspace(Some(&confined_root), 200)
             .into_iter()
+            .map(abliterated_security::proxy::redact_captured_http_record)
             .filter_map(|r| serde_json::to_value(r).ok())
             .collect();
         let mut seen_ids: std::collections::HashSet<String> = records

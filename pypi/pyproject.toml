@@ -8,13 +8,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "abliterated-tools"
 version = "0.1.1b9"
-description = "Official verified CLI installer & launcher for abliterated.tools — Agent-First Security Engineering & Autonomous Harness IDE"
+description = "Official verified CLI installer & launcher for abliterated.tools — Autonomous Pentest Harness, ARTEX Alternative, Web3 Audit & Security IDE"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Eric Jang", email = "eric@dealign.ai" }]
 license = "LicenseRef-Proprietary"
 license-files = ["LICENSE"]
-keywords = ["security", "ide", "agent", "web3", "pentesting", "sast", "harness"]
+keywords = ["security", "ide", "agent", "web3", "pentesting", "sast", "harness", "artex", "cairn", "mitm-proxy", "abliterated"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: MacOS X",

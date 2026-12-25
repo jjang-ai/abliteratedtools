@@ -275,4 +275,25 @@ test("sanitizeAppSettings persists valid defaultProvider and rejects bogus provi
     BASE_SETTINGS
   );
   assert.equal(withBogus.defaultProvider, "lyber");
+
+  const withModels = sanitizeAppSettings(
+    {
+      defaultProvider: "openai",
+      defaultModelByProvider: {
+        openai: "gpt-4o",
+        anthropic: "claude-sonnet-4",
+      },
+    },
+    BASE_SETTINGS
+  );
+  const exported = exportSanitizedSettingsProfile(withModels);
+  const imported = parseSanitizedSettingsProfile(exported);
+  assert.equal(imported.ok, true);
+  if (imported.ok) {
+    assert.equal(imported.patch.defaultProvider, "openai");
+    assert.deepEqual(imported.patch.defaultModelByProvider, {
+      openai: "gpt-4o",
+      anthropic: "claude-sonnet-4",
+    });
+  }
 });

@@ -249,6 +249,136 @@ pub fn matches_httpql(record: &HttpRecordSummary, query: &str) -> bool {
     eval_httpql_expr(record, trimmed, 0, &mut budget)
 }
 
+/// Validates HTTPQL filter syntax so UI banners can surface typos (unknown dotted fields,
+/// unbalanced quotes/parentheses, or non-numeric status/length comparisons) instead of silently
+/// matching 0 rows. Free-text queries remain valid.
+pub fn validate_httpql_syntax(query: &str) -> Result<(), String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > MAX_HTTPQL_LEN {
+        return Err(format!("Filter exceeds {MAX_HTTPQL_LEN} character limit"));
+    }
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth: i32 = 0;
+    for ch in trimmed.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err("Unexpected closing parenthesis ')'".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("Unclosed string literal ({q})"));
+    }
+    if depth > 0 {
+        return Err("Unclosed opening parenthesis '('".into());
+    }
+
+    fn validate_expr(expr: &str, depth: usize, clauses: &mut usize) -> Result<(), String> {
+        let mut s = expr.trim();
+        while let Some(inner) = strip_enclosing_parens(s) {
+            s = inner.trim();
+        }
+        if s.is_empty() {
+            return Err("Empty filter expression".into());
+        }
+        if depth > MAX_HTTPQL_DEPTH {
+            return Err("Filter nesting exceeds maximum depth".into());
+        }
+        let or_parts = split_top_level_logical(s, b"||", "or");
+        if or_parts.len() > 1 {
+            for part in or_parts {
+                validate_expr(part, depth + 1, clauses)?;
+            }
+            return Ok(());
+        }
+        let and_parts = split_top_level_logical(s, b"&&", "and");
+        if and_parts.len() > 1 {
+            for part in and_parts {
+                validate_expr(part, depth + 1, clauses)?;
+            }
+            return Ok(());
+        }
+        *clauses += 1;
+        if *clauses > MAX_HTTPQL_CLAUSES {
+            return Err(format!("Filter exceeds maximum {MAX_HTTPQL_CLAUSES} clauses"));
+        }
+        if let Some(inner) = s.strip_prefix('!') {
+            return validate_expr(inner, depth + 1, clauses);
+        }
+        if let Some((raw_field, op, raw_val)) = split_first_unquoted_operator(s) {
+            let field = raw_field.trim().to_ascii_lowercase();
+            let val = strip_outer_quotes(raw_val.trim());
+            if is_known_httpql_field(&field) {
+                let is_num_field = matches!(
+                    field.as_str(),
+                    "resp.status"
+                        | "res.status"
+                        | "resp.code"
+                        | "res.code"
+                        | "status"
+                        | "code"
+                        | "resp.len"
+                        | "res.len"
+                        | "length"
+                        | "duration"
+                        | "ms"
+                );
+                if is_num_field {
+                    if val.parse::<u64>().is_err() {
+                        return Err(format!(
+                            "Field '{field}' expects a non-negative integer (got '{val}')"
+                        ));
+                    }
+                    if op == "~" || op == "!~" {
+                        return Err(format!(
+                            "Operator '{op}' is not valid for numeric field '{field}' (use ==, !=, >=, <=, >, <)"
+                        ));
+                    }
+                } else if matches!(op, ">=" | "<=" | ">" | "<") {
+                    return Err(format!(
+                        "Numeric operator '{op}' is not valid for text field '{field}'"
+                    ));
+                }
+            } else if field.starts_with("req.")
+                || field.starts_with("resp.")
+                || field.starts_with("res.")
+            {
+                return Err(format!(
+                    "Unknown HTTPQL field '{field}' (supported: req.method, req.host, req.path, req.url, req.header, req.body, resp.status, resp.code, resp.header, resp.body, resp.len, tag, duration)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut clauses = 0usize;
+    validate_expr(trimmed, 0, &mut clauses)
+}
+
 fn is_known_httpql_field(field: &str) -> bool {
     matches!(
         field,
@@ -274,7 +404,10 @@ fn is_known_httpql_field(field: &str) -> bool {
             | "tags"
             | "resp.status"
             | "res.status"
+            | "resp.code"
+            | "res.code"
             | "status"
+            | "code"
             | "resp.len"
             | "res.len"
             | "length"
@@ -373,7 +506,7 @@ fn eval_clause(r: &HttpRecordSummary, clause: &str) -> bool {
                         r.tags.iter().any(|t| cmp_str(&t.to_lowercase(), op, &val))
                     }
                 }
-                "resp.status" | "res.status" | "status" => val
+                "resp.status" | "res.status" | "resp.code" | "res.code" | "status" | "code" => val
                     .parse::<u64>()
                     .map(|n| cmp_num(r.status as u64, op, n))
                     .unwrap_or(false),
@@ -517,5 +650,16 @@ mod tests {
         assert!(!matches_httpql(&utf8_esc, r#"req.path !~ "/search""#));
         assert!(matches_httpql(&utf8_esc, r#"req.url ~ "127.0.0.1:8080/search""#));
         assert!(matches_httpql(&utf8_esc, r#"url ~ "https://127.0.0.1:8080/search""#));
+
+        // resp.code / res.code aliases + syntax validation errors
+        assert!(matches_httpql(&utf8_esc, r#"resp.code == 401 && res.code >= 400"#));
+        assert!(validate_httpql_syntax(r#"req.method == "POST" && resp.code >= 400"#).is_ok());
+        assert!(validate_httpql_syntax(r#"resp.status >= 400 && (req.path ~ "/api" || tag == "JWT")"#).is_ok());
+        assert!(validate_httpql_syntax(r#"req.unknown == "foo""#).is_err());
+        assert!(validate_httpql_syntax(r#"resp.status == "abc""#).is_err());
+        assert!(validate_httpql_syntax(r#"resp.status ~ "40""#).is_err());
+        assert!(validate_httpql_syntax(r#"req.path >= 10"#).is_err());
+        assert!(validate_httpql_syntax(r#"req.path ~ "unterminated"#).is_err());
+        assert!(validate_httpql_syntax(r#"(resp.status >= 400"#).is_err());
     }
 }

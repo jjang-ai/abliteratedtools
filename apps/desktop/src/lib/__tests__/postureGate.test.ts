@@ -304,3 +304,35 @@ test("reports WARN when mandatoryScopeAttestation is off with zero allow rules",
   assert.ok(openReport.score < 100);
 });
 
+test("reports WARN for SAST when sastScanned is explicitly false, while preserving omitted default", () => {
+  const unscanned = evaluateWorkspacePosture({
+    workspaceName: "fresh-repo",
+    engagementName: "First Open",
+    sastDiagnostics: [],
+    sastBaseline: null,
+    sastScanned: false,
+    findings: [],
+    sbomInventory: makeSbom(),
+    ignoreValidation: null,
+    scopeRules: [{ id: "s1", pattern: "api.target.local", mode: "allow", enabled: true }],
+  });
+  const sastCheck = unscanned.checks.find((c) => c.id === "sast-delta");
+  assert.equal(sastCheck?.status, "warn");
+  assert.equal(sastCheck?.summary, "Not scanned yet");
+  assert.ok(unscanned.score < 100);
+
+  const scannedClean = evaluateWorkspacePosture({
+    workspaceName: "fresh-repo",
+    engagementName: "First Open",
+    sastDiagnostics: [],
+    sastBaseline: null,
+    sastScanned: true,
+    findings: [],
+    sbomInventory: makeSbom(),
+    ignoreValidation: null,
+    scopeRules: [{ id: "s1", pattern: "api.target.local", mode: "allow", enabled: true }],
+  });
+  assert.equal(scannedClean.checks.find((c) => c.id === "sast-delta")?.status, "pass");
+});
+
+

@@ -57,6 +57,8 @@ export interface PostureGateInput {
   engagementName: string;
   sastDiagnostics: readonly SastDiagnostic[];
   sastBaseline: SastBaselineSnapshot | null | undefined;
+  /** Explicitly false when no SAST/Web3 sweep has run yet in this workspace; prevents false PASS 100/100. */
+  sastScanned?: boolean;
   findings: readonly FindingItem[];
   sbomInventory: WorkspaceSbomInventory | null | undefined;
   ignoreValidation: AbliteratedIgnoreValidation | null | undefined;
@@ -167,28 +169,34 @@ export function evaluateWorkspacePosture(input: PostureGateInput): PostureGateRe
     else if (sev === "medium") sastNewMedium += 1;
     else if (sev === "low") sastNewLow += 1;
   }
-  const sastStatus: PostureGateStatus =
-    sastNewCritical > 0 || sastNewHigh > 0
+  const sastScanned = input.sastScanned !== false || input.sastDiagnostics.length > 0;
+  const sastStatus: PostureGateStatus = !sastScanned
+    ? "warn"
+    : sastNewCritical > 0 || sastNewHigh > 0
       ? "fail"
       : sastNewMedium > 0
         ? "warn"
         : "pass";
-  const sastPenalty = Math.min(
-    50,
-    sastNewCritical * 25 + sastNewHigh * 12 + sastNewMedium * 4 + sastNewLow
-  );
+  const sastPenalty = !sastScanned
+    ? 8
+    : Math.min(
+        50,
+        sastNewCritical * 25 + sastNewHigh * 12 + sastNewMedium * 4 + sastNewLow
+      );
   const sastCheck: PostureCheckItem = {
     id: "sast-delta",
     label: "SAST Baseline Delta",
     status: sastStatus,
-    summary:
-      fresh.length === 0
+    summary: !sastScanned
+      ? "Not scanned yet"
+      : fresh.length === 0
         ? baselined.length > 0
           ? `0 new (${baselined.length} baselined)`
           : "0 new diagnostics"
         : `${fresh.length} new (${sastNewCritical}C · ${sastNewHigh}H · ${sastNewMedium}M)`,
-    detail:
-      sastStatus === "fail"
+    detail: !sastScanned
+      ? "Run a workspace SAST & Web3 sweep or import SARIF 2.1.0 results before relying on the security gate"
+      : sastStatus === "fail"
         ? "Resolve new Critical/High SAST findings before shipping"
         : sastStatus === "warn"
           ? "Review new Medium SAST diagnostics or baseline acknowledged legacy issues"

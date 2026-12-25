@@ -506,14 +506,33 @@ impl PgKillGuard {
     /// Detaches a visible headed Chrome window so the operator can interact with it after the
     /// tool call returns; keeps the PID registered for `RunEvent::Exit` cleanup and reaps + removes
     /// the ephemeral profile dir automatically once the operator closes the browser window.
-    fn detach_headed_for_user(mut self) {
+    fn detach_headed_for_user(
+        mut self,
+        browser_name: String,
+        proxy_url: String,
+        workspace_root: Option<String>,
+    ) {
         let pid = self.pid.take();
         let dir = self.cleanup_dir.take();
+        if let Some(p) = pid {
+            let profile_str = dir
+                .as_ref()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+            abliterated_security::browser::register_detached_cdp_browser(
+                p,
+                format!("{browser_name} (CDP)"),
+                proxy_url,
+                profile_str,
+                workspace_root,
+            );
+        }
         if let Some(mut child) = self.child.take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = child.wait().await;
                     if let Some(p) = pid {
+                        abliterated_security::browser::unregister_detached_cdp_browser(p);
                         abliterated_platform::unregister_active_child_pgid(p);
                     }
                     if let Some(d) = dir {
@@ -534,6 +553,7 @@ impl PgKillGuard {
                             std::thread::sleep(Duration::from_millis(250));
                         }
                         if let Some(p) = pid {
+                            abliterated_security::browser::unregister_detached_cdp_browser(p);
                             abliterated_platform::unregister_active_child_pgid(p);
                         }
                         if let Some(d) = dir {
@@ -3799,7 +3819,11 @@ async fn exec_headless_browser_tool(
             // Release Fetch interception only when final navigation stayed in-scope and loaded cleanly
             let _ = cdp.call("Fetch.disable", json!({})).await;
             drop(cdp);
-            pg_guard.detach_headed_for_user();
+            pg_guard.detach_headed_for_user(
+                browser_name.to_string(),
+                proxy_label.clone().unwrap_or_else(|| "direct".to_string()),
+                Some(workspace_root.to_string()),
+            );
         }
         Ok::<(Value, Option<String>), (String, bool, &'static str)>((report, last_safe_shot))
     };

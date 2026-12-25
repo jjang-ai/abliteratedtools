@@ -541,9 +541,7 @@ export const StatusBar: React.FC = () => {
                 if (activeFindingsSevereCount > 0) {
                   focusHarnessInspectorTab("swarm");
                 } else {
-                  setShellMode("ide");
-                  setBottomOpen(true);
-                  setActiveBottomTab("problems");
+                  focusHarnessInspectorTab("changes");
                 }
               } else {
                 setBottomOpen(true);
@@ -555,7 +553,7 @@ export const StatusBar: React.FC = () => {
               shellMode === "harness"
                 ? activeFindingsSevereCount > 0
                   ? "Inspect Findings Ledger in Harness Inspector (Swarm & Findings)"
-                  : "Open SAST Diagnostics in IDE Problems"
+                  : "Inspect SAST Diagnostics in Harness Inspector (Changes)"
                 : "Findings & SAST Diagnostics"
             }
           >

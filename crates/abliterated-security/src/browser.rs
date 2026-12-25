@@ -263,6 +263,9 @@ pub struct LabBrowserSession {
 struct TrackedLabBrowser {
     meta: LabBrowserSession,
     child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    /// True when the child process is owned/reaped externally (e.g., detached headed CDP Chrome
+    /// from `headless_browser`), so `kill_lab_browser_sessions` signals its process group cleanly.
+    external_owned: bool,
 }
 
 static ACTIVE_LAB_BROWSERS: std::sync::OnceLock<std::sync::Mutex<Vec<TrackedLabBrowser>>> =
@@ -270,6 +273,43 @@ static ACTIVE_LAB_BROWSERS: std::sync::OnceLock<std::sync::Mutex<Vec<TrackedLabB
 
 fn active_lab_browsers() -> &'static std::sync::Mutex<Vec<TrackedLabBrowser>> {
     ACTIVE_LAB_BROWSERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Registers an externally spawned headed Chrome/Chromium CDP session so it appears in
+/// `list_lab_browser_sessions()` and can be terminated cleanly from the UI.
+pub fn register_detached_cdp_browser(
+    pid: u32,
+    browser_name: String,
+    proxy_url: String,
+    profile_dir: String,
+    workspace_root: Option<String>,
+) {
+    if pid == 0 {
+        return;
+    }
+    let meta = LabBrowserSession {
+        pid,
+        browser_name,
+        proxy_url,
+        profile_dir,
+        workspace_root,
+        started_at: chrono::Utc::now().to_rfc3339(),
+    };
+    if let Ok(mut guard) = active_lab_browsers().lock() {
+        guard.retain(|e| e.meta.pid != pid);
+        guard.push(TrackedLabBrowser {
+            meta,
+            child: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            external_owned: true,
+        });
+    }
+}
+
+/// Unregisters a detached CDP browser PID once its reaper detects exit.
+pub fn unregister_detached_cdp_browser(pid: u32) {
+    if let Ok(mut guard) = active_lab_browsers().lock() {
+        guard.retain(|e| e.meta.pid != pid);
+    }
 }
 
 fn resolve_lab_browser_profile_dir(workspace_root: Option<&str>) -> PathBuf {
@@ -298,6 +338,30 @@ fn terminate_and_reap_tracked_browser(entry: TrackedLabBrowser) {
         .ok()
         .and_then(|mut guard| guard.take());
     let Some(mut child) = child_opt else {
+        if entry.external_owned && pid > 0 {
+            #[cfg(unix)]
+            {
+                let pgid = pid as libc::pid_t;
+                if pgid > 0 {
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGTERM);
+                        let _ = libc::kill(pgid, libc::SIGTERM);
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(tk_bin) = abliterated_platform::resolve_in_path("taskkill.exe") {
+                    let mut tk = std::process::Command::new(tk_bin);
+                    tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    abliterated_platform::configure_no_window_std(&mut tk);
+                    let _ = tk.status();
+                }
+            }
+        }
         abliterated_platform::unregister_active_child_pgid(pid);
         return;
     };
@@ -567,6 +631,7 @@ pub fn launch_lab_browser_for_workspace(
                 g.push(TrackedLabBrowser {
                     meta: session_entry.clone(),
                     child: std::sync::Arc::clone(&child_arc),
+                    external_owned: false,
                 });
             }
             // Reap spawned browser process safely without ever releasing the PID before removing

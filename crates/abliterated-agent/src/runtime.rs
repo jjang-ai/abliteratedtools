@@ -2947,6 +2947,9 @@ struct PendingApprovalEntry {
 struct ApprovalState {
     approvals: HashMap<String, PendingApprovalEntry>,
     live_policies: HashMap<String, String>,
+    /// Per-thread session allowlist (`thread_id` -> tool names granted via "Always Allow <tool>").
+    /// Never bypasses `drastic_downgrade` prompts.
+    always_allow_tools: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Default, Clone)]
@@ -4172,6 +4175,14 @@ impl AgentRunRegistry {
             &safety_state,
             &scope_rules,
         );
+        if !drastic_downgrade
+            && st
+                .always_allow_tools
+                .get(&req.thread_id)
+                .is_some_and(|set| set.contains(tool_name))
+        {
+            return None;
+        }
         let (tx, rx) = oneshot::channel();
         st.approvals.insert(
             approval_id.to_string(),
@@ -4242,6 +4253,7 @@ impl AgentRunRegistry {
                 let trimmed = tid.trim();
                 if !trimmed.is_empty() {
                     st.live_policies.remove(trimmed);
+                    st.always_allow_tools.remove(trimmed);
                     st.approvals.retain(|_, e| e.thread_id != trimmed);
                 }
             }
@@ -4320,11 +4332,51 @@ impl AgentRunRegistry {
         approved: bool,
         feedback: Option<String>,
     ) -> bool {
-        let tx_opt = match self.approval_state.lock() {
-            Ok(mut st) => st.approvals.remove(approval_id).map(|e| e.tx),
-            Err(_) => None,
+        self.resolve_approval_with_options(approval_id, approved, feedback, false)
+    }
+
+    /// Resolves a pending tool approval, optionally adding `(thread_id, tool_name)` to the
+    /// thread's session allowlist when `approved && always_allow_tool` (never bypassing drastic
+    /// security downgrades) and auto-resolving any sibling queued approvals for that same tool.
+    pub fn resolve_approval_with_options(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        feedback: Option<String>,
+        always_allow_tool: bool,
+    ) -> bool {
+        let (primary_tx, sibling_txs) = match self.approval_state.lock() {
+            Ok(mut st) => {
+                let Some(entry) = st.approvals.remove(approval_id) else {
+                    return false;
+                };
+                let mut extras = Vec::new();
+                if approved && always_allow_tool && !entry.drastic_downgrade && !entry.thread_id.is_empty() {
+                    st.always_allow_tools
+                        .entry(entry.thread_id.clone())
+                        .or_default()
+                        .insert(entry.tool_name.clone());
+                    let matching_ids: Vec<String> = st
+                        .approvals
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.thread_id == entry.thread_id
+                                && e.tool_name == entry.tool_name
+                                && !e.drastic_downgrade
+                        })
+                        .map(|(aid, _)| aid.clone())
+                        .collect();
+                    for aid in matching_ids {
+                        if let Some(sib) = st.approvals.remove(&aid) {
+                            extras.push(sib.tx);
+                        }
+                    }
+                }
+                (Some(entry.tx), extras)
+            }
+            Err(_) => (None, Vec::new()),
         };
-        if let Some(tx) = tx_opt {
+        if let Some(tx) = primary_tx {
             let clean_fb = feedback
                 .map(|s| {
                     s.trim()
@@ -4338,6 +4390,12 @@ impl AgentRunRegistry {
                 approved,
                 feedback: clean_fb,
             });
+            for sib_tx in sibling_txs {
+                let _ = sib_tx.send(ApprovalDecision {
+                    approved: true,
+                    feedback: None,
+                });
+            }
             return true;
         }
         false
@@ -5176,6 +5234,34 @@ fn prompt_mentions_other_ready_model(
     available_ready_models: &[String],
     active_model_id: &str,
 ) -> bool {
+    // Only treat a model slug mention as a delegation request when paired with an explicit
+    // delegation verb/cue so normal questions like "compare our parser with gpt-4o" don't
+    // silently unlock subagent spawning.
+    const DELEGATION_VERBS: &[&str] = &[
+        "ask ",
+        "delegate",
+        "spawn ",
+        "subagent",
+        "sub-agent",
+        "hand off",
+        "handoff",
+        "route to ",
+        "send to ",
+        "run with ",
+        "run on ",
+        "run this on ",
+        "try with ",
+        "have ",
+        "let ",
+        "use ",
+        "second opinion",
+        "consult ",
+        "cross-check with ",
+        "verify with ",
+    ];
+    if !DELEGATION_VERBS.iter().any(|v| lower.contains(v)) {
+        return false;
+    }
     let active_lower = active_model_id.trim().to_ascii_lowercase();
     let active_short = active_lower.rsplit('/').next().unwrap_or(&active_lower);
     for m in available_ready_models {
@@ -24936,6 +25022,7 @@ mod live_tests {
                 insecure_tls: false,
                 timeout_secs: None,
                 use_proxy_pool: None,
+                ..Default::default()
             },
         )
         .await;
@@ -27514,5 +27601,117 @@ mod live_tests {
                 assert_concrete_schema_types(name, "parameters", params);
             }
         }
+    }
+
+    #[test]
+    fn per_thread_always_allow_tool_and_model_delegation_verb_gating() {
+        let reg = AgentRunRegistry::default();
+        let req = AgentRunRequest {
+            thread_id: "t-allow".into(),
+            run_id: Some("r1".into()),
+            engine: "native-api".into(),
+            provider_id: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            wire_format: "openai-chat".into(),
+            model_id: "gpt-4o".into(),
+            reasoning_effort: "default".into(),
+            thinking_token_budget: None,
+            persona: "offensive-operator".into(),
+            policy: "ask".into(),
+            orchestration_mode: "direct".into(),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            max_tokens: None,
+            default_output_tokens: None,
+            supported_parameters: Vec::new(),
+            auto_compact_enabled: Some(false),
+            auto_compact_threshold_pct: Some(80),
+            tool_choice: None,
+            response_format: None,
+            include_stream_usage: Some(true),
+            send_store_false: Some(false),
+            preserve_reasoning_in_history: Some(true),
+            max_cost_micro_usdc: None,
+            chat_template_kwargs_json: None,
+            zdr_enabled: false,
+            scrub_worker_env: false,
+            quarantine_target_data: false,
+            enabled_tools: EnabledTools::default(),
+            workspace_root: "/tmp/ws".into(),
+            scope_rules: Vec::new(),
+            history: Vec::new(),
+            prompt: "Audit target".into(),
+            context_summary: None,
+            max_context_tokens: Some(131_072),
+            max_output_tokens_limit: Some(16_384),
+            max_tool_rounds: Some(4),
+            active_mcp_servers: None,
+            terminal_snapshots: Vec::new(),
+            max_agent_rps: Some(0),
+            mandatory_scope_attestation: false,
+            read_only_mode: false,
+            todo_items: None,
+            todo_notes: None,
+            active_proxy_addr: None,
+            default_sandbox_runtime: Some("none".into()),
+            available_ready_models: Vec::new(),
+            subagent_depth: 0,
+            images: Vec::new(),
+            allow_insecure_tls: false,
+            provider_base_urls: HashMap::new(),
+            reasoning_effort_options: Vec::new(),
+            reasoning_effort_aliases: HashMap::new(),
+            input_micro_usdc_per_million: None,
+            output_micro_usdc_per_million: None,
+        };
+
+        // 1. Register two queued approvals for pty_exec in thread t-allow
+        let (mut rx1, _) = reg
+            .register_approval_if_required_for_request("ap-1", &req, "pty_exec", &json!({ "command": "ls" }))
+            .expect("ask policy requires approval for pty_exec");
+        let (mut rx2, _) = reg
+            .register_approval_if_required_for_request("ap-2", &req, "pty_exec", &json!({ "command": "pwd" }))
+            .expect("second pty_exec also queued");
+
+        // Resolve ap-1 with always_allow_tool = true -> resolves ap-1 AND sibling ap-2
+        assert!(reg.resolve_approval_with_options("ap-1", true, None, true));
+        assert!(rx1.try_recv().expect("rx1 resolved").approved);
+        assert!(rx2.try_recv().expect("sibling rx2 auto-resolved").approved);
+
+        // Subsequent non-drastic pty_exec in same thread skips approval automatically
+        assert!(
+            reg.register_approval_if_required_for_request("ap-3", &req, "pty_exec", &json!({ "command": "whoami" })).is_none(),
+            "always_allow_tool must auto-allow future pty_exec calls in same thread"
+        );
+        // Other tools (fs_write_file) still require approval under "ask"
+        assert!(
+            reg.register_approval_if_required_for_request("ap-4", &req, "fs_write_file", &json!({ "path": "a.txt", "content": "hi" })).is_some(),
+            "always_allow_tool for pty_exec must not allow unrelated tools"
+        );
+        // Cleanup clears the session allowlist so a new run asks again
+        reg.cleanup_thread_policies(&["t-allow".into()]);
+        assert!(
+            reg.register_approval_if_required_for_request("ap-5", &req, "pty_exec", &json!({ "command": "ls" })).is_some()
+        );
+
+        // 2. Model mention verb gating prevents spurious subagent unlocks on comparisons
+        let ready = vec!["openai/gpt-4o".into(), "anthropic/claude-sonnet-4".into()];
+        assert!(
+            !prompt_mentions_other_ready_model(
+                "compare our json parser benchmark against claude-sonnet-4 results",
+                &ready,
+                "gpt-4o"
+            ),
+            "plain comparison mentioning another model must NOT trigger delegation"
+        );
+        assert!(
+            prompt_mentions_other_ready_model(
+                "ask claude-sonnet-4 to review src/auth.rs for auth bypasses",
+                &ready,
+                "gpt-4o"
+            ),
+            "explicit delegation verb + ready model slug must unlock delegation"
+        );
     }
 }

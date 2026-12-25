@@ -827,9 +827,12 @@ pub fn duplicate_entry(source_path: &str, workspace_root: &str) -> Result<String
         return Err("Refusing to duplicate symbolic link".into());
     }
     let meta = fs::symlink_metadata(&src)
-        .map_err(|e| format!("Failed inspecting source file: {e}"))?;
+        .map_err(|e| format!("Failed inspecting source entry: {e}"))?;
+    if meta.is_dir() {
+        return duplicate_directory_bounded(&src, &clean_root);
+    }
     if !meta.is_file() {
-        return Err("Duplicate is currently supported for regular files only".into());
+        return Err("Duplicate is supported for regular files and directories only".into());
     }
     if meta.len() > MAX_DUPLICATE_BYTES {
         return Err(format!(
@@ -925,6 +928,103 @@ pub fn duplicate_entry(source_path: &str, workspace_root: &str) -> Result<String
         return Ok(normalize_path_for_compare(&candidate).to_string_lossy().to_string());
     }
     Err("Too many duplicate copies exist".into())
+}
+
+fn duplicate_directory_bounded(src_dir: &Path, clean_root: &Path) -> Result<String, String> {
+    const MAX_DIR_COPY_ENTRIES: usize = 500;
+    const MAX_DIR_COPY_BYTES: u64 = 50 * 1024 * 1024;
+    if src_dir == clean_root {
+        return Err("Cannot duplicate the workspace root directory itself".into());
+    }
+    let parent = src_dir
+        .parent()
+        .ok_or_else(|| "Source folder has no parent directory".to_string())?;
+    let base_name = src_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("folder");
+    let mut dest_dir: Option<std::path::PathBuf> = None;
+    for n in 1..=99 {
+        let suffix = if n == 1 {
+            "-copy".to_string()
+        } else {
+            format!("-copy{n}")
+        };
+        let candidate = parent.join(format!("{base_name}{suffix}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            fs::create_dir(&candidate)
+                .map_err(|e| format!("Failed creating duplicate folder: {e}"))?;
+            dest_dir = Some(candidate);
+            break;
+        }
+    }
+    let dest = dest_dir.ok_or_else(|| "Too many duplicate folder copies exist".to_string())?;
+    let mut entries_copied = 0usize;
+    let mut bytes_copied = 0u64;
+
+    fn copy_recursive(
+        from: &Path,
+        to: &Path,
+        entries: &mut usize,
+        bytes: &mut u64,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 24 {
+            return Err("Source folder exceeds maximum copy depth (24)".into());
+        }
+        let read_dir = fs::read_dir(from).map_err(|e| format!("Failed reading folder: {e}"))?;
+        for item in read_dir {
+            let entry = item.map_err(|e| format!("Failed listing folder entry: {e}"))?;
+            let name = entry.file_name();
+            if name == ".git" || name == ".abliterated-worktrees" {
+                continue;
+            }
+            let src_path = entry.path();
+            let meta = fs::symlink_metadata(&src_path)
+                .map_err(|e| format!("Failed inspecting entry: {e}"))?;
+            if meta.file_type().is_symlink() {
+                continue; // skip symlinks safely
+            }
+            *entries += 1;
+            if *entries > MAX_DIR_COPY_ENTRIES {
+                return Err(format!(
+                    "Folder exceeds maximum {MAX_DIR_COPY_ENTRIES} entries duplicate safety limit"
+                ));
+            }
+            let dst_path = to.join(&name);
+            if meta.is_dir() {
+                fs::create_dir(&dst_path)
+                    .map_err(|e| format!("Failed creating subfolder: {e}"))?;
+                copy_recursive(&src_path, &dst_path, entries, bytes, depth + 1)?;
+            } else if meta.is_file() {
+                if meta.len() > MAX_DUPLICATE_BYTES {
+                    return Err("Folder contains a file exceeding duplicate size limit".into());
+                }
+                let src_f = fs::File::open(&src_path)
+                    .map_err(|e| format!("Failed opening source file: {e}"))?;
+                let mut dst_f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dst_path)
+                    .map_err(|e| format!("Failed creating duplicate file: {e}"))?;
+                let n = std::io::copy(&mut src_f.take(MAX_DUPLICATE_BYTES + 1), &mut dst_f)
+                    .map_err(|e| format!("Failed copying file: {e}"))?;
+                *bytes = bytes.saturating_add(n);
+                if *bytes > MAX_DIR_COPY_BYTES {
+                    return Err("Folder copy exceeds 50 MiB total safety limit".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    if let Err(err) = copy_recursive(src_dir, &dest, &mut entries_copied, &mut bytes_copied, 0) {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(err);
+    }
+    Ok(normalize_path_for_compare(&dest)
+        .to_string_lossy()
+        .to_string())
 }
 
 pub fn reveal_in_file_manager(target_path: &str) -> Result<(), String> {
@@ -1309,6 +1409,28 @@ mod tests {
                 "write_file_text must refuse writing through symlinked parent into .git"
             );
         }
+
+        // duplicate_entry on a directory clones nested files while skipping .git metadata
+        let src_dir = ws.join("module_a");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::create_dir_all(src_dir.join(".git")).unwrap();
+        fs::write(src_dir.join("index.ts"), "export const x = 1;\n").unwrap();
+        fs::write(src_dir.join("sub").join("helper.ts"), "export const y = 2;\n").unwrap();
+        fs::write(src_dir.join(".git").join("config"), "[core]\n").unwrap();
+        let dup_dir_str = duplicate_entry(&src_dir.to_string_lossy(), &ws.to_string_lossy())
+            .expect("duplicate directory");
+        let dup_dir = std::path::PathBuf::from(&dup_dir_str);
+        assert!(dup_dir.is_dir());
+        assert_eq!(fs::read_to_string(dup_dir.join("index.ts")).unwrap(), "export const x = 1;\n");
+        assert_eq!(
+            fs::read_to_string(dup_dir.join("sub").join("helper.ts")).unwrap(),
+            "export const y = 2;\n"
+        );
+        assert!(!dup_dir.join(".git").exists(), "directory duplicate must skip .git metadata");
+        assert!(
+            duplicate_entry(&ws.to_string_lossy(), &ws.to_string_lossy()).is_err(),
+            "must refuse duplicating workspace root itself"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

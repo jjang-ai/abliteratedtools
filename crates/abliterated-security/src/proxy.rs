@@ -193,7 +193,7 @@ fn redact_query_secrets(raw: &str) -> String {
     }
 }
 
-fn redact_captured_http_record(mut rec: CapturedHttpRecord) -> CapturedHttpRecord {
+pub fn redact_captured_http_record(mut rec: CapturedHttpRecord) -> CapturedHttpRecord {
     for (k, v) in rec.req_headers.iter_mut() {
         if is_sensitive_capture_header(k) {
             *v = "[redacted]".to_string();
@@ -1020,9 +1020,11 @@ impl ProxyManager {
             }
         }
         let cb = Arc::new(move |rec: CapturedHttpRecord| {
-            let safe_rec = redact_captured_http_record(rec);
-            record_live_proxy_capture(&safe_rec);
-            on_capture(safe_rec);
+            // Preserve raw headers/cookies/query params in local operator captures so Repeater replay,
+            // cURL export, JWT auto-decode, Set-Cookie inspection, and HTTPQL work faithfully.
+            // Secret redaction is enforced strictly at export, bundle, and LLM tool/context boundaries.
+            record_live_proxy_capture(&rec);
+            on_capture(rec);
         });
         let intercept_cb = Arc::new(on_intercept);
         let resolved_cb = Arc::new(on_intercept_resolved);

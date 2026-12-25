@@ -45,11 +45,15 @@ import type { AgentThread, AuditLogEntry, BottomTabId, HttpRecord, SastDiagnosti
 const EMPTY_DRAWER_THREADS: AgentThread[] = [];
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { ipc, isTauriRuntime, type ScannerFindingRow } from "@/lib/ipc";
-import { formatAsCurl, formatAsPythonRequests, parseHeadersText } from "@/lib/httpExport";
+import { formatAsCurl, formatAsPythonRequests, formatAsRawHttp, parseHeadersText } from "@/lib/httpExport";
 import { buildHttpContextChip } from "@/lib/contextChips";
 import { useI18n } from "@/hooks/useI18n";
 import { copyTextToClipboard, sanitizeMarkdownTableCell } from "@/lib/agentSecurity";
-import { pathBasename, pathsEqualCrossPlatform, resolvePathWithinWorkspace } from "@/lib/pathUtils";
+import {
+  pathBasename,
+  pathsEqualCrossPlatform,
+  resolvePathWithinWorkspaceOrMounts,
+} from "@/lib/pathUtils";
 import { isImeComposing } from "@/lib/ime";
 import { formatChordForDisplay, resolveChord } from "@/lib/keybindings";
 import { isMacPlatform } from "@/lib/platform";
@@ -170,7 +174,12 @@ async function jumpToDetectedFileLink(
   if (isBare) {
     ok = await st.openWorkspaceFileRef(lnk.relativePath, lnk.line, lnk.column);
   } else {
-    const safePath = resolvePathWithinWorkspace(st.workspaceRoot, st.canonicalWorkspaceRoot, lnk.confinedPath);
+    const safePath = resolvePathWithinWorkspaceOrMounts(
+      st.workspaceRoot,
+      st.canonicalWorkspaceRoot,
+      st.mountedFolders,
+      lnk.confinedPath
+    );
     if (!safePath) return false;
     ok = await st.openFileAtLine(safePath, lnk.line, lnk.column);
   }
@@ -442,6 +451,7 @@ const SinglePtyView: React.FC<{
           maxLinks: 12,
           direction: "bottom-up",
           canonicalWorkspaceRoot: useWorkbenchStore.getState().canonicalWorkspaceRoot,
+          mountedFolders: useWorkbenchStore.getState().mountedFolders,
         }),
     });
 
@@ -459,7 +469,8 @@ const SinglePtyView: React.FC<{
             bufferLineNumber,
             term.cols || 80,
             ws,
-            st.canonicalWorkspaceRoot
+            st.canonicalWorkspaceRoot,
+            st.mountedFolders
           );
           if (mapped.length === 0) {
             callback(undefined);
@@ -886,6 +897,15 @@ export const BottomDrawer: React.FC = () => {
     sastBaselineVersion,
     bumpSastBaselineVersion,
     clearHttpRecords,
+    removeHttpRecord,
+    sharedHttpqlFilter,
+    setSharedHttpqlFilter,
+    selectedHttpRecordId,
+    setSelectedHttpRecordId,
+    pendingToolRunsFilter,
+    setPendingToolRunsFilter,
+    addScopeRule,
+    mountedFolders,
     seedComposerDraft,
     bumpExplorerRefresh,
     clearTerminalPaste,
@@ -955,6 +975,15 @@ export const BottomDrawer: React.FC = () => {
         sastBaselineVersion: s.sastBaselineVersion,
         bumpSastBaselineVersion: s.bumpSastBaselineVersion,
         clearHttpRecords: s.clearHttpRecords,
+        removeHttpRecord: s.removeHttpRecord,
+        sharedHttpqlFilter: s.sharedHttpqlFilter,
+        setSharedHttpqlFilter: s.setSharedHttpqlFilter,
+        selectedHttpRecordId: s.selectedHttpRecordId,
+        setSelectedHttpRecordId: s.setSelectedHttpRecordId,
+        pendingToolRunsFilter: s.pendingToolRunsFilter,
+        setPendingToolRunsFilter: s.setPendingToolRunsFilter,
+        addScopeRule: s.addScopeRule,
+        mountedFolders: s.mountedFolders,
         seedComposerDraft: s.seedComposerDraft,
         bumpExplorerRefresh: s.bumpExplorerRefresh,
         clearTerminalPaste: s.clearTerminalPaste,
@@ -988,22 +1017,52 @@ export const BottomDrawer: React.FC = () => {
   } | null>(null);
   const [scanCtx, setScanCtx] = useState<{ x: number; y: number; row: ScannerFindingRow } | null>(null);
 
-  // Editable draft for the selected intercepted request (supports inspecting any held item #1..N)
+  // Editable drafts keyed by intercepted request ID so switching between held items #1..N preserves edits
   const [selectedInterceptId, setSelectedInterceptId] = useState<string | null>(null);
   const activeIntercept =
     (selectedInterceptId ? interceptQueue.find((q) => q.id === selectedInterceptId) : null) ??
     interceptQueue[0] ??
     null;
-  const [intMethod, setIntMethod] = useState("");
-  const [intUrl, setIntUrl] = useState("");
-  const [intHeaders, setIntHeaders] = useState("");
-  const [intBody, setIntBody] = useState("");
+  const [interceptDraftsById, setInterceptDraftsById] = useState<
+    Record<string, { method: string; url: string; headers: string; body: string }>
+  >({});
+  const getInterceptDraft = (item: typeof activeIntercept) => {
+    if (!item) return { method: "", url: "", headers: "", body: "" };
+    const saved = interceptDraftsById[item.id];
+    if (saved) return saved;
+    return {
+      method: item.method,
+      url: item.url,
+      headers: Object.entries(item.headers ?? {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join("\n"),
+      body: item.body,
+    };
+  };
+  const activeInterceptDraft = getInterceptDraft(activeIntercept);
+  const updateActiveInterceptDraft = (
+    patch: Partial<{ method: string; url: string; headers: string; body: string }>
+  ) => {
+    if (!activeIntercept) return;
+    const id = activeIntercept.id;
+    setInterceptDraftsById((prev) => {
+      const base = prev[id] ?? {
+        method: activeIntercept.method,
+        url: activeIntercept.url,
+        headers: Object.entries(activeIntercept.headers ?? {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("\n"),
+        body: activeIntercept.body,
+      };
+      return { ...prev, [id]: { ...base, ...patch } };
+    });
+  };
   const [confirmDropAllIntercepts, setConfirmDropAllIntercepts] = useState(false);
   const [confirmClearHttpHistory, setConfirmClearHttpHistory] = useState(false);
   const [confirmKillPtyId, setConfirmKillPtyId] = useState<string | null>(null);
-  const [proxyHttpql, setProxyHttpql] = useState("");
   const [proxyHttpqlMatches, setProxyHttpqlMatches] = useState<Set<string> | null>(null);
   const [proxyHttpqlError, setProxyHttpqlError] = useState<string | null>(null);
+  const [proxyInspectorTab, setProxyInspectorTab] = useState<"raw" | "headers" | "body" | "hex">("raw");
 
   useEffect(() => {
     if (interceptQueue.length <= 1) {
@@ -1011,14 +1070,27 @@ export const BottomDrawer: React.FC = () => {
     }
     if (interceptQueue.length === 0) {
       setSelectedInterceptId(null);
-    } else if (selectedInterceptId && !interceptQueue.some((q) => q.id === selectedInterceptId)) {
-      setSelectedInterceptId(interceptQueue[0]?.id ?? null);
+      setInterceptDraftsById((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    } else {
+      if (selectedInterceptId && !interceptQueue.some((q) => q.id === selectedInterceptId)) {
+        setSelectedInterceptId(interceptQueue[0]?.id ?? null);
+      }
+      const liveIds = new Set(interceptQueue.map((q) => q.id));
+      setInterceptDraftsById((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((k) => liveIds.has(k))) return prev;
+        const next: typeof prev = {};
+        for (const k of keys) {
+          if (liveIds.has(k)) next[k] = prev[k];
+        }
+        return next;
+      });
     }
   }, [interceptQueue, selectedInterceptId]);
 
   useEffect(() => {
     if (shellMode !== "ide" || !bottomOpen || activeBottomTab !== "proxy-stream") return;
-    const q = proxyHttpql.trim();
+    const q = sharedHttpqlFilter.trim();
     if (!q) {
       setProxyHttpqlMatches(null);
       setProxyHttpqlError(null);
@@ -1045,25 +1117,7 @@ export const BottomDrawer: React.FC = () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [shellMode, bottomOpen, activeBottomTab, httpRecords, proxyHttpql]);
-
-  useEffect(() => {
-    if (!activeIntercept) {
-      setIntMethod("");
-      setIntUrl("");
-      setIntHeaders("");
-      setIntBody("");
-      return;
-    }
-    setIntMethod(activeIntercept.method);
-    setIntUrl(activeIntercept.url);
-    setIntHeaders(
-      Object.entries(activeIntercept.headers ?? {})
-        .map(([k, v]) => `${k}: ${v}`)
-        .join("\n")
-    );
-    setIntBody(activeIntercept.body);
-  }, [activeIntercept?.id]);
+  }, [shellMode, bottomOpen, activeBottomTab, httpRecords, sharedHttpqlFilter]);
 
   const parseInterceptHeaders = (raw: string): Record<string, string> => parseHeadersText(raw);
 
@@ -1220,6 +1274,13 @@ export const BottomDrawer: React.FC = () => {
   const [waterfallStatus, setWaterfallStatus] = useState<ToolWaterfallStatusFilter>("all");
   const [waterfallToolFilter, setWaterfallToolFilter] = useState("");
   const [expandedWaterfallKey, setExpandedWaterfallKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!pendingToolRunsFilter) return;
+    setWaterfallToolFilter(pendingToolRunsFilter);
+    setToolRunsSection("all");
+    setPendingToolRunsFilter(null);
+  }, [pendingToolRunsFilter, setPendingToolRunsFilter]);
   const [auditFilter, setAuditFilter] = useState("");
   const [auditKindFilter, setAuditKindFilter] = useState<"all" | AuditLogEntry["kind"]>("all");
   const [auditVerdictFilter, setAuditVerdictFilter] = useState<"all" | "allowed" | "blocked" | "info">("all");
@@ -1331,7 +1392,6 @@ export const BottomDrawer: React.FC = () => {
     setConfirmClearHttpHistory(false);
     setConfirmKillPtyId(null);
     setConfirmDropAllIntercepts(false);
-    setProxyHttpql("");
     setProxyHttpqlMatches(null);
     setProxyHttpqlError(null);
     setSarifCompareBaseline(null);
@@ -1922,6 +1982,30 @@ export const BottomDrawer: React.FC = () => {
         () => drawerTabBtnRefs.current["terminal"]
       );
     }
+  };
+
+  const restartShell = (id: string) => {
+    const existing = ptyTabs.find((t) => t.id === id);
+    if (!existing) return;
+    if (renamingPtyId === id) {
+      setRenamingPtyId(null);
+    }
+    delete ptyTabBtnRefs.current[id];
+    useWorkbenchStore.getState().removeTerminalSnapshot(id);
+    const nextSeq = ++ptySeqRef.current;
+    const freshId = `pty-${nextSeq}`;
+    const replacement: PtyTabItem = {
+      id: freshId,
+      label: existing.label,
+      sessionId: null,
+      visibleToAgent: existing.visibleToAgent,
+      scrubbed: existing.scrubbed,
+    };
+    setPtyTabs((prev) => prev.map((t) => (t.id === id ? replacement : t)));
+    if (activePtyId === id) {
+      setActivePtyId(freshId);
+    }
+    announce(`Restarted terminal ${existing.label}`);
   };
 
   const sendTerminalToAgent = async (target?: PtyTabItem | null) => {
@@ -3081,14 +3165,20 @@ export const BottomDrawer: React.FC = () => {
                           icon: <Eraser size={12} />,
                           onSelect: () => clearTerminalTab(t.id),
                         },
-                        {
-                          id: "kill",
-                          label: "Close & Terminate Shell…",
-                          icon: <Trash2 size={12} />,
-                          danger: true,
-                          disabled: ptyTabs.length <= 1,
-                          onSelect: () => setConfirmKillPtyId(t.id),
-                        },
+                        ptyTabs.length <= 1
+                          ? {
+                              id: "restart",
+                              label: "Restart Shell",
+                              icon: <RefreshCw size={12} />,
+                              onSelect: () => restartShell(t.id),
+                            }
+                          : {
+                              id: "kill",
+                              label: "Close & Terminate Shell…",
+                              icon: <Trash2 size={12} />,
+                              danger: true,
+                              onSelect: () => setConfirmKillPtyId(t.id),
+                            },
                       ],
                     });
                   }}
@@ -3201,8 +3291,18 @@ export const BottomDrawer: React.FC = () => {
                       >
                         <Pencil size={9} aria-hidden="true" />
                       </button>
-                      {ptyTabs.length > 1 && (
-                        confirmKillPtyId === t.id ? (
+                      {ptyTabs.length <= 1 ? (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={`Restart ${t.label}`}
+                          title="Restart Shell"
+                          style={{ width: "calc(16px * var(--ui-zoom, 1))", height: "calc(16px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                          onClick={() => restartShell(t.id)}
+                        >
+                          <RefreshCw size={9} aria-hidden="true" />
+                        </button>
+                      ) : confirmKillPtyId === t.id ? (
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
                             <button
                               type="button"
@@ -3235,8 +3335,7 @@ export const BottomDrawer: React.FC = () => {
                           >
                             <Trash2 size={10} aria-hidden="true" />
                           </button>
-                        )
-                      )}
+                        )}
                     </>
                   )}
                 </div>
@@ -4819,10 +4918,10 @@ export const BottomDrawer: React.FC = () => {
                         const wasLast = interceptQueue.length <= 1;
                         resolveInterceptedRequest(activeIntercept.id, {
                           action: "forward",
-                          method: intMethod,
-                          url: intUrl,
-                          headers: parseInterceptHeaders(intHeaders),
-                          body: intBody,
+                          method: activeInterceptDraft.method,
+                          url: activeInterceptDraft.url,
+                          headers: parseInterceptHeaders(activeInterceptDraft.headers),
+                          body: activeInterceptDraft.body,
                         });
                         announce("Forwarded intercepted HTTP request");
                         if (wasLast) {
@@ -4856,13 +4955,14 @@ export const BottomDrawer: React.FC = () => {
                           onClick={() => {
                             const snapshot = [...interceptQueue];
                             for (const item of snapshot) {
-                              if (item.id === activeIntercept.id) {
+                              const edited = interceptDraftsById[item.id];
+                              if (edited) {
                                 resolveInterceptedRequest(item.id, {
                                   action: "forward",
-                                  method: intMethod,
-                                  url: intUrl,
-                                  headers: parseInterceptHeaders(intHeaders),
-                                  body: intBody,
+                                  method: edited.method,
+                                  url: edited.url,
+                                  headers: parseInterceptHeaders(edited.headers),
+                                  body: edited.body,
                                 });
                               } else {
                                 resolveInterceptedRequest(item.id, { action: "forward" });
@@ -4953,15 +5053,15 @@ export const BottomDrawer: React.FC = () => {
                     type="text"
                     className="field-input"
                     aria-label="Intercepted HTTP method"
-                    value={intMethod}
-                    onChange={(e) => setIntMethod(e.target.value)}
+                    value={activeInterceptDraft.method}
+                    onChange={(e) => updateActiveInterceptDraft({ method: e.target.value })}
                   />
                   <input
                     type="text"
                     className="field-input"
                     aria-label="Intercepted HTTP URL"
-                    value={intUrl}
-                    onChange={(e) => setIntUrl(e.target.value)}
+                    value={activeInterceptDraft.url}
+                    onChange={(e) => updateActiveInterceptDraft({ url: e.target.value })}
                   />
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(180px * var(--ui-zoom, 1)), 100%), 1fr))", gap: 6 }}>
@@ -4970,16 +5070,16 @@ export const BottomDrawer: React.FC = () => {
                     aria-label="Intercepted HTTP headers"
                     placeholder="Header-Name: value (one per line)"
                     rows={2}
-                    value={intHeaders}
-                    onChange={(e) => setIntHeaders(e.target.value)}
+                    value={activeInterceptDraft.headers}
+                    onChange={(e) => updateActiveInterceptDraft({ headers: e.target.value })}
                   />
                   <textarea
                     className="field-textarea selectable"
                     aria-label="Intercepted HTTP body"
                     placeholder="Request body (optional — edit before forwarding)"
                     rows={2}
-                    value={intBody}
-                    onChange={(e) => setIntBody(e.target.value)}
+                    value={activeInterceptDraft.body}
+                    onChange={(e) => updateActiveInterceptDraft({ body: e.target.value })}
                   />
                 </div>
               </div>
@@ -4991,23 +5091,23 @@ export const BottomDrawer: React.FC = () => {
                   type="text"
                   className="field-input mono"
                   aria-label="Filter HTTP proxy stream"
-                  placeholder='Filter (e.g. req.method == "POST" && resp.code >= 400)'
-                  value={proxyHttpql}
-                  onChange={(e) => setProxyHttpql(e.target.value)}
+                  placeholder='Filter (e.g. req.method == "POST" && resp.status >= 400)'
+                  value={sharedHttpqlFilter}
+                  onChange={(e) => setSharedHttpqlFilter(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Escape" && proxyHttpql) {
+                    if (e.key === "Escape" && sharedHttpqlFilter) {
                       e.preventDefault();
                       e.stopPropagation();
-                      setProxyHttpql("");
+                      setSharedHttpqlFilter("");
                     }
                   }}
                   style={{ flex: "1 1 220px", minWidth: 0, fontSize: "var(--fs-2xs)" }}
                 />
-                {proxyHttpql && (
+                {sharedHttpqlFilter && (
                   <button
                     type="button"
                     className="code-action-btn"
-                    onClick={() => setProxyHttpql("")}
+                    onClick={() => setSharedHttpqlFilter("")}
                   >
                     Clear Filter
                   </button>
@@ -5020,7 +5120,7 @@ export const BottomDrawer: React.FC = () => {
                       onClick={() => {
                         setConfirmClearHttpHistory(false);
                         clearHttpRecords();
-                        setProxyHttpql("");
+                        setSharedHttpqlFilter("");
                         announce("Cleared HTTP capture history");
                       }}
                     >
@@ -5117,12 +5217,21 @@ export const BottomDrawer: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {(proxyHttpqlMatches ? httpRecords.filter((r) => proxyHttpqlMatches.has(r.id)) : httpRecords).map((r) => (
+                  {(proxyHttpqlMatches ? httpRecords.filter((r) => proxyHttpqlMatches.has(r.id)) : httpRecords).map((r) => {
+                    const isSelected = selectedHttpRecordId === r.id;
+                    return (
                     <tr
                       key={r.id}
+                      onClick={() => setSelectedHttpRecordId(isSelected ? null : r.id)}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setProxyCtx({ x: e.clientX, y: e.clientY, rec: r });
+                      }}
+                      style={{
+                        cursor: "pointer",
+                        background: isSelected
+                          ? "color-mix(in srgb, var(--accent-gold) 10%, var(--bg-canvas))"
+                          : undefined,
                       }}
                     >
                       <td style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}>{r.id}</td>
@@ -5141,7 +5250,7 @@ export const BottomDrawer: React.FC = () => {
                       >
                         {r.tags.join(", ")}
                       </td>
-                      <td style={{ whiteSpace: "nowrap" }}>
+                      <td style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
                         <div style={{ display: "inline-flex", gap: 4 }}>
                           <button
                             type="button"
@@ -5185,11 +5294,154 @@ export const BottomDrawer: React.FC = () => {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                  );})}
                 </tbody>
               </table>
             </div>
             )}
+            {(() => {
+              const selRec = selectedHttpRecordId
+                ? httpRecords.find((r) => r.id === selectedHttpRecordId) ?? null
+                : null;
+              if (!selRec) return null;
+              const rawReq = formatAsRawHttp(selRec.method, selRec.url, selRec.reqHeaders, selRec.reqBody);
+              const resHdrEntries = Object.entries(selRec.resHeaders ?? {});
+              const rawRes = [
+                `HTTP/1.1 ${selRec.status}`,
+                ...resHdrEntries.map(([k, v]) => `${k}: ${v}`),
+                "",
+                selRec.resBody ?? "",
+              ].join("\n");
+              const toHexDump = (txt: string): string => {
+                const bytes = new TextEncoder().encode(txt.slice(0, 4096));
+                const lines: string[] = [];
+                for (let off = 0; off < bytes.length; off += 16) {
+                  const slice = bytes.slice(off, off + 16);
+                  const hex = Array.from(slice, (b) => b.toString(16).padStart(2, "0")).join(" ").padEnd(47, " ");
+                  const ascii = Array.from(slice, (b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : ".")).join("");
+                  lines.push(`${off.toString(16).padStart(6, "0")}  ${hex}  ${ascii}`);
+                }
+                return lines.join("\n") || "(empty)";
+              };
+              const reqHdrEntries = Object.entries(selRec.reqHeaders ?? {});
+              return (
+                <div
+                  role="region"
+                  aria-label={`Inspecting HTTP exchange ${selRec.id}`}
+                  style={{
+                    padding: 8,
+                    borderRadius: 5,
+                    background: "var(--bg-canvas)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                    <span className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-primary)", minWidth: 0, overflowWrap: "anywhere" }}>
+                      <strong>{selRec.method}</strong> {selRec.url} · HTTP {selRec.status} · {selRec.durationMs}ms · {selRec.length} B
+                    </span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                      {(["raw", "headers", "body", "hex"] as const).map((tabId) => (
+                        <button
+                          key={tabId}
+                          type="button"
+                          className={`code-action-btn ${proxyInspectorTab === tabId ? "gold" : ""}`}
+                          onClick={() => setProxyInspectorTab(tabId)}
+                        >
+                          {tabId === "raw" ? "Raw" : tabId === "headers" ? "Headers" : tabId === "body" ? "Body" : "Hex"}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        onClick={() => loadIntoRepeater(selRec, { newTab: true })}
+                      >
+                        → New Tab
+                      </button>
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        onClick={() => {
+                          void copyTextToClipboard(`${rawReq}\n\n${rawRes}`).then((ok) => {
+                            if (mountedRef.current) {
+                              pushToast(ok ? "success" : "error", ok ? "Copied raw exchange" : "Clipboard write failed");
+                            }
+                          });
+                        }}
+                      >
+                        Copy Raw
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Close HTTP exchange inspector"
+                        onClick={() => setSelectedHttpRecordId(null)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(260px, 100%), 1fr))", gap: 6 }}>
+                    <div>
+                      <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", marginBottom: 3 }}>
+                        Request
+                      </div>
+                      <pre
+                        className="mono selectable"
+                        style={{
+                          margin: 0,
+                          padding: 6,
+                          borderRadius: 4,
+                          background: "var(--bg-void)",
+                          fontSize: "var(--fs-2xs)",
+                          maxHeight: "calc(160px * var(--ui-zoom, 1))",
+                          overflow: "auto",
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {proxyInspectorTab === "raw"
+                          ? rawReq
+                          : proxyInspectorTab === "headers"
+                          ? reqHdrEntries.map(([k, v]) => `${k}: ${v}`).join("\n") || "(no request headers)"
+                          : proxyInspectorTab === "body"
+                          ? selRec.reqBody || "(empty request body)"
+                          : toHexDump(rawReq)}
+                      </pre>
+                    </div>
+                    <div>
+                      <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", marginBottom: 3 }}>
+                        Response
+                      </div>
+                      <pre
+                        className="mono selectable"
+                        style={{
+                          margin: 0,
+                          padding: 6,
+                          borderRadius: 4,
+                          background: "var(--bg-void)",
+                          fontSize: "var(--fs-2xs)",
+                          maxHeight: "calc(160px * var(--ui-zoom, 1))",
+                          overflow: "auto",
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {proxyInspectorTab === "raw"
+                          ? rawRes
+                          : proxyInspectorTab === "headers"
+                          ? resHdrEntries.map(([k, v]) => `${k}: ${v}`).join("\n") || "(no response headers)"
+                          : proxyInspectorTab === "body"
+                          ? selRec.resBody || "(empty response body)"
+                          : toHexDump(rawRes)}
+                      </pre>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -5629,7 +5881,7 @@ export const BottomDrawer: React.FC = () => {
                           const isExpanded = expandedWaterfallKey === entry.key;
                           const detailId = `waterfall-detail-${idx}`;
                           const hasInspectable = Boolean(entry.argsPreview || entry.outputPreview);
-                          const rawConfinedPath = resolveSafeToolFilePath(workspaceRoot, entry.filePath);
+                          const rawConfinedPath = resolveSafeToolFilePath(workspaceRoot, entry.filePath, mountedFolders);
                           const confinedPath =
                             rawConfinedPath &&
                             entry.toolName !== "fs_delete_file" &&
@@ -5985,6 +6237,8 @@ export const BottomDrawer: React.FC = () => {
                                       ? extractUniqueOutputFileLinks(entry.outputPreview, workspaceRoot, {
                                           maxLinks: 8,
                                           direction: "top-down",
+                                          canonicalWorkspaceRoot,
+                                          mountedFolders,
                                         })
                                       : [];
                                     return (
@@ -6613,6 +6867,12 @@ export const BottomDrawer: React.FC = () => {
                   onSelect: () => loadIntoRepeater(proxyCtx.rec),
                 },
                 {
+                  id: "repeater-new",
+                  label: "Send to Repeater (New Tab)",
+                  icon: <Plus size={12} />,
+                  onSelect: () => loadIntoRepeater(proxyCtx.rec, { newTab: true }),
+                },
+                {
                   id: "diff",
                   label: "Compare Diff (Comparer)",
                   icon: <GitCompare size={12} />,
@@ -6631,6 +6891,20 @@ export const BottomDrawer: React.FC = () => {
                   },
                 },
                 { id: "div-1", divider: true },
+                {
+                  id: "raw",
+                  label: "Copy as Raw HTTP",
+                  icon: <Copy size={12} />,
+                  onSelect: () => {
+                    const r = proxyCtx.rec;
+                    void copyTextToClipboard(formatAsRawHttp(r.method, r.url, r.reqHeaders, r.reqBody)).then((ok) => {
+                      if (mountedRef.current) {
+                        pushToast(ok ? "success" : "error", ok ? "Copied as Raw HTTP" : "Clipboard write failed");
+                        if (ok) announce("Copied request as Raw HTTP", "verbose");
+                      }
+                    });
+                  },
+                },
                 {
                   id: "curl",
                   label: "Copy as cURL",
@@ -6666,19 +6940,51 @@ export const BottomDrawer: React.FC = () => {
                 },
                 { id: "div-2", divider: true },
                 {
+                  id: "allow-host",
+                  label: `Allow Host (${proxyCtx.rec.host})`,
+                  icon: <ShieldCheck size={12} />,
+                  onSelect: () => {
+                    addScopeRule(proxyCtx.rec.host, "allow", "Added from Proxy Stream");
+                    pushToast("success", `Added ALLOW scope rule for ${proxyCtx.rec.host}`);
+                  },
+                },
+                {
+                  id: "deny-host",
+                  label: `Deny Host (${proxyCtx.rec.host})`,
+                  icon: <ShieldAlert size={12} />,
+                  onSelect: () => {
+                    addScopeRule(proxyCtx.rec.host, "deny", "Added from Proxy Stream");
+                    pushToast("info", `Added DENY scope rule for ${proxyCtx.rec.host}`);
+                  },
+                },
+                {
                   id: "promote",
                   label: "Promote to Finding",
                   icon: <Plus size={12} />,
                   onSelect: () => {
                     const r = proxyCtx.rec;
+                    const curlPoc = formatAsCurl(r.method, r.url, r.reqHeaders, r.reqBody);
                     const item = createFinding();
                     updateFinding(item.id, {
                       title: `${r.method} ${r.path} (${r.status})`,
                       target: r.url,
-                      poc: formatAsCurl(r.method, r.url, r.reqHeaders, r.reqBody),
+                      poc: curlPoc,
+                      pocCommand: curlPoc,
+                      evidenceHttpIds: [r.id],
                       description: `Captured HTTP exchange ${r.id} returning HTTP ${r.status}.`,
                     });
                     pushToast("success", `Promoted ${r.id} to Finding ${item.id.toUpperCase()}`);
+                  },
+                },
+                { id: "div-3", divider: true },
+                {
+                  id: "delete",
+                  label: "Delete Captured Record",
+                  icon: <Trash2 size={12} />,
+                  danger: true,
+                  onSelect: () => {
+                    removeHttpRecord(proxyCtx.rec.id);
+                    pushToast("info", `Removed HTTP record ${proxyCtx.rec.id}`);
                   },
                 },
               ]
@@ -6709,7 +7015,12 @@ export const BottomDrawer: React.FC = () => {
                         icon: <FileCode size={12} />,
                         onSelect: () => {
                           const fp = scanCtx.row.filePath!;
-                          const confined = resolvePathWithinWorkspace(workspaceRoot, canonicalWorkspaceRoot, fp);
+                          const confined = resolvePathWithinWorkspaceOrMounts(
+                            workspaceRoot,
+                            canonicalWorkspaceRoot,
+                            mountedFolders,
+                            fp
+                          );
                           if (!confined) {
                             pushToast("error", "Scanner file path is outside the active workspace root");
                             return;

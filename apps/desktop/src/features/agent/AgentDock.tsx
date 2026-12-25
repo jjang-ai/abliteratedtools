@@ -23,9 +23,11 @@ import {
   ExternalLink,
   FileCode,
   FileDiff,
+  FolderOpen,
   GitBranch,
   GitFork,
   Globe,
+  Image as ImageIcon,
   KeyRound,
   Layers,
   ListChecks,
@@ -79,11 +81,13 @@ import { useI18n } from "@/hooks/useI18n";
 import {
   MAX_THINKING_TOKEN_BUDGET,
   MAX_TOP_K,
+  buildQuarantinedContextSummary,
   clampThinkingTokenBudget,
   clampTopK,
   copyTextToClipboard,
   normalizePathDedupKey,
 } from "@/lib/agentSecurity";
+import { dispatchWorkbenchMenuAction } from "@/lib/menuActions";
 import {
   buildThreadDiffDocument,
   exportThreadToJson,
@@ -518,6 +522,7 @@ export const AgentDock: React.FC<{
     openCheckpointDiff,
     openDiffTab,
     revertCheckpointById,
+    reapplyCheckpointById,
     revertCheckpointsBatchLifo,
     revertingCheckpoints,
     openFileAtLine,
@@ -625,6 +630,7 @@ export const AgentDock: React.FC<{
       openCheckpointDiff: s.openCheckpointDiff,
       openDiffTab: s.openDiffTab,
       revertCheckpointById: s.revertCheckpointById,
+      reapplyCheckpointById: s.reapplyCheckpointById,
       revertCheckpointsBatchLifo: s.revertCheckpointsBatchLifo,
       revertingCheckpoints: s.revertingCheckpoints,
       openFileAtLine: s.openFileAtLine,
@@ -795,7 +801,7 @@ export const AgentDock: React.FC<{
 
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? threads[0];
 
-  // Clear transient dock editors, inline search, and context menus when switching threads, workspaces, or Harness Peek
+  // Clear transient dock editors, inline search, and context menus when switching threads or workspaces
   useEffect(() => {
     setRenamingThread(false);
     setThreadTitleDraft("");
@@ -804,7 +810,7 @@ export const AgentDock: React.FC<{
     setNewTodoDraft("");
     setThreadSearchOpen(false);
     setThreadSearchQuery("");
-  }, [workspaceRoot, activeThreadId, harnessPeekOpen]);
+  }, [workspaceRoot, activeThreadId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1735,14 +1741,14 @@ export const AgentDock: React.FC<{
     setMentionDismissed(true);
   }, [harnessPeekOpen]);
 
-  // Move keyboard focus cleanly into floating dialogs when opened
+  // Move keyboard focus cleanly into floating dialogs when opened; preserve custom model editor if active
   useEffect(() => {
     if (!configOpen) {
-      setEditingCustomModel(false);
       return;
     }
+    setEditingCustomModel(Boolean(cfg.customModelOverride.trim()));
     restoreFocusRaf(() => configCloseBtnRef.current);
-  }, [configOpen, restoreFocusRaf]);
+  }, [configOpen, cfg.customModelOverride, restoreFocusRaf]);
 
   useEffect(() => {
     if (!ctxBreakdownOpen) return;
@@ -1930,6 +1936,7 @@ export const AgentDock: React.FC<{
         },
       });
     }
+    const q = activeMention.query.trim();
     const openFilePaths = new Set<string>();
     for (const t of openTabs) {
       if (t.kind === "editor" && t.filePath) {
@@ -1946,12 +1953,13 @@ export const AgentDock: React.FC<{
               kind: "file",
               label: `@${t.title}`,
               detail: t.filePath ?? t.title,
+              payload: t.content !== undefined ? t.content.slice(0, 24_000) : undefined,
             });
           },
         });
       }
     }
-    for (const f of findings.slice(0, 8)) {
+    for (const f of q ? findings : findings.slice(0, 8)) {
       candidates.push({
         id: `m:finding:${f.id}`,
         kind: "finding",
@@ -1962,7 +1970,7 @@ export const AgentDock: React.FC<{
         },
       });
     }
-    for (const r of httpRecords.slice(0, 6)) {
+    for (const r of q ? httpRecords : httpRecords.slice(0, 6)) {
       candidates.push({
         id: `m:http:${r.id}`,
         kind: "http",
@@ -1973,7 +1981,8 @@ export const AgentDock: React.FC<{
         },
       });
     }
-    for (const snap of Object.values(terminalSnapshots).slice(0, 5)) {
+    const termList = Object.values(terminalSnapshots);
+    for (const snap of q ? termList : termList.slice(0, 5)) {
       const termBody = snap.recentOutput.trim();
       const termPayload = `Terminal: ${snap.label}${snap.cwd ? ` (${snap.cwd})` : ""}\n${termBody ? termBody.slice(-6000) : "(no output captured yet)"}`;
       candidates.push({
@@ -1992,7 +2001,7 @@ export const AgentDock: React.FC<{
         },
       });
     }
-    for (const proc of bgProcesses.slice(0, 5)) {
+    for (const proc of q ? bgProcesses : bgProcesses.slice(0, 5)) {
       candidates.push({
         id: `m:proc:${proc.id}`,
         kind: "process",
@@ -2011,7 +2020,8 @@ export const AgentDock: React.FC<{
         },
       });
     }
-    for (const peer of threads.filter((th) => th.id !== activeThread.id).slice(0, 6)) {
+    const peerList = threads.filter((th) => th.id !== activeThread.id);
+    for (const peer of q ? peerList : peerList.slice(0, 6)) {
       candidates.push({
         id: `m:stream:${peer.id}`,
         kind: "stream",
@@ -2032,17 +2042,34 @@ export const AgentDock: React.FC<{
         label: `@${base}`,
         detail: rel,
         attach: () => {
+          const startRoot = workspaceRoot;
           attachContextChip({
             id: `file:${fp}`,
             kind: "file",
             label: `@${base}`,
             detail: fp,
           });
+          if (isTauriRuntime()) {
+            void ipc
+              .readFileText(fp)
+              .then((text) => {
+                if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                const current = useWorkbenchStore.getState().attachedChips.find((c) => c.id === `file:${fp}`);
+                if (!current) return;
+                attachContextChip({
+                  id: `file:${fp}`,
+                  kind: "file",
+                  label: `@${base}`,
+                  detail: fp,
+                  payload: text.slice(0, 24_000),
+                });
+              })
+              .catch(() => {});
+          }
         },
       });
     }
 
-    const q = activeMention.query.trim();
     if (!q) return candidates.slice(0, 12);
     return candidates
       .map((item) => {
@@ -2206,20 +2233,15 @@ export const AgentDock: React.FC<{
       return;
     }
     if (!item.isCustom && item.prompt === "__STOP_RUN__") {
-      stopActiveRun();
-      pushToast("info", "Requested stop for active run");
+      dispatchWorkbenchMenuAction("agent:stop");
       return;
     }
     if (!item.isCustom && item.prompt === "__SHOW_HELP__") {
-      pushToast(
-        "info",
-        "Slash commands: /clear · /model <id> · /mode direct|plan|swarm · /policy ask|auto-in-scope|full-auto-lab · /swarm <objective> · /undo · /diff · /stop",
-        { durationMs: 9000 }
-      );
+      const cmdSummary = allSlashCommands.map((c) => c.cmd).join(" · ");
+      pushToast("info", `Slash commands: ${cmdSummary}`, { durationMs: 9000 });
       return;
     }
     if (!item.isCustom && item.prompt === "__SWITCH_SWARM__") {
-      updateActiveAgentConfig({ orchestrationMode: "planner-workers" });
       openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
         subtitle: "Multi-Lane Harness & DAG",
       });
@@ -2235,16 +2257,25 @@ export const AgentDock: React.FC<{
       createNewThread();
     } else if (compactingThreads[activeThread.id] || compactingThreadId) {
       pushToast("info", "Wait for thread compaction to finish before sending.");
-    } else if (activeRunId) {
-      const enqueued = enqueueThreadPrompt(activeThread.id, item.prompt);
-      if (enqueued) {
-        pushToast("info", `Queued ${item.cmd} — will send automatically when the current turn completes`);
-        announce(`Queued ${item.cmd} prompt for after current turn`);
-      } else {
-        pushToast("warning", "Follow-up queue is full (max 12 queued items)");
-      }
     } else {
-      sendUserMessage(item.prompt);
+      if (!item.isCustom && (item.cmd === "/smart-contract-audit" || item.cmd === "/invariant-campaign")) {
+        updateActiveAgentConfig({ persona: "protocol-auditor" }, { syncDefault: false });
+      }
+      if (activeRunId) {
+        const queuedChips = attachedChips.length > 0 ? [...attachedChips] : undefined;
+        const enqueued = enqueueThreadPrompt(activeThread.id, item.prompt, queuedChips);
+        if (enqueued) {
+          if (queuedChips) {
+            for (const c of queuedChips) removeContextChip(c.id);
+          }
+          pushToast("info", `Queued ${item.cmd} — will send automatically when the current turn completes`);
+          announce(`Queued ${item.cmd} prompt for after current turn`);
+        } else {
+          pushToast("warning", "Follow-up queue is full (max 12 queued items)");
+        }
+      } else {
+        sendUserMessage(item.prompt);
+      }
     }
   };
 
@@ -2483,17 +2514,29 @@ export const AgentDock: React.FC<{
     const trimmed = composerText.trim();
     if (!trimmed || !activeRunId || steeringBusyRef.current) return;
     const targetTid = activeThread.id;
+    const currentChips = useWorkbenchStore.getState().attachedChips;
+    const textChips = currentChips.filter((c) => c.kind !== "image");
+    const hasImages = currentChips.some((c) => c.kind === "image");
+    const chipCtx =
+      textChips.length > 0
+        ? buildQuarantinedContextSummary(textChips, cfg.quarantineTargetData, 3000) ?? ""
+        : "";
+    const steerPayload = chipCtx ? `${trimmed}\n\n${chipCtx}` : trimmed;
     steeringBusyRef.current = true;
     setSteeringBusy(true);
     try {
-      const ok = await steerActiveAgentRun(trimmed, targetTid);
+      const ok = await steerActiveAgentRun(steerPayload, targetTid);
       if (ok && mountedRef.current) {
         draftsByThreadRef.current[targetTid] = "";
         if (useWorkbenchStore.getState().activeThreadId === targetTid) {
           setComposerText("");
           setComposerCursor(0);
           setMentionDismissed(false);
+          for (const c of textChips) removeContextChip(c.id);
           if (composerRef.current) composerRef.current.style.height = "auto";
+        }
+        if (hasImages) {
+          pushToast("info", "Steering note sent — image attachments remain in composer (use Queue to send images)");
         }
         announce("Live steering note queued for next round");
       }
@@ -2510,8 +2553,7 @@ export const AgentDock: React.FC<{
       runSlashCommand(slashMatches[safeSlashIdx]);
       return;
     }
-    // Parameterized interactive slash commands (`/clear`, `/model <id>`, `/mode <direct|plan|swarm>`,
-    // `/policy <ask|auto-in-scope|full-auto-lab>`, `/stop`, `/undo`, `/diff`, `/swarm <objective>`, `/help`)
+    // Parameterized & exact slash commands (works even after pressing Esc or with trailing user context)
     if (trimmed.startsWith("/")) {
       const [rawCmd, ...argParts] = trimmed.split(/\s+/);
       const cmd = rawCmd.toLowerCase();
@@ -2531,8 +2573,7 @@ export const AgentDock: React.FC<{
       }
       if (cmd === "/stop" || cmd === "/cancel") {
         clearInput();
-        stopActiveRun();
-        pushToast("info", "Requested stop for active run");
+        dispatchWorkbenchMenuAction("agent:stop");
         return;
       }
       if (cmd === "/model") {
@@ -2630,23 +2671,41 @@ export const AgentDock: React.FC<{
         return;
       }
       if (cmd === "/swarm" && argStr) {
-        clearInput();
-        openSpecialTab("graph", "special:graph", "Agent Swarm & DAG");
-        void useWorkbenchStore.getState().launchAgentSwarm({
-          objective: argStr,
-          desiredLanes: 3,
-          readOnlyLanes: false,
-        });
-        pushToast("info", "Launching parallel multi-lane Swarm…");
+        const startTid = activeThread.id;
+        void useWorkbenchStore
+          .getState()
+          .launchAgentSwarm({
+            objective: argStr,
+            desiredLanes: 3,
+            readOnlyLanes: false,
+          })
+          .then((swarmId) => {
+            if (!swarmId || !mountedRef.current) return;
+            openSpecialTab("graph", "special:graph", "Agent Swarm & DAG");
+            draftsByThreadRef.current[startTid] = "";
+            if (useWorkbenchStore.getState().activeThreadId === startTid) {
+              setComposerText("");
+              setComposerCursor(0);
+              setMentionDismissed(false);
+              if (composerRef.current) composerRef.current.style.height = "auto";
+            }
+          });
         return;
       }
       if (cmd === "/help") {
         clearInput();
-        pushToast(
-          "info",
-          "Slash commands: /clear · /model <id> · /mode direct|plan|swarm · /policy ask|auto-in-scope|full-auto-lab · /swarm <objective> · /undo · /diff · /stop",
-          { durationMs: 9000 }
-        );
+        const cmdSummary = allSlashCommands.map((c) => c.cmd).join(" · ");
+        pushToast("info", `Slash commands: ${cmdSummary}`, { durationMs: 9000 });
+        return;
+      }
+      const matchedCmd = allSlashCommands.find((c) => c.cmd.toLowerCase() === cmd);
+      if (matchedCmd) {
+        if (!matchedCmd.isCustom && matchedCmd.prompt.startsWith("__")) {
+          runSlashCommand(matchedCmd);
+        } else {
+          const combinedPrompt = argStr ? `${matchedCmd.prompt}\n\nFocus / context:\n${argStr}` : matchedCmd.prompt;
+          runSlashCommand({ ...matchedCmd, prompt: combinedPrompt });
+        }
         return;
       }
     }
@@ -2661,10 +2720,14 @@ export const AgentDock: React.FC<{
       return;
     }
     if (activeRunId) {
-      const queued = enqueueThreadPrompt(activeThread.id, trimmed);
+      const queuedChips = attachedChips.length > 0 ? [...attachedChips] : undefined;
+      const queued = enqueueThreadPrompt(activeThread.id, trimmed, queuedChips);
       if (!queued) {
         pushToast("warning", "Follow-up queue is full (max 12 queued items)");
         return;
+      }
+      if (queuedChips) {
+        for (const c of queuedChips) removeContextChip(c.id);
       }
       draftsByThreadRef.current[activeThread.id] = "";
       setComposerText("");
@@ -2944,11 +3007,12 @@ export const AgentDock: React.FC<{
       return;
     }
     if (chip.kind === "terminal") {
-      if (shellMode === "harness") {
-        focusHarnessInspectorTab("changes");
-      } else {
-        setActiveBottomTab("terminal");
+      const st = useWorkbenchStore.getState();
+      if (st.shellMode === "harness") {
+        st.setShellMode("ide");
       }
+      st.setBottomOpen(true);
+      setActiveBottomTab("terminal");
       return;
     }
     if (chip.kind === "peer") {
@@ -3643,9 +3707,14 @@ export const AgentDock: React.FC<{
               flexShrink: 0,
             }}
           >
-            <span style={{ color: "var(--ink-primary)", minWidth: 0 }}>
+            <span style={{ color: "var(--ink-primary)", minWidth: 0, flex: "1 1 180px", overflow: "hidden", textOverflow: "ellipsis" }}>
               <strong>{isSelf ? "Approval needed" : targetPaused.title}</strong>
               {pausedTc ? ` · ${pausedTc.toolName}` : " awaiting permission"}
+              {pausedTc && (pausedTc.summary || pausedTc.argsPreview) && (
+                <span className="mono" style={{ color: "var(--ink-secondary)", marginLeft: 5 }}>
+                  {(pausedTc.summary || pausedTc.argsPreview || "").slice(0, 96)}
+                </span>
+              )}
               {extraCount > 0 ? ` (+${extraCount} more thread${extraCount === 1 ? "" : "s"})` : ""}
             </span>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%" }}>
@@ -3682,6 +3751,18 @@ export const AgentDock: React.FC<{
                     type="button"
                     className="code-action-btn"
                     onClick={() => {
+                      if (!isSelf) setActiveThread(targetPaused.id);
+                      useWorkbenchStore.getState().requestScrollToToolCall(pausedTc.id);
+                      setDenyFeedbackApprovalId(pausedTc.approvalId!);
+                      setDenyFeedbackText("");
+                    }}
+                  >
+                    Deny & Steer…
+                  </button>
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    onClick={() => {
                       resolveToolApproval(pausedTc.approvalId!, true);
                       restoreFocusRaf(() => composerRef.current, undefined, {
                         onlyIfDropped: true,
@@ -3690,6 +3771,21 @@ export const AgentDock: React.FC<{
                     }}
                   >
                     Allow Once
+                  </button>
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    title={`Always allow ${pausedTc.toolName} in this session`}
+                    onClick={() => {
+                      resolveToolApproval(pausedTc.approvalId!, true, { alwaysAllowTool: true });
+                      pushToast("info", `Always allowing ${pausedTc.toolName} in this session`);
+                      restoreFocusRaf(() => composerRef.current, undefined, {
+                        onlyIfDropped: true,
+                        preventScroll: true,
+                      });
+                    }}
+                  >
+                    Always Allow
                   </button>
                 </>
               )}
@@ -4796,7 +4892,22 @@ export const AgentDock: React.FC<{
             </label>
           </div>
 
+          {(() => {
+            const effWire = cfg.wireFormat || providerPreset.wireFormat;
+            const supportsThinkBudget =
+              effWire === "anthropic-messages" ||
+              effWire === "gemini" ||
+              cfg.provider === "lyber" ||
+              cfg.provider === "custom" ||
+              Boolean(liveModelMeta?.thinkingTokenBudgetMax);
+            const supportsTopK =
+              effWire !== "openai-responses" && cfg.provider !== "openai";
+            const supportsCustomKwargs =
+              effWire === "openai-chat" || effWire === "openai-responses";
+            return (
+              <>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(calc(96px * var(--ui-zoom, 1)), 100%), 1fr))", alignItems: "end", gap: 7 }}>
+            {supportsThinkBudget && (
             <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
               <span className="eyebrow">Think Budget</span>
               <input
@@ -4853,6 +4964,8 @@ export const AgentDock: React.FC<{
                 }}
               />
             </label>
+            )}
+            {supportsTopK && (
             <label style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
               <span className="eyebrow">Top-K</span>
               <input
@@ -4905,6 +5018,7 @@ export const AgentDock: React.FC<{
                 }}
               />
             </label>
+            )}
             <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
               <span className="eyebrow" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                 <label htmlFor="agent-max-rounds-input">Max Rounds {cfg.maxToolRounds === 0 ? "(∞)" : ""}</label>
@@ -4961,6 +5075,7 @@ export const AgentDock: React.FC<{
             </div>
           </div>
 
+          {supportsCustomKwargs && (
           <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <span className="eyebrow">Custom request parameters (JSON)</span>
             <input
@@ -4984,6 +5099,10 @@ export const AgentDock: React.FC<{
               </span>
             )}
           </label>
+          )}
+              </>
+            );
+          })()}
 
           {/* Toggle Switches */}
           <div
@@ -5117,24 +5236,35 @@ export const AgentDock: React.FC<{
             ) : (
               <div role="group" aria-label="Active MCP servers" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                 {mcpServers.map((srv) => {
-                  const on = cfg.activeMcpServers.includes(srv.id);
+                  const disabledGlobal = srv.enabled === false;
+                  const on = !disabledGlobal && cfg.activeMcpServers.includes(srv.id);
                   return (
                     <button
                       key={srv.id}
                       type="button"
                       aria-pressed={on}
                       className={`pill-btn ${on ? "gold-outline" : ""}`}
-                      style={{ maxWidth: "100%" }}
+                      style={{ maxWidth: "100%", opacity: disabledGlobal ? 0.55 : 1 }}
                       onClick={() => {
+                        if (disabledGlobal) {
+                          openSettingsAtSection("mcp");
+                          pushToast("info", `Enable "${srv.name}" in Settings → MCP before activating it here`);
+                          return;
+                        }
                         const next = on
                           ? cfg.activeMcpServers.filter((id) => id !== srv.id)
                           : [...cfg.activeMcpServers, srv.id];
                         updateActiveAgentConfig({ activeMcpServers: next });
                       }}
-                      title={`${srv.command} ${srv.args.join(" ")}`}
+                      title={
+                        disabledGlobal
+                          ? `${srv.name} is disabled globally — click to enable in Settings → MCP`
+                          : `${srv.command} ${srv.args.join(" ")}`
+                      }
                     >
                       <span className="pill-btn-label">
-                        {on ? "✓" : "+"} {srv.name}
+                        {disabledGlobal ? "○" : on ? "✓" : "+"} {srv.name}
+                        {disabledGlobal ? " (Disabled in Settings)" : ""}
                       </span>
                     </button>
                   );
@@ -5225,6 +5355,43 @@ export const AgentDock: React.FC<{
                 </button>
               ))}
             </div>
+            {(() => {
+              const anyCloudKey = Object.values(providerKeyStatuses).some((st) => st?.hasKey);
+              const isLocalSelected = cfg.provider === "ollama" || cfg.provider === "lmstudio" || cfg.provider === "custom";
+              if (anyCloudKey || isLocalSelected || liveModels.length > 0) return null;
+              const quickProviders: Array<{ id: ProviderId; label: string }> = [
+                { id: "lyber", label: "Lyber" },
+                { id: "openai", label: "OpenAI" },
+                { id: "anthropic", label: "Anthropic" },
+                { id: "gemini", label: "Gemini" },
+                { id: "ollama", label: "Ollama (Local)" },
+                { id: "custom", label: "Custom Endpoint" },
+              ];
+              return (
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, marginTop: 6 }}>
+                  <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                    Connect a provider to get started
+                  </span>
+                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 4 }}>
+                    {quickProviders.map((qp) => (
+                      <button
+                        key={qp.id}
+                        type="button"
+                        className="code-action-btn"
+                        onClick={() => {
+                          if (qp.id === "ollama" || qp.id === "custom") {
+                            updateActiveAgentConfig({ provider: qp.id });
+                          }
+                          openSettingsAtSection("providers");
+                        }}
+                      >
+                        {qp.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ) : (
           activeThread.messages.map((msg, msgIdx) => {
@@ -6091,21 +6258,25 @@ export const AgentDock: React.FC<{
                                     }}
                                     type="button"
                                     className="tool-inline-action"
-                                    disabled={anyAgentRunning || anyRevertBusy || isReverted}
-                                    aria-expanded={isConfirmingRevert}
-                                    aria-controls={isConfirmingRevert ? `agent-tool-revert-${tc.id}` : undefined}
+                                    disabled={anyAgentRunning || anyRevertBusy}
+                                    aria-expanded={!isReverted ? isConfirmingRevert : undefined}
+                                    aria-controls={!isReverted && isConfirmingRevert ? `agent-tool-revert-${tc.id}` : undefined}
                                     aria-label={
                                       isReverted
-                                        ? `Checkpoint already reverted for ${revertFileLabel}`
+                                        ? `Re-apply reverted checkpoint for ${revertFileLabel}`
                                         : `Revert checkpoint for ${revertFileLabel}`
                                     }
-                                    title={isReverted ? "Already reverted" : `Revert ${revertFileLabel}`}
+                                    title={isReverted ? `Re-apply ${revertFileLabel}` : `Revert ${revertFileLabel}`}
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      setPendingRevertKey((cur) => (cur === revertKey ? null : revertKey));
+                                      if (isReverted) {
+                                        void reapplyCheckpointById(tc.checkpointId!);
+                                      } else {
+                                        setPendingRevertKey((cur) => (cur === revertKey ? null : revertKey));
+                                      }
                                     }}
                                   >
-                                    {isReverted ? "Reverted" : "Revert"}
+                                    {isReverted ? "Re-apply" : "Revert"}
                                   </button>
                                 </>
                               )}
@@ -6178,6 +6349,22 @@ export const AgentDock: React.FC<{
                               >
                                 <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                                 <span>Allow Once</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                aria-label={`Always allow ${tc.toolName} in this session`}
+                                title={`Approve ${tc.toolName} now and auto-approve future non-drastic ${tc.toolName} calls in this thread`}
+                                onClick={() => {
+                                  resolveToolApproval(tc.approvalId!, true, { alwaysAllowTool: true });
+                                  setDenyFeedbackApprovalId(null);
+                                  setDenyFeedbackText("");
+                                  pushToast("info", `Always allowing ${tc.toolName} in this session`);
+                                  restoreFocusRaf(() => composerRef.current);
+                                }}
+                              >
+                                <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                <span>Always Allow {tc.toolName}</span>
                               </button>
                               <button
                                 type="button"
@@ -6855,6 +7042,83 @@ export const AgentDock: React.FC<{
                   );
                 })()}
 
+                {/* Collapsible archived messages drawer on compacted briefing cards */}
+                {msg.isCompactionBriefing && msg.compactedArchive && msg.compactedArchive.length > 0 && (() => {
+                  const archiveKey = `compact-arch:${msg.id}`;
+                  const archOpen = Boolean(expandedTimelineKeys[archiveKey]);
+                  return (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        borderRadius: 4,
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-surface)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="search-hit-row"
+                        aria-expanded={archOpen}
+                        onClick={() => toggleTimelineExpanded(archiveKey, false)}
+                        style={{
+                          width: "100%",
+                          padding: "5px 8px",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: "var(--fs-2xs)",
+                          color: "var(--ink-secondary)",
+                          textAlign: "left",
+                        }}
+                      >
+                        <ChevronRight
+                          size={11}
+                          aria-hidden="true"
+                          className={`disclosure-chevron ${archOpen ? "open" : ""}`}
+                        />
+                        <span>
+                          {archOpen ? "Hide" : "Show"} {msg.compactedArchive.length} earlier compacted message
+                          {msg.compactedArchive.length === 1 ? "" : "s"}
+                        </span>
+                      </button>
+                      {archOpen && (
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--border-hairline)",
+                            padding: "6px 8px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                            maxHeight: "calc(260px * var(--ui-zoom, 1))",
+                            overflowY: "auto",
+                            background: "var(--bg-canvas)",
+                          }}
+                        >
+                          {msg.compactedArchive.map((arch) => (
+                            <div
+                              key={arch.id}
+                              style={{
+                                fontSize: "var(--fs-2xs)",
+                                color: "var(--ink-secondary)",
+                                borderBottom: "1px solid var(--border-hairline)",
+                                paddingBottom: 5,
+                              }}
+                            >
+                              <div style={{ fontWeight: 600, color: arch.role === "user" ? "var(--ink-primary)" : "var(--ink-muted)", marginBottom: 2 }}>
+                                {arch.role === "user" ? "You" : arch.modelUsed || "Assistant"} · {arch.timestamp}
+                              </div>
+                              <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                                {arch.content.length > 900 ? `${arch.content.slice(0, 900)}…` : arch.content}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Per-Turn Files Changed Summary, Net Diff & LIFO Rollback */}
                 {!isUser && (() => {
                   const turnChanges = turnFileChangesByMsgId.get(msg.id);
@@ -7289,6 +7553,44 @@ export const AgentDock: React.FC<{
                                       </button>
                                     </>
                                   )}
+                                  {(() => {
+                                    if (f.checkpointIdsLifo.length > 0) {
+                                      return (
+                                        <button
+                                          type="button"
+                                          className="code-action-btn"
+                                          disabled={anyAgentRunning || anyRevertBusy}
+                                          title={`Revert turn changes to ${f.basename}`}
+                                          onClick={() => void revertCheckpointsBatchLifo(f.checkpointIdsLifo)}
+                                        >
+                                          <RotateCcw size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                          <span>Revert</span>
+                                        </button>
+                                      );
+                                    }
+                                    if (f.allReverted) {
+                                      const revertedCp = checkpoints.find(
+                                        (cp) =>
+                                          cp.threadId === activeThread.id &&
+                                          cp.reverted &&
+                                          normalizePathDedupKey(cp.filePath) === normalizePathDedupKey(f.filePath)
+                                      );
+                                      if (revertedCp) {
+                                        return (
+                                          <button
+                                            type="button"
+                                            className="code-action-btn"
+                                            disabled={anyAgentRunning || anyRevertBusy}
+                                            title={`Re-apply reverted edit to ${f.basename}`}
+                                            onClick={() => void reapplyCheckpointById(revertedCp.id)}
+                                          >
+                                            <span>Re-apply</span>
+                                          </button>
+                                        );
+                                      }
+                                    }
+                                    return null;
+                                  })()}
                                 </div>
                               </div>
                             );
@@ -7301,7 +7603,7 @@ export const AgentDock: React.FC<{
                 {isLastAssistant &&
                   !activeRunId &&
                   !compactingThreadId &&
-                  /(?:^|\n)\*\*Error:\*\*/.test(msg.content) && (
+                  /(?:^|\n)\*\*(?:Runtime )?Error:\*\*/.test(msg.content) && (
                     <div
                       role="alert"
                       style={{
@@ -7508,16 +7810,80 @@ export const AgentDock: React.FC<{
                   <X size={10} aria-hidden="true" />
                 </button>
               </div>
-              {!hasAnyCtx ? (
-                <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "6px 4px" }}>
-                  No open editor files, HTTP captures, or findings available yet.
+              <div
+                role="menu"
+                aria-label="Workspace context items"
+                style={{ display: "flex", flexDirection: "column", gap: 2 }}
+              >
+                <div style={{ display: "flex", gap: 4, paddingBottom: 4, borderBottom: hasAnyCtx ? "1px solid var(--border-hairline)" : "none" }}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="code-action-btn"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={async () => {
+                      setContextMenuOpen(false);
+                      const picked = await ipc.pickOpenFile({ title: "Attach File to Context" });
+                      if (!picked || !mountedRef.current) return;
+                      const base = pathBasename(picked);
+                      try {
+                        const text = await ipc.readFileText(picked);
+                        attachContextChip({
+                          id: `file:${picked}`,
+                          kind: "file",
+                          label: `@${base}`,
+                          detail: picked,
+                          payload: text.slice(0, 24_000),
+                        });
+                        pushToast("info", `Attached @${base} to context`);
+                      } catch (e) {
+                        pushToast("error", `Failed to read ${base}: ${String(e)}`);
+                      }
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                  >
+                    <FolderOpen size={11} aria-hidden="true" />
+                    <span>Attach File…</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="code-action-btn"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={async () => {
+                      setContextMenuOpen(false);
+                      const picked = await ipc.pickOpenFile({
+                        title: "Attach Image to Context",
+                        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
+                      });
+                      if (!picked || !mountedRef.current) return;
+                      const base = pathBasename(picked);
+                      try {
+                        const dataUrl = await ipc.readDroppedImageDataUrl(picked);
+                        attachContextChip({
+                          id: `img:${picked}`,
+                          kind: "image",
+                          label: `IMG ${base}`,
+                          detail: picked,
+                          imageDataUrl: dataUrl,
+                          payload: `[Attached image: ${base}]`,
+                        });
+                        pushToast("info", `Attached image ${base}`);
+                      } catch (e) {
+                        pushToast("error", `Failed to attach image ${base}: ${String(e)}`);
+                      }
+                      restoreFocusRaf(() => composerRef.current);
+                    }}
+                  >
+                    <ImageIcon size={11} aria-hidden="true" />
+                    <span>Attach Image…</span>
+                  </button>
                 </div>
-              ) : (
-                <div
-                  role="menu"
-                  aria-label="Workspace context items"
-                  style={{ display: "flex", flexDirection: "column", gap: 2 }}
-                >
+                {!hasAnyCtx && (
+                  <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", padding: "4px" }}>
+                    No open editor files, HTTP captures, or findings yet — or attach any file/image above.
+                  </div>
+                )}
                   {activeEditorSelection && (
                     <button
                       type="button"
@@ -7551,6 +7917,7 @@ export const AgentDock: React.FC<{
                           kind: "file",
                           label: `@${t.title}`,
                           detail: t.filePath ?? t.title,
+                          payload: t.content !== undefined ? t.content.slice(0, 24_000) : undefined,
                         });
                         setContextMenuOpen(false);
                         restoreFocusRaf(() => contextTriggerRef.current, () => composerRef.current);
@@ -7688,7 +8055,6 @@ export const AgentDock: React.FC<{
                     );
                   })}
                 </div>
-              )}
             </div>
           );
         })()}
@@ -7822,6 +8188,20 @@ export const AgentDock: React.FC<{
                     color: "var(--accent-gold)",
                   }}
                 >
+                  {chip.kind === "image" && chip.imageDataUrl && (
+                    <img
+                      src={chip.imageDataUrl}
+                      alt=""
+                      aria-hidden="true"
+                      style={{
+                        width: 16,
+                        height: 16,
+                        borderRadius: 2,
+                        objectFit: "cover",
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
                   {clickable ? (
                     <button
                       type="button"
@@ -8498,15 +8878,15 @@ export const AgentDock: React.FC<{
             !isSyncingProvider &&
             keyStatusLoaded &&
             !hasKey &&
-            !lyberTopConnectBannerShown &&
-            discoveredAll.length === 0;
+            !lyberTopConnectBannerShown;
+          const hasCustomOverride = cfg.customModelOverride.trim().length > 0;
           const modelPausedOrMissing =
             !isSyncingProvider &&
             !syncErr &&
             !missingApiKey &&
             discoveredAll.length > 0 &&
             configuredId.length > 0 &&
-            (!matchedMeta || !matchedMeta.ready);
+            (hasCustomOverride ? Boolean(matchedMeta && !matchedMeta.ready) : !matchedMeta || !matchedMeta.ready);
           const localNoModels =
             isKeyless &&
             !isSyncingProvider &&
@@ -9411,15 +9791,22 @@ export const AgentDock: React.FC<{
                 return;
               }
             }
-            if (e.key === "Enter" && !isImeComposing(e) && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
-              e.preventDefault();
-              handleSend();
+            if (e.key === "Enter" && !isImeComposing(e)) {
+              if (activeRunId && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void handleSteer();
+                return;
+              }
+              if (e.metaKey || e.ctrlKey || !e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
             }
           }}
           aria-label="Agent prompt composer"
           placeholder={
             activeRunId
-              ? "Send a live mid-turn steering note (or queue a follow-up)…"
+              ? `Enter to queue follow-up · ${isMacPlatform() ? "⌘" : "Ctrl+"}Enter to steer live…`
               : cfg.orchestrationMode === "planner-workers"
                 ? "Define scoped objective for Planner → Workers… (type @ for context, / for playbooks)"
                 : tI18n("agent.placeholder")

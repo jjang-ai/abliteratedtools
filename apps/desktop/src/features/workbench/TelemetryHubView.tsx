@@ -74,7 +74,10 @@ export const TelemetryHubView: React.FC = () => {
     scopeRules,
     mandatoryScopeAttestation,
     sastDiagnostics,
+    sastLastScannedAt,
     sastBaselineVersion,
+    refreshWorkspaceSastDiagnostics,
+    setPendingToolRunsFilter,
     bumpSastBaselineVersion,
     sbomInventory,
     setSbomInventory,
@@ -113,7 +116,10 @@ export const TelemetryHubView: React.FC = () => {
       scopeRules: s.scopeRules,
       mandatoryScopeAttestation: s.settings.mandatoryScopeAttestation,
       sastDiagnostics: s.sastDiagnostics,
+      sastLastScannedAt: s.sastLastScannedAt,
       sastBaselineVersion: s.sastBaselineVersion,
+      refreshWorkspaceSastDiagnostics: s.refreshWorkspaceSastDiagnostics,
+      setPendingToolRunsFilter: s.setPendingToolRunsFilter,
       bumpSastBaselineVersion: s.bumpSastBaselineVersion,
       sbomInventory: s.sbomInventory,
       setSbomInventory: s.setSbomInventory,
@@ -326,6 +332,7 @@ export const TelemetryHubView: React.FC = () => {
         workspaceName: workspaceRoot || "workspace",
         engagementName,
         sastDiagnostics,
+        sastScanned: Boolean(sastLastScannedAt || sastDiagnostics.length > 0),
         sastBaseline,
         findings,
         sbomInventory,
@@ -337,6 +344,7 @@ export const TelemetryHubView: React.FC = () => {
       workspaceRoot,
       engagementName,
       sastDiagnostics,
+      sastLastScannedAt,
       sastBaseline,
       findings,
       sbomInventory,
@@ -1316,6 +1324,16 @@ export const TelemetryHubView: React.FC = () => {
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}>
+              {!sastLastScannedAt && sastDiagnostics.length === 0 && workspaceRoot && (
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  onClick={() => void refreshWorkspaceSastDiagnostics()}
+                  title="Run SAST & Web3 security sweep to verify workspace posture"
+                >
+                  Run SAST &amp; Web3 Sweep
+                </button>
+              )}
               <button
                 ref={saveBaselineBtnRef}
                 type="button"
@@ -2153,6 +2171,7 @@ export const TelemetryHubView: React.FC = () => {
                               label: `Inspect ${tool.toolName} Runs`,
                               icon: <Wrench size={12} />,
                               onSelect: () => {
+                                setPendingToolRunsFilter(tool.toolName);
                                 if (shellMode === "harness") {
                                   focusHarnessInspectorTab("trajectory");
                                 } else {
@@ -2177,6 +2196,7 @@ export const TelemetryHubView: React.FC = () => {
                         });
                       }}
                       onClick={() => {
+                        setPendingToolRunsFilter(tool.toolName);
                         if (shellMode === "harness") {
                           focusHarnessInspectorTab("trajectory");
                         } else {
@@ -2420,8 +2440,34 @@ export const TelemetryHubView: React.FC = () => {
             </div>
 
             {cweBreakdown.length === 0 ? (
-              <div role="status" className="mono" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                No CWE diagnostics currently flagged. Run a workspace SAST sweep or import SARIF 2.1.0 results.
+              <div role="status" style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                <span className="mono">
+                  No CWE diagnostics currently flagged. Run a workspace SAST &amp; Web3 sweep or import SARIF 2.1.0 results.
+                </span>
+                <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="code-action-btn gold"
+                    disabled={!workspaceRoot}
+                    onClick={() => void refreshWorkspaceSastDiagnostics()}
+                  >
+                    Run SAST &amp; Web3 Sweep
+                  </button>
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    onClick={() => {
+                      if (shellMode === "harness") {
+                        focusHarnessInspectorTab("changes");
+                      } else {
+                        setBottomOpen(true);
+                        setActiveBottomTab("problems");
+                      }
+                    }}
+                  >
+                    Open Problems / SARIF
+                  </button>
+                </div>
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -2432,8 +2478,13 @@ export const TelemetryHubView: React.FC = () => {
                     className="ide-card-btn"
                     aria-label={`Filter Problems to ${row.maxSeverity} for ${row.cwe}: ${row.count} diagnostic${row.count === 1 ? "" : "s"}`}
                     onClick={() => {
-                      openProblemsWithSeverity(row.maxSeverity, row.cwe);
-                      announce(`Opened Problems filtered to ${row.maxSeverity} (${row.cwe})`);
+                      if (shellMode === "harness") {
+                        focusHarnessInspectorTab("changes");
+                        announce(`Opened Changes & SAST inspector (${row.cwe})`);
+                      } else {
+                        openProblemsWithSeverity(row.maxSeverity, row.cwe);
+                        announce(`Opened Problems filtered to ${row.maxSeverity} (${row.cwe})`);
+                      }
                     }}
                     title={`${row.cwe}: ${row.count} diagnostic(s) across ${row.rules.join(", ")}`}
                     style={{

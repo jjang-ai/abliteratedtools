@@ -3253,6 +3253,65 @@ pub fn compute_anchor_discriminator(preimage: &str) -> [u8; 8] {
     out
 }
 
+/// Pure-Rust Web3 crypto transforms exposed to the UI Decoder (`keccak256`, `evm_selector`,
+/// `evm_decode_hex`, `eip55_checksum`, `base58_encode`, `base58_decode`, `anchor_discriminator`).
+pub fn run_web3_decoder_transform(operation: &str, input: &str) -> Option<Result<String, String>> {
+    match operation {
+        "keccak256" => {
+            let raw = input.trim();
+            let bytes = if let Some(hex_body) =
+                raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+            {
+                hex::decode(hex_body).unwrap_or_else(|_| input.as_bytes().to_vec())
+            } else {
+                input.as_bytes().to_vec()
+            };
+            let digest = ethereum_keccak256(&bytes);
+            Some(Ok(format!("0x{}", hex::encode(digest))))
+        }
+        "evm_selector" => {
+            let sig = input.trim();
+            let digest = ethereum_keccak256(sig.as_bytes());
+            Some(Ok(format!(
+                "4-byte selector: 0x{}\nFull keccak256:  0x{}",
+                hex::encode(&digest[..4]),
+                hex::encode(digest)
+            )))
+        }
+        "evm_decode_hex" => Some(decode_evm_hex_payload(input, None)),
+        "eip55_checksum" => Some(to_eip55_checksum(input.trim())),
+        "base58_encode" => {
+            let raw = input.trim();
+            let bytes = if let Some(hex_body) =
+                raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+            {
+                hex::decode(hex_body).unwrap_or_else(|_| input.as_bytes().to_vec())
+            } else {
+                input.as_bytes().to_vec()
+            };
+            Some(Ok(base58_encode(&bytes)))
+        }
+        "base58_decode" => Some(base58_decode(input.trim()).map(|bytes| {
+            let utf8_note = std::str::from_utf8(&bytes)
+                .ok()
+                .filter(|s| s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t'))
+                .map(|s| format!("\nUTF-8: {s}"))
+                .unwrap_or_default();
+            format!("0x{} ({} bytes){utf8_note}", hex::encode(&bytes), bytes.len())
+        })),
+        "anchor_discriminator" => {
+            let pre = input.trim();
+            let disc = compute_anchor_discriminator(pre);
+            Some(Ok(format!(
+                "Preimage: {pre}\nHex:      0x{}\nBytes:    {:?}",
+                hex::encode(disc),
+                disc
+            )))
+        }
+        _ => None,
+    }
+}
+
 /// Acronym-aware snake_case conversion (`USDCPool` -> `usdc_pool`, `getETHBalance` -> `get_eth_balance`).
 fn to_snake_case(ident: &str) -> String {
     let chars: Vec<char> = ident.chars().collect();
@@ -4953,5 +5012,52 @@ mod tests {
         let neg_one = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         let decoded_neg_one = decode_evm_hex_payload(neg_one, None).unwrap();
         assert!(decoded_neg_one.contains("int=-1"), "expected int=-1 in {decoded_neg_one}");
+    }
+
+    #[test]
+    fn runs_web3_decoder_transforms_accurately() {
+        // ERC-20 transfer(address,uint256) selector = 0xa9059cbb
+        let sel = run_web3_decoder_transform("evm_selector", "transfer(address,uint256)")
+            .expect("some")
+            .expect("ok");
+        assert!(sel.contains("4-byte selector: 0xa9059cbb"), "unexpected sel: {sel}");
+        assert!(sel.contains("0xa9059cbb2ab09eb219583f4a59a5d0623ade346d962bcd4e46b11da047c9049b"));
+
+        // Keccak-256 of empty string = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+        let empty_k = run_web3_decoder_transform("keccak256", "")
+            .expect("some")
+            .expect("ok");
+        assert_eq!(
+            empty_k,
+            "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+
+        // EIP-55 checksum for canonical test vector
+        let chk = run_web3_decoder_transform(
+            "eip55_checksum",
+            "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+        )
+        .expect("some")
+        .expect("ok");
+        assert_eq!(chk, "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
+
+        // Base58 encode/decode round-trip (ASCII text & 0x hex)
+        let b58 = run_web3_decoder_transform("base58_encode", "hello")
+            .expect("some")
+            .expect("ok");
+        assert_eq!(b58, "Cn8eVZg");
+        let b58_dec = run_web3_decoder_transform("base58_decode", &b58)
+            .expect("some")
+            .expect("ok");
+        assert!(b58_dec.contains("hello") && b58_dec.contains("0x68656c6c6f"));
+
+        // Anchor discriminator returns formatted preimage + 8-byte hex
+        let disc = run_web3_decoder_transform("anchor_discriminator", "global:initialize")
+            .expect("some")
+            .expect("ok");
+        assert!(disc.contains("Preimage: global:initialize") && disc.contains("Hex:      0x"), "unexpected disc: {disc}");
+
+        // Unknown operation returns None so standard decoder handles it
+        assert!(run_web3_decoder_transform("base64_encode", "abc").is_none());
     }
 }

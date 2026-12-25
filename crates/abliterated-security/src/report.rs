@@ -180,7 +180,7 @@ pub struct ReportFindingInput {
 pub struct ExportReportRequest {
     pub engagement_name: String,
     pub workspace_root: String,
-    pub format: String, // "markdown" | "html" | "sarif"
+    pub format: String, // "markdown" | "html" | "sarif" | "json"
     pub output_path: String,
     pub scope_rules: Vec<ScopeRule>,
     pub findings: Vec<ReportFindingInput>,
@@ -272,6 +272,7 @@ pub fn export_engagement_report(req: &ExportReportRequest) -> Result<String, Str
     let content = match safe_req.format.as_str() {
         "html" => render_html(&safe_req),
         "sarif" => render_sarif(&safe_req)?,
+        "json" => render_json(&safe_req)?,
         _ => render_markdown(&safe_req),
     };
     if content.len() > MAX_REPORT_BYTES {
@@ -766,6 +767,36 @@ fn normalize_sarif_uri(raw: &str, workspace_root: &str) -> String {
     norm_raw
 }
 
+/// Renders structured JSON Engagement Findings report for programmatic ingestion & archiving.
+fn render_json(req: &ExportReportRequest) -> Result<String, String> {
+    let mut by_severity = serde_json::Map::new();
+    for sev in ["critical", "high", "medium", "low", "info"] {
+        let count = req
+            .findings
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case(sev))
+            .count();
+        by_severity.insert(sev.to_string(), serde_json::json!(count));
+    }
+    let payload = serde_json::json!({
+        "schema": "abliterated.tools/engagement-report/v1",
+        "generatedAt": Utc::now().to_rfc3339(),
+        "engagementName": req.engagement_name,
+        "workspaceName": Path::new(&req.workspace_root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace"),
+        "summary": {
+            "totalFindings": req.findings.len(),
+            "bySeverity": by_severity,
+            "scopeRulesCount": req.scope_rules.len(),
+        },
+        "scopeRules": req.scope_rules,
+        "findings": req.findings,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| format!("Failed serializing JSON report: {e}"))
+}
+
 /// Renders standard SARIF 2.1.0 JSON for GitHub Code Scanning, DefectDojo, and CI/CD ingestion.
 fn render_sarif(req: &ExportReportRequest) -> Result<String, String> {
     let mut rules: Vec<serde_json::Value> = Vec::new();
@@ -1145,5 +1176,21 @@ mod tests {
         assert!(!sanitized.findings[0].poc.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert!(!sanitized.findings[0].poc.contains("/Users/alice"));
         assert!(sanitized.findings[0].poc.contains("[REDACTED_SECRET]"));
+
+        // Structured JSON report export writes valid engagement-report/v1 payload with redacted secrets
+        let out_dir = std::env::temp_dir().join(format!("abliterated-json-rep-{}", uuid::Uuid::new_v4()));
+        let json_path = out_dir.join("report.json");
+        let mut json_req = leak_req.clone();
+        json_req.format = "json".into();
+        json_req.output_path = json_path.to_string_lossy().to_string();
+        export_engagement_report(&json_req).expect("export json report");
+        let raw_json = fs::read_to_string(&json_path).expect("read json report");
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).expect("valid json report");
+        assert_eq!(parsed["schema"], "abliterated.tools/engagement-report/v1");
+        assert_eq!(parsed["summary"]["totalFindings"], 1);
+        assert_eq!(parsed["summary"]["bySeverity"]["critical"], 1);
+        assert_eq!(parsed["findings"][0]["id"], json_req.findings[0].id);
+        assert!(!raw_json.contains("sk-proj-secret"));
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

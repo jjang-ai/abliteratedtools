@@ -436,6 +436,10 @@ pub struct GitFileStatus {
     pub path: String,
     pub status: String,
     pub staged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -733,6 +737,7 @@ pub fn git_summary(root_path: &str) -> GitSummary {
             "--porcelain=v1",
             "-z",
             "-b",
+            "-uall",
             "--",
             ".",
         ],
@@ -821,10 +826,26 @@ pub fn git_summary(root_path: &str) -> GitSummary {
                 } else {
                     index_flag.to_string()
                 };
+                let index_status = if !is_unmerged && index_flag != ' ' && index_flag != '?' {
+                    Some(index_flag.to_string())
+                } else {
+                    None
+                };
+                let worktree_status = if is_unmerged {
+                    Some(format!("{index_flag}{work_flag}"))
+                } else if index_flag == '?' && work_flag == '?' {
+                    Some("U".to_string())
+                } else if work_flag != ' ' {
+                    Some(work_flag.to_string())
+                } else {
+                    None
+                };
                 files.push(GitFileStatus {
                     path,
                     status: code,
                     staged,
+                    index_status,
+                    worktree_status,
                 });
             }
         }
@@ -1440,6 +1461,184 @@ pub fn git_commit(root_path: &str, message: &str) -> Result<String, String> {
         return Err(if err.is_empty() { out } else { err });
     }
     Ok(output.stdout.trim().to_string())
+}
+
+pub fn git_commit_amend(root_path: &str, message: Option<&str>) -> Result<String, String> {
+    let args: Vec<&str> = match message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(trimmed) => {
+            if trimmed.contains('\0') {
+                return Err("Invalid commit message (contains NUL byte)".to_string());
+            }
+            if trimmed.len() > MAX_COMMIT_MESSAGE_BYTES {
+                return Err(format!(
+                    "Commit message exceeds maximum safe size ({} > {} bytes)",
+                    trimmed.len(),
+                    MAX_COMMIT_MESSAGE_BYTES
+                ));
+            }
+            vec!["commit", "--amend", "-m", trimmed]
+        }
+        None => vec!["commit", "--amend", "--no-edit"],
+    };
+    let output = run_git_bounded(
+        root_path,
+        &args,
+        MAX_GIT_META_BYTES,
+        MAX_GIT_STDERR_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )?;
+    if !output.success {
+        let err = output.stderr.trim().to_string();
+        let out = output.stdout.trim().to_string();
+        return Err(if err.is_empty() { out } else { err });
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
+pub fn git_init(root_path: &str) -> Result<String, String> {
+    reject_protected_git_path(Path::new(root_path), "git init root")?;
+    let output = run_git_bounded(
+        root_path,
+        &["init"],
+        MAX_GIT_META_BYTES,
+        MAX_GIT_STDERR_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )?;
+    if !output.success {
+        let err = output.stderr.trim().to_string();
+        return Err(if err.is_empty() {
+            "git init failed".to_string()
+        } else {
+            err
+        });
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
+pub fn git_fetch(root_path: &str) -> Result<String, String> {
+    let output = run_git_bounded(
+        root_path,
+        &["fetch", "--all", "--prune"],
+        MAX_GIT_META_BYTES,
+        MAX_GIT_STDERR_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )?;
+    if !output.success {
+        let err = output.stderr.trim().to_string();
+        let out = output.stdout.trim().to_string();
+        return Err(if err.is_empty() { out } else { err });
+    }
+    let combined = format!("{}\n{}", output.stdout.trim(), output.stderr.trim())
+        .trim()
+        .to_string();
+    Ok(if combined.is_empty() {
+        "Fetched remotes cleanly".to_string()
+    } else {
+        combined
+    })
+}
+
+pub fn git_pull(root_path: &str, rebase: bool) -> Result<String, String> {
+    let args: &[&str] = if rebase {
+        &["pull", "--rebase"]
+    } else {
+        &["pull", "--ff-only"]
+    };
+    let output = run_git_bounded(
+        root_path,
+        args,
+        MAX_GIT_META_BYTES,
+        MAX_GIT_STDERR_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )?;
+    if !output.success {
+        let err = output.stderr.trim().to_string();
+        let out = output.stdout.trim().to_string();
+        return Err(if err.is_empty() { out } else { err });
+    }
+    let combined = format!("{}\n{}", output.stdout.trim(), output.stderr.trim())
+        .trim()
+        .to_string();
+    Ok(if combined.is_empty() {
+        "Already up to date".to_string()
+    } else {
+        combined
+    })
+}
+
+pub fn git_push(root_path: &str, set_upstream: bool) -> Result<String, String> {
+    let branch_name = if set_upstream {
+        let b = run_git_bounded(
+            root_path,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            4096,
+            MAX_GIT_STDERR_BYTES,
+            GIT_META_TIMEOUT,
+        )?
+        .stdout
+        .trim()
+        .to_string();
+        if b.is_empty() || b == "HEAD" {
+            return Err("Cannot push with --set-upstream from detached HEAD".to_string());
+        }
+        Some(b)
+    } else {
+        None
+    };
+    let args: Vec<&str> = match branch_name.as_deref() {
+        Some(b) => vec!["push", "-u", "origin", b],
+        None => vec!["push"],
+    };
+    let output = run_git_bounded(
+        root_path,
+        &args,
+        MAX_GIT_META_BYTES,
+        MAX_GIT_STDERR_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )?;
+    if !output.success {
+        let err = output.stderr.trim().to_string();
+        let out = output.stdout.trim().to_string();
+        return Err(if err.is_empty() { out } else { err });
+    }
+    let combined = format!("{}\n{}", output.stdout.trim(), output.stderr.trim())
+        .trim()
+        .to_string();
+    Ok(if combined.is_empty() {
+        "Pushed successfully".to_string()
+    } else {
+        combined
+    })
+}
+
+pub fn git_delete_branch(root_path: &str, branch_name: &str, force: bool) -> Result<String, String> {
+    let clean = validate_branch_name(branch_name)?;
+    let flag = if force { "-D" } else { "-d" };
+    let output = run_git_bounded(
+        root_path,
+        &["branch", flag, &clean],
+        MAX_GIT_META_BYTES,
+        MAX_GIT_STDERR_BYTES,
+        GIT_MUTATION_TIMEOUT,
+    )?;
+    if !output.success {
+        let err = output.stderr.trim().to_string();
+        let out = output.stdout.trim().to_string();
+        return Err(if err.is_empty() { out } else { err });
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
+/// Returns the staged (index) content of `relative_path` for `HEAD vs Index` or `Index vs Worktree` diffs.
+pub fn git_index_file_content(root_path: &str, relative_path: &str) -> Result<String, String> {
+    let clean = validate_relative_git_path(relative_path)?;
+    let prefix = git_repo_subdir_prefix(root_path);
+    let spec = format!(":{prefix}{clean}");
+    let (ok, text) = run_git_stdout_capped(root_path, &["show", &spec], MAX_GIT_SHOW_BYTES)?;
+    if !ok {
+        return Err(format!("Path '{clean}' is not present in the Git index"));
+    }
+    Ok(text)
 }
 
 pub fn git_list_worktrees(root_path: &str) -> Vec<GitWorktreeInfo> {
@@ -2988,6 +3187,44 @@ diff --git a/src/app.rs b/src/app.rs
         let stashes = git_list_stashes(&root, 10).expect("git_list_stashes");
         assert_eq!(stashes.len(), 1);
         assert!(!stashes[0].message.chars().any(char::is_control));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_summary_reports_index_and_worktree_status_separately_and_expands_untracked_dirs() {
+        let dir = std::env::temp_dir().join(format!("abliterated-git-mm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        let root = dir.to_string_lossy().to_string();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("both.txt"), "v1\n").unwrap();
+        git(&["add", "both.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        // Create an MM file (staged v2, then modified worktree to v3) + nested untracked file
+        std::fs::write(dir.join("both.txt"), "v2\n").unwrap();
+        git(&["add", "both.txt"]);
+        std::fs::write(dir.join("both.txt"), "v3\n").unwrap();
+        std::fs::write(dir.join("nested").join("deep.txt"), "untracked\n").unwrap();
+
+        let sum = git_summary(&root);
+        assert!(sum.is_repo);
+        let both = sum.files.iter().find(|f| f.path == "both.txt").expect("both.txt");
+        assert!(both.staged);
+        assert_eq!(both.index_status.as_deref(), Some("M"));
+        assert_eq!(both.worktree_status.as_deref(), Some("M"));
+
+        let deep = sum.files.iter().find(|f| f.path == "nested/deep.txt").expect("nested/deep.txt via -uall");
+        assert!(!deep.staged);
+        assert_eq!(deep.index_status, None);
+        assert_eq!(deep.worktree_status.as_deref(), Some("U"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -108,6 +108,13 @@ const SWARM_PRESETS: Array<{ label: string; lanes: number; readOnly: boolean; ob
       "Review recent git commits and working-tree changes for security regressions, race conditions, error-path bugs, and missing tests",
   },
   {
+    label: "Smart Contract & DeFi Audit",
+    lanes: 3,
+    readOnly: true,
+    objective:
+      "Audit smart contracts across EVM/Solana/Move/Cairo/CosmWasm: run web3_detect_stack and web3_security_scan, inspect access controls, oracle freshness, reentrancy, integer/rounding edge cases, and build executable PoCs or Foundry/Kani invariants",
+  },
+  {
     label: "Settings, Wiring & Parity Sweep",
     lanes: 3,
     readOnly: true,
@@ -263,7 +270,9 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     openCheckpointDiff,
     openDiffTab,
     revertCheckpointById,
+    reapplyCheckpointById,
     revertingCheckpoints,
+    intentNodes,
     attachStreamContextChip,
     openFileAtLine,
     openWorkspaceFileRef,
@@ -316,7 +325,9 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       openCheckpointDiff: s.openCheckpointDiff,
       openDiffTab: s.openDiffTab,
       revertCheckpointById: s.revertCheckpointById,
+      reapplyCheckpointById: s.reapplyCheckpointById,
       revertingCheckpoints: s.revertingCheckpoints,
+      intentNodes: s.intentNodes,
       attachStreamContextChip: s.attachStreamContextChip,
       openFileAtLine: s.openFileAtLine,
       openWorkspaceFileRef: s.openWorkspaceFileRef,
@@ -345,9 +356,13 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   } | null>(null);
   const syncModelBtnRef = useRef<HTMLButtonElement>(null);
 
-  const [viewMode, setViewMode] = useState<"lanes" | "compare" | "dag">(
-    () => readSwarmViewMemory(workspaceRoot).viewMode
-  );
+  const [viewMode, setViewMode] = useState<"lanes" | "compare" | "dag">(() => {
+    const saved = readSwarmViewMemory(workspaceRoot).viewMode;
+    if (saved === "lanes" && swarmSessions.length === 0 && intentNodes.length > 0) {
+      return "dag";
+    }
+    return saved;
+  });
   const [compareSelection, setCompareSelection] = useState<{ leftId: string; rightId: string }>({
     leftId: "",
     rightId: "",
@@ -1179,7 +1194,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 }}
               >
                 <Layers size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>Graph</span>
+                <span>Graph{intentNodes.length > 0 ? ` (${intentNodes.length})` : ""}</span>
               </button>
             </div>
 
@@ -2315,10 +2330,17 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                     "full-auto-lab"
                   }
                   onChange={(policy) => {
-                    void setExecutionPolicyEverywhere(policy, {
-                      unlimitedTurns: policy === "full-auto-lab",
-                      notify: true,
-                    });
+                    const targetIds = new Set<string>([
+                      activeSession.coordinatorThreadId,
+                      ...activeSession.lanes.map((l) => l.threadId),
+                    ]);
+                    for (const tid of targetIds) {
+                      updateThreadAgentConfig(tid, {
+                        policy,
+                        ...(policy === "full-auto-lab" ? { maxToolRounds: 0 } : {}),
+                      });
+                    }
+                    pushToast("info", `Updated permission mode to ${policy} for this swarm`);
                   }}
                   options={[
                     { value: "full-auto-lab", label: "Full Auto" },
@@ -4754,25 +4776,29 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                                     }}
                                                     type="button"
                                                     className={`code-action-btn ${isConfirmingRevert ? "gold" : ""}`}
-                                                    disabled={revertingCheckpoints || anyAgentRunning || isReverted}
-                                                    aria-expanded={isConfirmingRevert}
-                                                    aria-controls={isConfirmingRevert ? `swarm-revert-confirm-${chkId}` : undefined}
-                                                    aria-label={isReverted ? `Checkpoint already reverted for ${tc.toolName}` : `Revert checkpoint for ${tc.toolName}`}
+                                                    disabled={revertingCheckpoints || anyAgentRunning}
+                                                    aria-expanded={!isReverted ? isConfirmingRevert : undefined}
+                                                    aria-controls={!isReverted && isConfirmingRevert ? `swarm-revert-confirm-${chkId}` : undefined}
+                                                    aria-label={isReverted ? `Re-apply reverted checkpoint for ${tc.toolName}` : `Revert checkpoint for ${tc.toolName}`}
                                                     title={
                                                       isReverted
-                                                        ? "Checkpoint already reverted"
+                                                        ? "Re-apply reverted checkpoint"
                                                         : revertingCheckpoints
                                                           ? "Checkpoint revert in progress"
                                                           : anyAgentRunning
                                                             ? "Wait for active agent turns to finish before reverting"
                                                             : "Restore file to pre-edit checkpoint"
                                                     }
-                                                    onClick={() =>
-                                                      setPendingRevertCheckpointId((cur) => (cur === chkId ? null : chkId))
-                                                    }
+                                                    onClick={() => {
+                                                      if (isReverted) {
+                                                        void reapplyCheckpointById(chkId);
+                                                      } else {
+                                                        setPendingRevertCheckpointId((cur) => (cur === chkId ? null : chkId));
+                                                      }
+                                                    }}
                                                   >
                                                     <RotateCcw size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                                                    <span>{isReverted ? "Reverted" : "Revert"}</span>
+                                                    <span>{isReverted ? "Re-apply" : "Revert"}</span>
                                                   </button>
                                                 </>
                                               )}

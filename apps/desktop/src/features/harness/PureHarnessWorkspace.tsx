@@ -150,6 +150,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     mountExternalFolder,
     unmountExternalFolder,
     addScopeRule,
+    updateScopeRule,
     toggleScopeRule,
     removeScopeRule,
     createFinding,
@@ -235,6 +236,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       mountExternalFolder: s.mountExternalFolder,
       unmountExternalFolder: s.unmountExternalFolder,
       addScopeRule: s.addScopeRule,
+      updateScopeRule: s.updateScopeRule,
       toggleScopeRule: s.toggleScopeRule,
       removeScopeRule: s.removeScopeRule,
       createFinding: s.createFinding,
@@ -300,6 +302,9 @@ export const PureHarnessWorkspace: React.FC = () => {
   const [peekedBgLogId, setPeekedBgLogId] = useState<string | null>(null);
   const [scopePatternDraft, setScopePatternDraft] = useState("");
   const [scopeModeDraft, setScopeModeDraft] = useState<"allow" | "deny">("allow");
+  const [editingScopeRuleId, setEditingScopeRuleId] = useState<string | null>(null);
+  const [editingScopePatternDraft, setEditingScopePatternDraft] = useState("");
+  const [editingScopeModeDraft, setEditingScopeModeDraft] = useState<"allow" | "deny">("allow");
   const [scanningHarnessSast, setScanningHarnessSast] = useState(false);
   const [peekedBgLogText, setPeekedBgLogText] = useState<string>("");
   const [loadingBgLog, setLoadingBgLog] = useState(false);
@@ -2683,11 +2688,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                             {pathBasename(m.path) || m.path}
                           </span>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                            {m.writable && (
-                              <span className="sev-badge sev-medium">
-                                Writable
-                              </span>
-                            )}
+                            <button
+                              type="button"
+                              className="code-action-btn"
+                              title={m.writable ? "Switch mount to Read-Only" : "Switch mount to Read-Write"}
+                              onClick={() => void mountExternalFolder(m.path, !m.writable)}
+                            >
+                              {m.writable ? "RW → RO" : "RO → RW"}
+                            </button>
                             <button
                               type="button"
                               className="code-action-btn"
@@ -3337,12 +3345,36 @@ export const PureHarnessWorkspace: React.FC = () => {
                     const refutedCount = intentNodes.filter((n) => n.status === "refuted").length;
                     if (assetCount === 0 && refutedCount === 0) return null;
                     return (
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: "var(--fs-2xs)" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: "var(--fs-2xs)" }}>
                         {assetCount > 0 && (
-                          <span style={{ color: "var(--agent-think)" }}>Assets {assetCount}</span>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            title="Inspect discovered assets in Dual-Graph"
+                            style={{ color: "var(--agent-think)" }}
+                            onClick={() =>
+                              openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                                subtitle: "Multi-Lane Harness & DAG",
+                              })
+                            }
+                          >
+                            Assets {assetCount}
+                          </button>
                         )}
                         {refutedCount > 0 && (
-                          <span style={{ color: "var(--ink-muted)" }}>Refuted {refutedCount}</span>
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            title="Inspect refuted dead-ends in Dual-Graph"
+                            style={{ color: "var(--ink-muted)" }}
+                            onClick={() =>
+                              openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
+                                subtitle: "Multi-Lane Harness & DAG",
+                              })
+                            }
+                          >
+                            Refuted {refutedCount}
+                          </button>
                         )}
                       </div>
                     );
@@ -4126,52 +4158,111 @@ export const PureHarnessWorkspace: React.FC = () => {
                             alignItems: "center",
                             justifyContent: "space-between",
                             gap: 5,
-                            opacity: r.enabled ? 1 : 0.5,
+                            opacity: r.enabled || editingScopeRuleId === r.id ? 1 : 0.5,
                             fontSize: "var(--fs-2xs)",
                           }}
                         >
-                          <button
-                            type="button"
-                            className="search-hit-row"
-                            onClick={() => toggleScopeRule(r.id)}
-                            title={r.enabled ? "Click to disable rule" : "Click to enable rule"}
-                            style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1, padding: 0, textAlign: "left" }}
-                          >
-                            <span style={{ color: r.mode === "deny" ? "var(--sev-critical)" : "var(--sev-ok)", fontWeight: 500, flexShrink: 0 }}>
-                              {r.mode === "deny" ? "Deny" : "Allow"}
-                            </span>
-                            <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.pattern}</span>
-                          </button>
-                          {confirmDeleteScopeRuleId === r.id ? (
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                          {editingScopeRuleId === r.id ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                const pat = editingScopePatternDraft.trim();
+                                if (!pat) return;
+                                updateScopeRule(r.id, { pattern: pat, mode: editingScopeModeDraft });
+                                setEditingScopeRuleId(null);
+                              }}
+                              style={{ display: "flex", alignItems: "center", gap: 4, flex: 1, minWidth: 0 }}
+                            >
                               <button
                                 type="button"
-                                className="code-action-btn danger"
-                                aria-label={`Confirm remove scope rule ${r.pattern}`}
-                                onClick={() => {
-                                  setConfirmDeleteScopeRuleId(null);
-                                  removeScopeRule(r.id);
-                                }}
+                                className={`code-action-btn ${editingScopeModeDraft === "deny" ? "danger" : "gold"}`}
+                                onClick={() => setEditingScopeModeDraft((m) => (m === "allow" ? "deny" : "allow"))}
                               >
-                                Remove rule
+                                {editingScopeModeDraft === "deny" ? "Deny" : "Allow"}
                               </button>
-                              <button
-                                type="button"
-                                className="code-action-btn"
-                                onClick={() => setConfirmDeleteScopeRuleId(null)}
-                              >
+                              <input
+                                type="text"
+                                className="field-input mono"
+                                autoFocus
+                                value={editingScopePatternDraft}
+                                onChange={(e) => setEditingScopePatternDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setEditingScopeRuleId(null);
+                                  }
+                                }}
+                                style={{ flex: 1, minWidth: 0, fontSize: "var(--fs-2xs)" }}
+                              />
+                              <button type="submit" className="code-action-btn gold" disabled={!editingScopePatternDraft.trim()}>
+                                Save
+                              </button>
+                              <button type="button" className="code-action-btn" onClick={() => setEditingScopeRuleId(null)}>
                                 Cancel
                               </button>
-                            </span>
+                            </form>
                           ) : (
-                            <button
-                              type="button"
-                              className="code-action-btn"
-                              aria-label={`Remove scope rule ${r.pattern}`}
-                              onClick={() => setConfirmDeleteScopeRuleId(r.id)}
-                            >
-                              <X size={9} aria-hidden="true" />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="search-hit-row"
+                                onClick={() => toggleScopeRule(r.id)}
+                                title={r.enabled ? "Click to disable rule" : "Click to enable rule"}
+                                style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1, padding: 0, textAlign: "left" }}
+                              >
+                                <span style={{ color: r.mode === "deny" ? "var(--sev-critical)" : "var(--sev-ok)", fontWeight: 500, flexShrink: 0 }}>
+                                  {r.mode === "deny" ? "Deny" : "Allow"}
+                                </span>
+                                <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.pattern}</span>
+                              </button>
+                              {confirmDeleteScopeRuleId === r.id ? (
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn danger"
+                                    aria-label={`Confirm remove scope rule ${r.pattern}`}
+                                    onClick={() => {
+                                      setConfirmDeleteScopeRuleId(null);
+                                      removeScopeRule(r.id);
+                                    }}
+                                  >
+                                    Remove rule
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn"
+                                    onClick={() => setConfirmDeleteScopeRuleId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </span>
+                              ) : (
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn"
+                                    aria-label={`Edit scope rule ${r.pattern}`}
+                                    title="Edit scope rule"
+                                    onClick={() => {
+                                      setConfirmDeleteScopeRuleId(null);
+                                      setEditingScopeRuleId(r.id);
+                                      setEditingScopePatternDraft(r.pattern);
+                                      setEditingScopeModeDraft(r.mode);
+                                    }}
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn"
+                                    aria-label={`Remove scope rule ${r.pattern}`}
+                                    onClick={() => setConfirmDeleteScopeRuleId(r.id)}
+                                  >
+                                    <X size={9} aria-hidden="true" />
+                                  </button>
+                                </span>
+                              )}
+                            </>
                           )}
                         </div>
                       ))}

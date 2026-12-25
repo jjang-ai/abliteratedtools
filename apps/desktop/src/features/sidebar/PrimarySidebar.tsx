@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  Columns2,
   Copy,
   Crosshair,
   Download,
@@ -43,7 +44,9 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Square,
+  Terminal,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -57,7 +60,7 @@ import {
   type SearchMatch,
   type Severity,
 } from "@abliterated/contracts";
-import { isImageFilePath, resolveProviderBaseUrl, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { isImageFilePath, isPathInReadOnlyMount, resolveProviderBaseUrl, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { WorkspaceTreeRail } from "@/features/workspaces/WorkspaceTreeRail";
 import { buildFindingContextChip, buildHttpContextChip } from "@/lib/contextChips";
 import { dispatchWorkbenchMenuAction } from "@/lib/menuActions";
@@ -146,7 +149,7 @@ async function attachWorkspaceFileWithContent(
   }
 }
 import { isImeComposing } from "@/lib/ime";
-import { formatAsCurl, formatAsPythonRequests } from "@/lib/httpExport";
+import { formatAsCurl, formatAsPythonRequests, formatAsRawHttp } from "@/lib/httpExport";
 import {
   copyTextToClipboard,
   sanitizeMarkdownInline,
@@ -285,6 +288,10 @@ const ExplorerView: React.FC = () => {
   const restoreSidebarFocusSafe = useSafeSidebarFocusRestore();
   const {
     workspaceRoot,
+    canonicalWorkspaceRoot,
+    mountedFolders,
+    mountExternalFolder,
+    unmountExternalFolder,
     openTabs,
     activeTabId,
     sastDiagnostics,
@@ -292,6 +299,10 @@ const ExplorerView: React.FC = () => {
     bookmarksVersion,
     openFileTab,
     openFileAtLine,
+    setSplitTab,
+    setBottomOpen,
+    setActiveBottomTab,
+    requestTerminalPaste,
     removeBookmark,
     closeTabsUnderPath,
     renameOpenFileTab,
@@ -303,6 +314,10 @@ const ExplorerView: React.FC = () => {
   } = useWorkbenchStore(
     useShallow((s) => ({
       workspaceRoot: s.workspaceRoot,
+      canonicalWorkspaceRoot: s.canonicalWorkspaceRoot,
+      mountedFolders: s.mountedFolders,
+      mountExternalFolder: s.mountExternalFolder,
+      unmountExternalFolder: s.unmountExternalFolder,
       openTabs: s.openTabs,
       activeTabId: s.activeTabId,
       sastDiagnostics: s.sastDiagnostics,
@@ -310,6 +325,10 @@ const ExplorerView: React.FC = () => {
       bookmarksVersion: s.bookmarksVersion,
       openFileTab: s.openFileTab,
       openFileAtLine: s.openFileAtLine,
+      setSplitTab: s.setSplitTab,
+      setBottomOpen: s.setBottomOpen,
+      setActiveBottomTab: s.setActiveBottomTab,
+      requestTerminalPaste: s.requestTerminalPaste,
       removeBookmark: s.removeBookmark,
       closeTabsUnderPath: s.closeTabsUnderPath,
       renameOpenFileTab: s.renameOpenFileTab,
@@ -598,9 +617,18 @@ const ExplorerView: React.FC = () => {
 
   const handleRevealActiveFile = async () => {
     if (!workspaceRoot || !activeFilePath) return;
-    const dirs = ancestorDirsWithinRoot(workspaceRoot, activeFilePath);
+    let dirs = ancestorDirsWithinRoot(workspaceRoot, activeFilePath);
     if (dirs.length === 0) {
-      pushToast("info", "Active file is outside the current workspace root");
+      for (const m of mountedFolders) {
+        const mDirs = ancestorDirsWithinRoot(m.path, activeFilePath);
+        if (mDirs.length > 0) {
+          dirs = mDirs;
+          break;
+        }
+      }
+    }
+    if (dirs.length === 0) {
+      pushToast("info", "Active file is outside the current workspace and mounted folders");
       return;
     }
     const startRoot = workspaceRoot;
@@ -908,6 +936,13 @@ const ExplorerView: React.FC = () => {
 
   const buildEntryMenuItems = (entry: FileEntry): ContextMenuItem[] => {
     const fileHeat = !entry.isDir ? lookupExplorerFileHeat(explorerHeatmap, workspaceRoot, entry.path) : undefined;
+    const roMount = Boolean(
+      isPathInReadOnlyMount({ workspaceRoot, canonicalWorkspaceRoot, mountedFolders }, entry.path)
+    );
+    const isRootOrMountRoot = Boolean(
+      (workspaceRoot && pathsEqualCrossPlatform(entry.path, workspaceRoot)) ||
+        mountedFolders.some((m) => pathsEqualCrossPlatform(entry.path, m.path))
+    );
     return [
       ...(!entry.isDir
         ? [
@@ -916,6 +951,20 @@ const ExplorerView: React.FC = () => {
               label: "Open in Editor",
               icon: <FileCode size={12} />,
               onSelect: () => handleOpenFile(entry),
+            },
+            {
+              id: "open-side",
+              label: "Open to Side (Split)",
+              icon: <Columns2 size={12} />,
+              onSelect: async () => {
+                await handleOpenFile(entry);
+                const latestTab = useWorkbenchStore
+                  .getState()
+                  .openTabs.find(
+                    (t) => t.filePath && pathsEqualCrossPlatform(t.filePath, entry.path)
+                  );
+                if (latestTab) setSplitTab(latestTab.id);
+              },
             },
             ...(fileHeat
               ? [
@@ -944,39 +993,52 @@ const ExplorerView: React.FC = () => {
             { id: "div-1", divider: true },
           ]
         : [
-            {
-              id: "new-file-in-dir",
-              label: "New File in Folder…",
-              icon: <FilePlus size={12} />,
-              onSelect: () => {
-                const relDir = relativeToRoot(workspaceRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
-                setExpanded((prev) => ({ ...prev, [entry.path]: true }));
-                setCreateMode("file");
-                setNewEntryName(relDir ? `${relDir}/` : "");
-                restoreSidebarFocusSafe(() => createEntryInputRef.current, () => newFileBtnRef.current, {
-                  guardRef: explorerMountedRef,
-                });
-              },
-            },
-            {
-              id: "new-folder-in-dir",
-              label: "New Folder…",
-              icon: <FolderPlus size={12} />,
-              onSelect: () => {
-                const relDir = relativeToRoot(workspaceRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
-                setExpanded((prev) => ({ ...prev, [entry.path]: true }));
-                setCreateMode("folder");
-                setNewEntryName(relDir ? `${relDir}/` : "");
-                restoreSidebarFocusSafe(() => createEntryInputRef.current, () => newFolderBtnRef.current, {
-                  guardRef: explorerMountedRef,
-                });
-              },
-            },
-            ...(!(workspaceRoot && pathsEqualCrossPlatform(entry.path, workspaceRoot))
-              ? [{ id: "div-dir-new", divider: true }]
+            ...(!roMount
+              ? [
+                  {
+                    id: "new-file-in-dir",
+                    label: "New File in Folder…",
+                    icon: <FilePlus size={12} />,
+                    onSelect: () => {
+                      const relDir = relativeToRoot(workspaceRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
+                      setExpanded((prev) => ({ ...prev, [entry.path]: true }));
+                      setCreateMode("file");
+                      setNewEntryName(relDir ? `${relDir}/` : "");
+                      restoreSidebarFocusSafe(() => createEntryInputRef.current, () => newFileBtnRef.current, {
+                        guardRef: explorerMountedRef,
+                      });
+                    },
+                  },
+                  {
+                    id: "new-folder-in-dir",
+                    label: "New Folder…",
+                    icon: <FolderPlus size={12} />,
+                    onSelect: () => {
+                      const relDir = relativeToRoot(workspaceRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
+                      setExpanded((prev) => ({ ...prev, [entry.path]: true }));
+                      setCreateMode("folder");
+                      setNewEntryName(relDir ? `${relDir}/` : "");
+                      restoreSidebarFocusSafe(() => createEntryInputRef.current, () => newFolderBtnRef.current, {
+                        guardRef: explorerMountedRef,
+                      });
+                    },
+                  },
+                ]
               : []),
+            {
+              id: "open-terminal-here",
+              label: "Open Terminal Here",
+              icon: <Terminal size={12} />,
+              onSelect: () => {
+                setBottomOpen(true);
+                setActiveBottomTab("terminal");
+                requestTerminalPaste(`cd ${JSON.stringify(entry.path)}\n`);
+                pushToast("info", `Switched terminal to ${entry.name}`);
+              },
+            },
+            ...(!isRootOrMountRoot ? [{ id: "div-dir-new", divider: true }] : []),
           ]),
-    ...(!(workspaceRoot && pathsEqualCrossPlatform(entry.path, workspaceRoot))
+    ...(!isRootOrMountRoot && !roMount
       ? [
           {
             id: "rename",
@@ -988,13 +1050,9 @@ const ExplorerView: React.FC = () => {
               setRenameDraft(entry.name);
             },
           },
-        ]
-      : []),
-    ...(!entry.isDir
-      ? [
           {
             id: "duplicate",
-            label: "Duplicate File",
+            label: entry.isDir ? "Duplicate Folder" : "Duplicate File",
             icon: <Copy size={12} />,
             onSelect: async () => {
               const startRoot = workspaceRoot;
@@ -1004,20 +1062,23 @@ const ExplorerView: React.FC = () => {
                 const rawDupPath = await ipc.duplicateEntry(entry.path, startRoot);
                 if (!explorerMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
                 const dupPath =
-                  resolvePathWithinWorkspace(
+                  resolvePathWithinWorkspaceOrMounts(
                     startRoot,
                     useWorkbenchStore.getState().canonicalWorkspaceRoot,
+                    useWorkbenchStore.getState().mountedFolders,
                     rawDupPath
                   ) ?? rawDupPath;
                 await refreshExpandedDirs();
-                if (isImageFilePath(dupPath)) {
-                  await openFileAtLine(dupPath, 1, 1);
-                } else {
-                  const content = await ipc.readFileText(dupPath);
-                  if (!explorerMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                  openFileTab(dupPath, content);
+                if (!entry.isDir) {
+                  if (isImageFilePath(dupPath)) {
+                    await openFileAtLine(dupPath, 1, 1);
+                  } else {
+                    const content = await ipc.readFileText(dupPath);
+                    if (!explorerMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                    openFileTab(dupPath, content);
+                  }
+                  void useWorkbenchStore.getState().refreshFileSastDiagnostics(dupPath);
                 }
-                void useWorkbenchStore.getState().refreshFileSastDiagnostics(dupPath);
                 void useWorkbenchStore.getState().refreshGitSummary();
                 pushToast("success", `Duplicated as ${pathBasename(dupPath)}`);
               } catch (e) {
@@ -1464,6 +1525,17 @@ const ExplorerView: React.FC = () => {
             title="Open Folder..."
           >
             <FolderOpen size={12} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={!workspaceRoot}
+            style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
+            onClick={() => void mountExternalFolder()}
+            aria-label="Mount external folder into workspace"
+            title="Mount External Folder…"
+          >
+            <FolderPlus size={12} aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -1912,6 +1984,77 @@ const ExplorerView: React.FC = () => {
                   }}
                 >
                   {renderNodes(workspaceRoot, 0)}
+                  {mountedFolders.length > 0 && (
+                    <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid var(--border-hairline)" }}>
+                      {mountedFolders.map((m) => {
+                        const mOpen = Boolean(expanded[m.path]);
+                        return (
+                          <div key={m.path} style={{ display: "flex", flexDirection: "column" }}>
+                            <div
+                              className="tree-row"
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 4,
+                                padding: "2px 4px",
+                                borderRadius: 3,
+                              }}
+                            >
+                              <button
+                                type="button"
+                                aria-expanded={mOpen}
+                                title={`${m.path} (${m.writable ? "Read-Write" : "Read-Only"} mount)`}
+                                onClick={() => void toggleDir(m.path, mOpen)}
+                                style={{
+                                  flex: 1,
+                                  minWidth: 0,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  background: "transparent",
+                                  border: "none",
+                                  padding: "2px 2px",
+                                  color: "var(--accent-gold)",
+                                  fontSize: "var(--fs-xs)",
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                  textAlign: "left",
+                                }}
+                              >
+                                {mOpen ? <ChevronDown size={11} aria-hidden="true" /> : <ChevronRight size={11} aria-hidden="true" />}
+                                <Folder size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {pathBasename(m.path) || m.path}
+                                </span>
+                              </button>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="code-action-btn"
+                                  title={m.writable ? "Switch mount to Read-Only" : "Switch mount to Read-Write"}
+                                  onClick={() => void mountExternalFolder(m.path, !m.writable)}
+                                >
+                                  {m.writable ? "RW" : "RO"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ width: "calc(16px * var(--ui-zoom, 1))", height: "calc(16px * var(--ui-zoom, 1))" }}
+                                  aria-label={`Unmount ${m.path}`}
+                                  title="Unmount external folder"
+                                  onClick={() => void unmountExternalFolder(m.path)}
+                                >
+                                  <X size={10} aria-hidden="true" />
+                                </button>
+                              </div>
+                            </div>
+                            {mOpen && renderNodes(m.path, 1)}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -2302,10 +2445,11 @@ const ExplorerView: React.FC = () => {
 /* ---------------- Ripgrep Search & Replace View ---------------- */
 const SearchView: React.FC = () => {
   const restoreSidebarFocusSafe = useSafeSidebarFocusRestore();
-  const { workspaceRoot, openFileAtLine, reloadOpenTabFromDisk, attachContextChip, setRightOpen, pushToast, announce } =
+  const { workspaceRoot, activeView, openFileAtLine, reloadOpenTabFromDisk, attachContextChip, setRightOpen, pushToast, announce } =
     useWorkbenchStore(
       useShallow((s) => ({
         workspaceRoot: s.workspaceRoot,
+        activeView: s.activeView,
         openFileAtLine: s.openFileAtLine,
         reloadOpenTabFromDisk: s.reloadOpenTabFromDisk,
         attachContextChip: s.attachContextChip,
@@ -2382,6 +2526,7 @@ const SearchView: React.FC = () => {
   const [excludeGlob, setExcludeGlob] = useState("");
   const [isRegex, setIsRegex] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
   const [results, setResults] = useState<SearchMatch[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [lastSearchMeta, setLastSearchMeta] = useState<{
@@ -2458,7 +2603,13 @@ const SearchView: React.FC = () => {
 
   useEffect(() => {
     setPendingReplaceConfirm(false);
-  }, [pattern, isRegex, caseSensitive, includeGlob, excludeGlob, showReplace, regexError]);
+  }, [pattern, isRegex, caseSensitive, wholeWord, includeGlob, excludeGlob, showReplace, regexError]);
+
+  useEffect(() => {
+    if (activeView === "search") {
+      restoreSidebarFocusSafe(() => searchInputRef.current, undefined, { guardRef: mountedRef });
+    }
+  }, [activeView, restoreSidebarFocusSafe]);
 
   const runSearch = async (override?: { pattern?: string; includeGlob?: string; excludeGlob?: string }) => {
     const startRoot = workspaceRoot;
@@ -2468,6 +2619,7 @@ const SearchView: React.FC = () => {
     const excludeSnapshot = override?.excludeGlob ?? excludeGlob;
     const regexSnapshot = isRegex;
     const caseSnapshot = caseSensitive;
+    const wholeWordSnapshot = wholeWord;
     if (!querySnapshot.trim() || !startRoot) {
       if (mountedRef.current) {
         setResults([]);
@@ -2491,7 +2643,8 @@ const SearchView: React.FC = () => {
         regexSnapshot,
         caseSnapshot,
         includeSnapshot,
-        excludeSnapshot
+        excludeSnapshot,
+        wholeWordSnapshot
       );
       if (!mountedRef.current || searchSeqRef.current !== seq || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       setResults(hits);
@@ -2524,6 +2677,16 @@ const SearchView: React.FC = () => {
   const runReplaceAll = async () => {
     const startRoot = workspaceRoot;
     if (replacing || !pattern || !startRoot || regexError) return;
+    const dirtyEditors = useWorkbenchStore
+      .getState()
+      .openTabs.filter((t) => t.kind === "editor" && t.dirty && t.filePath);
+    if (dirtyEditors.length > 0) {
+      pushToast(
+        "warning",
+        `Save ${dirtyEditors.length} unsaved editor tab${dirtyEditors.length === 1 ? "" : "s"} before running workspace Replace All.`
+      );
+      return;
+    }
     setPendingReplaceConfirm(false);
     setReplacing(true);
     try {
@@ -2533,6 +2696,7 @@ const SearchView: React.FC = () => {
         replacement,
         isRegex,
         caseSensitive,
+        wholeWord,
         includeGlob,
         excludeGlob,
       });
@@ -2563,9 +2727,16 @@ const SearchView: React.FC = () => {
           void st.refreshWorkspaceSastDiagnostics();
         }
       }
+      const extraNotes: string[] = [];
+      if (res.skippedReadOnlyMounts && res.skippedReadOnlyMounts > 0) {
+        extraNotes.push(`${res.skippedReadOnlyMounts} read-only mount${res.skippedReadOnlyMounts === 1 ? "" : "s"} skipped`);
+      }
+      if (res.mountErrors && res.mountErrors.length > 0) {
+        extraNotes.push(`${res.mountErrors.length} mount error${res.mountErrors.length === 1 ? "" : "s"}`);
+      }
       pushToast(
-        res.replacements > 0 ? "success" : "info",
-        `Replaced ${res.replacements} occurrence(s) across ${res.filesModified} file(s)`
+        extraNotes.length > 0 ? "warning" : res.replacements > 0 ? "success" : "info",
+        `Replaced ${res.replacements} occurrence(s) across ${res.filesModified} file(s)${extraNotes.length > 0 ? ` (${extraNotes.join("; ")})` : ""}`
       );
       if (mountedRef.current) {
         await runSearch();
@@ -2587,12 +2758,12 @@ const SearchView: React.FC = () => {
   const groupedResults = React.useMemo(() => {
     const map = new Map<string, { filePath: string; relativePath: string; hits: SearchMatch[] }>();
     for (const m of results) {
-      const key = m.relativePath || m.filePath;
+      const key = m.filePath || m.relativePath;
       const existing = map.get(key);
       if (existing) {
         existing.hits.push(m);
       } else {
-        map.set(key, { filePath: m.filePath, relativePath: key, hits: [m] });
+        map.set(key, { filePath: m.filePath, relativePath: m.relativePath || m.filePath, hits: [m] });
       }
     }
     return Array.from(map.values());
@@ -2918,7 +3089,13 @@ const SearchView: React.FC = () => {
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <ToggleSwitch checked={isRegex} onChange={setIsRegex} label="Regex" />
           <ToggleSwitch checked={caseSensitive} onChange={setCaseSensitive} label="Case" />
+          <ToggleSwitch checked={wholeWord} onChange={setWholeWord} label="Word" />
         </div>
+        {!loading && results.length >= 250 && (
+          <div role="status" className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-medium)" }}>
+            Showing first {results.length} matches — narrow pattern or globs to see more.
+          </div>
+        )}
         {loading && (
           <div role="status" aria-live="polite" className="mono" style={{ fontSize: "var(--fs-sm)", color: "var(--accent-gold)" }}>
             Scanning…
@@ -3223,6 +3400,7 @@ const GitView: React.FC = () => {
     refreshCheckpoints,
     openCheckpointDiff,
     revertCheckpointById,
+    reapplyCheckpointById,
     revertCheckpointsBatchLifo,
     attachContextChip,
     seedComposerDraft,
@@ -3255,6 +3433,7 @@ const GitView: React.FC = () => {
       refreshCheckpoints: s.refreshCheckpoints,
       openCheckpointDiff: s.openCheckpointDiff,
       revertCheckpointById: s.revertCheckpointById,
+      reapplyCheckpointById: s.reapplyCheckpointById,
       revertCheckpointsBatchLifo: s.revertCheckpointsBatchLifo,
       attachContextChip: s.attachContextChip,
       seedComposerDraft: s.seedComposerDraft,
@@ -3267,6 +3446,8 @@ const GitView: React.FC = () => {
   );
 
   const [commitMsg, setCommitMsg] = useState("");
+  const [amendCommit, setAmendCommit] = useState(false);
+  const [commitLogLimit, setCommitLogLimit] = useState(15);
   const [committing, setCommitting] = useState(false);
   const [generatingMsg, setGeneratingMsg] = useState(false);
   const [guardReport, setGuardReport] = useState<PreCommitGuardReport | null>(null);
@@ -3349,7 +3530,7 @@ const GitView: React.FC = () => {
         ipc.getGitSummary(targetRoot),
         ipc.listGitWorktrees(targetRoot).catch(() => []),
         ipc.listGitBranches(targetRoot).catch(() => []),
-        ipc.listGitLog(targetRoot, 15).catch(() => []),
+        ipc.listGitLog(targetRoot, commitLogLimit).catch(() => []),
         ipc.listGitStashes(targetRoot, 20).catch(() => []),
       ]);
       if (
@@ -3873,16 +4054,27 @@ const GitView: React.FC = () => {
     }
   };
 
-  const handleOpenGitDiff = async (relPath: string) => {
+  const handleOpenGitDiff = async (relPath: string, diffMode: "working" | "staged" = "working") => {
     const startRoot = workspaceRoot;
     const full = joinPath(startRoot, relPath);
     try {
-      const [headText, workText] = await Promise.all([
-        ipc.getGitHeadFile(startRoot, relPath),
+      if (diffMode === "staged") {
+        const [headText, indexText] = await Promise.all([
+          ipc.getGitHeadFile(startRoot, relPath).catch(() => ""),
+          ipc.getGitIndexFile(startRoot, relPath).catch(() => ""),
+        ]);
+        if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+        openDiffTab(`Staged Diff: ${pathBasename(relPath)}`, full, headText, indexText);
+        return;
+      }
+      const [baseText, workText] = await Promise.all([
+        ipc
+          .getGitIndexFile(startRoot, relPath)
+          .catch(() => ipc.getGitHeadFile(startRoot, relPath).catch(() => "")),
         ipc.readFileText(full).catch(() => ""),
       ]);
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      openDiffTab(`Git Diff: ${pathBasename(relPath)}`, full, headText, workText);
+      openDiffTab(`Git Diff: ${pathBasename(relPath)}`, full, baseText, workText);
     } catch (e) {
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       pushToast("error", `Diff failed: ${String(e)}`);
@@ -4096,6 +4288,8 @@ const GitView: React.FC = () => {
         }
         if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
         if (staged.stagedFiles.length > 0 || staged.truncated || staged.diff.length > 0) {
+          await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
+          if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
           const st = useWorkbenchStore.getState();
           const report = scanStagedPreCommitGuard(
             staged,
@@ -4122,10 +4316,15 @@ const GitView: React.FC = () => {
           }
         }
       }
-      await ipc.commitGitChanges(startRoot, msg);
+      if (amendCommit) {
+        await ipc.commitGitAmend(startRoot, msg);
+      } else {
+        await ipc.commitGitChanges(startRoot, msg);
+      }
       if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       invalidateGuardScan();
       setCommitMsg("");
+      setAmendCommit(false);
       await refresh(startRoot);
       if (mediumCount > 0 && !bypassGuard) {
         pushToast(
@@ -4335,6 +4534,142 @@ const GitView: React.FC = () => {
             <span>{gitSummary.files.length} changed</span>
           </div>
 
+          {!gitSummary.isRepo && workspaceRoot ? (
+            <div style={{ display: "flex", gap: 4 }}>
+              <button
+                type="button"
+                className="pill-btn gold-outline"
+                disabled={gitBusy}
+                onClick={async () => {
+                  const targetRoot = workspaceRoot;
+                  if (!targetRoot || gitBusyRef.current) return;
+                  gitBusyRef.current = true;
+                  setGitBusy(true);
+                  try {
+                    await ipc.gitInitRepo(targetRoot);
+                    await refresh(targetRoot);
+                    pushToast("success", "Initialized Git repository");
+                  } catch (e) {
+                    pushToast("error", `Git init failed: ${String(e)}`);
+                  } finally {
+                    gitBusyRef.current = false;
+                    if (mountedRef.current) setGitBusy(false);
+                  }
+                }}
+              >
+                <GitBranch size={10} aria-hidden="true" />
+                <span>Initialize Git Repository</span>
+              </button>
+            </div>
+          ) : gitSummary.isRepo ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={gitBusy}
+                title="Fetch remote refs (git fetch --prune)"
+                onClick={async () => {
+                  const targetRoot = workspaceRoot;
+                  if (!targetRoot || gitBusyRef.current) return;
+                  gitBusyRef.current = true;
+                  setGitBusy(true);
+                  try {
+                    await ipc.gitFetchRemotes(targetRoot);
+                    await refresh(targetRoot);
+                    pushToast("success", "Fetched remotes");
+                  } catch (e) {
+                    pushToast("error", `Git fetch failed: ${String(e)}`);
+                  } finally {
+                    gitBusyRef.current = false;
+                    if (mountedRef.current) setGitBusy(false);
+                  }
+                }}
+              >
+                <RefreshCw size={9} aria-hidden="true" />
+                <span>Fetch</span>
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={gitBusy}
+                title="Pull remote changes (git pull --ff-only)"
+                onClick={async () => {
+                  const targetRoot = workspaceRoot;
+                  if (!targetRoot || gitBusyRef.current) return;
+                  gitBusyRef.current = true;
+                  setGitBusy(true);
+                  try {
+                    const out = await ipc.gitPullChanges(targetRoot);
+                    await refresh(targetRoot);
+                    bumpExplorerRefresh();
+                    pushToast("success", out.trim() ? `Pull: ${out.trim().slice(0, 80)}` : "Pulled latest changes");
+                  } catch (e) {
+                    pushToast("error", `Git pull failed: ${String(e)}`);
+                  } finally {
+                    gitBusyRef.current = false;
+                    if (mountedRef.current) setGitBusy(false);
+                  }
+                }}
+              >
+                <Download size={9} aria-hidden="true" />
+                <span>Pull{gitSummary.behind > 0 ? ` (${gitSummary.behind})` : ""}</span>
+              </button>
+              <button
+                type="button"
+                className="code-action-btn"
+                disabled={gitBusy}
+                title="Push current branch to remote"
+                onClick={async () => {
+                  const targetRoot = workspaceRoot;
+                  if (!targetRoot || gitBusyRef.current) return;
+                  gitBusyRef.current = true;
+                  setGitBusy(true);
+                  try {
+                    const out = await ipc.gitPushChanges(targetRoot, false);
+                    await refresh(targetRoot);
+                    pushToast("success", out.trim() ? `Push: ${out.trim().slice(0, 80)}` : "Pushed to remote");
+                  } catch (e) {
+                    pushToast("error", `Git push failed: ${String(e)}`);
+                  } finally {
+                    gitBusyRef.current = false;
+                    if (mountedRef.current) setGitBusy(false);
+                  }
+                }}
+              >
+                <Upload size={9} aria-hidden="true" />
+                <span>Push{gitSummary.ahead > 0 ? ` (${gitSummary.ahead})` : ""}</span>
+              </button>
+              {branches.length > 1 && (
+                <Dropdown
+                  compact
+                  ariaLabel="Delete a non-current local branch"
+                  value=""
+                  onChange={async (brName) => {
+                    if (!brName || !workspaceRoot || gitBusyRef.current) return;
+                    gitBusyRef.current = true;
+                    setGitBusy(true);
+                    try {
+                      await ipc.gitDeleteBranch(workspaceRoot, brName, false);
+                      await refresh(workspaceRoot);
+                      pushToast("info", `Deleted branch ${brName}`);
+                    } catch (e) {
+                      pushToast("error", `Delete branch failed: ${String(e)}`);
+                    } finally {
+                      gitBusyRef.current = false;
+                      if (mountedRef.current) setGitBusy(false);
+                    }
+                  }}
+                  options={[
+                    { value: "", label: "Delete Branch…" },
+                    ...branches
+                      .filter((b) => !b.current)
+                      .map((b) => ({ value: b.name, label: `Delete ${b.name}` })),
+                  ]}
+                />
+              )}
+            </div>
+          ) : null}
+
           {creatingBranch && (
             <div id="git-create-branch-row" style={{ display: "flex", gap: 4, marginTop: 2, minWidth: 0 }}>
               <input
@@ -4386,6 +4721,18 @@ const GitView: React.FC = () => {
               onChange={(e) => setCommitMsg(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && !isImeComposing(e) && !gitBusy && !committing && void handleCommit(false)}
             />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4, flexWrap: "wrap" }}>
+              <ToggleSwitch
+                checked={amendCommit}
+                onChange={(next) => {
+                  setAmendCommit(next);
+                  if (next && !commitMsg.trim() && commits[0]?.subject) {
+                    setCommitMsg(commits[0].subject);
+                  }
+                }}
+                label="Amend previous commit"
+              />
+            </div>
             <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
               <button
                 ref={commitBtnRef}
@@ -4396,7 +4743,7 @@ const GitView: React.FC = () => {
                 onClick={() => void handleCommit(false)}
               >
                 <Check size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>{committing ? "Committing…" : "Commit"}</span>
+                <span>{committing ? "Committing…" : amendCommit ? "Amend" : "Commit"}</span>
               </button>
               <button
                 ref={guardBtnRef}
@@ -4814,276 +5161,326 @@ const GitView: React.FC = () => {
           </div>
           {gitSummary.files.length === 0 ? (
             <div role="status" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>Working tree clean.</div>
-          ) : (
-            gitSummary.files.map((f, fIdx) => {
-              const discardConfirmId = `git-discard-confirm-${fIdx}`;
-              return (
-              <React.Fragment key={f.path}>
-                <div
-                  className="tree-row"
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const full = joinPath(workspaceRoot, f.path);
-                    setGitCtx({
-                      x: e.clientX,
-                      y: e.clientY,
-                      items: [
-                        {
-                          id: "diff",
-                          label: "Open Side-by-Side Git Diff",
-                          icon: <FileDiff size={12} />,
-                          onSelect: () => handleOpenGitDiff(f.path),
-                        },
-                        {
-                          id: "open",
-                          label: `Open ${f.path} in Editor`,
-                          icon: <FileCode size={12} />,
-                          onSelect: () => void openFileAtLine(full, 1),
-                        },
-                        {
-                          id: "stage",
-                          label: f.staged ? "Unstage File" : "Stage File",
-                          icon: <Plus size={12} />,
-                          disabled: gitBusy,
-                          onSelect: async () => {
-                            const targetRoot = workspaceRoot;
-                            if (!targetRoot || gitBusyRef.current || gitBusy) return;
-                            gitBusyRef.current = true;
-                            setGitBusy(true);
-                            try {
-                              if (f.staged) {
-                                await ipc.unstageGitFile(targetRoot, f.path);
-                              } else {
-                                await ipc.stageGitFile(targetRoot, f.path);
-                              }
-                              if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
-                              invalidateGuardScan();
-                              await refresh(targetRoot);
-                            } catch (err) {
-                              if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
-                                pushToast("error", String(err));
-                              }
-                            } finally {
-                              gitBusyRef.current = false;
-                              if (mountedRef.current) setGitBusy(false);
-                            }
-                          },
-                        },
-                        {
-                          id: "attach",
-                          label: `Attach @${pathBasename(f.path)} to Agent`,
-                          icon: <Paperclip size={12} />,
-                          onSelect: () => {
-                            void attachWorkspaceFileWithContent(full, { focusDock: true });
-                          },
-                        },
-                        { id: "div-1", divider: true },
-                        {
-                          id: "copy",
-                          label: "Copy Relative Path",
-                          icon: <Copy size={12} />,
-                          onSelect: () => {
-                            void copyTextToClipboard(f.path);
-                            pushToast("info", `Copied ${f.path}`);
-                          },
-                        },
-                        {
-                          id: "reveal",
-                          label: revealInFileManagerLabel(),
-                          icon: <FolderOpen size={12} />,
-                          onSelect: () => {
-                            ipc.revealInFileManager(full).catch(() => {});
-                          },
-                        },
-                      ],
-                    });
-                  }}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 4,
-                    padding: "2px 4px",
-                    borderRadius: 3,
-                  }}
-                >
-                  <button
-                    type="button"
-                    title={f.path}
-                    onClick={async () => {
-                      const startRoot = workspaceRoot;
-                      const full = joinPath(startRoot, f.path);
-                      if (isImageFilePath(full)) {
-                        await openFileAtLine(full, 1, 1);
-                        return;
-                      }
-                      try {
-                        const txt = await ipc.readFileText(full);
-                        if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                        openFileTab(full, txt);
-                      } catch {
-                        // deleted or unreadable
-                      }
-                    }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 5,
-                      background: "transparent",
-                      border: "none",
-                      padding: "2px 2px",
-                      color: f.staged ? "var(--sev-ok)" : "var(--ink-secondary)",
-                      fontSize: "var(--fs-sm)",
-                      cursor: "pointer",
-                      textAlign: "left",
-                    }}
-                  >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {f.path}
-                    </span>
-                  </button>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-                    <div className="row-hover-action" style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
-                        aria-label={`View Git diff for ${f.path}`}
-                        title="Open Side-by-Side Diff (HEAD vs Working)"
-                        onClick={() => handleOpenGitDiff(f.path)}
-                      >
-                        <FileDiff size={10} aria-hidden="true" />
-                      </button>
-                      {f.status !== "U" && f.status !== "A" && (
-                        <button
-                          ref={(el) => {
-                            discardBtnRefs.current[f.path] = el;
-                          }}
-                          type="button"
-                          className={`icon-btn ${pendingDiscard === f.path ? "active" : ""}`}
-                          aria-expanded={pendingDiscard === f.path}
-                          aria-controls={pendingDiscard === f.path ? discardConfirmId : undefined}
-                          disabled={gitBusy}
-                          style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
-                          aria-label={`Discard changes to ${f.path}`}
-                          title="Discard Changes & Restore from HEAD"
-                          onClick={() => setPendingDiscard((cur) => (cur === f.path ? null : f.path))}
-                        >
-                          <RotateCcw size={10} aria-hidden="true" />
-                        </button>
-                      )}
-                      <button
-                        ref={(el) => {
-                          stageFileBtnRefs.current[f.path] = el;
-                        }}
-                        type="button"
-                        className="icon-btn"
-                        disabled={gitBusy}
-                        style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
-                        aria-label={f.staged ? `Unstage ${f.path}` : `Stage ${f.path}`}
-                        title={f.staged ? "Unstage file" : "Stage file"}
-                        onClick={async () => {
-                          const targetRoot = workspaceRoot;
-                          if (!targetRoot || gitBusyRef.current || gitBusy) return;
-                          gitBusyRef.current = true;
-                          setGitBusy(true);
-                          try {
-                            if (f.staged) await ipc.unstageGitFile(targetRoot, f.path);
-                            else await ipc.stageGitFile(targetRoot, f.path);
-                            if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
-                            invalidateGuardScan();
-                            await refresh(targetRoot);
-                          } catch (e) {
-                            if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
-                            pushToast("error", `${f.staged ? "Unstage" : "Stage"} failed: ${String(e)}`);
-                          } finally {
-                            gitBusyRef.current = false;
-                            if (mountedRef.current) {
-                              setGitBusy(false);
-                              restoreSidebarFocusSafe(
-                                () => stageFileBtnRefs.current[f.path],
-                                () => refreshGitBtnRef.current,
-                                { onlyIfDropped: true, guardRef: mountedRef }
-                              );
-                            }
-                          }
-                        }}
-                      >
-                        {f.staged ? <Minus size={10} aria-hidden="true" /> : <Plus size={10} aria-hidden="true" />}
-                      </button>
-                    </div>
-                    <span className="mono" style={{ color: "var(--accent-gold)", fontWeight: 600, fontSize: "var(--fs-xs)", minWidth: 14, flexShrink: 0, textAlign: "center" }}>
-                      {f.status}
-                    </span>
-                  </div>
+          ) : (() => {
+            const isConflictFile = (f: (typeof gitSummary.files)[number]) =>
+              f.indexStatus === "U" ||
+              f.worktreeStatus === "U" ||
+              (f.indexStatus === "A" && f.worktreeStatus === "A") ||
+              (f.indexStatus === "D" && f.worktreeStatus === "D");
+            const conflictFiles = gitSummary.files.filter(isConflictFile);
+            const stagedFiles = gitSummary.files.filter((f) => !isConflictFile(f) && f.staged);
+            const unstagedFiles = gitSummary.files.filter((f) => {
+              if (isConflictFile(f)) return false;
+              const wt = f.worktreeStatus ?? (f.staged ? " " : f.status);
+              return !f.staged || (wt !== " " && wt !== "");
+            });
+            const sections: Array<{
+              key: "conflicts" | "staged" | "changes";
+              title: string;
+              files: typeof gitSummary.files;
+              mode: "staged" | "working";
+            }> = [
+              ...(conflictFiles.length > 0
+                ? [{ key: "conflicts" as const, title: `Merge Conflicts (${conflictFiles.length})`, files: conflictFiles, mode: "working" as const }]
+                : []),
+              ...(stagedFiles.length > 0
+                ? [{ key: "staged" as const, title: `Staged Changes (${stagedFiles.length})`, files: stagedFiles, mode: "staged" as const }]
+                : []),
+              ...(unstagedFiles.length > 0
+                ? [{ key: "changes" as const, title: `Changes (${unstagedFiles.length})`, files: unstagedFiles, mode: "working" as const }]
+                : []),
+            ];
+            return sections.map((sec) => (
+              <div key={sec.key} style={{ display: "flex", flexDirection: "column", gap: 2, marginBottom: 4 }}>
+                <div className="eyebrow" style={{ fontSize: "var(--fs-2xs)", color: sec.key === "conflicts" ? "var(--sev-critical)" : "var(--ink-muted)", padding: "2px 4px" }}>
+                  {sec.title}
                 </div>
-                {pendingDiscard === f.path && (
-                  <div
-                    id={discardConfirmId}
-                    role="alert"
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
+                {sec.files.map((f, fIdx) => {
+                  const rowKey = `${sec.key}:${f.path}`;
+                  const discardConfirmId = `git-discard-confirm-${sec.key}-${fIdx}`;
+                  const isStagedSection = sec.key === "staged";
+                  const isConflict = sec.key === "conflicts";
+                  const displayCode = isStagedSection
+                    ? (f.indexStatus && f.indexStatus !== " " ? f.indexStatus : f.status)
+                    : (f.worktreeStatus && f.worktreeStatus !== " " ? f.worktreeStatus : f.status);
+                  const canDiscard = !isConflict && !isStagedSection && displayCode !== "U" && displayCode !== "?" && f.status !== "A";
+                  return (
+                  <React.Fragment key={rowKey}>
+                    <div
+                      className="tree-row"
+                      onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        e.nativeEvent.stopPropagation();
-                        setPendingDiscard(null);
-                        restoreSidebarFocusSafe(
-                          () => discardBtnRefs.current[f.path],
-                          () => createBranchBtnRef.current
-                        );
-                      }
-                    }}
-                    style={{
-                      margin: "3px 0 6px",
-                      padding: "6px 7px",
-                      borderRadius: 4,
-                      background: "color-mix(in srgb, var(--sev-critical) 12%, var(--bg-elevated))",
-                      border: "1px solid color-mix(in srgb, var(--sev-critical) 42%, transparent)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 5,
-                      fontSize: "var(--fs-xs)",
-                    }}
-                  >
-                    <span style={{ color: "var(--ink-primary)", wordBreak: "break-word" }}>
-                      Discard working changes in <strong>{f.path}</strong>?
-                    </span>
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 5, flexWrap: "wrap" }}>
+                        const full = joinPath(workspaceRoot, f.path);
+                        setGitCtx({
+                          x: e.clientX,
+                          y: e.clientY,
+                          items: [
+                            {
+                              id: "diff",
+                              label: isStagedSection ? "Open Staged Diff (HEAD vs Index)" : "Open Side-by-Side Git Diff",
+                              icon: <FileDiff size={12} />,
+                              onSelect: () => handleOpenGitDiff(f.path, sec.mode),
+                            },
+                            {
+                              id: "open",
+                              label: `Open ${f.path} in Editor`,
+                              icon: <FileCode size={12} />,
+                              onSelect: () => void openFileAtLine(full, 1),
+                            },
+                            {
+                              id: "stage",
+                              label: isStagedSection ? "Unstage File" : "Stage File",
+                              icon: <Plus size={12} />,
+                              disabled: gitBusy,
+                              onSelect: async () => {
+                                const targetRoot = workspaceRoot;
+                                if (!targetRoot || gitBusyRef.current || gitBusy) return;
+                                gitBusyRef.current = true;
+                                setGitBusy(true);
+                                try {
+                                  if (isStagedSection) {
+                                    await ipc.unstageGitFile(targetRoot, f.path);
+                                  } else {
+                                    await ipc.stageGitFile(targetRoot, f.path);
+                                  }
+                                  if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
+                                  invalidateGuardScan();
+                                  await refresh(targetRoot);
+                                } catch (err) {
+                                  if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                                    pushToast("error", String(err));
+                                  }
+                                } finally {
+                                  gitBusyRef.current = false;
+                                  if (mountedRef.current) setGitBusy(false);
+                                }
+                              },
+                            },
+                            {
+                              id: "attach",
+                              label: `Attach @${pathBasename(f.path)} to Agent`,
+                              icon: <Paperclip size={12} />,
+                              onSelect: () => {
+                                void attachWorkspaceFileWithContent(full, { focusDock: true });
+                              },
+                            },
+                            { id: "div-1", divider: true },
+                            {
+                              id: "copy",
+                              label: "Copy Relative Path",
+                              icon: <Copy size={12} />,
+                              onSelect: () => {
+                                void copyTextToClipboard(f.path);
+                                pushToast("info", `Copied ${f.path}`);
+                              },
+                            },
+                            {
+                              id: "reveal",
+                              label: revealInFileManagerLabel(),
+                              icon: <FolderOpen size={12} />,
+                              onSelect: () => {
+                                ipc.revealInFileManager(full).catch(() => {});
+                              },
+                            },
+                          ],
+                        });
+                      }}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 4,
+                        padding: "2px 4px",
+                        borderRadius: 3,
+                      }}
+                    >
                       <button
                         type="button"
-                        className="pill-btn"
-                        autoFocus
-                        disabled={gitBusy}
-                        onClick={() => {
-                          setPendingDiscard(null);
-                          restoreSidebarFocusSafe(
-                            () => discardBtnRefs.current[f.path],
-                            () => createBranchBtnRef.current
-                          );
+                        title={f.path}
+                        onClick={async () => {
+                          if (displayCode === "D") {
+                            await handleOpenGitDiff(f.path, sec.mode);
+                            return;
+                          }
+                          const startRoot = workspaceRoot;
+                          const full = joinPath(startRoot, f.path);
+                          if (isImageFilePath(full)) {
+                            await openFileAtLine(full, 1, 1);
+                            return;
+                          }
+                          try {
+                            const txt = await ipc.readFileText(full);
+                            if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
+                            openFileTab(full, txt);
+                          } catch {
+                            await handleOpenGitDiff(f.path, sec.mode);
+                          }
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 5,
+                          background: "transparent",
+                          border: "none",
+                          padding: "2px 2px",
+                          color: isConflict
+                            ? "var(--sev-critical)"
+                            : isStagedSection
+                              ? "var(--sev-ok)"
+                              : "var(--ink-secondary)",
+                          fontSize: "var(--fs-sm)",
+                          cursor: "pointer",
+                          textAlign: "left",
                         }}
                       >
-                        Cancel
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textDecoration: displayCode === "D" ? "line-through" : "none" }}>
+                          {f.path}
+                        </span>
                       </button>
-                      <button
-                        type="button"
-                        className="pill-btn danger"
-                        disabled={gitBusy}
-                        onClick={() => {
-                          void handleDiscardTracked(f.path);
-                        }}
-                      >
-                        {gitBusy ? "Discarding…" : "Discard"}
-                      </button>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                        <div className="row-hover-action" style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
+                            aria-label={`View Git diff for ${f.path}`}
+                            title={isStagedSection ? "Open Staged Diff (HEAD vs Index)" : "Open Working Diff"}
+                            onClick={() => handleOpenGitDiff(f.path, sec.mode)}
+                          >
+                            <FileDiff size={10} aria-hidden="true" />
+                          </button>
+                          {canDiscard && (
+                            <button
+                              ref={(el) => {
+                                discardBtnRefs.current[f.path] = el;
+                              }}
+                              type="button"
+                              className={`icon-btn ${pendingDiscard === f.path ? "active" : ""}`}
+                              aria-expanded={pendingDiscard === f.path}
+                              aria-controls={pendingDiscard === f.path ? discardConfirmId : undefined}
+                              disabled={gitBusy}
+                              style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
+                              aria-label={`Discard changes to ${f.path}`}
+                              title="Discard Changes & Restore from HEAD"
+                              onClick={() => setPendingDiscard((cur) => (cur === f.path ? null : f.path))}
+                            >
+                              <RotateCcw size={10} aria-hidden="true" />
+                            </button>
+                          )}
+                          <button
+                            ref={(el) => {
+                              stageFileBtnRefs.current[rowKey] = el;
+                            }}
+                            type="button"
+                            className="icon-btn"
+                            disabled={gitBusy}
+                            style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
+                            aria-label={isStagedSection ? `Unstage ${f.path}` : `Stage ${f.path}`}
+                            title={isStagedSection ? "Unstage file" : "Stage file"}
+                            onClick={async () => {
+                              const targetRoot = workspaceRoot;
+                              if (!targetRoot || gitBusyRef.current || gitBusy) return;
+                              gitBusyRef.current = true;
+                              setGitBusy(true);
+                              try {
+                                if (isStagedSection) await ipc.unstageGitFile(targetRoot, f.path);
+                                else await ipc.stageGitFile(targetRoot, f.path);
+                                if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
+                                invalidateGuardScan();
+                                await refresh(targetRoot);
+                              } catch (e) {
+                                if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
+                                pushToast("error", `${isStagedSection ? "Unstage" : "Stage"} failed: ${String(e)}`);
+                              } finally {
+                                gitBusyRef.current = false;
+                                if (mountedRef.current) {
+                                  setGitBusy(false);
+                                  restoreSidebarFocusSafe(
+                                    () => stageFileBtnRefs.current[rowKey],
+                                    () => refreshGitBtnRef.current,
+                                    { onlyIfDropped: true, guardRef: mountedRef }
+                                  );
+                                }
+                              }
+                            }}
+                          >
+                            {isStagedSection ? <Minus size={10} aria-hidden="true" /> : <Plus size={10} aria-hidden="true" />}
+                          </button>
+                        </div>
+                        <span className="mono" style={{ color: isConflict ? "var(--sev-critical)" : "var(--accent-gold)", fontWeight: 600, fontSize: "var(--fs-xs)", minWidth: 14, flexShrink: 0, textAlign: "center" }}>
+                          {displayCode}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                )}
-              </React.Fragment>
-              );
-            })
-          )}
+                    {!isStagedSection && pendingDiscard === f.path && (
+                      <div
+                        id={discardConfirmId}
+                        role="alert"
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.nativeEvent.stopPropagation();
+                            setPendingDiscard(null);
+                            restoreSidebarFocusSafe(
+                              () => discardBtnRefs.current[f.path],
+                              () => createBranchBtnRef.current
+                            );
+                          }
+                        }}
+                        style={{
+                          margin: "3px 0 6px",
+                          padding: "6px 7px",
+                          borderRadius: 4,
+                          background: "color-mix(in srgb, var(--sev-critical) 12%, var(--bg-elevated))",
+                          border: "1px solid color-mix(in srgb, var(--sev-critical) 42%, transparent)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                          fontSize: "var(--fs-xs)",
+                        }}
+                      >
+                        <span style={{ color: "var(--ink-primary)", wordBreak: "break-word" }}>
+                          Discard working changes in <strong>{f.path}</strong>?
+                        </span>
+                        <div style={{ display: "flex", justifyContent: "flex-end", gap: 5, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            autoFocus
+                            disabled={gitBusy}
+                            onClick={() => {
+                              setPendingDiscard(null);
+                              restoreSidebarFocusSafe(
+                                () => discardBtnRefs.current[f.path],
+                                () => createBranchBtnRef.current
+                              );
+                            }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn danger"
+                            disabled={gitBusy}
+                            onClick={() => {
+                              void handleDiscardTracked(f.path);
+                            }}
+                          >
+                            {gitBusy ? "Discarding…" : "Discard"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </React.Fragment>
+                  );
+                })}
+              </div>
+            ));
+          })()}
         </div>
 
         {/* Git Stashes Drawer */}
@@ -5707,7 +6104,21 @@ const GitView: React.FC = () => {
                                 >
                                   {diffText ?? ""}
                                 </pre>
-                                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                                <div style={{ display: "flex", justifyContent: "flex-end", gap: 5, flexWrap: "wrap" }}>
+                                  <button
+                                    type="button"
+                                    className="code-action-btn"
+                                    onClick={() => {
+                                      openDiffTab(
+                                        `Commit ${c.shortHash}: ${c.subject.slice(0, 24)}`,
+                                        `git-commit:${c.shortHash}`,
+                                        "",
+                                        diffText ?? ""
+                                      );
+                                    }}
+                                  >
+                                    Open Patch
+                                  </button>
                                   <button
                                     type="button"
                                     className="code-action-btn"
@@ -6256,9 +6667,15 @@ const GitView: React.FC = () => {
                               {isReverting ? "Reverting…" : "Revert"}
                             </button>
                           ) : (
-                            <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", alignSelf: "center" }}>
-                              Reverted
-                            </span>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              disabled={anyAgentRunning || revertingBatch || revertingCheckpointId !== null}
+                              title={`Re-apply reverted checkpoint for ${name}`}
+                              onClick={() => void reapplyCheckpointById(chk.id)}
+                            >
+                              Re-apply
+                            </button>
                           )}
                           <span
                             className="mono"
@@ -6388,8 +6805,11 @@ const EngagementView: React.FC = () => {
     scopeRules,
     findings,
     sastDiagnostics,
+    settings,
+    updateSettings,
     setEngagementName,
     addScopeRule,
+    updateScopeRule,
     toggleScopeRule,
     removeScopeRule,
     createFinding,
@@ -6411,8 +6831,11 @@ const EngagementView: React.FC = () => {
       scopeRules: s.scopeRules,
       findings: s.findings,
       sastDiagnostics: s.sastDiagnostics,
+      settings: s.settings,
+      updateSettings: s.updateSettings,
       setEngagementName: s.setEngagementName,
       addScopeRule: s.addScopeRule,
+      updateScopeRule: s.updateScopeRule,
       toggleScopeRule: s.toggleScopeRule,
       removeScopeRule: s.removeScopeRule,
       createFinding: s.createFinding,
@@ -6468,7 +6891,7 @@ const EngagementView: React.FC = () => {
     }
   }, [findings, pendingDeleteFinding]);
 
-  const handleExportReport = async (format: "markdown" | "html" | "sarif") => {
+  const handleExportReport = async (format: "markdown" | "html" | "sarif" | "json") => {
     const startRoot = workspaceRoot;
     if (!startRoot) {
       pushToast("info", "Open a workspace folder first to export reports.");
@@ -6478,7 +6901,7 @@ const EngagementView: React.FC = () => {
     exportingReportRef.current = true;
     setExportingReport(true);
     try {
-      const ext = format === "html" ? "html" : format === "sarif" ? "sarif" : "md";
+      const ext = format === "html" ? "html" : format === "sarif" ? "sarif" : format === "json" ? "json" : "md";
       const path = await ipc.pickSaveReportPath(`abliterated-report.${ext}`);
       if (!path) return;
       if (!engagementMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
@@ -6536,6 +6959,13 @@ const EngagementView: React.FC = () => {
 
   const [newPattern, setNewPattern] = useState("");
   const [newMode, setNewMode] = useState<"allow" | "deny">("allow");
+  const [newNote, setNewNote] = useState("");
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editRulePattern, setEditRulePattern] = useState("");
+  const [editRuleMode, setEditRuleMode] = useState<"allow" | "deny">("allow");
+  const [editRuleNote, setEditRuleNote] = useState("");
+  const [bulkScopeOpen, setBulkScopeOpen] = useState(false);
+  const [bulkScopeText, setBulkScopeText] = useState("");
   const [testTarget, setTestTarget] = useState("");
   const [testResult, setTestResult] = useState<{ allowed: boolean; reason: string } | null>(null);
 
@@ -6654,6 +7084,17 @@ const EngagementView: React.FC = () => {
               type="button"
               className="pill-btn"
               disabled={exportingReport || !workspaceRoot}
+              aria-label="Export engagement report as structured JSON"
+              onClick={() => void handleExportReport("json")}
+              title={workspaceRoot ? "Export structured JSON findings report" : "Open a workspace folder first"}
+            >
+              <Download size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>JSON</span>
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={exportingReport || !workspaceRoot}
               aria-label="Export CycloneDX 1.5 SBOM JSON"
               onClick={() => dispatchWorkbenchMenuAction("export-sbom")}
               title={workspaceRoot ? "Export workspace CycloneDX 1.5 dependency SBOM" : "Open a workspace folder first"}
@@ -6666,10 +7107,117 @@ const EngagementView: React.FC = () => {
 
         {/* Scope Rules */}
         <div>
-          <div className="eyebrow" style={{ marginBottom: 6 }}>
-            Scope Rules
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 6, flexWrap: "wrap" }}>
+            <div className="eyebrow">Scope Rules</div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <button
+                type="button"
+                className={`code-action-btn ${bulkScopeOpen ? "gold" : ""}`}
+                onClick={() => setBulkScopeOpen((v) => !v)}
+                title="Bulk import newline hosts/CIDRs or Burp Suite JSON scope"
+              >
+                Bulk Import
+              </button>
+              <ToggleSwitch
+                checked={Boolean(settings.mandatoryScopeAttestation)}
+                onChange={(mandatoryScopeAttestation) => updateSettings({ mandatoryScopeAttestation })}
+                label="Strict"
+                accent="gold"
+              />
+            </div>
           </div>
-          <div style={{ display: "flex", gap: 4, marginBottom: 6, flexWrap: "wrap", alignItems: "center" }}>
+          {bulkScopeOpen && (
+            <div
+              style={{
+                padding: 7,
+                marginBottom: 6,
+                borderRadius: 4,
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--border-hairline)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 5,
+              }}
+            >
+              <textarea
+                rows={3}
+                className="field-textarea mono"
+                placeholder={"Paste one host/CIDR/URL per line (prefix ! or - for Deny) OR Burp JSON scope…"}
+                value={bulkScopeText}
+                onChange={(e) => setBulkScopeText(e.target.value)}
+                style={{ fontSize: "var(--fs-2xs)" }}
+              />
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 4 }}>
+                <button type="button" className="code-action-btn" onClick={() => setBulkScopeOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="code-action-btn gold"
+                  disabled={!bulkScopeText.trim()}
+                  onClick={() => {
+                    const raw = bulkScopeText.trim();
+                    let added = 0;
+                    if (raw.startsWith("{")) {
+                      try {
+                        const parsed = JSON.parse(raw) as {
+                          target?: {
+                            scope?: {
+                              include?: Array<{ host?: string; file?: string; enabled?: boolean }>;
+                              exclude?: Array<{ host?: string; file?: string; enabled?: boolean }>;
+                            };
+                          };
+                        };
+                        const inc = parsed?.target?.scope?.include ?? [];
+                        const exc = parsed?.target?.scope?.exclude ?? [];
+                        for (const item of inc) {
+                          if (item.enabled === false) continue;
+                          const h = (item.host ?? "").replace(/^\^|\$$/g, "").replace(/\\\./g, ".");
+                          if (h) {
+                            addScopeRule(h, "allow", "Burp import");
+                            added += 1;
+                          }
+                        }
+                        for (const item of exc) {
+                          if (item.enabled === false) continue;
+                          const h = (item.host ?? "").replace(/^\^|\$$/g, "").replace(/\\\./g, ".");
+                          if (h) {
+                            addScopeRule(h, "deny", "Burp exclude");
+                            added += 1;
+                          }
+                        }
+                      } catch {
+                        pushToast("error", "Invalid JSON scope payload");
+                        return;
+                      }
+                    } else {
+                      for (const line of raw.split(/\r?\n/)) {
+                        const t = line.trim();
+                        if (!t || t.startsWith("#")) continue;
+                        if (t.startsWith("!") || t.startsWith("- ")) {
+                          const pat = t.replace(/^[!-]\s*/, "").trim();
+                          if (pat) {
+                            addScopeRule(pat, "deny");
+                            added += 1;
+                          }
+                        } else {
+                          addScopeRule(t, "allow");
+                          added += 1;
+                        }
+                      }
+                    }
+                    setBulkScopeText("");
+                    setBulkScopeOpen(false);
+                    pushToast("success", `Imported ${added} scope rule${added === 1 ? "" : "s"}`);
+                  }}
+                >
+                  Import Rules
+                </button>
+              </div>
+            </div>
+          )}
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 6 }}>
+          <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
             <div style={{ flexShrink: 0, maxWidth: "100%" }}>
               <Dropdown
                 compact
@@ -6695,8 +7243,9 @@ const EngagementView: React.FC = () => {
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !isImeComposing(e) && newPattern.trim()) {
                   const pat = newPattern.trim();
-                  addScopeRule(pat, newMode);
+                  addScopeRule(pat, newMode, newNote.trim() || undefined);
                   setNewPattern("");
+                  setNewNote("");
                   announce(`Added ${newMode.toUpperCase()} scope rule ${pat}`, "verbose");
                   restoreSidebarFocusSafe(() => scopePatternInputRef.current);
                 }
@@ -6711,8 +7260,9 @@ const EngagementView: React.FC = () => {
               onClick={() => {
                 const pat = newPattern.trim();
                 if (pat) {
-                  addScopeRule(pat, newMode);
+                  addScopeRule(pat, newMode, newNote.trim() || undefined);
                   setNewPattern("");
+                  setNewNote("");
                   announce(`Added ${newMode.toUpperCase()} scope rule ${pat}`, "verbose");
                   restoreSidebarFocusSafe(() => scopePatternInputRef.current);
                 }
@@ -6720,6 +7270,16 @@ const EngagementView: React.FC = () => {
             >
               <Plus size={11} aria-hidden="true" />
             </button>
+          </div>
+          <input
+            type="text"
+            className="field-input"
+            aria-label="Optional scope rule note"
+            placeholder="Optional note (e.g. staging API, exclude prod logout)…"
+            value={newNote}
+            onChange={(e) => setNewNote(e.target.value)}
+            style={{ fontSize: "var(--fs-2xs)" }}
+          />
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -6771,6 +7331,56 @@ const EngagementView: React.FC = () => {
                   fontSize: "var(--fs-sm)",
                 }}
               >
+                {editingRuleId === rule.id ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const pat = editRulePattern.trim();
+                      if (!pat) return;
+                      updateScopeRule(rule.id, {
+                        pattern: pat,
+                        mode: editRuleMode,
+                        note: editRuleNote.trim() || undefined,
+                      });
+                      setEditingRuleId(null);
+                    }}
+                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                  >
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <button
+                        type="button"
+                        className={`code-action-btn ${editRuleMode === "deny" ? "danger" : "gold"}`}
+                        onClick={() => setEditRuleMode((m) => (m === "allow" ? "deny" : "allow"))}
+                      >
+                        {editRuleMode === "deny" ? "Deny" : "Allow"}
+                      </button>
+                      <input
+                        type="text"
+                        className="field-input mono"
+                        autoFocus
+                        value={editRulePattern}
+                        onChange={(e) => setEditRulePattern(e.target.value)}
+                        style={{ flex: 1, minWidth: 0, fontSize: "var(--fs-2xs)" }}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      className="field-input"
+                      placeholder="Optional note…"
+                      value={editRuleNote}
+                      onChange={(e) => setEditRuleNote(e.target.value)}
+                      style={{ fontSize: "var(--fs-2xs)" }}
+                    />
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 4 }}>
+                      <button type="button" className="code-action-btn" onClick={() => setEditingRuleId(null)}>
+                        Cancel
+                      </button>
+                      <button type="submit" className="code-action-btn gold" disabled={!editRulePattern.trim()}>
+                        Save
+                      </button>
+                    </div>
+                  </form>
+                ) : (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <div
                     className={rule.enabled ? undefined : "ui-toggle-muted"}
@@ -6788,6 +7398,22 @@ const EngagementView: React.FC = () => {
                       description={rule.note}
                     />
                   </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                    aria-label={`Edit scope rule ${rule.pattern}`}
+                    title="Edit scope rule"
+                    onClick={() => {
+                      setEditingRuleId(rule.id);
+                      setEditRulePattern(rule.pattern);
+                      setEditRuleMode(rule.mode);
+                      setEditRuleNote(rule.note ?? "");
+                    }}
+                  >
+                    <Pencil size={10} aria-hidden="true" />
+                  </button>
                   <button
                     ref={(el) => {
                       scopeTrashRefs.current[rule.id] = el;
@@ -6806,7 +7432,9 @@ const EngagementView: React.FC = () => {
                   >
                     <Trash2 size={11} aria-hidden="true" />
                   </button>
+                  </div>
                 </div>
+                )}
                 {pendingDeleteScopeRuleId === rule.id && (
                   <div
                     id={`scope-rule-delete-confirm-${rule.id}`}
@@ -7220,6 +7848,16 @@ const HttpSidebarView: React.FC = () => {
     leftOpen,
     activeView,
     httpRecords,
+    sharedHttpqlFilter,
+    setSharedHttpqlFilter,
+    selectedHttpRecordId,
+    setSelectedHttpRecordId,
+    removeHttpRecord,
+    clearHttpRecords,
+    addScopeRule,
+    sendToDecoder,
+    setBottomOpen,
+    setActiveBottomTab,
     compareBaseHttpId,
     proxyRunning,
     activeProxyAddr,
@@ -7243,6 +7881,16 @@ const HttpSidebarView: React.FC = () => {
       leftOpen: s.leftOpen,
       activeView: s.activeView,
       httpRecords: s.httpRecords,
+      sharedHttpqlFilter: s.sharedHttpqlFilter,
+      setSharedHttpqlFilter: s.setSharedHttpqlFilter,
+      selectedHttpRecordId: s.selectedHttpRecordId,
+      setSelectedHttpRecordId: s.setSelectedHttpRecordId,
+      removeHttpRecord: s.removeHttpRecord,
+      clearHttpRecords: s.clearHttpRecords,
+      addScopeRule: s.addScopeRule,
+      sendToDecoder: s.sendToDecoder,
+      setBottomOpen: s.setBottomOpen,
+      setActiveBottomTab: s.setActiveBottomTab,
       compareBaseHttpId: s.compareBaseHttpId,
       proxyRunning: s.proxyRunning,
       activeProxyAddr: s.activeProxyAddr,
@@ -7261,18 +7909,20 @@ const HttpSidebarView: React.FC = () => {
       announce: s.announce,
     }))
   );
-  const [httpql, setHttpql] = useState("");
+  const httpql = sharedHttpqlFilter;
+  const setHttpql = setSharedHttpqlFilter;
   const [matchedIds, setMatchedIds] = useState<Set<string> | null>(null);
   const [httpqlError, setHttpqlError] = useState<string | null>(null);
   const [httpCtx, setHttpCtx] = useState<{ x: number; y: number; rec: HttpRecord } | null>(null);
+  const [confirmClearHttp, setConfirmClearHttp] = useState(false);
   const httpqlInputRef = useRef<HTMLInputElement>(null);
   const httpMountedRef = useRef(true);
 
   useEffect(() => {
-    setHttpql("");
     setMatchedIds(null);
     setHttpqlError(null);
     setHttpCtx(null);
+    setConfirmClearHttp(false);
   }, [workspaceRoot]);
 
   useEffect(() => {
@@ -7319,13 +7969,40 @@ const HttpSidebarView: React.FC = () => {
     <>
       <div className="sidebar-header">
         <span className="eyebrow">HTTP Traffic</span>
-        <button
-          type="button"
-          className="pill-btn gold-outline"
-          onClick={() => openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder")}
-        >
-          Repeater
-        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          {httpRecords.length > 0 && (
+            confirmClearHttp ? (
+              <button
+                type="button"
+                className="code-action-btn danger"
+                onClick={() => {
+                  setConfirmClearHttp(false);
+                  clearHttpRecords();
+                  pushToast("info", "Cleared HTTP traffic history");
+                }}
+              >
+                Confirm Clear
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="icon-btn"
+                title="Clear HTTP traffic history"
+                aria-label="Clear HTTP traffic history"
+                onClick={() => setConfirmClearHttp(true)}
+              >
+                <Trash2 size={11} aria-hidden="true" />
+              </button>
+            )
+          )}
+          <button
+            type="button"
+            className="pill-btn gold-outline"
+            onClick={() => openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder")}
+          >
+            Repeater
+          </button>
+        </div>
       </div>
       <div className="sidebar-scroll" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {/* Compact Proxy Listener & Upstream Pool Quick Bar */}
@@ -7497,6 +8174,12 @@ const HttpSidebarView: React.FC = () => {
             filtered.map((rec) => (
               <div
                 key={rec.id}
+                onClick={() => {
+                  setSelectedHttpRecordId(rec.id);
+                  setBottomOpen(true);
+                  setActiveBottomTab("proxy-stream");
+                }}
+                onDoubleClick={() => loadIntoRepeater(rec, { newTab: true })}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setHttpCtx({ x: e.clientX, y: e.clientY, rec });
@@ -7504,11 +8187,12 @@ const HttpSidebarView: React.FC = () => {
                 style={{
                   padding: "7px 8px",
                   borderRadius: 4,
-                  background: "var(--bg-canvas)",
-                  border: "1px solid var(--border-hairline)",
+                  background: selectedHttpRecordId === rec.id ? "var(--accent-gold-wash)" : "var(--bg-canvas)",
+                  border: selectedHttpRecordId === rec.id ? "1px solid var(--accent-gold-edge)" : "1px solid var(--border-hairline)",
                   display: "flex",
                   flexDirection: "column",
                   gap: 4,
+                  cursor: "pointer",
                 }}
               >
                 <div
@@ -7583,9 +8267,18 @@ const HttpSidebarView: React.FC = () => {
             ? [
                 {
                   id: "repeater",
-                  label: "Send to Repeater",
+                  label: "Send to Repeater (New Tab)",
                   icon: <Globe size={12} />,
-                  onSelect: () => loadIntoRepeater(httpCtx.rec),
+                  onSelect: () => loadIntoRepeater(httpCtx.rec, { newTab: true }),
+                },
+                {
+                  id: "decoder",
+                  label: "Send Body to Decoder",
+                  icon: <FileCode size={12} />,
+                  onSelect: () => {
+                    sendToDecoder(httpCtx.rec.resBody || httpCtx.rec.reqBody || httpCtx.rec.url);
+                    openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder");
+                  },
                 },
                 {
                   id: "compare",
@@ -7606,6 +8299,19 @@ const HttpSidebarView: React.FC = () => {
                   },
                 },
                 { id: "div-1", divider: true },
+                {
+                  id: "copy-raw",
+                  label: "Copy as Raw HTTP",
+                  icon: <Copy size={12} />,
+                  onSelect: () => {
+                    const r = httpCtx.rec;
+                    void copyTextToClipboard(formatAsRawHttp(r.method, r.url, r.reqHeaders, r.reqBody)).then((ok) => {
+                      if (httpMountedRef.current) {
+                        pushToast(ok ? "success" : "error", ok ? "Copied Raw HTTP request" : "Clipboard write failed");
+                      }
+                    });
+                  },
+                },
                 {
                   id: "copy-curl",
                   label: "Copy as cURL",
@@ -7652,6 +8358,25 @@ const HttpSidebarView: React.FC = () => {
                     });
                   },
                 },
+                { id: "div-scope", divider: true },
+                {
+                  id: "scope-allow",
+                  label: `Allow ${httpCtx.rec.host} in Scope`,
+                  icon: <ShieldCheck size={12} />,
+                  onSelect: () => {
+                    addScopeRule(httpCtx.rec.host, "allow", "Added from HTTP History");
+                    pushToast("success", `Added ALLOW scope rule for ${httpCtx.rec.host}`);
+                  },
+                },
+                {
+                  id: "scope-deny",
+                  label: `Deny ${httpCtx.rec.host} in Scope`,
+                  icon: <ShieldAlert size={12} />,
+                  onSelect: () => {
+                    addScopeRule(httpCtx.rec.host, "deny", "Excluded from HTTP History");
+                    pushToast("info", `Added DENY scope rule for ${httpCtx.rec.host}`);
+                  },
+                },
                 { id: "div-2", divider: true },
                 {
                   id: "promote",
@@ -7660,14 +8385,27 @@ const HttpSidebarView: React.FC = () => {
                   onSelect: () => {
                     const r = httpCtx.rec;
                     const item = createFinding();
+                    const curl = formatAsCurl(r.method, r.url, r.reqHeaders, r.reqBody);
                     updateFinding(item.id, {
                       title: `${r.method} ${r.path} (${r.status})`,
                       target: r.url,
-                      poc: formatAsCurl(r.method, r.url, r.reqHeaders, r.reqBody),
+                      poc: curl,
+                      pocCommand: curl,
+                      evidenceHttpIds: [r.id],
                       description: `Captured HTTP exchange ${r.id} returning HTTP ${r.status} (${r.tags.join(", ") || "untagged"}).`,
+                    });
+                    openSpecialTab("finding", `finding:${item.id}`, `${item.id.toUpperCase()} · ${r.method} ${r.path.slice(0, 18)}`, {
+                      findingId: item.id,
                     });
                     pushToast("success", `Promoted ${r.id} to Finding ${item.id.toUpperCase()}`);
                   },
+                },
+                {
+                  id: "delete-rec",
+                  label: "Delete Record",
+                  icon: <Trash2 size={12} />,
+                  danger: true,
+                  onSelect: () => removeHttpRecord(httpCtx.rec.id),
                 },
               ]
             : []
@@ -7770,19 +8508,16 @@ const ScannersView: React.FC = () => {
   const runningLyberWf = lyberWorkflowRunning;
   const scanningRadar = auditRadarRunning;
   const [probingTools, setProbingTools] = useState(false);
-  const [scannerProfile, setScannerProfile] = useState<
-    | "semgrep"
-    | "gitleaks"
-    | "trivy"
-    | "slither"
-    | "aderyn"
-    | "forge"
-    | "nmap"
-    | "nuclei"
-    | "httpx"
-    | "subfinder"
-    | "katana"
-  >("semgrep");
+  const [web3Family, setWeb3Family] = useState("all");
+  const [web3IncludeTests, setWeb3IncludeTests] = useState(false);
+  const [scannerOptionsOpen, setScannerOptionsOpen] = useState(false);
+  const [scannerExtraPorts, setScannerExtraPorts] = useState("");
+  const [scannerServiceDetect, setScannerServiceDetect] = useState(false);
+  const [scannerNucleiTags, setScannerNucleiTags] = useState("");
+  const [scannerSemgrepConfig, setScannerSemgrepConfig] = useState("auto");
+  const [scannerScanGit, setScannerScanGit] = useState(false);
+  const [scannerTimeoutSecs, setScannerTimeoutSecs] = useState("180");
+  const [scannerProfile, setScannerProfile] = useState<string>("semgrep");
   const isNetworkScannerProfile =
     scannerProfile === "nmap" ||
     scannerProfile === "nuclei" ||
@@ -8015,6 +8750,7 @@ const ScannersView: React.FC = () => {
         : `http://${proxyBind}`
       : null;
     try {
+      const parsedTimeout = Number.parseInt(scannerTimeoutSecs, 10);
       const res = await runScannerProfileInStore({
         toolId: scannerProfile,
         workspaceRoot: startRoot,
@@ -8024,6 +8760,12 @@ const ScannersView: React.FC = () => {
         mandatoryScopeAttestation: settings.mandatoryScopeAttestation,
         maxRate: Math.max(1, Math.min(120, Math.round(curState.settings.maxAgentRps || 15))),
         proxyUrl,
+        ports: scannerProfile === "nmap" && scannerExtraPorts.trim() ? scannerExtraPorts.trim() : null,
+        serviceVersion: scannerProfile === "nmap" ? scannerServiceDetect : undefined,
+        tags: scannerProfile === "nuclei" && scannerNucleiTags.trim() ? scannerNucleiTags.trim() : null,
+        config: scannerProfile === "semgrep" && scannerSemgrepConfig.trim() ? scannerSemgrepConfig.trim() : null,
+        scanGit: scannerProfile === "gitleaks" ? scannerScanGit : undefined,
+        timeoutSecs: Number.isFinite(parsedTimeout) && parsedTimeout >= 10 ? parsedTimeout : undefined,
       });
       if (!res || !scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       if (res.blockedByScope) {
@@ -8127,9 +8869,51 @@ const ScannersView: React.FC = () => {
             <span className="pill-btn-label">
               {scanningSast
                 ? "Scanning Workspace…"
-                : `Run Workspace SAST Sweep (${sastDiagnostics.length})`}
+                : `Run SAST & Web3 Sweep (${sastDiagnostics.length})`}
             </span>
           </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+            <div style={{ flex: 1, minWidth: 100 }}>
+              <Dropdown
+                compact
+                ariaLabel="Web3 static analyzer chain family"
+                value={web3Family}
+                onChange={setWeb3Family}
+                options={[
+                  { value: "all", label: "Web3: All Chains" },
+                  { value: "evm", label: "EVM / Solidity" },
+                  { value: "svm", label: "Solana / Anchor" },
+                  { value: "move", label: "Sui / Aptos Move" },
+                  { value: "cairo", label: "Starknet Cairo" },
+                  { value: "cosmwasm", label: "CosmWasm" },
+                  { value: "economic", label: "DeFi / Economic" },
+                ]}
+              />
+            </div>
+            <button
+              type="button"
+              className={`code-action-btn ${web3IncludeTests ? "gold" : ""}`}
+              aria-pressed={web3IncludeTests}
+              onClick={() => setWeb3IncludeTests((v) => !v)}
+              title="Include test & script contracts in Web3 static scan"
+            >
+              Tests
+            </button>
+            <button
+              type="button"
+              className="code-action-btn gold"
+              disabled={!workspaceRoot || useWorkbenchStore.getState().web3ScanRunning}
+              onClick={async () => {
+                const diags = await useWorkbenchStore
+                  .getState()
+                  .runWeb3SecurityScanInStore({ family: web3Family, includeTests: web3IncludeTests });
+                setActiveBottomTab("problems");
+                pushToast(diags.length > 0 ? "info" : "success", `Web3 scan (${web3Family}): ${diags.length} findings`);
+              }}
+            >
+              Scan Web3
+            </button>
+          </div>
           <button
             type="button"
             className="pill-btn gold-outline"
@@ -8835,6 +9619,15 @@ const ScannersView: React.FC = () => {
                     { value: "slither", label: badgeFor("slither", "Slither (Solidity / EVM)") },
                     { value: "aderyn", label: badgeFor("aderyn", "Aderyn (Solidity AST)") },
                     { value: "forge", label: badgeFor("forge", "Forge Test (Foundry fuzz/inv)") },
+                    { value: "echidna", label: badgeFor("echidna", "Echidna (EVM property fuzzer)") },
+                    { value: "medusa", label: badgeFor("medusa", "Medusa (parallel EVM fuzzer)") },
+                    { value: "halmos", label: badgeFor("halmos", "Halmos (EVM symbolic tests)") },
+                    { value: "anchor", label: badgeFor("anchor", "Anchor Test (Solana)") },
+                    { value: "kani", label: badgeFor("kani", "Kani (Rust formal verifier)") },
+                    { value: "sui", label: badgeFor("sui", "Sui Move Test") },
+                    { value: "aptos", label: badgeFor("aptos", "Aptos Move Test / Prover") },
+                    { value: "snforge", label: badgeFor("snforge", "Starknet Foundry (Cairo)") },
+                    { value: "cosmwasm-check", label: badgeFor("cosmwasm-check", "CosmWasm Check") },
                     { value: "nmap", label: badgeFor("nmap", "Nmap (port scan)") },
                     { value: "nuclei", label: badgeFor("nuclei", "Nuclei (templates)") },
                     { value: "httpx", label: badgeFor("httpx", "httpx (HTTP probe)") },
@@ -8842,6 +9635,64 @@ const ScannersView: React.FC = () => {
                     { value: "katana", label: badgeFor("katana", "Katana (web crawl)") },
                   ]}
                 />
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className={`code-action-btn ${scannerOptionsOpen ? "gold" : ""}`}
+                    onClick={() => setScannerOptionsOpen((v) => !v)}
+                  >
+                    {scannerOptionsOpen ? "Hide Options" : "Scanner Options…"}
+                  </button>
+                </div>
+                {scannerOptionsOpen && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5, padding: 6, borderRadius: 4, background: "var(--bg-surface)", border: "1px solid var(--border-hairline)" }}>
+                    {scannerProfile === "nmap" && (
+                      <>
+                        <input
+                          type="text"
+                          className="field-input mono"
+                          placeholder="Ports (e.g. 80,443,8080-8090)"
+                          value={scannerExtraPorts}
+                          onChange={(e) => setScannerExtraPorts(e.target.value)}
+                        />
+                        <ToggleSwitch checked={scannerServiceDetect} onChange={setScannerServiceDetect} label="Service version detection (-sV)" />
+                      </>
+                    )}
+                    {scannerProfile === "nuclei" && (
+                      <input
+                        type="text"
+                        className="field-input mono"
+                        placeholder="Template tags/paths (e.g. cve,misconfig,exposure)"
+                        value={scannerNucleiTags}
+                        onChange={(e) => setScannerNucleiTags(e.target.value)}
+                      />
+                    )}
+                    {scannerProfile === "semgrep" && (
+                      <input
+                        type="text"
+                        className="field-input mono"
+                        placeholder="Semgrep config (auto, p/security-audit, …)"
+                        value={scannerSemgrepConfig}
+                        onChange={(e) => setScannerSemgrepConfig(e.target.value)}
+                      />
+                    )}
+                    {scannerProfile === "gitleaks" && (
+                      <ToggleSwitch checked={scannerScanGit} onChange={setScannerScanGit} label="Scan full Git commit history" />
+                    )}
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: "var(--fs-2xs)" }}>
+                      <span className="eyebrow">Timeout (s)</span>
+                      <input
+                        type="number"
+                        min={10}
+                        max={600}
+                        className="field-input mono"
+                        style={{ width: 72 }}
+                        value={scannerTimeoutSecs}
+                        onChange={(e) => setScannerTimeoutSecs(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
                 {isNetworkScannerProfile && (
                   <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                     <input
