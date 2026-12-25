@@ -664,7 +664,11 @@ const ExplorerView: React.FC = () => {
 
   const handleCreateEntry = async () => {
     const clean = newEntryName.trim().replace(/^[/\\]+/, "");
-    if (!clean || !workspaceRoot || !createMode || creatingEntryRef.current) return;
+    if (!workspaceRoot) {
+      pushToast("info", "Open a workspace folder first.");
+      return;
+    }
+    if (!clean || !createMode || creatingEntryRef.current) return;
     const startRoot = workspaceRoot;
     const wasFile = createMode === "file";
     if (
@@ -1352,9 +1356,16 @@ const ExplorerView: React.FC = () => {
             style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
             aria-expanded={createMode === "file"}
             aria-controls={createMode === "file" ? "explorer-create-entry-form" : undefined}
-            onClick={() => setCreateMode((m) => (m === "file" ? null : "file"))}
+            disabled={!workspaceRoot}
+            onClick={() => {
+              if (!workspaceRoot) {
+                pushToast("info", "Open a workspace folder first.");
+                return;
+              }
+              setCreateMode((m) => (m === "file" ? null : "file"));
+            }}
             aria-label="New file in workspace root"
-            title="New File"
+            title={workspaceRoot ? "New File" : "Open a workspace folder first"}
           >
             <FilePlus size={12} aria-hidden="true" />
           </button>
@@ -1365,9 +1376,16 @@ const ExplorerView: React.FC = () => {
             style={{ width: "calc(20px * var(--ui-zoom, 1))", height: "calc(20px * var(--ui-zoom, 1))", flexShrink: 0 }}
             aria-expanded={createMode === "folder"}
             aria-controls={createMode === "folder" ? "explorer-create-entry-form" : undefined}
-            onClick={() => setCreateMode((m) => (m === "folder" ? null : "folder"))}
+            disabled={!workspaceRoot}
+            onClick={() => {
+              if (!workspaceRoot) {
+                pushToast("info", "Open a workspace folder first.");
+                return;
+              }
+              setCreateMode((m) => (m === "folder" ? null : "folder"));
+            }}
             aria-label="New folder in workspace root"
-            title="New Folder"
+            title={workspaceRoot ? "New Folder" : "Open a workspace folder first"}
           >
             <FolderPlus size={12} aria-hidden="true" />
           </button>
@@ -6452,7 +6470,11 @@ const EngagementView: React.FC = () => {
 
   const handleExportReport = async (format: "markdown" | "html" | "sarif") => {
     const startRoot = workspaceRoot;
-    if (!startRoot || exportingReportRef.current) return;
+    if (!startRoot) {
+      pushToast("info", "Open a workspace folder first to export reports.");
+      return;
+    }
+    if (exportingReportRef.current) return;
     exportingReportRef.current = true;
     setExportingReport(true);
     try {
@@ -6596,9 +6618,9 @@ const EngagementView: React.FC = () => {
               ref={exportMdBtnRef}
               type="button"
               className="pill-btn"
-              disabled={exportingReport}
+              disabled={exportingReport || !workspaceRoot}
               aria-label="Export engagement report as Markdown"
-              title="Export engagement report as Markdown"
+              title={workspaceRoot ? "Export engagement report as Markdown" : "Open a workspace folder first"}
               onClick={() => void handleExportReport("markdown")}
             >
               <Download size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -6608,9 +6630,9 @@ const EngagementView: React.FC = () => {
               ref={exportHtmlBtnRef}
               type="button"
               className="pill-btn gold-outline"
-              disabled={exportingReport}
+              disabled={exportingReport || !workspaceRoot}
               aria-label="Export engagement report as HTML"
-              title="Export engagement report as self-contained HTML"
+              title={workspaceRoot ? "Export engagement report as self-contained HTML" : "Open a workspace folder first"}
               onClick={() => void handleExportReport("html")}
             >
               <Download size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -6620,10 +6642,10 @@ const EngagementView: React.FC = () => {
               ref={exportSarifBtnRef}
               type="button"
               className="pill-btn"
-              disabled={exportingReport}
+              disabled={exportingReport || !workspaceRoot}
               aria-label="Export engagement report as SARIF 2.1.0"
               onClick={() => void handleExportReport("sarif")}
-              title="Export standard SARIF 2.1.0 JSON"
+              title={workspaceRoot ? "Export standard SARIF 2.1.0 JSON" : "Open a workspace folder first"}
             >
               <Download size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span>SARIF</span>
@@ -6631,10 +6653,10 @@ const EngagementView: React.FC = () => {
             <button
               type="button"
               className="pill-btn"
-              disabled={exportingReport}
+              disabled={exportingReport || !workspaceRoot}
               aria-label="Export CycloneDX 1.5 SBOM JSON"
               onClick={() => dispatchWorkbenchMenuAction("export-sbom")}
-              title="Export workspace CycloneDX 1.5 dependency SBOM"
+              title={workspaceRoot ? "Export workspace CycloneDX 1.5 dependency SBOM" : "Open a workspace folder first"}
             >
               <Download size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span>SBOM</span>
@@ -7948,7 +7970,11 @@ const ScannersView: React.FC = () => {
 
   const handleRunLocalSast = async () => {
     const startRoot = workspaceRoot;
-    if (!startRoot || scanningSastRef.current || sastScanRunning) return;
+    if (!startRoot) {
+      pushToast("info", "Open a workspace folder first to run a SAST sweep.");
+      return;
+    }
+    if (scanningSastRef.current || sastScanRunning) return;
     scanningSastRef.current = true;
     try {
       await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
@@ -8022,7 +8048,11 @@ const ScannersView: React.FC = () => {
 
   const handleLyberSecurityWorkflow = async () => {
     const startRoot = workspaceRoot;
-    if (!startRoot || runningLyberWfRef.current || lyberWorkflowRunning) return;
+    if (!startRoot) {
+      pushToast("info", "Open a workspace folder first to run Lyber Security Review.");
+      return;
+    }
+    if (runningLyberWfRef.current || lyberWorkflowRunning) return;
     runningLyberWfRef.current = true;
     try {
       await runLyberSecurityReviewInStore(startRoot);
@@ -8089,8 +8119,8 @@ const ScannersView: React.FC = () => {
             type="button"
             className="pill-btn gold"
             style={{ justifyContent: "flex-start" }}
-            disabled={scanningSast}
-            title={`Run Workspace SAST Sweep (${sastDiagnostics.length})`}
+            disabled={scanningSast || !workspaceRoot}
+            title={workspaceRoot ? `Run Workspace SAST Sweep (${sastDiagnostics.length})` : "Open a workspace folder first"}
             onClick={handleRunLocalSast}
           >
             <Play size={11} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -8173,8 +8203,8 @@ const ScannersView: React.FC = () => {
             type="button"
             className="pill-btn"
             style={{ justifyContent: "flex-start" }}
-            disabled={runningLyberWf}
-            title="Run Lyber /v1/workflows/security-review"
+            disabled={runningLyberWf || !workspaceRoot}
+            title={workspaceRoot ? "Run Lyber /v1/workflows/security-review" : "Open a workspace folder first"}
             onClick={handleLyberSecurityWorkflow}
           >
             <ShieldCheck size={11} aria-hidden="true" style={{ flexShrink: 0 }} />

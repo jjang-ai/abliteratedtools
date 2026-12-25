@@ -146,12 +146,72 @@ export function summarizeTurnFileChanges(
   const turnCheckpointsChrono: CheckpointRecord[] = [];
   const seenTurnCpIds = new Set<string>();
 
+  const recordCheckpointInBucket = (cpRec: CheckpointRecord, toolNameForBucket: string) => {
+    const confinedPath = resolvePathWithinWorkspaceOrMounts(
+      workspaceRoot,
+      canonicalWorkspaceRoot,
+      mountedFolders,
+      cpRec.filePath
+    );
+    if (!confinedPath) return;
+    const key = normalizePathKey(confinedPath);
+    const rel = relativeToRoot(workspaceRoot, confinedPath).replace(/\\/g, "/") || pathBasename(confinedPath);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        filePath: confinedPath,
+        relativePath: rel,
+        basename: pathBasename(confinedPath),
+        editCount: 0,
+        hasCheckpoint: false,
+        hasStaleAfterContent: false,
+        firstBeforeContent: null,
+        latestAfterContent: "",
+        latestToolName: toolNameForBucket,
+        checkpointsChrono: [],
+        seenCpIds: new Set<string>(),
+      };
+      buckets.set(key, bucket);
+    }
+    bucket.editCount += 1;
+    bucket.latestToolName = toolNameForBucket;
+    if (!bucket.hasCheckpoint) {
+      bucket.hasCheckpoint = true;
+      bucket.firstBeforeContent = cpRec.beforeContent;
+    }
+    bucket.latestAfterContent = cpRec.afterContent;
+    bucket.hasStaleAfterContent = false;
+    if (!bucket.seenCpIds.has(cpRec.id)) {
+      bucket.seenCpIds.add(cpRec.id);
+      bucket.checkpointsChrono.push(cpRec);
+    }
+    if (!seenTurnCpIds.has(cpRec.id)) {
+      seenTurnCpIds.add(cpRec.id);
+      turnCheckpointsChrono.push(cpRec);
+    }
+  };
+
   for (const tc of toolCalls) {
     if (tc.status !== "success") continue;
     const cp = tc.checkpointId ? cpById.get(tc.checkpointId) : undefined;
     if (!cp && !MUTATING_TURN_TOOLS.has(tc.toolName)) continue;
 
-    const rawPath = cp?.filePath ?? tc.filePath;
+    if (cp) {
+      recordCheckpointInBucket(cp, tc.toolName);
+      if (cp.linkedCheckpointId) {
+        const linked = cpById.get(cp.linkedCheckpointId);
+        if (linked) {
+          const linkedTool =
+            linked.toolName === "fs_move_file_src" || linked.toolName === "fs_delete_file"
+              ? "fs_delete_file"
+              : linked.toolName || tc.toolName;
+          recordCheckpointInBucket(linked, linkedTool);
+        }
+      }
+      continue;
+    }
+
+    const rawPath = tc.filePath;
     if (!rawPath) continue;
     const confinedPath = resolvePathWithinWorkspaceOrMounts(
       workspaceRoot,
@@ -184,22 +244,7 @@ export function summarizeTurnFileChanges(
     bucket.editCount += 1;
     bucket.latestToolName = tc.toolName;
 
-    if (cp) {
-      if (!bucket.hasCheckpoint) {
-        bucket.hasCheckpoint = true;
-        bucket.firstBeforeContent = cp.beforeContent;
-      }
-      bucket.latestAfterContent = cp.afterContent;
-      bucket.hasStaleAfterContent = false;
-      if (!bucket.seenCpIds.has(cp.id)) {
-        bucket.seenCpIds.add(cp.id);
-        bucket.checkpointsChrono.push(cp);
-      }
-      if (!seenTurnCpIds.has(cp.id)) {
-        seenTurnCpIds.add(cp.id);
-        turnCheckpointsChrono.push(cp);
-      }
-    } else if (bucket.hasCheckpoint) {
+    if (bucket.hasCheckpoint) {
       // Uncheckpointed mutation after an earlier checkpointed edit in the same turn
       if (tc.toolName === "fs_delete_file") {
         bucket.latestAfterContent = "";
@@ -315,7 +360,9 @@ export function buildTurnUnifiedDiffBundle(
       truncated = true;
       break;
     }
-    const res = buildUnifiedDiffPatch(file.beforeContent ?? "", file.afterContent, file.relativePath, {
+    const safeDiffPath =
+      file.relativePath.replace(/\\/g, "/").replace(/^[A-Za-z]:\//, "").replace(/^\/+/, "") || file.basename;
+    const res = buildUnifiedDiffPatch(file.beforeContent ?? "", file.afterContent, safeDiffPath, {
       contextLines: 3,
       maxBytes: available,
     });

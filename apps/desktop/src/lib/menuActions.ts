@@ -281,17 +281,24 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
       void st.compactActiveThread();
       return;
     case "agent:stop": {
-      const hasActiveRun = Boolean(
+      const hasActiveOnCurrent = Boolean(
         st.activeRunIdsByThread[st.activeThreadId] || st.compactingThreads[st.activeThreadId]
       );
+      const hasAnyActiveRun =
+        Object.values(st.activeRunIdsByThread).some(Boolean) ||
+        Object.keys(st.compactingThreads).length > 0;
       const hasActiveSwarm = st.swarmSessions.some(
         (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
       );
-      if (!hasActiveRun && !hasActiveSwarm) {
+      if (!hasAnyActiveRun && !hasActiveSwarm) {
         st.pushToast("info", "No active agent run or swarm to stop");
         return;
       }
-      st.stopActiveRun();
+      if (hasActiveOnCurrent) {
+        st.stopActiveRun();
+      } else {
+        st.stopAllRuns();
+      }
       return;
     }
     case "agent:stop-swarms": {

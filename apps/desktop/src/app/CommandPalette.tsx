@@ -565,6 +565,10 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
   const items = useMemo<PaletteItem[]>(() => {
     if (paletteMode === "line") {
       if (!activeEditorTab?.filePath) return [];
+      const targetPane: "primary" | "split" =
+        splitTabId && focusedEditorPane === "split" && activeEditorTab.id === splitTabId
+          ? "split"
+          : "primary";
       const totalLines = Math.max(1, (activeEditorTab.content ?? "").split("\n").length);
       const raw = trimmedStart.slice(1).trim();
       if (!raw) {
@@ -575,7 +579,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             label: `Go to line in ${activeEditorTab.title} (1–${totalLines})`,
             detail: "Type :line or :line:col",
             run: () => {
-              void openFileAtLine(activeEditorTab.filePath!, 1, 1);
+              void openFileAtLine(activeEditorTab.filePath!, 1, 1, { pane: targetPane });
             },
           },
         ];
@@ -591,7 +595,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           label: `Jump to ${activeEditorTab.title} · Line ${lineNum}, Column ${colNum}`,
           detail: `of ${totalLines} lines`,
           run: () => {
-            void openFileAtLine(activeEditorTab.filePath!, lineNum, colNum);
+            void openFileAtLine(activeEditorTab.filePath!, lineNum, colNum, { pane: targetPane });
             announce(`Jumped to ${activeEditorTab.title} line ${lineNum}`);
           },
         },
@@ -600,6 +604,10 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
 
     if (paletteMode === "symbol") {
       if (!activeEditorTab?.filePath) return [];
+      const targetPane: "primary" | "split" =
+        splitTabId && focusedEditorPane === "split" && activeEditorTab.id === splitTabId
+          ? "split"
+          : "primary";
       const symQuery = trimmedStart.slice(1);
       const matched = filterDocumentSymbols(activeSymbols, symQuery).slice(0, 40);
       return matched.map((sym) => ({
@@ -608,7 +616,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: sym.name,
         detail: `${sym.kind} · Ln ${sym.lineNumber}`,
         run: () => {
-          void openFileAtLine(activeEditorTab.filePath!, sym.lineNumber, sym.column);
+          void openFileAtLine(activeEditorTab.filePath!, sym.lineNumber, sym.column, { pane: targetPane });
           announce(`Jumped to ${sym.kind} ${sym.name} at line ${sym.lineNumber}`);
         },
       }));
@@ -679,10 +687,13 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
           case "closeActiveTab":
             dispatchWorkbenchMenuAction("close-tab");
             return;
-          case "togglePinTab":
-            if (activeTabId) togglePinTab(activeTabId);
+          case "togglePinTab": {
+            const st = useWorkbenchStore.getState();
+            const targetId = st.focusedEditorPane === "split" && st.splitTabId ? st.splitTabId : st.activeTabId;
+            if (targetId) togglePinTab(targetId);
             else pushToast("info", "No active tab to pin or unpin");
             return;
+          }
           case "reopenClosedTab":
             void reopenLastClosedTab();
             return;
@@ -1563,7 +1574,8 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             pushToast("info", "Open Harness Peek or switch to IDE mode to pin or unpin tabs");
             return;
           }
-          if (activeTabId) togglePinTab(activeTabId);
+          const targetId = st.focusedEditorPane === "split" && st.splitTabId ? st.splitTabId : st.activeTabId;
+          if (targetId) togglePinTab(targetId);
           else pushToast("info", "No active tab to pin or unpin");
         },
       },
@@ -2332,6 +2344,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               sbomInventory: latestSt.sbomInventory,
               ignoreValidation,
               scopeRules: latestSt.scopeRules,
+              mandatoryScopeAttestation: latestSt.settings.mandatoryScopeAttestation,
             });
             const ok = await copyTextToClipboard(formatPostureMarkdown(report));
             if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
@@ -2376,6 +2389,7 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               sbomInventory: latestSt.sbomInventory,
               ignoreValidation,
               scopeRules: latestSt.scopeRules,
+              mandatoryScopeAttestation: latestSt.settings.mandatoryScopeAttestation,
             });
             latestSt.attachContextChip({
               id: "posture:workspace",
@@ -2427,14 +2441,12 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
               ? "Seatbelt"
               : "Off (Direct Host)"
         })`,
-        detail: "Host / Seatbelt / OCI",
+        detail: isMacPlatform() ? "Host / Seatbelt / OCI" : "Host / OCI",
         restoreFocus: true,
         run: () => {
-          const order: Array<"none" | "macos-sandbox-exec" | "container"> = [
-            "none",
-            "macos-sandbox-exec",
-            "container",
-          ];
+          const order: Array<"none" | "macos-sandbox-exec" | "container"> = isMacPlatform()
+            ? ["none", "macos-sandbox-exec", "container"]
+            : ["none", "container"];
           const curMode = useWorkbenchStore.getState().settings.sandboxMode ?? "none";
           const idx = order.indexOf(curMode);
           const next = order[(idx + 1) % order.length];

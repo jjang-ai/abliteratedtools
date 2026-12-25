@@ -14,7 +14,12 @@ import {
   resolveMessageTimeline,
   sanitizePersistedTimeline,
 } from "../agentTimeline";
-import { formatToolPresentation, isGroupableReadTool, summarizeReadGroup } from "../toolPresentation";
+import {
+  extractBlockedScopeHost,
+  formatToolPresentation,
+  isGroupableReadTool,
+  summarizeReadGroup,
+} from "../toolPresentation";
 
 function makeAssistantMsg(id = "m-1"): AgentMessage {
   return {
@@ -227,4 +232,54 @@ test("applyTextReplacedToMessage seals trailing reasoning on fallback paths and 
   assert.equal(formatToolPresentation(bgList).verb, "BG List");
   assert.equal(formatToolPresentation(bgLogs).verb, "BG Logs");
   assert.equal(formatToolPresentation(bgStdin).verb, "BG Input");
+});
+
+test("resolveMessageTimeline recovers content/reasoning when timeline only has exchange blocks and extractBlockedScopeHost handles ws/userinfo URLs", () => {
+  const exchangeOnly: AgentMessage = {
+    id: "m-ex-only",
+    role: "assistant",
+    timestamp: "12:05",
+    reasoningTrace: "Recovered reasoning trace",
+    content: "Recovered final answer",
+    timeline: [
+      {
+        kind: "exchange",
+        id: "ex-9",
+        direction: "received",
+        peerThreadId: "t-peer",
+        peerLabel: "Peer",
+        topic: "finding",
+        title: "Hint",
+        content: "Check /admin",
+      },
+    ],
+  };
+  const resolved = resolveMessageTimeline(exchangeOnly);
+  assert.deepEqual(
+    resolved.map((b) => b.kind),
+    ["reasoning", "exchange", "text"]
+  );
+  assert.equal(resolved[0].kind === "reasoning" ? resolved[0].text : "", "Recovered reasoning trace");
+  assert.equal(resolved[2].kind === "text" ? resolved[2].text : "", "Recovered final answer");
+
+  assert.equal(
+    extractBlockedScopeHost({
+      id: "tc-ws",
+      toolName: "http_send_request",
+      summary: "Blocked",
+      status: "blocked",
+      outputPreview: "BLOCKED by RoE scope: wss://user:pass@ws.example.com:8443/stream",
+    }),
+    "ws.example.com:8443"
+  );
+  assert.equal(
+    extractBlockedScopeHost({
+      id: "tc-http",
+      toolName: "http_send_request",
+      summary: "Blocked",
+      status: "blocked",
+      outputPreview: "OUT OF SCOPE: https://alice:secret@api.acme.test/v1/users",
+    }),
+    "api.acme.test"
+  );
 });

@@ -475,10 +475,12 @@ pub struct SwarmGraphNode {
     pub label: String,
     pub role: String,   // "objective" | "planner" | "worker" | "asset" | "finding"
     pub status: String, // "active" | "completed" | "queued" | "blocked" | "refuted"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub detail: String,
     pub x: i32,
     pub y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_kind: Option<String>,
@@ -494,6 +496,8 @@ pub struct SwarmGraphNode {
     pub evidence_refs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_finding_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1640,8 +1644,15 @@ where
                 || env.from_thread_id.starts_with(&worker_prefix)
                 || sibling_ids.iter().any(|s| s == &env.from_thread_id);
             if from_swarm_worker {
-                // Preserve worker -> parent messages for the Synthesizer; still forward to other siblings.
+                // Preserve worker -> parent messages for the Synthesizer; forward to other siblings
+                // AND deliver to the currently draining worker when it came from a different sibling.
                 requeue_for_synth.push(env.clone());
+                if env.from_thread_id != worker_thread_id {
+                    crate::autonomous_tools::enqueue_peer_envelope_for_thread(
+                        worker_thread_id,
+                        env.clone(),
+                    );
+                }
                 for sib_id in &sibling_ids {
                     if sib_id != &env.from_thread_id {
                         crate::autonomous_tools::enqueue_peer_envelope_for_thread(sib_id, env.clone());
@@ -2204,6 +2215,12 @@ where
                     }
                 }
             }
+            let has_native_thinking = clean_blocks.iter().any(|b| {
+                matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            });
             if tool_uses.is_empty() {
                 let raw_text = clean_blocks
                     .iter()
@@ -2213,7 +2230,7 @@ where
                     .join("\n");
                 let norm = crate::open_weight_parser::normalize_open_weight_output_with_schemas(
                     &raw_text,
-                    false,
+                    has_native_thinking,
                     &known_tools,
                     Some(&param_schemas),
                 );
@@ -2231,10 +2248,23 @@ where
                         );
                         if let Some(trailing) = trailing_opt {
                             carried_peer_guards = trailing_guards;
-                            msgs.push(json!({
-                                "role": "assistant",
-                                "content": if norm.cleaned_text.is_empty() { "(continuing)" } else { &norm.cleaned_text }
-                            }));
+                            // Preserve native thinking / redacted_thinking blocks across continuation
+                            // so Anthropic extended-thinking invariants never trip HTTP 400.
+                            if has_native_thinking {
+                                clean_blocks.retain(|b| {
+                                    b.get("type").and_then(Value::as_str) != Some("text")
+                                });
+                                clean_blocks.push(json!({
+                                    "type": "text",
+                                    "text": if norm.cleaned_text.is_empty() { "(continuing)" } else { &norm.cleaned_text }
+                                }));
+                                msgs.push(json!({ "role": "assistant", "content": clean_blocks }));
+                            } else {
+                                msgs.push(json!({
+                                    "role": "assistant",
+                                    "content": if norm.cleaned_text.is_empty() { "(continuing)" } else { &norm.cleaned_text }
+                                }));
+                            }
                             msgs.push(json!({ "role": "user", "content": trailing }));
                             continue;
                         }
@@ -2251,10 +2281,12 @@ where
                 }
                 for rec in norm.recovered_calls {
                     let tc_id = format!("toolu_{}", Uuid::new_v4().simple());
-                    let parsed_input = serde_json::from_str::<Value>(&rec.arguments_json)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
+                    let parsed_input = parse_worker_tool_args(
+                        &rec.name,
+                        &rec.arguments_json,
+                        Some(&param_schemas),
+                    )
+                    .unwrap_or_else(|_| json!({}));
                     clean_blocks.push(json!({
                         "type": "tool_use",
                         "id": tc_id,
@@ -2275,16 +2307,21 @@ where
             }
             let mut results = Vec::new();
             for tu in tool_uses {
-                let output = match tu.input.as_ref() {
-                    Some(v) if v.is_object() => {
-                        run_worker_tool_cached(&tu.name, v, worker_thread_id, req, run_id, message_id, &live_read_only_tools, cancel_rx, registry, &db, &mut tool_cache, emit).await
+                let raw_args_json = match tu.input.as_ref() {
+                    Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+                    None => "{}".to_string(),
+                };
+                let output = match parse_worker_tool_args(
+                    &tu.name,
+                    &raw_args_json,
+                    Some(&param_schemas),
+                ) {
+                    Ok(coerced_args) => {
+                        run_worker_tool_cached(&tu.name, &coerced_args, worker_thread_id, req, run_id, message_id, &live_read_only_tools, cancel_rx, registry, &db, &mut tool_cache, emit).await
                     }
-                    None => {
-                        run_worker_tool_cached(&tu.name, &json!({}), worker_thread_id, req, run_id, message_id, &live_read_only_tools, cancel_rx, registry, &db, &mut tool_cache, emit).await
-                    }
-                    Some(_) => {
+                    Err(err_msg) => {
                         tool_cache.record_outcome(&tu.name, &json!({}), false, false);
-                        format!("Invalid JSON arguments for {}: expected a JSON object.", tu.name)
+                        err_msg
                     }
                 };
                 results.push(json!({
@@ -2558,7 +2595,7 @@ where
                 let raw_text = extract_responses_output_text(&body);
                 let norm = crate::open_weight_parser::normalize_open_weight_output_with_schemas(
                     &raw_text,
-                    false,
+                    !reasoning_items.is_empty(),
                     &known_tools,
                     Some(&param_schemas),
                 );

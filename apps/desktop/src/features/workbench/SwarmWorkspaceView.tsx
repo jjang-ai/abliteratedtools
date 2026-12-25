@@ -648,6 +648,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
 
   const isInspectedCoordinator =
     !!activeSession && selectedThreadId === activeSession.coordinatorThreadId;
+  const isInspectedSubagent = Boolean(inspectedThread && !inspectedLane && !isInspectedCoordinator);
   const isInspectedRunning = !!(selectedThreadId && activeRunIdsByThread[selectedThreadId]);
   const isInspectedCompacting = !!(selectedThreadId && compactingThreads[selectedThreadId]);
   const inspectedRunId = selectedThreadId ? activeRunIdsByThread[selectedThreadId] ?? null : null;
@@ -860,6 +861,23 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
         }
       } else {
         synthesizeSwarm(activeSession.id);
+      }
+      restoreFocusRaf(
+        () => inspectorStopBtnRef.current,
+        () => inspectorOpenDockBtnRef.current ?? lanesTabRef.current,
+        true
+      );
+      return;
+    }
+    if (isInspectedSubagent && inspectedThread) {
+      if (!text) return;
+      const started = await useWorkbenchStore.getState().sendUserMessage(text, {
+        targetThreadId: inspectedThread.id,
+        readOnlyOverride: inspectedThread.subagentReadOnly ?? activeSession.readOnlyLanes,
+        skipContextChips: true,
+      });
+      if (started && mountedRef.current) {
+        setFollowUpText("");
       }
       restoreFocusRaf(
         () => inspectorStopBtnRef.current,
@@ -4913,7 +4931,9 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             ? "Send live mid-turn steering note to running lane"
                             : inspectedLane
                               ? `Resume or steer Lane ${inspectedLane.index}`
-                              : "Follow up with Swarm Synthesis Coordinator"
+                              : isInspectedSubagent
+                                ? `Send follow-up prompt to sub-agent ${inspectedThread?.title ?? ""}`
+                                : "Follow up with Swarm Synthesis Coordinator"
                         }
                         placeholder={
                           isInspectedCompacting
@@ -4922,7 +4942,9 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                               ? "Send live mid-turn steering note to running lane…"
                               : inspectedLane
                                 ? `Resume or steer Lane ${inspectedLane.index} (leave blank to auto-continue)…`
-                                : "Ask coordinator a synthesis follow-up (or leave blank to Re-Synthesize)…"
+                                : isInspectedSubagent
+                                  ? "Send a follow-up prompt to this sub-agent…"
+                                  : "Ask coordinator a synthesis follow-up (or leave blank to Re-Synthesize)…"
                         }
                         disabled={isInspectedCompacting || steeringLaneBusy}
                         value={followUpText}
@@ -4938,7 +4960,11 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                       <button
                         type="button"
                         className="pill-btn gold"
-                        disabled={isInspectedCompacting || steeringLaneBusy || (isInspectedRunning && !followUpText.trim())}
+                        disabled={
+                          isInspectedCompacting ||
+                          steeringLaneBusy ||
+                          ((isInspectedRunning || isInspectedSubagent) && !followUpText.trim())
+                        }
                         onClick={() => void handleFollowUpSubmit()}
                         style={{ flexShrink: 0 }}
                       >
@@ -4954,9 +4980,11 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                 ? followUpText.trim()
                                   ? "Steer Lane"
                                   : "Resume"
-                                : followUpText.trim()
+                                : isInspectedSubagent
                                   ? "Send"
-                                  : "Synthesize"}
+                                  : followUpText.trim()
+                                    ? "Send"
+                                    : "Synthesize"}
                         </span>
                       </button>
                     </div>

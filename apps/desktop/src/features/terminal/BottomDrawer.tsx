@@ -4052,7 +4052,7 @@ export const BottomDrawer: React.FC = () => {
                 >
                   <SeverityBreakdownBar
                     title="Problems & SAST Distribution"
-                    counts={countBySeverity([...findings, ...scopedSast])}
+                    counts={countBySeverity([...visibleFindingsPool, ...scopedSast])}
                     activeSeverity={problemsSev}
                     onSelectSeverity={setProblemsSev}
                   />

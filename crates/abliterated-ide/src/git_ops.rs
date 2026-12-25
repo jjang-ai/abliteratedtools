@@ -600,11 +600,14 @@ pub(crate) fn validate_branch_name(branch_name: &str) -> Result<String, String> 
 }
 
 pub(crate) fn validate_relative_git_path(relative_path: &str) -> Result<String, String> {
-    let trimmed = relative_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if relative_path.is_empty()
+        || relative_path.trim().is_empty()
+        || relative_path.contains('\0')
+        || relative_path.chars().any(char::is_control)
+    {
         return Err("Invalid relative git path".to_string());
     }
-    let clean = trimmed.replace('\\', "/");
+    let clean = relative_path.replace('\\', "/");
     if clean == "."
         || clean.starts_with('/')
         || clean.starts_with('-')
@@ -621,10 +624,43 @@ pub(crate) fn validate_relative_git_path(relative_path: &str) -> Result<String, 
 
 pub(crate) fn validate_commit_hash(hash: &str) -> Result<String, String> {
     let clean = hash.trim();
-    if !(7..=40).contains(&clean.len()) || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Invalid git commit hash (expected 7–40 hex characters)".to_string());
+    if !(7..=64).contains(&clean.len()) || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid git commit hash (expected 7–64 hex characters)".to_string());
     }
     Ok(clean.to_string())
+}
+
+/// Returns the repo-root-relative subdirectory prefix (e.g. `"apps/desktop/"` or `""` at repo root)
+/// so workspace subdirectories inside a monorepo always emit and accept workspace-relative paths.
+fn git_repo_subdir_prefix(root_path: &str) -> String {
+    run_git_bounded(
+        root_path,
+        &["rev-parse", "--show-prefix"],
+        4096,
+        MAX_GIT_STDERR_BYTES,
+        GIT_META_TIMEOUT,
+    )
+    .ok()
+    .filter(|r| r.success)
+    .map(|r| {
+        let p = r.stdout.trim_end_matches(&['\r', '\n'][..]).replace('\\', "/");
+        if p.is_empty() || p == "./" {
+            String::new()
+        } else if p.ends_with('/') {
+            p
+        } else {
+            format!("{p}/")
+        }
+    })
+    .unwrap_or_default()
+}
+
+fn strip_repo_subdir_prefix<'a>(repo_rel_path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        Some(repo_rel_path)
+    } else {
+        repo_rel_path.strip_prefix(prefix)
+    }
 }
 
 pub(crate) fn validate_stash_ref(stash_ref: &str) -> Result<String, String> {
@@ -687,18 +723,37 @@ pub fn git_summary(root_path: &str) -> GitSummary {
     })
     .unwrap_or_else(|| "main".to_string());
 
+    let repo_prefix = git_repo_subdir_prefix(root_path);
     let status_out = run_git_stdout_capped_raw(
         root_path,
-        &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-b"],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-b",
+            "--",
+            ".",
+        ],
         MAX_GIT_STATUS_BYTES,
     );
 
     let mut files = Vec::new();
     let mut ahead = 0u32;
     let mut behind = 0u32;
-    if let Ok((ok, _, text)) = status_out {
+    if let Ok((ok, status_truncated, text)) = status_out {
         if ok {
-            let mut records = text.split('\0');
+            // If stdout hit MAX_GIT_STATUS_BYTES mid-record, drop any trailing non-NUL-terminated fragment.
+            let parseable = if status_truncated {
+                match text.rfind('\0') {
+                    Some(last_nul) => &text[..=last_nul],
+                    None => "",
+                }
+            } else {
+                text.as_str()
+            };
+            let mut records = parseable.split('\0');
             while let Some(record) = records.next() {
                 if record.is_empty() {
                     continue;
@@ -739,9 +794,27 @@ pub fn git_summary(root_path: &str) -> GitSummary {
                 if raw_path.is_empty() {
                     continue;
                 }
-                let path = raw_path.to_string();
-                let staged = index_flag != ' ' && index_flag != '?';
-                let code = if index_flag == '?' && work_flag == '?' {
+                let Some(rel_path) = strip_repo_subdir_prefix(raw_path, &repo_prefix) else {
+                    continue;
+                };
+                if rel_path.is_empty() {
+                    continue;
+                }
+                let path = rel_path.to_string();
+                let is_unmerged = matches!(
+                    (index_flag, work_flag),
+                    ('D', 'D')
+                        | ('A', 'U')
+                        | ('U', 'D')
+                        | ('U', 'A')
+                        | ('D', 'U')
+                        | ('A', 'A')
+                        | ('U', 'U')
+                );
+                let staged = !is_unmerged && index_flag != ' ' && index_flag != '?';
+                let code = if is_unmerged {
+                    format!("{index_flag}{work_flag}")
+                } else if index_flag == '?' && work_flag == '?' {
                     "U".to_string()
                 } else if work_flag != ' ' {
                     work_flag.to_string()
@@ -818,6 +891,7 @@ pub struct GitStagedDiffResult {
 /// Returns strictly staged changes (`git diff --cached`) plus the list of staged non-deleted paths
 /// for pre-commit secret & security hygiene inspection. Never falls back to unstaged working-tree edits.
 pub fn git_staged_diff(root_path: &str) -> Result<GitStagedDiffResult, String> {
+    let repo_prefix = git_repo_subdir_prefix(root_path);
     let (names_ok, names_truncated, names_out) = run_git_stdout_capped_raw(
         root_path,
         &[
@@ -828,23 +902,39 @@ pub fn git_staged_diff(root_path: &str) -> Result<GitStagedDiffResult, String> {
             "--no-ext-diff",
             "--no-textconv",
             "--diff-filter=ACMRT",
+            "--",
+            ".",
         ],
         MAX_GIT_STATUS_BYTES,
     )?;
     if !names_ok {
         return Err("Failed reading staged git files (ensure workspace is a Git repository)".into());
     }
+    let parseable_names = if names_truncated {
+        match names_out.rfind('\0') {
+            Some(last_nul) => &names_out[..=last_nul],
+            None => "",
+        }
+    } else {
+        names_out.as_str()
+    };
     let mut staged_files = Vec::new();
     let mut names_capped = false;
-    for raw in names_out.split('\0') {
+    for raw in parseable_names.split('\0') {
         if raw.is_empty() {
+            continue;
+        }
+        let Some(rel) = strip_repo_subdir_prefix(raw, &repo_prefix) else {
+            continue;
+        };
+        if rel.is_empty() {
             continue;
         }
         if staged_files.len() >= MAX_GIT_STATUS_FILES {
             names_capped = true;
             break;
         }
-        staged_files.push(raw.to_string());
+        staged_files.push(rel.to_string());
     }
     if staged_files.is_empty() && !names_truncated {
         return Ok(GitStagedDiffResult {
@@ -871,6 +961,8 @@ pub fn git_staged_diff(root_path: &str) -> Result<GitStagedDiffResult, String> {
             "--dst-prefix=b/",
             "--unified=0",
             "--diff-filter=ACMRT",
+            "--",
+            ".",
         ],
         MAX_GIT_DIFF_BYTES,
     )?;
@@ -957,7 +1049,8 @@ pub fn git_show_head_file(root_path: &str, relative_path: &str) -> Result<String
     if clean.contains(':') || clean.chars().any(char::is_control) {
         return Err("Invalid character in relative git path".into());
     }
-    let spec = format!("HEAD:{clean}");
+    let repo_prefix = git_repo_subdir_prefix(root_path);
+    let spec = format!("HEAD:{repo_prefix}{clean}");
     let (type_ok, _, obj_type) = run_git_stdout_capped_raw(root_path, &["cat-file", "-t", &spec], 64)?;
     if !type_ok || obj_type.trim() != "blob" {
         return Ok(String::new());
@@ -1250,7 +1343,7 @@ pub fn git_file_gutter_hunks(
 pub fn git_stage_file(root_path: &str, relative_path: &str) -> Result<(), String> {
     let clean_owned;
     let args: Vec<&str> = if relative_path == "." || relative_path == "*" {
-        vec!["add", "-A"]
+        vec!["add", "-A", "--", "."]
     } else {
         clean_owned = validate_relative_git_path(relative_path)?;
         vec!["--literal-pathspecs", "add", "--", clean_owned.as_str()]
@@ -1287,14 +1380,22 @@ pub fn git_unstage_file(root_path: &str, relative_path: &str) -> Result<(), Stri
 
     let args: Vec<&str> = if has_head {
         if is_all {
-            vec!["reset", "HEAD", "--"]
+            vec!["reset", "HEAD", "--", "."]
         } else {
             vec!["--literal-pathspecs", "reset", "HEAD", "--", clean_owned.as_str()]
         }
     } else if is_all {
-        vec!["rm", "-r", "--cached", "--", "."]
+        vec!["rm", "-r", "--cached", "--ignore-unmatch", "--", "."]
     } else {
-        vec!["--literal-pathspecs", "rm", "-r", "--cached", "--", clean_owned.as_str()]
+        vec![
+            "--literal-pathspecs",
+            "rm",
+            "-r",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+            clean_owned.as_str(),
+        ]
     };
     let output = run_git_bounded(
         root_path,
@@ -1448,6 +1549,37 @@ pub fn git_create_worktree(root_path: &str, branch_name: &str) -> Result<GitWork
     }
     let wt_str = wt_path.to_string_lossy().to_string();
     let main_str = canon_main.to_string_lossy().to_string();
+
+    // Ensure `.abliterated-worktrees/` is locally excluded in `.git/info/exclude` so created worktrees
+    // never show up as untracked files in `git status`.
+    if let Ok((true, _, rel_exclude)) =
+        run_git_stdout_capped_raw(&main_str, &["rev-parse", "--git-path", "info/exclude"], 4096)
+    {
+        let exclude_trimmed = rel_exclude.trim();
+        if !exclude_trimmed.is_empty() {
+            let exclude_path = if Path::new(exclude_trimmed).is_absolute() {
+                Path::new(exclude_trimmed).to_path_buf()
+            } else {
+                canon_main.join(exclude_trimmed)
+            };
+            if let Some(parent) = exclude_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+            let already_excluded = existing
+                .lines()
+                .map(str::trim)
+                .any(|l| l == ".abliterated-worktrees/" || l == ".abliterated-worktrees");
+            if !already_excluded {
+                let mut next = existing;
+                if !next.is_empty() && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                next.push_str(".abliterated-worktrees/\n");
+                let _ = std::fs::write(&exclude_path, next);
+            }
+        }
+    }
 
     let output = run_git_bounded(
         &main_str,
@@ -1614,7 +1746,7 @@ fn resolve_safe_commit_ref(root_path: &str, raw_ref: &str) -> Result<String, Str
         })
     {
         return Err(
-            "Invalid git commit ref (expected 7–40 hex hash, HEAD, HEAD~N, branch, or tag)"
+            "Invalid git commit ref (expected 7–64 hex hash, HEAD, HEAD~N, branch, or tag)"
                 .to_string(),
         );
     }
@@ -1736,11 +1868,27 @@ pub fn git_show_file_at_commit(
     if clean_rel.contains(':') || clean_rel.chars().any(char::is_control) {
         return Err("Invalid relative git path for revision lookup".to_string());
     }
-    let spec = format!("{clean_hash}:{clean_rel}");
-    let (type_ok, _, obj_type) = run_git_stdout_capped_raw(root_path, &["cat-file", "-t", &spec], 64)?;
-    if !type_ok || obj_type.trim() != "blob" {
-        return Err(format!("No file blob found at {spec}"));
-    }
+    let repo_prefix = git_repo_subdir_prefix(root_path);
+    let primary_spec = format!("{clean_hash}:{repo_prefix}{clean_rel}");
+    let fallback_spec = format!("{clean_hash}:{clean_rel}");
+    let spec = {
+        let (type_ok, _, obj_type) =
+            run_git_stdout_capped_raw(root_path, &["cat-file", "-t", &primary_spec], 64)?;
+        if type_ok && obj_type.trim() == "blob" {
+            primary_spec
+        } else if !repo_prefix.is_empty() {
+            // `git_file_log --name-only` emits repo-root-relative paths, so fall back cleanly if already repo-relative
+            let (fb_ok, _, fb_type) =
+                run_git_stdout_capped_raw(root_path, &["cat-file", "-t", &fallback_spec], 64)?;
+            if fb_ok && fb_type.trim() == "blob" {
+                fallback_spec
+            } else {
+                return Err(format!("No file blob found at {primary_spec}"));
+            }
+        } else {
+            return Err(format!("No file blob found at {primary_spec}"));
+        }
+    };
     let (ok, truncated, text) =
         run_git_stdout_capped_raw(root_path, &["cat-file", "blob", &spec], MAX_GIT_SHOW_BYTES)?;
     if truncated {
@@ -1771,7 +1919,7 @@ pub fn git_list_branches(root_path: &str) -> Result<Vec<GitBranchInfo>, String> 
     for line in text.lines() {
         if let Some((head_marker, name)) = line.split_once('\t') {
             let clean_name = name.trim();
-            if !clean_name.is_empty() {
+            if !clean_name.is_empty() && !clean_name.starts_with('(') {
                 branches.push(GitBranchInfo {
                     name: clean_name.to_string(),
                     current: head_marker.trim() == "*",

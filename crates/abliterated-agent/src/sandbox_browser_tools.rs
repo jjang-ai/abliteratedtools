@@ -18,6 +18,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -556,13 +557,16 @@ impl Drop for PgKillGuard {
             }
             #[cfg(windows)]
             if pid > 0 {
-                let mut tk = std::process::Command::new("taskkill");
-                abliterated_platform::configure_no_window_std(&mut tk);
-                let _ = tk
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                if let Some(taskkill) = abliterated_platform::resolve_in_path("taskkill.exe") {
+                    let mut tk = std::process::Command::new(taskkill);
+                    abliterated_platform::configure_no_window_std(&mut tk);
+                    let _ = tk
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
         }
         // Reap child handle BEFORE deleting its ephemeral profile directory (fixes SBX-M2 & SBX-R3 drop race)
@@ -634,61 +638,89 @@ impl Drop for TempPathGuard {
     }
 }
 
-/// Captures bounded HEAD + TAIL bytes (`head_cap` + remaining tail up to `cap`) so long sandbox
-/// build/test runs always preserve both initial headers AND trailing error tracebacks / exit causes.
-async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
-    let head_cap = (cap / 4).min(64 * 1024);
-    let tail_cap = cap.saturating_sub(head_cap);
-    let mut head = Vec::new();
-    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-    let mut dropped: usize = 0;
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut slice = &buf[..n];
-                if head.len() < head_cap {
-                    let take = (head_cap - head.len()).min(slice.len());
-                    head.extend_from_slice(&slice[..take]);
-                    slice = &slice[take..];
-                }
-                if !slice.is_empty() && tail_cap > 0 {
-                    if slice.len() >= tail_cap {
-                        dropped = dropped.saturating_add(tail.len() + (slice.len() - tail_cap));
-                        tail.clear();
-                        tail.extend(&slice[slice.len() - tail_cap..]);
-                    } else {
-                        let overflow = (tail.len() + slice.len()).saturating_sub(tail_cap);
-                        if overflow > 0 {
-                            tail.drain(..overflow);
-                            dropped = dropped.saturating_add(overflow);
-                        }
-                        tail.extend(slice);
-                    }
-                } else if !slice.is_empty() {
-                    dropped = dropped.saturating_add(slice.len());
-                }
-            }
-            Err(_) => break,
+#[derive(Default)]
+struct SharedDrainBuf {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+}
+
+impl SharedDrainBuf {
+    fn snapshot(&self) -> (Vec<u8>, bool) {
+        let mut out = self.head.clone();
+        if self.dropped == 0 {
+            out.extend(self.tail.iter().copied());
+            (out, false)
+        } else {
+            let marker = format!(
+                "\n... [{} bytes omitted from middle of sandbox output] ...\n",
+                self.dropped
+            );
+            out.extend_from_slice(marker.as_bytes());
+            out.extend(self.tail.iter().copied());
+            (out, true)
         }
-    }
-    if dropped == 0 {
-        head.extend(tail);
-        (head, false)
-    } else {
-        let marker = format!("\n... [{} bytes omitted from middle of sandbox output] ...\n", dropped);
-        head.extend_from_slice(marker.as_bytes());
-        head.extend(tail);
-        (head, true)
     }
 }
 
+type DrainTaskHandle = (tokio::task::JoinHandle<()>, Arc<std::sync::Mutex<SharedDrainBuf>>);
+
+/// Captures bounded HEAD + TAIL bytes (`head_cap` + remaining tail up to `cap`) into a shared
+/// buffer so even if the drain task times out (e.g., an orphan descendant still holds the pipe FD),
+/// already-captured stdout/stderr bytes are preserved instead of returning empty output.
+fn spawn_drain_capped<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> DrainTaskHandle {
+    let shared = Arc::new(std::sync::Mutex::new(SharedDrainBuf::default()));
+    let shared_bg = Arc::clone(&shared);
+    let handle = tokio::spawn(async move {
+        let head_cap = (cap / 4).min(64 * 1024);
+        let tail_cap = cap.saturating_sub(head_cap);
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut slice = &buf[..n];
+                    let mut guard = shared_bg.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.head.len() < head_cap {
+                        let take = (head_cap - guard.head.len()).min(slice.len());
+                        guard.head.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                    }
+                    if !slice.is_empty() && tail_cap > 0 {
+                        if slice.len() >= tail_cap {
+                            let tail_len = guard.tail.len();
+                            guard.dropped = guard
+                                .dropped
+                                .saturating_add(tail_len + (slice.len() - tail_cap));
+                            guard.tail.clear();
+                            guard.tail.extend(&slice[slice.len() - tail_cap..]);
+                        } else {
+                            let overflow = (guard.tail.len() + slice.len()).saturating_sub(tail_cap);
+                            if overflow > 0 {
+                                guard.tail.drain(..overflow);
+                                guard.dropped = guard.dropped.saturating_add(overflow);
+                            }
+                            guard.tail.extend(slice);
+                        }
+                    } else if !slice.is_empty() {
+                        guard.dropped = guard.dropped.saturating_add(slice.len());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (handle, shared)
+}
+
 async fn finish_drain_bounded(
-    handle: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    handle: Option<DrainTaskHandle>,
     timed_out: bool,
 ) -> (Vec<u8>, bool) {
-    let Some(h) = handle else {
+    let Some((h, shared)) = handle else {
         return (Vec::new(), false);
     };
     let wait_dur = if timed_out {
@@ -697,13 +729,13 @@ async fn finish_drain_bounded(
         Duration::from_secs(5)
     };
     let abort_h = h.abort_handle();
-    match tokio::time::timeout(wait_dur, h).await {
-        Ok(Ok(res)) => res,
-        _ => {
-            abort_h.abort();
-            (Vec::new(), true)
-        }
+    let timed_out_drain = tokio::time::timeout(wait_dur, h).await.is_err();
+    if timed_out_drain {
+        abort_h.abort();
     }
+    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+    let (bytes, truncated) = guard.snapshot();
+    (bytes, truncated || timed_out_drain)
 }
 
 // ============================================================================
@@ -1378,11 +1410,11 @@ async fn exec_sandbox_tool(
             let stdout_h = child
                 .stdout
                 .take()
-                .map(|r| tokio::spawn(drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES)));
+                .map(|r| spawn_drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES));
             let stderr_h = child
                 .stderr
                 .take()
-                .map(|r| tokio::spawn(drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES)));
+                .map(|r| spawn_drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES));
 
             let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
             let (exit_code, timed_out) = match wait_res {
@@ -1583,16 +1615,25 @@ async fn exec_sandbox_tool(
                 let stdout_h = child
                     .stdout
                     .take()
-                    .map(|r| tokio::spawn(drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES)));
+                    .map(|r| spawn_drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES));
                 let stderr_h = child
                     .stderr
                     .take()
-                    .map(|r| tokio::spawn(drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES)));
+                    .map(|r| spawn_drain_capped(r, MAX_SANDBOX_OUTPUT_BYTES));
 
                 let wait_res =
                     tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
                 let (exit_code, timed_out) = match wait_res {
                     Ok(Ok(st)) => {
+                        // Terminate any stray background descendants left in the Seatbelt process
+                        // group before disarming so pipe FDs close promptly and orphans don't leak.
+                        if let Some(pid) = guard.pid {
+                            if pid > 0 && pid <= i32::MAX as u32 {
+                                unsafe {
+                                    let _ = libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                                }
+                            }
+                        }
                         guard.disarm();
                         (st.code().unwrap_or(-1), false)
                     }
@@ -2292,10 +2333,11 @@ impl CdpSession {
                         if let (Some(h), Some(p)) = (parsed.host_str(), parsed.port_or_known_default()) {
                             let clean_h = h.trim_start_matches('[').trim_end_matches(']');
                             if let Ok(ip) = clean_h.parse::<std::net::IpAddr>() {
-                                // Always enforce literal IP / IMDS / DENY CIDR checks even under proxy-pool
-                                if abliterated_security::scope::validate_resolved_ips_against_scope(
+                                // Always enforce literal IP / IMDS / DENY CIDR checks (including path-scoped IP DENY) even under proxy-pool
+                                if abliterated_security::scope::validate_resolved_ips_for_path_against_scope(
                                     &[ip],
                                     Some(p),
+                                    parsed.path(),
                                     &self.scope_rules,
                                 )
                                 .is_err()

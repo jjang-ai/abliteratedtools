@@ -72,6 +72,7 @@ export const TelemetryHubView: React.FC = () => {
     swarmSessions,
     findings,
     scopeRules,
+    mandatoryScopeAttestation,
     sastDiagnostics,
     sastBaselineVersion,
     bumpSastBaselineVersion,
@@ -110,6 +111,7 @@ export const TelemetryHubView: React.FC = () => {
       swarmSessions: s.swarmSessions,
       findings: s.findings,
       scopeRules: s.scopeRules,
+      mandatoryScopeAttestation: s.settings.mandatoryScopeAttestation,
       sastDiagnostics: s.sastDiagnostics,
       sastBaselineVersion: s.sastBaselineVersion,
       bumpSastBaselineVersion: s.bumpSastBaselineVersion,
@@ -329,6 +331,7 @@ export const TelemetryHubView: React.FC = () => {
         sbomInventory,
         ignoreValidation,
         scopeRules,
+        mandatoryScopeAttestation,
       }),
     [
       workspaceRoot,
@@ -339,6 +342,7 @@ export const TelemetryHubView: React.FC = () => {
       sbomInventory,
       ignoreValidation,
       scopeRules,
+      mandatoryScopeAttestation,
     ]
   );
 

@@ -174,8 +174,14 @@ export function computeWorkbenchTelemetry(
     }
   >();
 
+  const parentIdsWithLiveChildren = new Set<string>();
+  for (const t of threads) {
+    if (t.parentThreadId) parentIdsWithLiveChildren.add(t.parentThreadId);
+  }
+
   for (let tIdx = 0; tIdx < threads.length; tIdx++) {
     const thread = threads[tIdx];
+    const deductMirroredSubagent = parentIdsWithLiveChildren.has(thread.id);
     const parsedThreadTs = Date.parse(thread.createdAt);
     const threadBaseTs = Number.isFinite(parsedThreadTs) ? parsedThreadTs : (threads.length - tIdx) * 1000;
     for (let mIdx = 0; mIdx < thread.messages.length; mIdx++) {
@@ -184,10 +190,14 @@ export function computeWorkbenchTelemetry(
       totalTurns += 1;
 
       const finiteTok = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
-      const pTok = finiteTok(msg.promptTokens);
-      const cTok = finiteTok(msg.completionTokens);
-      const cachedTok = Math.min(pTok, finiteTok(msg.cachedTokens));
-      const fallbackTotal = pTok + cTok > 0 ? pTok + cTok : finiteTok(msg.tokensUsed);
+      const subP = deductMirroredSubagent ? finiteTok(msg.subagentPromptTokens) : 0;
+      const subC = deductMirroredSubagent ? finiteTok(msg.subagentCompletionTokens) : 0;
+      const subCached = deductMirroredSubagent ? finiteTok(msg.subagentCachedTokens) : 0;
+      const subTotal = deductMirroredSubagent ? finiteTok(msg.subagentTokensUsed) : 0;
+      const pTok = Math.max(0, finiteTok(msg.promptTokens) - subP);
+      const cTok = Math.max(0, finiteTok(msg.completionTokens) - subC);
+      const cachedTok = Math.min(pTok, Math.max(0, finiteTok(msg.cachedTokens) - subCached));
+      const fallbackTotal = pTok + cTok > 0 ? pTok + cTok : Math.max(0, finiteTok(msg.tokensUsed) - subTotal);
 
       totalPromptTokens += pTok;
       totalCachedTokens += cachedTok;
@@ -376,8 +386,8 @@ export function computeWorkbenchTelemetry(
     total: findings.length,
   };
   for (const f of findings) {
-    if (f.status === "draft") findingsFunnel.draft += 1;
-    else if (f.status === "confirmed") findingsFunnel.confirmed += 1;
+    if (f.status === "draft" || f.status === "triaged") findingsFunnel.draft += 1;
+    else if (f.status === "confirmed" || f.status === "validated") findingsFunnel.confirmed += 1;
     else if (f.status === "reported") findingsFunnel.reported += 1;
     else if (f.status === "patched") findingsFunnel.patched += 1;
   }

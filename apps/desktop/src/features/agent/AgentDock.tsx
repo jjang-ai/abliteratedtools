@@ -7876,7 +7876,7 @@ export const AgentDock: React.FC<{
               aria-expanded={ctxBreakdownOpen}
               aria-controls={ctxBreakdownOpen ? "prompt-context-breakdown" : undefined}
               aria-label={`Context window ${isPreRunEstimate ? "~" : ""}${pctUsed}% used (${ctxHealth.level}). Click to inspect token budget breakdown`}
-              title={`Context: ${isPreRunEstimate ? "~" : ""}${effectiveDisplayTokens.toLocaleString()} / ${activeThread.maxContextTokens.toLocaleString()} tok (${pctUsed}%)${activeThread.lastCompactionNotice ? ` · ${activeThread.lastCompactionNotice}` : ""}${threadTelemetry.turns > 0 ? ` · ${threadTelemetry.turns} turns / ${threadTelemetry.toolCallsCount} tool calls${threadTelemetry.cacheHitPct !== null ? ` · ${threadTelemetry.cacheHitPct}% cache hit` : ""}${threadTelemetry.avgTokPerSec ? ` · ${threadTelemetry.avgTokPerSec} tok/s` : ""}` : ""} — click for breakdown`}
+              title={`Context: ${isPreRunEstimate ? "~" : ""}${effectiveDisplayTokens.toLocaleString()} / ${effectiveMaxContextTokens.toLocaleString()} tok (${pctUsed}%)${activeThread.lastCompactionNotice ? ` · ${activeThread.lastCompactionNotice}` : ""}${threadTelemetry.turns > 0 ? ` · ${threadTelemetry.turns} turns / ${threadTelemetry.toolCallsCount} tool calls${threadTelemetry.cacheHitPct !== null ? ` · ${threadTelemetry.cacheHitPct}% cache hit` : ""}${threadTelemetry.avgTokPerSec ? ` · ${threadTelemetry.avgTokPerSec} tok/s` : ""}` : ""} — click for breakdown`}
               onClick={() => {
                 const next = !ctxBreakdownOpen;
                 closeAllDockPopovers();
@@ -7923,7 +7923,7 @@ export const AgentDock: React.FC<{
                 }}
               >
                 {effectiveDisplayTokens > 0
-                  ? `${isPreRunEstimate ? "~" : ""}${formatTokenCount(effectiveDisplayTokens)}/${formatTokenCount(activeThread.maxContextTokens)} (${pctUsed}%)`
+                  ? `${isPreRunEstimate ? "~" : ""}${formatTokenCount(effectiveDisplayTokens)}/${formatTokenCount(effectiveMaxContextTokens)} (${pctUsed}%)`
                   : `${isPreRunEstimate ? "~" : ""}${pctUsed}% context`}
               </span>
             </button>

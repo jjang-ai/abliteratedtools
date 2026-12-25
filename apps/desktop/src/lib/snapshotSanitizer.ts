@@ -910,6 +910,35 @@ export function sanitizeHydratedSnapshot(
   let swarmSessions = rawSwarms !== undefined ? sanitizeSwarmSessions(rawSwarms) : null;
   if (rawSwarms !== undefined && swarmSessions === null) corruptColumns.push("swarmSessionsJson");
 
+  // Strip dangling `parentThreadId` references and break any multi-node parent cycles (`A -> B -> A`).
+  if (threads) {
+    const allThreadIds = new Set(threads.map((t) => t.id));
+    const cleanedThreads = threads.map((t) => ({
+      ...t,
+      parentThreadId:
+        t.parentThreadId && t.parentThreadId !== t.id && allThreadIds.has(t.parentThreadId)
+          ? t.parentThreadId
+          : undefined,
+    }));
+    const parentMap = new Map<string, string | undefined>(
+      cleanedThreads.map((t) => [t.id, t.parentThreadId])
+    );
+    for (const t of cleanedThreads) {
+      let cur = t.parentThreadId;
+      const seen = new Set<string>([t.id]);
+      while (cur) {
+        if (seen.has(cur)) {
+          t.parentThreadId = undefined;
+          parentMap.set(t.id, undefined);
+          break;
+        }
+        seen.add(cur);
+        cur = parentMap.get(cur);
+      }
+    }
+    threads = cleanedThreads;
+  }
+
   // Cross-referential integrity pass: eliminate orphaned swarms, missing lane threads,
   // dangling thread.swarmId pointers, and multi-node parentId cycles in Intent DAG.
   if (threads && swarmSessions) {

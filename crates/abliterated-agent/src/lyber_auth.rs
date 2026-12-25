@@ -1604,19 +1604,62 @@ pub async fn provision_lyber_from_supabase_token(
                         .await;
                     }
                     Err(e) => {
-                        last_provision_error = Some(format!("Lyber key creation request failed: {e}"));
-                        let _ = call_supabase_lyber_rpc(
-                            &client,
-                            &access_token,
-                            "lyber_unbind_access_key",
-                            &json!({ "p_key_sha256": digest }),
-                        )
-                        .await;
-                        let restore_prev = prev_stored_key.clone().unwrap_or_default();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            set_provider_key("lyber", &restore_prev)
-                        })
-                        .await;
+                        // Ambiguous transport error after POST /v1/account/keys: the server may
+                        // have already created the key slot! Check `/v1/account/keys` before
+                        // unbinding or overwriting the tentatively persisted local secret so a
+                        // 3/3 account slot can never be permanently stranded.
+                        let mut server_has_key = false;
+                        let mut server_key_list_confirmed_absent = false;
+                        if let Ok(check_resp) = client
+                            .get(format!("{LYBER_ACCOUNT_ORIGIN}/v1/account/keys"))
+                            .header("X-Lyber-Account", &account_id)
+                            .bearer_auth(&access_token)
+                            .send()
+                            .await
+                        {
+                            if check_resp.status().is_success() {
+                                if let Ok(check_json) = check_resp.json::<Value>().await {
+                                    if let Some(arr) = check_json.get("data").and_then(Value::as_array) {
+                                        server_has_key = arr.iter().any(|row| {
+                                            row.get("revoked_at").is_none_or(Value::is_null)
+                                                && row.get("hint").and_then(Value::as_str)
+                                                    == Some(hint.as_str())
+                                                && row.get("name").and_then(Value::as_str)
+                                                    == Some("abliterated.tools")
+                                        });
+                                        server_key_list_confirmed_absent = !server_has_key;
+                                    }
+                                }
+                            }
+                        }
+                        if server_has_key {
+                            // Server committed the key before the response dropped — our tentative
+                            // local key is already saved in Keychain/vault and ready to use!
+                            key_ready = true;
+                            provisioned_key_name = Some("abliterated.tools".to_string());
+                        } else if server_key_list_confirmed_absent {
+                            last_provision_error =
+                                Some(format!("Lyber key creation request failed: {e}"));
+                            let _ = call_supabase_lyber_rpc(
+                                &client,
+                                &access_token,
+                                "lyber_unbind_access_key",
+                                &json!({ "p_key_sha256": digest }),
+                            )
+                            .await;
+                            let restore_prev = prev_stored_key.clone().unwrap_or_default();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                set_provider_key("lyber", &restore_prev)
+                            })
+                            .await;
+                        } else {
+                            // Still ambiguous (network down during verification too): keep the
+                            // tentatively persisted secret on disk so the user doesn't lose the
+                            // secret if the server did create it; next login's step 4A will verify.
+                            last_provision_error = Some(format!(
+                                "Lyber key creation response dropped ({e}); tentative key kept locally for retry verification"
+                            ));
+                        }
                     }
                 }
             }

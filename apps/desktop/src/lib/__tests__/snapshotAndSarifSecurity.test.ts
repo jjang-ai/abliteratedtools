@@ -684,3 +684,25 @@ test("sanitizeHydratedSnapshot preserves @peer chips, heals offline models, prun
   assert.equal(nodeB.swarmId, "sw-live");
   assert.ok(!(nodeA.parentId === "n-b" && nodeB.parentId === "n-a"), "DAG cycle must be broken");
 });
+
+test("sanitizeHydratedSnapshot strips dangling parentThreadId and breaks thread parent cycles", () => {
+  const defaultCfg = makeDefaultAgentConfig();
+  const res = sanitizeHydratedSnapshot(
+    {
+      threadsJson: JSON.stringify([
+        { id: "t-dangling", title: "Dangling", parentThreadId: "t-missing", config: defaultCfg, messages: [] },
+        { id: "t-cyc-a", title: "Cycle A", parentThreadId: "t-cyc-b", config: defaultCfg, messages: [] },
+        { id: "t-cyc-b", title: "Cycle B", parentThreadId: "t-cyc-a", config: defaultCfg, messages: [] },
+        { id: "t-self", title: "Self", parentThreadId: "t-self", config: defaultCfg, messages: [] },
+      ]),
+    },
+    { createDefaultConfig: () => makeDefaultAgentConfig() }
+  );
+  const byId = new Map((res.threads ?? []).map((t) => [t.id, t]));
+  assert.equal(byId.get("t-dangling")?.parentThreadId, undefined);
+  assert.equal(byId.get("t-self")?.parentThreadId, undefined);
+  assert.ok(
+    !(byId.get("t-cyc-a")?.parentThreadId === "t-cyc-b" && byId.get("t-cyc-b")?.parentThreadId === "t-cyc-a"),
+    "parentThreadId cycle must be broken"
+  );
+});

@@ -1727,14 +1727,17 @@ export const SettingsPage: React.FC = () => {
     }
   }, [section, labProvider]);
 
+  const prevLabProviderRef = useRef<ProviderId>(labProvider);
   useEffect(() => {
+    const providerChanged = prevLabProviderRef.current !== labProvider;
+    prevLabProviderRef.current = labProvider;
     const discovered = (remoteModelsByProvider[labProvider] ?? []).filter((m) => m.ready);
     if (discovered.length === 0) {
-      if (labModel !== "") setLabModel("");
+      if (providerChanged && labModel !== "") setLabModel("");
       return;
     }
     const current = discovered.find((m) => m.id === labModel);
-    if (!current) {
+    if (!current && (providerChanged || !labModel.trim())) {
       const preferred = discovered[0];
       const labPreset = PROVIDER_PRESETS.find((p) => p.id === labProvider);
       setLabModel(preferred.id);
@@ -5920,10 +5923,14 @@ export const SettingsPage: React.FC = () => {
                         value: "none",
                         label: "Off — Direct Host Shell (Default)",
                       },
-                      {
-                        value: "macos-sandbox-exec",
-                        label: `macOS Seatbelt for sandbox_exec (${sandboxBrowserStatus?.seatbeltAvailable ? "Ready" : "macOS only"})`,
-                      },
+                      ...(isMacPlatform() || settings.sandboxMode === "macos-sandbox-exec"
+                        ? [
+                            {
+                              value: "macos-sandbox-exec" as const,
+                              label: `macOS Seatbelt for sandbox_exec (${sandboxBrowserStatus?.seatbeltAvailable ? "Ready" : "macOS only"})`,
+                            },
+                          ]
+                        : []),
                       {
                         value: "container",
                         label: `OCI Container for sandbox_exec (${

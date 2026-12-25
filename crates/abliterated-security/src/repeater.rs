@@ -2,12 +2,15 @@
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
 use crate::proxy::{
-    build_upstream_tls_connector, connect_tcp_via_optional_pool_with_label, get_or_build_pinned_client,
+    build_upstream_tls_connector, connect_tcp_via_optional_pool_with_options,
+    get_or_build_pinned_client,
 };
 use crate::proxy_pool::{
     global_proxy_pool, is_forbidden_proxy_ip, is_loopback_url, sanitize_proxy_error, SelectedProxy,
 };
-use crate::scope::{evaluate_scope_with_policy, validate_resolved_ips_against_scope, ScopeRule};
+use crate::scope::{
+    evaluate_scope_with_policy, validate_resolved_ips_for_path_against_scope, ScopeRule,
+};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -728,12 +731,21 @@ pub async fn send_repeater_request_with_pool(
         }
     };
 
+    let raw_target_for_scope = extract_raw_request_target(trimmed_url).ok();
+    let scope_check_path = raw_target_for_scope
+        .as_deref()
+        .map(|t| t.split_once('?').map(|(p, _)| p).unwrap_or(t))
+        .unwrap_or_else(|| parsed_url.path());
+
     // Always validate literal target IPs against RoE DENY CIDR & IMDS SSRF rules (both direct & proxied!)
     if req.enforce_scope {
         if let Ok(ip) = clean_target_host.parse::<IpAddr>() {
-            if let Err(deny_reason) =
-                validate_resolved_ips_against_scope(&[ip], Some(target_port), &req.scope_rules)
-            {
+            if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
+                &[ip],
+                Some(target_port),
+                scope_check_path,
+                &req.scope_rules,
+            ) {
                 return err_resp(
                     true,
                     deny_reason,
@@ -814,9 +826,10 @@ pub async fn send_repeater_request_with_pool(
                 {
                     let ips: Vec<IpAddr> = addrs.map(|s| s.ip()).collect();
                     if !ips.is_empty() {
-                        if let Err(deny_reason) = validate_resolved_ips_against_scope(
+                        if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
                             &ips,
                             Some(target_port),
+                            scope_check_path,
                             &req.scope_rules,
                         ) {
                             return err_resp(
@@ -958,9 +971,12 @@ pub async fn send_repeater_request_with_pool(
                     );
                 }
                 let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
-                if let Err(deny_reason) =
-                    validate_resolved_ips_against_scope(&ips, Some(target_port), &req.scope_rules)
-                {
+                if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
+                    &ips,
+                    Some(target_port),
+                    scope_check_path,
+                    &req.scope_rules,
+                ) {
                     return err_resp(
                         true,
                         deny_reason,
@@ -1356,6 +1372,7 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
     let mut truncated = false;
+    let mut mid_stream_err: Option<String> = None;
     let cap = MAX_REPEATER_RESP_BYTES + 65_536;
     loop {
         let now = tokio::time::Instant::now();
@@ -1363,6 +1380,7 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
             if raw_buf.is_empty() {
                 return Err("Raw-wire HTTP response timed out".to_string());
             }
+            mid_stream_err = Some("Raw-wire HTTP response timed out mid-stream".to_string());
             break;
         }
         let rem = deadline.saturating_duration_since(now);
@@ -1402,18 +1420,23 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
                 if raw_buf.is_empty() {
                     return Err(format!("Raw-wire HTTP read error: {e}"));
                 }
+                mid_stream_err = Some(format!("Raw-wire HTTP read error mid-stream: {e}"));
                 break;
             }
             Err(_) => {
                 if raw_buf.is_empty() {
                     return Err("Raw-wire HTTP response timed out".to_string());
                 }
+                mid_stream_err = Some("Raw-wire HTTP response timed out mid-stream".to_string());
                 break;
             }
         }
     }
 
     let Some((block_start, hdr_end, _, _, parsed_cl)) = find_final_raw_header_block(&raw_buf) else {
+        if let Some(err) = mid_stream_err {
+            return Err(err);
+        }
         return Err("Malformed raw-wire HTTP response (missing CRLF header terminator)".to_string());
     };
     let head = String::from_utf8_lossy(&raw_buf[block_start..hdr_end]);
@@ -1442,8 +1465,9 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
             if ordered_headers.len() < 128 {
                 ordered_headers.push((key.clone(), val.clone()));
             }
+            let lower_key = key.to_ascii_lowercase();
             headers
-                .entry(key.clone())
+                .entry(lower_key)
                 .and_modify(|existing| {
                     let sep = if key.eq_ignore_ascii_case("set-cookie") {
                         "\n"
@@ -1457,6 +1481,22 @@ async fn run_raw_wire_io<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     let raw_body_slice = &raw_buf[hdr_end + 4..];
+    let no_body_response = is_head || (100..=199).contains(&status) || status == 204 || status == 304;
+    if let Some(err) = mid_stream_err {
+        if !no_body_response && !truncated {
+            let body_complete = if is_chunked {
+                has_complete_chunked_body(raw_body_slice)
+            } else if let Some(cl) = parsed_cl {
+                raw_body_slice.len() >= cl
+            } else {
+                // Without Content-Length or chunked framing, clean TCP EOF is required.
+                false
+            };
+            if !body_complete {
+                return Err(err);
+            }
+        }
+    }
     let body_slice = if !is_chunked {
         if let Some(cl) = parsed_cl {
             &raw_body_slice[..raw_body_slice.len().min(cl)]
@@ -1582,12 +1622,18 @@ async fn send_raw_wire_http1(
         Vec::new()
     };
 
+    let raw_target_path = raw_target
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(&raw_target);
     let mut used_via_proxy: Option<String> = None;
     let io_res = if use_proxy_pool {
-        match connect_tcp_via_optional_pool_with_label(
+        match connect_tcp_via_optional_pool_with_options(
             &authority,
             0,
             &scope_rules_for_connect,
+            req.enforce_scope,
+            raw_target_path,
             req.insecure_tls,
         )
         .await
@@ -1655,9 +1701,12 @@ async fn send_raw_wire_http1(
         }
         if req.enforce_scope {
             let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-            if let Err(deny_reason) =
-                validate_resolved_ips_against_scope(&ips, Some(target_port), &req.scope_rules)
-            {
+            if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
+                &ips,
+                Some(target_port),
+                raw_target_path,
+                &req.scope_rules,
+            ) {
                 return err_resp(
                     true,
                     deny_reason,
@@ -1764,7 +1813,18 @@ async fn send_raw_wire_http1(
                 via_proxy: used_via_proxy,
             }
         }
-        Err(e) => err_resp(false, scope_reason, e),
+        Err(e) => {
+            let is_scope_block = req.enforce_scope
+                && (e.contains("RoE")
+                    || e.contains("SSRF")
+                    || e.contains("metadata")
+                    || e.contains("DENY"));
+            err_resp(
+                is_scope_block,
+                if is_scope_block { e.clone() } else { scope_reason },
+                e,
+            )
+        }
     }
 }
 

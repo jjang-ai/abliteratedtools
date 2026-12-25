@@ -401,6 +401,8 @@ impl<'a> EmitCtx<'a> {
     fn rule_enabled(&self, rule: &ManifestRuleMeta) -> bool {
         severity_rank(rule.severity) >= self.min_rank
             && !is_suppressed_by_ignore(self.ignore_rules, rule.rule_id, self.relative)
+            && (rule.cwe.is_empty()
+                || !is_suppressed_by_ignore(self.ignore_rules, rule.cwe, self.relative))
     }
 
     fn emit(
@@ -423,9 +425,15 @@ impl<'a> EmitCtx<'a> {
             .checked_sub(2)
             .and_then(|idx| self.lines.get(idx).copied())
             .unwrap_or("");
-        if (raw_line.len() <= MAX_LINE_BYTES && is_suppressed_inline(raw_line, rule.rule_id))
-            || (prev_line.len() <= MAX_LINE_BYTES && is_suppressed_inline(prev_line, rule.rule_id))
-        {
+        let prev_is_standalone = crate::sast::is_standalone_comment_line(prev_line);
+        let suppressed_raw = raw_line.len() <= MAX_LINE_BYTES
+            && (is_suppressed_inline(raw_line, rule.rule_id)
+                || (!rule.cwe.is_empty() && is_suppressed_inline(raw_line, rule.cwe)));
+        let suppressed_prev = prev_is_standalone
+            && prev_line.len() <= MAX_LINE_BYTES
+            && (is_suppressed_inline(prev_line, rule.rule_id)
+                || (!rule.cwe.is_empty() && is_suppressed_inline(prev_line, rule.cwe)));
+        if suppressed_raw || suppressed_prev {
             return;
         }
         if !self.seen.insert((rule.rule_id, line_num)) {

@@ -285,3 +285,22 @@ test("distinguishes uninspected .abliteratedignore and sanitizes mutated snapsho
   assert.ok(parsed.checks.every((c: { penalty: number }) => c.penalty === 0));
 });
 
+test("reports WARN when mandatoryScopeAttestation is off with zero allow rules", () => {
+  const openReport = evaluateWorkspacePosture({
+    workspaceName: "open-lab",
+    engagementName: "Lab Test",
+    sastDiagnostics: [],
+    sastBaseline: null,
+    findings: [],
+    sbomInventory: makeSbom(),
+    ignoreValidation: null,
+    scopeRules: [],
+    mandatoryScopeAttestation: false,
+  });
+  const scopeCheck = openReport.checks.find((c) => c.id === "scope");
+  assert.equal(scopeCheck?.status, "warn");
+  assert.equal(scopeCheck?.summary, "Open (attestation off)");
+  assert.equal(openReport.status, "warn");
+  assert.ok(openReport.score < 100);
+});
+

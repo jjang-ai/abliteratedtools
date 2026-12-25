@@ -10,6 +10,7 @@ import {
   MAX_ABLITERATED_IGNORE_BYTES,
   buildExecutiveReportFindings,
   computeCweBreakdown,
+  matchesAbliteratedIgnore,
   parseAbliteratedIgnore,
   renderExecutiveAuditFallbackMarkdown,
 } from "@/lib/policyAndReports";
@@ -175,4 +176,13 @@ test("buildExecutiveReportFindings and fallback Markdown honor baseline delta an
   assert.ok(md.includes("- **Workspace:** `demo'app ws`"));
   assert.ok(md.includes("IDOR 'backtick' ## Fake Section"));
   assert.ok(!md.includes("\n## Fake Section"));
+});
+
+test("matchesAbliteratedIgnore treats leading **/ as zero or more directories", () => {
+  const ignore = "SEC-001:**/secret.ts\n**/fixtures/*.json\n";
+  assert.equal(matchesAbliteratedIgnore(ignore, "secret.ts", "SEC-001"), true);
+  assert.equal(matchesAbliteratedIgnore(ignore, "src/deep/secret.ts", "SEC-001"), true);
+  assert.equal(matchesAbliteratedIgnore(ignore, "secret.ts", "SEC-002"), false);
+  assert.equal(matchesAbliteratedIgnore(ignore, "fixtures/a.json", "SEC-008"), true);
+  assert.equal(matchesAbliteratedIgnore(ignore, "packages/web/fixtures/a.json", "SEC-008"), true);
 });

@@ -309,3 +309,115 @@ test("computeWorkbenchTelemetry aggregates per-model benchmarks and sortModelTel
   assert.equal(snap.modelBreakdown.length, 3);
   assert.equal("latestThreadId" in snap.modelBreakdown[0], false);
 });
+
+test("computeWorkbenchTelemetry deduplicates mirrored subagent tokens and maps triaged/validated findings", () => {
+  const baseConfig = {
+    orchestrationMode: "direct" as const,
+    engine: "native-api" as const,
+    provider: "lyber" as const,
+    wireFormat: "openai-chat" as const,
+    modelId: "model-x",
+    customModelOverride: "",
+    reasoningEffort: "medium" as const,
+    thinkingTokenBudget: null,
+    persona: "code-auditor" as const,
+    policy: "auto-in-scope" as const,
+    temperature: 0.2,
+    topP: 0.95,
+    topK: null,
+    maxTokens: 2048,
+    toolChoice: "auto" as const,
+    responseFormat: "omit" as const,
+    includeStreamUsage: true,
+    sendStoreFalse: false,
+    preserveReasoningInHistory: true,
+    maxCostMicroUsdc: null,
+    chatTemplateKwargsJson: "",
+    zdrEnabled: false,
+    scrubWorkerEnv: true,
+    quarantineTargetData: true,
+    showReasoningTrace: true,
+    autoCompactEnabled: true,
+    autoCompactThresholdPct: 85,
+    maxToolRounds: 12,
+    enabledTools: {
+      filesystem: true,
+      git: true,
+      terminal: true,
+      httpWorkbench: true,
+      scanners: true,
+      engagementDb: true,
+    },
+    activeMcpServers: [],
+  };
+
+  const parentThread: AgentThread = {
+    id: "t-parent",
+    title: "Parent",
+    createdAt: "2026-12-15T10:00:00Z",
+    contextTokens: 0,
+    maxContextTokens: 128_000,
+    config: baseConfig,
+    messages: [
+      {
+        id: "m-p1",
+        role: "assistant",
+        content: "delegated",
+        timestamp: "2026-12-15T10:01:00Z",
+        providerUsed: "lyber",
+        modelUsed: "model-x",
+        promptTokens: 1500, // 1000 own + 500 mirrored from child
+        cachedTokens: 300,  // 200 own + 100 mirrored from child
+        completionTokens: 250, // 200 own + 50 mirrored from child
+        subagentPromptTokens: 500,
+        subagentCachedTokens: 100,
+        subagentCompletionTokens: 50,
+        subagentTokensUsed: 550,
+      },
+    ],
+  };
+  const childThread: AgentThread = {
+    id: "t-child",
+    parentThreadId: "t-parent",
+    title: "Subagent",
+    createdAt: "2026-12-15T10:00:30Z",
+    contextTokens: 0,
+    maxContextTokens: 128_000,
+    config: baseConfig,
+    messages: [
+      {
+        id: "m-c1",
+        role: "assistant",
+        content: "child result",
+        timestamp: "2026-12-15T10:00:50Z",
+        providerUsed: "lyber",
+        modelUsed: "model-x",
+        promptTokens: 500,
+        cachedTokens: 100,
+        completionTokens: 50,
+      },
+    ],
+  };
+
+  // With child thread present, mirrored subagent tokens on parent are NOT double-counted
+  const deduped = computeWorkbenchTelemetry(
+    [parentThread, childThread],
+    [],
+    [
+      { id: "f1", title: "A", severity: "high", cvss: 7.5, status: "triaged", description: "", sourceSinkTrace: [], poc: "", remediation: "" },
+      { id: "f2", title: "B", severity: "critical", cvss: 9.1, status: "validated", description: "", sourceSinkTrace: [], poc: "", remediation: "" },
+    ],
+    {}
+  );
+  assert.equal(deduped.totalPromptTokens, 1500);
+  assert.equal(deduped.totalCachedTokens, 300);
+  assert.equal(deduped.totalCompletionTokens, 250);
+  assert.equal(deduped.totalTokens, 1750);
+  assert.deepEqual(deduped.findingsFunnel, { draft: 1, confirmed: 1, reported: 0, patched: 0, total: 2 });
+
+  // When child thread was deleted/pruned, parent retains the full billed total (no undercounting)
+  const pruned = computeWorkbenchTelemetry([parentThread], [], [], {});
+  assert.equal(pruned.totalPromptTokens, 1500);
+  assert.equal(pruned.totalCompletionTokens, 250);
+  assert.equal(pruned.totalTokens, 1750);
+});

@@ -119,7 +119,7 @@ pub fn push_web3_tool_definitions(
                         "init_code_hash": { "type": "string", "description": "32-byte 0x initcode hash for create2" },
                         "init_code": { "type": "string", "description": "Raw 0x initcode bytecode for create2 (auto-hashed)" },
                         "signature": { "type": "string", "description": "ABI signature for encode_calldata (e.g. transfer(address,uint256))" },
-                        "args": { "type": "array", "items": {}, "description": "Arguments array for encode_calldata" },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments array for encode_calldata (scalars as strings or JSON-encoded array/tuple strings)" },
                         "program_id": { "type": "string", "description": "Base58 or 0x 32-byte Solana program ID for solana_pda" },
                         "seeds": { "type": "array", "items": { "type": "string" }, "description": "PDA seeds (prefix 'hex:0x...', 'pubkey:<b58>', 'u64:<n>', 'u32:<n>', 'u8:<n>', or plain UTF-8)" }
                     },
@@ -144,7 +144,7 @@ pub fn push_web3_tool_definitions(
                     "properties": {
                         "rpc_url": { "type": "string" },
                         "method": { "type": "string" },
-                        "params": { "description": "JSON array (or JSON-encoded array string) of RPC params" },
+                        "params": { "type": "string", "description": "JSON-encoded array of RPC params (e.g. '[\"0x...\",\"latest\"]')" },
                         "batch": {
                             "type": "array",
                             "description": "Optional batch array of {method, params} objects (max 16)",
@@ -152,7 +152,7 @@ pub fn push_web3_tool_definitions(
                                 "type": "object",
                                 "properties": {
                                     "method": { "type": "string" },
-                                    "params": {}
+                                    "params": { "type": "string", "description": "JSON-encoded array of RPC params" }
                                 },
                                 "required": ["method"]
                             }
@@ -2490,6 +2490,59 @@ fn canonicalize_abi_type(raw: &str) -> String {
     t.to_string()
 }
 
+fn canonicalize_abi_param_decl(raw: &str, depth: u8) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || depth >= 8 {
+        return trimmed.to_string();
+    }
+    // Tuple parameter: `(address tokenIn, uint amountIn, (uint x, byte y) inner)[] calldata params`
+    if trimmed.starts_with('(') {
+        let mut paren_depth: i32 = 0;
+        let mut close_idx = None;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(close) = close_idx {
+            let tuple_inner = &trimmed[1..close];
+            let tail = trimmed[close + 1..].trim();
+            // Keep any trailing array dimensions like `[]` or `[2][3]` while stripping param name/location keywords
+            let dims: String = tail
+                .split_whitespace()
+                .next()
+                .filter(|tok| tok.starts_with('['))
+                .unwrap_or("")
+                .to_string();
+            let fields = if tuple_inner.trim().is_empty() {
+                Vec::new()
+            } else if let Ok(parts) = split_abi_types(tuple_inner) {
+                parts
+                    .into_iter()
+                    .map(|p| canonicalize_abi_param_decl(&p, depth + 1))
+                    .collect()
+            } else {
+                vec![tuple_inner.trim().to_string()]
+            };
+            return format!("({}){dims}", fields.join(","));
+        }
+    }
+    let tok = trimmed
+        .split_whitespace()
+        .find(|w| !matches!(*w, "memory" | "calldata" | "storage" | "indexed" | "payable"))
+        .unwrap_or("")
+        .trim();
+    canonicalize_abi_type(tok)
+}
+
 fn canonicalize_evm_signature(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some(open) = trimmed.find('(') else {
@@ -2506,17 +2559,16 @@ fn canonicalize_evm_signature(raw: &str) -> String {
     if inner.is_empty() {
         return format!("{name}()");
     }
-    let parts: Vec<String> = inner
-        .split(',')
-        .map(|p| {
-            let tok = p
-                .split_whitespace()
-                .find(|w| !matches!(*w, "memory" | "calldata" | "storage" | "indexed" | "payable"))
-                .unwrap_or("")
-                .trim();
-            canonicalize_abi_type(tok)
-        })
-        .collect();
+    let parts: Vec<String> = match split_abi_types(inner) {
+        Ok(items) => items
+            .into_iter()
+            .map(|p| canonicalize_abi_param_decl(&p, 0))
+            .collect(),
+        Err(_) => inner
+            .split(',')
+            .map(|p| canonicalize_abi_param_decl(p, 0))
+            .collect(),
+    };
     format!("{name}({})", parts.join(","))
 }
 
@@ -2633,46 +2685,53 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
     if bytes.len() < 4 {
         return Ok(format!("Short payload ({} bytes): 0x{}", bytes.len(), hex::encode(&bytes)));
     }
-    let sel: [u8; 4] = bytes[..4].try_into().unwrap();
-    let sel_hex = format!("0x{}", hex::encode(sel));
-    let candidates = resolve_evm_4byte_selector(sel, ws_root);
     let mut lines = Vec::new();
-    lines.push(format!(
-        "Selector: {sel_hex} ({})",
-        if candidates.is_empty() {
-            "unresolved custom selector".to_string()
-        } else {
-            candidates.join(" | ")
-        }
-    ));
+    let body: &[u8] = if bytes.len() >= 32 && bytes.len() % 32 == 0 {
+        // Exact multiple of 32 bytes (e.g., eth_call return data, storage slot, ABI-encoded words) has no 4-byte selector.
+        lines.push(format!("Raw ABI words ({} × 32-byte words):", bytes.len() / 32));
+        &bytes[..]
+    } else {
+        let sel: [u8; 4] = bytes[..4].try_into().unwrap();
+        let sel_hex = format!("0x{}", hex::encode(sel));
+        let candidates = resolve_evm_4byte_selector(sel, ws_root);
+        lines.push(format!(
+            "Selector: {sel_hex} ({})",
+            if candidates.is_empty() {
+                "unresolved custom selector".to_string()
+            } else {
+                candidates.join(" | ")
+            }
+        ));
 
-    let body = &bytes[4..];
-    if sel == [0x08, 0xc3, 0x79, 0xa0] && body.len() >= 64 {
-        let off_word = &body[..32];
-        if off_word[..24].iter().all(|&b| b == 0) {
-            let offset = u64::from_be_bytes(off_word[24..32].try_into().unwrap()) as usize;
-            if let Some(len_end) = offset.checked_add(32).filter(|&e| e <= body.len()) {
-                let len_word = &body[offset..len_end];
-                if len_word[..24].iter().all(|&b| b == 0) {
-                    let str_len = u64::from_be_bytes(len_word[24..32].try_into().unwrap()) as usize;
-                    if let Some(data_end) = len_end
-                        .checked_add(str_len)
-                        .filter(|&e| e <= body.len() && str_len <= 16_384)
-                    {
-                        let msg = String::from_utf8_lossy(&body[len_end..data_end]);
-                        lines.push(format!("Decoded Error(string): \"{msg}\""));
+        let payload = &bytes[4..];
+        if sel == [0x08, 0xc3, 0x79, 0xa0] && payload.len() >= 64 {
+            let off_word = &payload[..32];
+            if off_word[..24].iter().all(|&b| b == 0) {
+                let offset = u64::from_be_bytes(off_word[24..32].try_into().unwrap()) as usize;
+                if let Some(len_end) = offset.checked_add(32).filter(|&e| e <= payload.len()) {
+                    let len_word = &payload[offset..len_end];
+                    if len_word[..24].iter().all(|&b| b == 0) {
+                        let str_len = u64::from_be_bytes(len_word[24..32].try_into().unwrap()) as usize;
+                        if let Some(data_end) = len_end
+                            .checked_add(str_len)
+                            .filter(|&e| e <= payload.len() && str_len <= 16_384)
+                        {
+                            let msg = String::from_utf8_lossy(&payload[len_end..data_end]);
+                            lines.push(format!("Decoded Error(string): \"{msg}\""));
+                        }
                     }
                 }
             }
         }
-    }
-    if sel == [0x4e, 0x48, 0x7b, 0x71] && body.len() >= 32 {
-        let code = u128::from_be_bytes(body[16..32].try_into().unwrap());
-        lines.push(format!(
-            "Decoded Panic(uint256): 0x{code:02x} — {}",
-            solidity_panic_description(code)
-        ));
-    }
+        if sel == [0x4e, 0x48, 0x7b, 0x71] && payload.len() >= 32 {
+            let code = u128::from_be_bytes(payload[16..32].try_into().unwrap());
+            lines.push(format!(
+                "Decoded Panic(uint256): 0x{code:02x} — {}",
+                solidity_panic_description(code)
+            ));
+        }
+        payload
+    };
 
     for (idx, word) in body.chunks(32).take(24).enumerate() {
         let hex_w = hex::encode(word);
@@ -2685,7 +2744,7 @@ pub fn decode_evm_hex_payload(raw_hex: &str, ws_root: Option<&Path>) -> Result<S
                 let chk = to_eip55_checksum(&raw_a).unwrap_or(raw_a);
                 notes.push(format!("addr?={chk}"));
             }
-            if (word[0] & 0x80) != 0 && word[..16].iter().all(|&b| b == 0xff) {
+            if (word[0] & 0x80) != 0 && word[..16].iter().all(|&b| b == 0xff) && (word[16] & 0x80) != 0 {
                 let v = i128::from_be_bytes(word[16..32].try_into().unwrap());
                 notes.push(format!("int={v}"));
             } else {
@@ -2861,9 +2920,20 @@ fn encode_abi_value_recursive(ty: &str, val: &Value, depth: u8) -> Result<(Vec<u
         if canon.ends_with(']') {
             let len_str = &canon[open_br + 1..canon.len() - 1];
             let elem_ty = canon[..open_br].to_string();
-            let arr = val
-                .as_array()
-                .ok_or_else(|| format!("{canon} argument must be a JSON array"))?;
+            let parsed_arr: Vec<Value>;
+            let arr: &[Value] = if let Some(a) = val.as_array() {
+                a
+            } else if let Some(s) = val.as_str() {
+                match serde_json::from_str::<Value>(s.trim()) {
+                    Ok(Value::Array(a)) => {
+                        parsed_arr = a;
+                        &parsed_arr
+                    }
+                    _ => return Err(format!("{canon} argument must be a JSON array")),
+                }
+            } else {
+                return Err(format!("{canon} argument must be a JSON array"));
+            };
             if arr.len() > 256 {
                 return Err(format!("{canon} exceeds 256-element ABI encoding safety limit"));
             }
@@ -2894,9 +2964,26 @@ fn encode_abi_value_recursive(ty: &str, val: &Value, depth: u8) -> Result<(Vec<u
     // Tuples: `(T1,T2,...)`
     if canon.starts_with('(') && canon.ends_with(')') {
         let field_types = split_abi_types(&canon[1..canon.len() - 1])?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| format!("Tuple '{canon}' argument must be a JSON array of field values"))?;
+        let parsed_arr: Vec<Value>;
+        let arr: &[Value] = if let Some(a) = val.as_array() {
+            a
+        } else if let Some(s) = val.as_str() {
+            match serde_json::from_str::<Value>(s.trim()) {
+                Ok(Value::Array(a)) => {
+                    parsed_arr = a;
+                    &parsed_arr
+                }
+                _ => {
+                    return Err(format!(
+                        "Tuple '{canon}' argument must be a JSON array of field values"
+                    ))
+                }
+            }
+        } else {
+            return Err(format!(
+                "Tuple '{canon}' argument must be a JSON array of field values"
+            ));
+        };
         let is_dyn = is_abi_type_dynamic(&canon, depth + 1)?;
         let body = encode_abi_sequence(&field_types, arr, depth + 1)?;
         return Ok((body, is_dyn));
@@ -4833,5 +4920,38 @@ mod tests {
         assert!(kani.output.contains("(notional * 500).div_ceil(10_000)"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn canonicalizes_nested_tuples_parses_json_tuple_args_and_guards_int256_decode() {
+        // Recursive tuple signature canonicalization strips inner field names & expands uint -> uint256
+        let cd_named = encode_evm_calldata(
+            "exactInputSingle((address tokenIn, uint amountIn, (uint24 fee, address recipient) meta))",
+            &[json!(r#"["0x000000000000000000000000000000000000dEaD", "1000", ["3000", "0x000000000000000000000000000000000000bEEF"]]"#)],
+        )
+        .unwrap();
+        let cd_canon = encode_evm_calldata(
+            "exactInputSingle((address,uint256,(uint24,address)))",
+            &[json!([
+                "0x000000000000000000000000000000000000dEaD",
+                "1000",
+                ["3000", "0x000000000000000000000000000000000000bEEF"]
+            ])],
+        )
+        .unwrap();
+        assert_eq!(cd_named, cd_canon);
+
+        // Negative int256 whose low 16 bytes do NOT have MSB set (`word[16] & 0x80 == 0`) must NOT
+        // be printed as a positive `int=...` value!
+        let neg_non_i128 = "0xffffffffffffffffffffffffffffffff00000000000000000000000000000001";
+        let decoded = decode_evm_hex_payload(neg_non_i128, None).unwrap();
+        assert!(
+            !decoded.contains("int=1"),
+            "negative int256 with high-128 all 0xff and low-128=1 must never decode as int=1: {decoded}"
+        );
+        // Genuine -1 (all 0xff) still decodes as int=-1
+        let neg_one = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let decoded_neg_one = decode_evm_hex_payload(neg_one, None).unwrap();
+        assert!(decoded_neg_one.contains("int=-1"), "expected int=-1 in {decoded_neg_one}");
     }
 }

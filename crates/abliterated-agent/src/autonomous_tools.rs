@@ -650,14 +650,23 @@ pub fn enqueue_peer_envelope_for_thread(target_thread_id: &str, envelope: PeerMe
     {
         return;
     }
-    let inbox = bus.inboxes.entry(tid.to_string()).or_default();
-    if inbox.iter().any(|existing| existing.id == envelope.id) {
-        return;
+    let evicted = {
+        let inbox = bus.inboxes.entry(tid.to_string()).or_default();
+        if inbox.iter().any(|existing| existing.id == envelope.id) {
+            return;
+        }
+        let did_evict = if inbox.len() >= 32 {
+            inbox.remove(0);
+            true
+        } else {
+            false
+        };
+        inbox.push(envelope);
+        did_evict
+    };
+    if evicted {
+        *bus.dropped_inbox_counts.entry(tid.to_string()).or_insert(0) += 1;
     }
-    if inbox.len() >= 32 {
-        inbox.remove(0);
-    }
-    inbox.push(envelope);
 }
 
 /// Drains any undelivered inbox envelopes at turn exit (final round, error, or cancel) WITHOUT
@@ -1198,8 +1207,8 @@ pub fn requeue_peer_inbox_envelopes(
     {
         let q = bus.inboxes.entry(tid.to_string()).or_default();
         envelopes.append(q);
-        if envelopes.len() > 16 {
-            overflow = envelopes.len() - 16;
+        if envelopes.len() > 32 {
+            overflow = envelopes.len() - 32;
             envelopes.drain(..overflow);
         }
         *q = envelopes;
@@ -2264,7 +2273,9 @@ pub async fn execute_autonomous_tool(
             quarantine_target_data,
             started,
         )),
-        "bg_process_write_stdin" => Some(exec_bg_process_write_stdin(args, workspace_root, thread_id, started)),
+        "bg_process_write_stdin" => {
+            Some(exec_bg_process_write_stdin(args, workspace_root, thread_id, started).await)
+        }
         "bg_process_stop" => Some(exec_bg_process_stop(args, workspace_root, thread_id, started).await),
         "audit_surface_radar" => {
             Some(exec_audit_surface_radar(args, workspace_root, thread_id, quarantine_target_data, started).await)
@@ -4210,7 +4221,7 @@ fn exec_bg_process_logs(
     }
 }
 
-fn exec_bg_process_write_stdin(
+async fn exec_bg_process_write_stdin(
     args: &Value,
     workspace_root: &str,
     thread_id: &str,
@@ -4229,7 +4240,13 @@ fn exec_bg_process_write_stdin(
     if let Err(reason) = bg_process_within_workspace(&info.cwd, workspace_root) {
         return blocked_with_scope("local", reason, started);
     }
-    match mgr.write_stdin(id, input) {
+    let id_owned = id.to_string();
+    let input_owned = input.to_string();
+    let write_res = tokio::task::spawn_blocking(move || mgr.write_stdin(&id_owned, &input_owned))
+        .await
+        .map_err(|e| format!("bg_process_write_stdin task failed: {e}"))
+        .and_then(|r| r);
+    match write_res {
         Ok(()) => {
             push_pending_ui_event(
                 thread_id,
@@ -4273,7 +4290,12 @@ async fn exec_bg_process_stop(
     if let Err(reason) = bg_process_within_workspace(&info.cwd, workspace_root) {
         return blocked_with_scope("local", reason, started);
     }
-    match mgr.stop(&id, force) {
+    let id_for_stop = id.clone();
+    let stop_res = tokio::task::spawn_blocking(move || mgr.stop(&id_for_stop, force))
+        .await
+        .map_err(|e| format!("bg_process_stop task failed: {e}"))
+        .and_then(|r| r);
+    match stop_res {
         Ok(stopped) => {
             push_pending_ui_event(
                 thread_id,
@@ -4303,6 +4325,8 @@ struct PersistedDagNode {
     label: String,
     role: String,
     status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     detail: String,
     x: i32,
     y: i32,
@@ -4322,6 +4346,12 @@ struct PersistedDagNode {
     evidence_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swarm_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lane_id: Option<String>,
     updated_at: String,
 }
 
@@ -4493,6 +4523,7 @@ fn persist_dag_node(
                 node.role.clone()
             },
             status: node.status.clone(),
+            model: node.model.clone().or_else(|| existing.model.clone()),
             detail: if node.detail.trim().is_empty() {
                 existing.detail.clone()
             } else {
@@ -4511,6 +4542,12 @@ fn persist_dag_node(
                 .linked_thread_id
                 .clone()
                 .or_else(|| existing.linked_thread_id.clone()),
+            linked_finding_id: node
+                .linked_finding_id
+                .clone()
+                .or_else(|| existing.linked_finding_id.clone()),
+            swarm_id: node.swarm_id.clone().or_else(|| existing.swarm_id.clone()),
+            lane_id: node.lane_id.clone().or_else(|| existing.lane_id.clone()),
             updated_at: node.updated_at.clone(),
         };
         *existing = merged.clone();
@@ -4560,6 +4597,7 @@ pub(crate) fn record_discovered_asset(
         label: norm_label,
         role: "asset".to_string(),
         status: "completed".to_string(),
+        model: None,
         detail: safe_truncate_prefix(detail.trim(), 220),
         x: 44 + (hash_slot % 2) * 230,
         y: 64 + ((hash_slot / 2) % 8) * 96,
@@ -4576,6 +4614,9 @@ pub(crate) fn record_discovered_asset(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| safe_truncate_prefix(s, 96)),
+        linked_finding_id: None,
+        swarm_id: None,
+        lane_id: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
     let path = workspace_dag_file_path(workspace_root)?;
@@ -4604,6 +4645,7 @@ pub(crate) fn record_discovered_asset(
                 },
                 role: node.role.clone(),
                 status: node.status.clone(),
+                model: node.model.clone().or_else(|| existing.model.clone()),
                 detail: if node.detail.trim().is_empty() {
                     existing.detail.clone()
                 } else {
@@ -4622,6 +4664,12 @@ pub(crate) fn record_discovered_asset(
                     .linked_thread_id
                     .clone()
                     .or_else(|| existing.linked_thread_id.clone()),
+                linked_finding_id: node
+                    .linked_finding_id
+                    .clone()
+                    .or_else(|| existing.linked_finding_id.clone()),
+                swarm_id: node.swarm_id.clone().or_else(|| existing.swarm_id.clone()),
+                lane_id: node.lane_id.clone().or_else(|| existing.lane_id.clone()),
                 updated_at: node.updated_at.clone(),
             };
             *existing = updated.clone();
@@ -4790,9 +4838,36 @@ pub fn sync_workspace_dag_nodes_with_seq(
                     .collect()
             })
             .unwrap_or_default();
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96));
         let linked_thread_id = obj
             .get("linkedThreadId")
             .or_else(|| obj.get("linked_thread_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96));
+        let linked_finding_id = obj
+            .get("linkedFindingId")
+            .or_else(|| obj.get("linked_finding_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96));
+        let swarm_id = obj
+            .get("swarmId")
+            .or_else(|| obj.get("swarm_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| safe_truncate_prefix(s, 96));
+        let lane_id = obj
+            .get("laneId")
+            .or_else(|| obj.get("lane_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -4810,6 +4885,7 @@ pub fn sync_workspace_dag_nodes_with_seq(
             label,
             role,
             status,
+            model,
             detail,
             x,
             y,
@@ -4821,6 +4897,9 @@ pub fn sync_workspace_dag_nodes_with_seq(
             confidence,
             evidence_refs,
             linked_thread_id,
+            linked_finding_id,
+            swarm_id,
+            lane_id,
             updated_at,
         });
     }
@@ -5205,11 +5284,19 @@ fn exec_intent_dag_upsert_node(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let linked_finding_id = args
+        .get("linked_finding_id")
+        .or_else(|| args.get("linkedFindingId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| safe_truncate_prefix(s, 96));
     let persisted = PersistedDagNode {
         id: id.clone(),
         label: clean_label.clone(),
         role: role.to_string(),
         status: status.to_string(),
+        model: None,
         detail: detail.clone(),
         x: 96 + col * 240,
         y: 120 + row * 124,
@@ -5221,6 +5308,9 @@ fn exec_intent_dag_upsert_node(
         confidence,
         evidence_refs: evidence_refs.clone(),
         linked_thread_id: Some(safe_truncate_prefix(thread_id.trim(), 96)),
+        linked_finding_id,
+        swarm_id: None,
+        lane_id: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
     let merged_node = match persist_dag_node(workspace_root, &persisted, explicit_role.is_none()) {
@@ -6498,6 +6588,7 @@ async fn exec_engagement_prove_goal(
             label: safe_truncate_prefix(&goal, 84),
             role: "objective".into(),
             status: "completed".into(),
+            model: None,
             detail,
             x: 96,
             y: 96,
@@ -6509,6 +6600,9 @@ async fn exec_engagement_prove_goal(
             confidence: Some(1.0),
             evidence_refs: verified_refs.clone(),
             linked_thread_id: Some(safe_truncate_prefix(thread_id_owned.trim(), 96)),
+            linked_finding_id: None,
+            swarm_id: None,
+            lane_id: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
         let merged_node = match persist_dag_node(&confined_root, &persisted, true) {

@@ -8,7 +8,7 @@ use crate::proxy_pool::{
 };
 use crate::scope::{
     evaluate_connect_scope_with_policy, evaluate_scope_with_policy,
-    validate_resolved_ips_against_scope, ScopeRule,
+    validate_resolved_ips_for_path_against_scope, ScopeRule,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use chrono::Local;
@@ -1933,20 +1933,42 @@ pub(crate) async fn connect_tcp_via_optional_pool(
     scope_rules: &[ScopeRule],
     allow_insecure_tls: bool,
 ) -> Result<UpstreamTunnelStream, String> {
-    connect_tcp_via_optional_pool_with_label(
+    connect_tcp_via_optional_pool_with_options(
         target_authority,
         bound_port,
         scope_rules,
+        true,
+        "/",
         allow_insecure_tls,
     )
     .await
     .map(|(stream, _label)| stream)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn connect_tcp_via_optional_pool_with_label(
     target_authority: &str,
     bound_port: u16,
     scope_rules: &[ScopeRule],
+    allow_insecure_tls: bool,
+) -> Result<(UpstreamTunnelStream, Option<String>), String> {
+    connect_tcp_via_optional_pool_with_options(
+        target_authority,
+        bound_port,
+        scope_rules,
+        true,
+        "/",
+        allow_insecure_tls,
+    )
+    .await
+}
+
+pub(crate) async fn connect_tcp_via_optional_pool_with_options(
+    target_authority: &str,
+    bound_port: u16,
+    scope_rules: &[ScopeRule],
+    enforce_scope: bool,
+    target_path: &str,
     allow_insecure_tls: bool,
 ) -> Result<(UpstreamTunnelStream, Option<String>), String> {
     // Validate literal target IPs against DENY CIDR & IMDS SSRF guards BEFORE consulting any proxy pool!
@@ -1954,8 +1976,15 @@ pub(crate) async fn connect_tcp_via_optional_pool_with_label(
     let clean_target_host = target_host_str
         .trim_start_matches('[')
         .trim_end_matches(']');
-    if let Ok(ip) = clean_target_host.parse::<IpAddr>() {
-        validate_resolved_ips_against_scope(&[ip], Some(target_port_num), scope_rules)?;
+    if enforce_scope {
+        if let Ok(ip) = clean_target_host.parse::<IpAddr>() {
+            validate_resolved_ips_for_path_against_scope(
+                &[ip],
+                Some(target_port_num),
+                target_path,
+                scope_rules,
+            )?;
+        }
     }
 
     let target_is_loopback = is_loopback_url(&format!("https://{target_authority}"));
@@ -1973,7 +2002,7 @@ pub(crate) async fn connect_tcp_via_optional_pool_with_label(
         };
         // For non-socks5h proxies (where local DNS does not defeat remote-DNS OPSEC), also reject
         // domain targets that resolve locally to forbidden IMDS or RoE DENY CIDR ranges.
-        if sel.scheme != "socks5h" && clean_target_host.parse::<IpAddr>().is_err() {
+        if enforce_scope && sel.scheme != "socks5h" && clean_target_host.parse::<IpAddr>().is_err() {
             if let Ok(Ok(addrs)) = tokio::time::timeout(
                 Duration::from_millis(1500),
                 tokio::net::lookup_host((clean_target_host, target_port_num)),
@@ -1982,7 +2011,12 @@ pub(crate) async fn connect_tcp_via_optional_pool_with_label(
             {
                 let ips: Vec<IpAddr> = addrs.map(|s| s.ip()).collect();
                 if !ips.is_empty() {
-                    validate_resolved_ips_against_scope(&ips, Some(target_port_num), scope_rules)?;
+                    validate_resolved_ips_for_path_against_scope(
+                        &ips,
+                        Some(target_port_num),
+                        target_path,
+                        scope_rules,
+                    )?;
                 }
             }
         }
@@ -2166,8 +2200,10 @@ pub(crate) async fn connect_tcp_via_optional_pool_with_label(
     if resolved.is_empty() {
         return Err(format!("DNS returned no addresses for {target_authority}"));
     }
-    let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
-    validate_resolved_ips_against_scope(&ips, Some(port), scope_rules)?;
+    if enforce_scope {
+        let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
+        validate_resolved_ips_for_path_against_scope(&ips, Some(port), target_path, scope_rules)?;
+    }
     // Try all validated resolved addresses (e.g. IPv6 ::1 + IPv4 127.0.0.1 for `localhost`, or dual-stack hosts)
     let mut last_conn_err: Option<String> = None;
     for addr in resolved.into_iter().take(6) {
@@ -3022,7 +3058,16 @@ where
         }
         raw_upgrade.push_str("\r\n");
 
-        let connect_res = connect_tcp_via_optional_pool(&upstream_auth, bound_port, &ws_rules, ws_insecure).await;
+        let connect_res = connect_tcp_via_optional_pool_with_options(
+            &upstream_auth,
+            bound_port,
+            &ws_rules,
+            true,
+            parsed.path(),
+            ws_insecure,
+        )
+        .await
+        .map(|(s, _)| s);
         match connect_res {
             Ok(mut base_upstream) => {
                 if parsed.scheme() == "https" {
@@ -3041,7 +3086,7 @@ where
                             Ok(Ok(mut wss_upstream)) => {
                                 if wss_upstream.write_all(raw_upgrade.as_bytes()).await.is_ok() {
                                     match read_ws_upgrade_response(&mut wss_upstream).await {
-                                        Ok((ws_status, ws_res_headers, raw_resp_bytes)) => {
+                                        Ok((ws_status, ws_res_headers, raw_resp_bytes, body_preview)) => {
                                             let write_ok = stream.write_all(&raw_resp_bytes).await.is_ok()
                                                 && stream.flush().await.is_ok();
                                             on_capture(CapturedHttpRecord {
@@ -3060,6 +3105,8 @@ where
                                                 res_headers: ws_res_headers,
                                                 res_body: if ws_status == 101 {
                                                     "[WSS WebSocket upgrade tunnelled]".into()
+                                                } else if !body_preview.is_empty() {
+                                                    body_preview
                                                 } else {
                                                     format!("[WSS upgrade returned HTTP {ws_status}]")
                                                 },
@@ -3097,7 +3144,7 @@ where
                     }
                 } else if base_upstream.write_all(raw_upgrade.as_bytes()).await.is_ok() {
                     match read_ws_upgrade_response(&mut base_upstream).await {
-                        Ok((ws_status, ws_res_headers, raw_resp_bytes)) => {
+                        Ok((ws_status, ws_res_headers, raw_resp_bytes, body_preview)) => {
                             let write_ok = stream.write_all(&raw_resp_bytes).await.is_ok()
                                 && stream.flush().await.is_ok();
                             on_capture(CapturedHttpRecord {
@@ -3116,6 +3163,8 @@ where
                                 res_headers: ws_res_headers,
                                 res_body: if ws_status == 101 {
                                     "[WebSocket upgrade tunnelled]".into()
+                                } else if !body_preview.is_empty() {
+                                    body_preview
                                 } else {
                                     format!("[WebSocket upgrade returned HTTP {ws_status}]")
                                 },
@@ -3175,9 +3224,12 @@ where
     let clean_target_host = raw_host.trim_start_matches('[').trim_end_matches(']');
     let target_port_ingress = parsed.port_or_known_default().unwrap_or(80);
     if let Ok(ip) = clean_target_host.parse::<IpAddr>() {
-        if let Err(deny_reason) =
-            validate_resolved_ips_against_scope(&[ip], Some(target_port_ingress), &latest_rules_ingress)
-        {
+        if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
+            &[ip],
+            Some(target_port_ingress),
+            parsed.path(),
+            &latest_rules_ingress,
+        ) {
             write_simple_http_error(
                 stream,
                 "403 Forbidden",
@@ -3227,9 +3279,10 @@ where
                 {
                     let ips: Vec<IpAddr> = addrs.map(|s| s.ip()).collect();
                     if !ips.is_empty() {
-                        if let Err(deny_reason) = validate_resolved_ips_against_scope(
+                        if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
                             &ips,
                             Some(target_port_ingress),
+                            parsed.path(),
                             &latest_rules_ingress,
                         ) {
                             write_simple_http_error(
@@ -3372,9 +3425,10 @@ where
                     return Ok(false);
                 }
                 let ips: Vec<IpAddr> = resolved.iter().map(|s| s.ip()).collect();
-                if let Err(deny_reason) = validate_resolved_ips_against_scope(
+                if let Err(deny_reason) = validate_resolved_ips_for_path_against_scope(
                     &ips,
                     Some(target_port_ingress),
+                    parsed.path(),
                     &latest_rules_ingress,
                 ) {
                     write_simple_http_error(
@@ -3937,13 +3991,16 @@ where
 }
 
 /// Reads the upstream HTTP response header block for a WebSocket upgrade handshake,
-/// returning `(status_code, parsed_headers, raw_bytes_including_any_coalesced_frames)`.
+/// and for non-101 rejection responses finishes reading the HTTP body (up to 512 KiB) so
+/// clients and HTTP History receive the complete error payload.
+/// Returns `(status_code, parsed_headers, raw_wire_bytes, body_preview)`.
 async fn read_ws_upgrade_response<S>(
     upstream: &mut S,
-) -> Result<(u16, HashMap<String, String>, Vec<u8>), String>
+) -> Result<(u16, HashMap<String, String>, Vec<u8>, String), String>
 where
     S: AsyncRead + Unpin,
 {
+    const MAX_WS_ERR_BODY_BYTES: usize = 512 * 1024;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut buf = Vec::with_capacity(2048);
     let mut temp = [0u8; 2048];
@@ -3977,11 +4034,22 @@ where
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
     let mut headers = HashMap::new();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             if !key.is_empty() {
+                if key.eq_ignore_ascii_case("content-length") {
+                    if let Ok(cl) = val.parse::<usize>() {
+                        content_length = Some(cl);
+                    }
+                } else if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
                 headers
                     .entry(key)
                     .and_modify(|existing: &mut String| {
@@ -3992,7 +4060,55 @@ where
             }
         }
     }
-    Ok((status, headers, buf))
+
+    let body_start = header_end + 4;
+    if status != 101 && !(100..=199).contains(&status) && status != 204 && status != 304 {
+        let max_total = body_start + MAX_WS_ERR_BODY_BYTES;
+        let target_total = if !is_chunked {
+            content_length.map(|cl| (body_start.saturating_add(cl)).min(max_total))
+        } else {
+            None
+        };
+        let mut read_buf = [0u8; 4096];
+        loop {
+            if buf.len() >= max_total {
+                break;
+            }
+            if let Some(target) = target_total {
+                if buf.len() >= target {
+                    break;
+                }
+            }
+            if is_chunked {
+                let body_slice = &buf[body_start..];
+                if body_slice.ends_with(b"0\r\n\r\n")
+                    || body_slice.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+                {
+                    break;
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now).min(Duration::from_secs(2));
+            match tokio::time::timeout(rem, upstream.read(&mut read_buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    let take = n.min(max_total.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&read_buf[..take]);
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    let body_preview = if status == 101 || buf.len() <= body_start {
+        String::new()
+    } else {
+        preview_bytes_utf8_chars(&buf[body_start..], MAX_CAPTURED_BODY_CHARS)
+    };
+    Ok((status, headers, buf, body_preview))
 }
 
 /// Passive traffic tagging workflows running in Rust on every proxied record.

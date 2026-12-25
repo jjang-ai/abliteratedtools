@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import { applyThemeToDocument, sanitizeSafeCustomThemeOverrides } from "@abliterated/theme";
 import {
   LYBER_AUTO_IMPORT_DISMISSED_KEY,
+  countActiveWorkspaceScans,
   isWorkspaceHidden,
   loadLastActiveWorkspace,
   useWorkbenchStore,
@@ -614,6 +615,23 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Ensure the main window is visible & focused whenever a quit/close guard dialog opens
+  // (e.g. when the user chooses Quit from the Dock/taskbar while the window is minimized or hidden).
+  useEffect(() => {
+    if (!closeGuardPrompt || !isTauriRuntime()) return;
+    void (async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const curWin = getCurrentWindow();
+        await curWin.unminimize().catch(() => {});
+        await curWin.show().catch(() => {});
+        await curWin.setFocus().catch(() => {});
+      } catch {
+        // ignore outside Tauri window API
+      }
+    })();
+  }, [closeGuardPrompt]);
+
   // Flush pending workspace state to SQLite & guard against closing with unsaved editors or active agent runs
   useEffect(() => {
     const inspectCloseRisk = () => {
@@ -626,7 +644,7 @@ export const App: React.FC = () => {
           (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
         ).length;
       const heldInterceptCount = st.interceptQueue.length;
-      const activeScannerCount = st.scannerRunning ? 1 : 0;
+      const activeScannerCount = countActiveWorkspaceScans(st);
       const fuzzRunning = st.fuzzRunning;
       const runningBgCount = st.bgProcesses.filter((p) => p.status === "running").length;
       const proxyRunningNow = st.proxyRunning;
@@ -740,6 +758,8 @@ export const App: React.FC = () => {
               !el?.closest("#harness-peek-sheet") &&
               Boolean(el?.closest(".agent-dock, .pure-harness-shell, .agent-composer-card"));
             const st = useWorkbenchStore.getState();
+            const startRoot = st.workspaceRoot;
+            const startThreadId = st.activeThreadId;
             const pathsToHandle = rawPaths.slice(0, 6);
             if (droppedOverAgent) {
               void (async () => {
@@ -747,16 +767,22 @@ export const App: React.FC = () => {
                 const imgExtRe = /\.(png|jpe?g|gif|webp)$/i;
                 for (const filePath of pathsToHandle) {
                   try {
-                    const rel = st.workspaceRoot ? relativeToRoot(st.workspaceRoot, filePath) : pathBasename(filePath);
+                    if (disposed) return;
+                    const preSt = useWorkbenchStore.getState();
+                    if (preSt.workspaceRoot !== startRoot || preSt.activeThreadId !== startThreadId) return;
+                    const rel = startRoot ? relativeToRoot(startRoot, filePath) : pathBasename(filePath);
                     if (imgExtRe.test(filePath)) {
                       let dataUrl: string | null = null;
-                      if (st.workspaceRoot) {
-                        dataUrl = await ipc.readWorkspaceImageDataUrl(st.workspaceRoot, filePath).catch(() => null);
+                      if (startRoot) {
+                        dataUrl = await ipc.readWorkspaceImageDataUrl(startRoot, filePath).catch(() => null);
                       }
                       if (!dataUrl) {
                         dataUrl = await ipc.readDroppedImageDataUrl(filePath);
                       }
-                      st.attachContextChip({
+                      if (disposed) return;
+                      const postSt = useWorkbenchStore.getState();
+                      if (postSt.workspaceRoot !== startRoot || postSt.activeThreadId !== startThreadId) return;
+                      postSt.attachContextChip({
                         id: `img:${filePath}`,
                         kind: "image",
                         label: pathBasename(filePath),
@@ -768,11 +794,14 @@ export const App: React.FC = () => {
                       continue;
                     }
                     const content = await ipc.readFileText(filePath);
+                    if (disposed) return;
+                    const postSt = useWorkbenchStore.getState();
+                    if (postSt.workspaceRoot !== startRoot || postSt.activeThreadId !== startThreadId) return;
                     const bounded =
                       content.length > 24000
                         ? `${content.slice(0, 24000)}\n...[truncated ${content.length - 24000} chars]`
                         : content;
-                    st.attachContextChip({
+                    postSt.attachContextChip({
                       id: `file:${filePath}`,
                       kind: "file",
                       label: `@${pathBasename(filePath)}`,
@@ -784,10 +813,13 @@ export const App: React.FC = () => {
                     // skip directories or unreadable/oversized binary files silently
                   }
                 }
+                if (disposed) return;
+                const finalSt = useWorkbenchStore.getState();
+                if (finalSt.workspaceRoot !== startRoot || finalSt.activeThreadId !== startThreadId) return;
                 if (attached > 0) {
-                  st.pushToast("info", `Attached ${attached} dropped item${attached === 1 ? "" : "s"} to agent context`);
+                  finalSt.pushToast("info", `Attached ${attached} dropped item${attached === 1 ? "" : "s"} to agent context`);
                 } else {
-                  st.pushToast(
+                  finalSt.pushToast(
                     "warning",
                     "Dropped item(s) could not be attached (directory, oversized image >6 MiB, or unreadable binary)."
                   );
@@ -796,6 +828,7 @@ export const App: React.FC = () => {
             } else {
               void (async () => {
                 for (const filePath of pathsToHandle) {
+                  if (disposed || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
                   await useWorkbenchStore.getState().openFileAtLine(filePath, 1);
                 }
               })();
@@ -863,7 +896,7 @@ export const App: React.FC = () => {
             dirtyCount: stillDirty.length,
             activeRunCount,
             heldInterceptCount: latest.interceptQueue.length,
-            activeScannerCount: latest.scannerRunning ? 1 : 0,
+            activeScannerCount: countActiveWorkspaceScans(latest),
             fuzzRunning: latest.fuzzRunning,
             runningBgCount: latest.bgProcesses.filter((p) => p.status === "running").length,
             proxyRunning: latest.proxyRunning,

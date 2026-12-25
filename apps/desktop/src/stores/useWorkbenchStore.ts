@@ -349,6 +349,110 @@ function clearWorkspaceUiState(root: string) {
   }
 }
 
+const WORKSPACE_SCOPED_STORAGE_KEYS = [
+  WORKSPACE_UI_STATE_KEY,
+  "abliterated.recentFiles.v1",
+  "abliterated.bookmarks.v1",
+  "abliterated.sast.baseline.v1",
+  "abliterated.auditRadar.v1",
+  "abliterated.termSnippets.v1",
+] as const;
+
+function migrateWorkspaceLocalStorageKeys(oldRoot: string, newRoot: string) {
+  const cleanOld = oldRoot.trim();
+  const cleanNew = newRoot.trim();
+  if (!cleanOld || !cleanNew || pathsEqualCrossPlatform(cleanOld, cleanNew)) return;
+  try {
+    for (const storageKey of WORKSPACE_SCOPED_STORAGE_KEYS) {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const rec = parsed as Record<string, unknown>;
+      let movedVal: unknown = undefined;
+      let found = false;
+      for (const k of Object.keys(rec)) {
+        if (pathsEqualCrossPlatform(k, cleanOld)) {
+          if (!found) {
+            movedVal = rec[k];
+            found = true;
+          }
+          delete rec[k];
+        }
+      }
+      if (found) {
+        const hasNewKey = Object.keys(rec).some((k) => pathsEqualCrossPlatform(k, cleanNew));
+        if (!hasNewKey) {
+          rec[cleanNew] = movedVal;
+        }
+        localStorage.setItem(storageKey, JSON.stringify(rec));
+      }
+    }
+  } catch {
+    // ignore storage quota or JSON parse failures
+  }
+}
+
+export function countActiveWorkspaceScans(
+  st: Pick<
+    WorkbenchState,
+    "scannerRunning" | "sastScanRunning" | "web3ScanRunning" | "auditRadarRunning" | "lyberWorkflowRunning"
+  >
+): number {
+  return (
+    (st.scannerRunning ? 1 : 0) +
+    (st.sastScanRunning ? 1 : 0) +
+    (st.web3ScanRunning ? 1 : 0) +
+    (st.auditRadarRunning ? 1 : 0) +
+    (st.lyberWorkflowRunning ? 1 : 0)
+  );
+}
+
+export function isPathInReadOnlyMount(
+  st: Pick<WorkbenchState, "workspaceRoot" | "canonicalWorkspaceRoot" | "mountedFolders">,
+  rawFilePath: string | null | undefined
+): MountedFolderEntry | null {
+  if (!rawFilePath || !st.workspaceRoot || st.mountedFolders.length === 0) return null;
+  if (resolvePathWithinWorkspace(st.workspaceRoot, st.canonicalWorkspaceRoot, rawFilePath)) {
+    return null;
+  }
+  for (const m of st.mountedFolders) {
+    if (!m.path) continue;
+    if (resolvePathWithinRoot(m.path, rawFilePath)) {
+      return m.writable ? null : m;
+    }
+  }
+  return null;
+}
+
+async function computeTextSha256Hex(text: string): Promise<string | null> {
+  try {
+    if (typeof crypto === "undefined" || !crypto.subtle) return null;
+    const data = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest("SHA-256", data);
+    const bytes = new Uint8Array(digest);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
+const WORKSPACE_TRANSITION_DENY_RULES: ScopeRule[] = [
+  {
+    id: "__workspace_transition_deny__",
+    pattern: "*",
+    mode: "deny",
+    enabled: true,
+    note: "Fail-closed transition lock while hydrating workspace RoE scope rules",
+  },
+];
+
+let repeaterInFlightCount = 0;
+
 function compactChipsForUiMemory(
   chipsByThread: Record<string, ContextChip[]> | undefined
 ): Record<string, ContextChip[]> | undefined {
@@ -1825,7 +1929,13 @@ export interface WorkbenchState {
     endLine: number;
     text: string;
   } | null;
-  pendingJump: { filePath: string; lineNumber: number; column?: number; nonce: number } | null;
+  pendingJump: {
+    filePath: string;
+    lineNumber: number;
+    column?: number;
+    pane?: "primary" | "split";
+    nonce: number;
+  } | null;
   pendingEditorInsert: { code: string; nonce: number } | null;
   pendingEditorAction: {
     action:
@@ -2102,7 +2212,7 @@ export interface WorkbenchState {
     path: string,
     lineNumber: number,
     column?: number,
-    opts?: { skipNavHistory?: boolean }
+    opts?: { skipNavHistory?: boolean; pane?: "primary" | "split" }
   ) => Promise<boolean>;
   openWorkspaceFileRef: (rawPath: string, lineNumber?: number, column?: number) => Promise<boolean>;
   recordEditorNavigation: (filePath: string, line?: number, column?: number) => void;
@@ -2605,8 +2715,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       Object.keys(st.activeRunIdsByThread).length > 0 ||
       Object.keys(st.compactingThreads).length > 0 ||
       activePlanningRunIdBySwarm.size > 0 ||
-      st.swarmSessions.some((sw) => sw.status === "planning");
+      st.swarmSessions.some(
+        (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
+      ) ||
+      st.openTabs.some((t) => t.kind === "editor" && t.dirty) ||
+      st.interceptQueue.length > 0 ||
+      countActiveWorkspaceScans(st) > 0 ||
+      st.fuzzRunning;
     let clearedHydratedRoot: string | null = null;
+    const relocateStartEpoch = workspaceLifecycleSeq;
     try {
       const stBefore = get();
       const isRelocatingActiveBefore =
@@ -2615,12 +2732,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (isRelocatingActiveBefore && hasBlockingActiveWork(stBefore)) {
         get().pushToast(
           "warning",
-          "Stop active agent runs or swarm planning before relocating the open workspace folder."
+          "Save dirty files and stop active runs, swarms, scans, or held intercepts before relocating the open workspace."
         );
         return false;
       }
       const picked = await ipc.pickWorkspaceFolder();
       if (!picked) return false;
+      if (workspaceLifecycleSeq !== relocateStartEpoch) {
+        get().pushToast("info", "Workspace changed while selecting folder — relocate cancelled.");
+        return false;
+      }
       // Re-read fresh store state after native folder picker closes so runs started or
       // workspace switches triggered while picking are respected cleanly.
       const stAfterPick = get();
@@ -2630,7 +2751,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (isRelocatingActive && hasBlockingActiveWork(stAfterPick)) {
         get().pushToast(
           "warning",
-          "Stop active agent runs or swarm planning before relocating the open workspace folder."
+          "Save dirty files and stop active runs, swarms, scans, or held intercepts before relocating the open workspace."
         );
         return false;
       }
@@ -2643,18 +2764,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         // clear `hydratedWorkspaceRoot` BEFORE calling `ipc.relocateWorkspace` so no concurrent
         // debounced autosave can write a ghost SQLite row back onto `oldRoot` during relocation.
         await get().persistToSqlite();
+        if (workspaceLifecycleSeq !== relocateStartEpoch) {
+          return false;
+        }
         clearedHydratedRoot = stAfterPick.hydratedWorkspaceRoot;
         set({ hydratedWorkspaceRoot: null });
       }
       const moved = await ipc.relocateWorkspace(oldRoot, picked);
       if (!moved) {
-        if (clearedHydratedRoot) {
+        if (clearedHydratedRoot && workspaceLifecycleSeq === relocateStartEpoch) {
           set({ hydratedWorkspaceRoot: clearedHydratedRoot });
         }
         get().pushToast("info", "Workspace path unchanged.");
         return false;
       }
       clearedHydratedRoot = null;
+      migrateWorkspaceLocalStorageKeys(oldRoot, picked);
       let nextRegistered: string[] = [];
       set((s) => {
         const mapped = s.registeredWorkspaces.map((p) =>
@@ -2677,11 +2802,18 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       });
       saveRegisteredWorkspaces(nextRegistered);
       await get().refreshWorkspaceCatalog();
-      await get().openWorkspace(picked);
+      if (workspaceLifecycleSeq !== relocateStartEpoch) {
+        return true;
+      }
+      const opened = await get().openWorkspace(picked, { force: true });
+      if (!opened) {
+        get().pushToast("warning", `Relocated history to "${pathBasename(picked) || picked}", but could not open folder.`);
+        return false;
+      }
       get().pushToast("success", `Relocated engagement history to "${pathBasename(picked) || picked}"`);
       return true;
     } catch (e) {
-      if (clearedHydratedRoot) {
+      if (clearedHydratedRoot && workspaceLifecycleSeq === relocateStartEpoch) {
         set({ hydratedWorkspaceRoot: clearedHydratedRoot });
       }
       get().pushToast("error", `Failed relocating workspace: ${String(e)}`);
@@ -3494,10 +3626,26 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           void get().refreshWorkspaceCatalog();
           return false;
         }
+        // Pre-verify directory existence BEFORE calling `openWorkspace` so a missing fallback
+        // candidate never increments `workspaceLifecycleSeq` and aborts remaining valid candidates.
+        if (isTauriRuntime()) {
+          const check = await ipc.checkWorkspaceDir(cand).catch(() => ({ exists: false, canonicalPath: null }));
+          if (removeEpoch !== null && workspaceLifecycleSeq !== removeEpoch) {
+            void get().refreshWorkspaceCatalog();
+            return false;
+          }
+          if (!check.exists) continue;
+        }
+        const beforeAttemptEpoch = workspaceLifecycleSeq;
         const ok = await get().openWorkspace(cand, { force: true });
         if (ok) {
           openedFallback = true;
           break;
+        }
+        // If `openWorkspace` failed cleanly on our own attempt without another external switch,
+        // keep our loop epoch synchronized so subsequent fallback candidates can still be tried.
+        if (removeEpoch !== null && workspaceLifecycleSeq === beforeAttemptEpoch + 1) {
+          removeEpoch = workspaceLifecycleSeq;
         }
       }
       if (!openedFallback) {
@@ -3693,7 +3841,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
         ).length;
       const heldInterceptCount = curState.interceptQueue.length;
-      const activeScannerCount = curState.scannerRunning ? 1 : 0;
+      const activeScannerCount = countActiveWorkspaceScans(curState);
       const fuzzRunning = curState.fuzzRunning;
       const runningBgCount = curState.bgProcesses.filter((p) => p.status === "running").length;
       const proxyRunning = curState.proxyRunning;
@@ -3967,7 +4115,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         recentFilesVersion: get().recentFilesVersion + 1,
       });
       await ipc
-        .updateProxyScopeRules([], { workspaceRoot: root, seq: scopeRulesSeq })
+        .updateProxyScopeRules(WORKSPACE_TRANSITION_DENY_RULES, { workspaceRoot: root, seq: scopeRulesSeq })
         .catch(() => {});
     } else {
       set((s) => ({
@@ -4161,11 +4309,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     });
   },
 
-  openFileAtLine: async (filePath, lineNumber, column = 1, opts) => {
+  openFileAtLine: async (rawFilePath, lineNumber, column = 1, opts) => {
     const seq = ++editorNavReplaySeq;
     const startEpoch = workspaceLifecycleSeq;
-    const startRoot = get().workspaceRoot;
     const departureState = get();
+    const startRoot = departureState.workspaceRoot;
+    const filePath = normalizeWorkspaceFilePath(departureState, rawFilePath);
     const departureTab = departureState.openTabs.find(
       (t) => t.id === departureState.activeTabId && t.kind === "editor" && t.filePath
     );
@@ -4238,6 +4387,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
     }
     let targetFilePath = existing?.filePath ?? filePath;
+    let targetPane: "primary" | "split" = "primary";
     if (!existing) {
       try {
         const content = await ipc.readFileText(filePath);
@@ -4266,11 +4416,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         return false;
       }
     } else {
-      set((s) => ({
-        activeTabId: existing.id,
-        focusedEditorPane: "primary",
-        harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
-      }));
+      const curForSplit = get();
+      const keepInSplit =
+        opts?.pane === "split" &&
+        curForSplit.splitTabId === existing.id &&
+        curForSplit.activeTabId !== existing.id;
+      if (keepInSplit) {
+        targetPane = "split";
+        set((s) => ({
+          focusedEditorPane: "split",
+          harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
+        }));
+      } else {
+        set((s) => ({
+          activeTabId: existing.id,
+          focusedEditorPane: "primary",
+          harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
+        }));
+      }
     }
     const safeLine = Math.max(1, Math.floor(lineNumber || 1));
     const safeCol = Math.max(1, Math.floor(column || 1));
@@ -4292,6 +4455,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           filePath: targetFilePath,
           lineNumber: safeLine,
           column: safeCol,
+          pane: targetPane,
           nonce: Date.now(),
         },
       };
@@ -4605,7 +4769,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           files.find((fp) => pathBasename(fp) === clean) ??
           files.find((fp) => pathBasename(fp).toLowerCase() === lower);
         if (matched) {
-          const safe = resolvePathWithinRoot(root, matched);
+          const curSt = get();
+          const safe = resolvePathWithinWorkspaceOrMounts(
+            root,
+            curSt.canonicalWorkspaceRoot,
+            curSt.mountedFolders,
+            matched
+          );
           if (safe) {
             return get().openFileAtLine(safe, line, col);
           }
@@ -5081,7 +5251,37 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 // File may have been deleted or newly created; proceed or surface write error
               }
             }
-            await ipc.writeFileText(tab.filePath, snapshot);
+            const roMount = isPathInReadOnlyMount(get(), tab.filePath);
+            if (roMount) {
+              get().pushToast(
+                "warning",
+                `${tab.title} is inside read-only mount "${pathBasename(roMount.path) || roMount.path}". Re-mount as read_write to save edits.`
+              );
+              return;
+            }
+            const expectedSha =
+              isTauriRuntime() && tab.savedContent !== undefined
+                ? await computeTextSha256Hex(tab.savedContent)
+                : null;
+            try {
+              await ipc.writeFileText(tab.filePath, snapshot, expectedSha, startRoot);
+            } catch (writeErr) {
+              if (String(writeErr).includes("CONFLICT_MODIFIED_ON_DISK")) {
+                const diskLatest = await ipc.readFileText(tab.filePath).catch(() => "");
+                if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
+                set((s) => ({
+                  openTabs: s.openTabs.map((t) =>
+                    t.id === tab.id ? { ...t, externalDiskContent: diskLatest, deletedOnDisk: false } : t
+                  ),
+                }));
+                get().pushToast(
+                  "warning",
+                  `${tab.title} changed on disk during save — review conflict banner before closing.`
+                );
+                return;
+              }
+              throw writeErr;
+            }
             if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
             get().markTabSaved(tab.id, snapshot);
             void get().refreshFileSastDiagnostics(tab.filePath);
@@ -5168,7 +5368,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         (sw) => sw.status === "planning" || sw.status === "running" || sw.status === "synthesizing"
       ).length;
     const heldInterceptCount = st.interceptQueue.length;
-    const activeScannerCount = st.scannerRunning ? 1 : 0;
+    const activeScannerCount = countActiveWorkspaceScans(st);
     const fuzzRunning = st.fuzzRunning;
     const runningBgCount = st.bgProcesses.filter((p) => p.status === "running").length;
     const proxyRunning = st.proxyRunning;
@@ -5240,6 +5440,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().announce(`External disk conflict on ${targetTab.title} must be resolved before saving`, "essential");
       return false;
     }
+    const roMount = isPathInReadOnlyMount(st, targetTab.filePath);
+    if (roMount) {
+      get().pushToast(
+        "warning",
+        `${targetTab.title} is inside read-only mount "${pathBasename(roMount.path) || roMount.path}". Re-mount as read_write to save edits.`
+      );
+      get().announce(`${targetTab.title} is read-only`, "essential");
+      return false;
+    }
     const startRoot = st.workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     const targetFilePath = targetTab.filePath;
@@ -5268,7 +5477,30 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           // If file was deleted on disk, allow recreating it unless explicitly flagged
         }
       }
-      await ipc.writeFileText(targetFilePath, snapshot);
+      const expectedSha =
+        isTauriRuntime() && targetTab.savedContent !== undefined
+          ? await computeTextSha256Hex(targetTab.savedContent)
+          : null;
+      try {
+        await ipc.writeFileText(targetFilePath, snapshot, expectedSha, startRoot);
+      } catch (writeErr) {
+        if (String(writeErr).includes("CONFLICT_MODIFIED_ON_DISK")) {
+          const diskLatest = await ipc.readFileText(targetFilePath).catch(() => "");
+          if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return false;
+          set((s) => ({
+            openTabs: s.openTabs.map((t) =>
+              t.id === targetTabId ? { ...t, externalDiskContent: diskLatest, deletedOnDisk: false } : t
+            ),
+          }));
+          get().pushToast(
+            "warning",
+            `${targetTitle} changed on disk during save — review conflict banner before saving.`
+          );
+          get().announce(`External change detected in ${targetTitle}`, "essential");
+          return false;
+        }
+        throw writeErr;
+      }
       const cur = get();
       if (workspaceLifecycleSeq !== startEpoch || cur.workspaceRoot !== startRoot) return false;
       cur.markTabSaved(targetTabId, snapshot);
@@ -5303,6 +5535,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         skippedConflicts += 1;
         continue;
       }
+      const roMount = isPathInReadOnlyMount(get(), tab.filePath!);
+      if (roMount) {
+        if (!opts?.silent) {
+          get().pushToast(
+            "warning",
+            `Skipped ${tab.title}: mounted folder "${pathBasename(roMount.path) || roMount.path}" is read-only.`
+          );
+        }
+        continue;
+      }
       try {
         const snapshot = tab.content ?? "";
         if (isTauriRuntime() && tab.savedContent !== undefined) {
@@ -5322,7 +5564,26 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             // File may not exist on disk yet; proceed with write
           }
         }
-        await ipc.writeFileText(tab.filePath!, snapshot);
+        const expectedSha =
+          isTauriRuntime() && tab.savedContent !== undefined
+            ? await computeTextSha256Hex(tab.savedContent)
+            : null;
+        try {
+          await ipc.writeFileText(tab.filePath!, snapshot, expectedSha, startRoot);
+        } catch (writeErr) {
+          if (String(writeErr).includes("CONFLICT_MODIFIED_ON_DISK")) {
+            const diskLatest = await ipc.readFileText(tab.filePath!).catch(() => "");
+            if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) break;
+            set((s) => ({
+              openTabs: s.openTabs.map((t) =>
+                t.id === tab.id ? { ...t, externalDiskContent: diskLatest, deletedOnDisk: false } : t
+              ),
+            }));
+            skippedConflicts += 1;
+            continue;
+          }
+          throw writeErr;
+        }
         if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) break;
         get().markTabSaved(tab.id, snapshot);
         savedCount += 1;
@@ -5618,10 +5879,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       let nextSplit = s.splitTabId;
       const idRemap = new Map<string, string>();
       const remappedTabObjects = new WeakSet<WorkbenchTab>();
+      const renamedDrafts: Array<{ oldFp: string; newFp: string; dirty: boolean; content: string }> = [];
       const mappedRaw = s.openTabs.map((t) => {
         if ((t.kind !== "editor" && t.kind !== "image" && t.kind !== "diff") || !t.filePath) return t;
         const updatedPath = mapPath(t.filePath);
         if (!updatedPath) return t;
+        if (t.kind === "editor") {
+          renamedDrafts.push({
+            oldFp: t.filePath,
+            newFp: updatedPath,
+            dirty: Boolean(t.dirty),
+            content: t.content ?? "",
+          });
+        }
         // Preserve unique checkpoint diff IDs so multiple checkpoints of the same renamed file never collide.
         const newId =
           t.kind === "image"
@@ -5699,6 +5969,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               title: pathBasename(selUpdatedPath),
             }
           : s.activeEditorSelection;
+      for (const rd of renamedDrafts) {
+        clearEditorDraftTimerAndRow(s.workspaceRoot, rd.oldFp);
+        if (rd.dirty && s.workspaceRoot && isTauriRuntime()) {
+          void ipc.saveEditorDraft(s.workspaceRoot, rd.newFp, rd.content).catch(() => {});
+        }
+      }
       const editorNavHistory = remapEditorNavPaths(s.editorNavHistory, mapPath);
       invalidateSastRefreshKeysUnderPath(sastFileRefreshSeq, oldPath, isDir);
       invalidateSastRefreshKeysUnderPath(sastFileRefreshSeq, newPath, isDir);
@@ -5828,6 +6104,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             remaining.push({ ...t, externalDiskContent: "", deletedOnDisk: true });
           } else {
             closedIds.add(t.id);
+            if (t.kind === "editor" && t.filePath) {
+              clearEditorDraftTimerAndRow(s.workspaceRoot, t.filePath);
+            }
           }
         } else {
           remaining.push(t);
@@ -9682,6 +9961,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         return { ok: false, error: msg };
       }
     }
+    const ownRevertLock = !opts?.allowDuringBatch;
+    if (ownRevertLock) {
+      set({ revertingCheckpoints: true });
+    }
     try {
       let reverted: CheckpointRecord | null;
       try {
@@ -9706,6 +9989,21 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               get().announce(msg);
             }
             return { ok: false, error: msg };
+          }
+          // Re-verify no agent runs started or editor tabs became dirty while confirmation dialog was open
+          if (ownRevertLock && Object.keys(get().activeRunIdsByThread).length > 0) {
+            const msg = "Revert paused: an agent run started while confirming.";
+            if (!silent) get().pushToast("warning", msg);
+            return { ok: false, error: msg };
+          }
+          for (const meta of preCheckList) {
+            const normPath = normalizeWorkspaceFilePath(get(), meta.filePath);
+            const dirtyTab = findOpenEditorTab(get().openTabs, normPath);
+            if (dirtyTab?.dirty) {
+              const msg = `Revert paused: ${dirtyTab.title} now has unsaved editor edits.`;
+              if (!silent) get().pushToast("warning", msg);
+              return { ok: false, error: msg };
+            }
           }
           reverted = await ipc.revertCheckpoint(checkpointId, startRoot, true);
         } else {
@@ -9794,6 +10092,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         get().announce(`Revert failed: ${errText}`);
       }
       return { ok: false, error: errText };
+    } finally {
+      if (ownRevertLock) {
+        set({ revertingCheckpoints: false });
+      }
     }
   },
 
@@ -9812,7 +10114,42 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const startRoot = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     checkpointRedoInFlight = true;
+    set({ revertingCheckpoints: true });
     try {
+      let chkMeta = get().checkpoints.find((c) => c.id === checkpointId) ?? null;
+      if (!chkMeta && isTauriRuntime()) {
+        chkMeta = await ipc.getCheckpoint(checkpointId, startRoot).catch(() => null);
+        if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+          return { ok: false, stale: true, error: "Workspace changed during redo" };
+        }
+      }
+      let linkedChkMeta =
+        chkMeta?.linkedCheckpointId
+          ? (get().checkpoints.find((c) => c.id === chkMeta!.linkedCheckpointId) ?? null)
+          : null;
+      if (chkMeta?.linkedCheckpointId && !linkedChkMeta && isTauriRuntime()) {
+        linkedChkMeta = await ipc.getCheckpoint(chkMeta.linkedCheckpointId, startRoot).catch(() => null);
+        if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+          return { ok: false, stale: true, error: "Workspace changed during redo" };
+        }
+      }
+      const redoCheckList = [chkMeta, linkedChkMeta].filter((c): c is CheckpointRecord => Boolean(c));
+      const checkDirtyTabsForRedo = (): string | null => {
+        for (const meta of redoCheckList) {
+          const normPath = normalizeWorkspaceFilePath(get(), meta.filePath);
+          const dirtyTab = findOpenEditorTab(get().openTabs, normPath);
+          if (dirtyTab?.dirty) {
+            return `Save or discard unsaved editor edits in ${dirtyTab.title} before re-applying checkpoint`;
+          }
+        }
+        return null;
+      };
+      const dirtyErr = checkDirtyTabsForRedo();
+      if (dirtyErr) {
+        if (!silent) get().pushToast("info", dirtyErr);
+        return { ok: false, error: dirtyErr };
+      }
+
       let reapplied: CheckpointRecord | null;
       try {
         reapplied = await ipc.reapplyCheckpoint(checkpointId, startRoot, false);
@@ -9833,6 +10170,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             const msg = `Redo paused: ${detail}`;
             if (!silent) get().pushToast("warning", msg);
             return { ok: false, error: msg };
+          }
+          if (Object.keys(get().activeRunIdsByThread).length > 0) {
+            const msg = "Redo paused: an agent run started while confirming.";
+            if (!silent) get().pushToast("warning", msg);
+            return { ok: false, error: msg };
+          }
+          const dirtyAfterErr = checkDirtyTabsForRedo();
+          if (dirtyAfterErr) {
+            if (!silent) get().pushToast("warning", dirtyAfterErr);
+            return { ok: false, error: dirtyAfterErr };
           }
           reapplied = await ipc.reapplyCheckpoint(checkpointId, startRoot, true);
         } else {
@@ -9911,6 +10258,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       return { ok: false, error: errText };
     } finally {
       checkpointRedoInFlight = false;
+      set({ revertingCheckpoints: false });
     }
   },
 
@@ -10063,7 +10411,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               diskNodes.length > 0 &&
               get().intentNodes.length === 0
             ) {
-              set({ intentNodes: diskNodes });
+              const cleanDiskNodes = sanitizeIntentNodes(diskNodes) ?? [];
+              if (cleanDiskNodes.length > 0) {
+                set({ intentNodes: cleanDiskNodes });
+              }
             }
           })
           .catch(() => {});
@@ -10250,6 +10601,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         await ipc
           .updateProxyScopeRules(sanitized.scopeRules, { workspaceRoot, seq: scopeRulesSeq })
           .catch(() => {});
+      } else {
+        // Corrupt scopeRulesJson: keep the fail-closed transition lock active rather than opening egress
+        await ipc
+          .updateProxyScopeRules(WORKSPACE_TRANSITION_DENY_RULES, { workspaceRoot, seq: scopeRulesSeq })
+          .catch(() => {});
       }
       if (isTauriRuntime()) {
         const latestNow = get();
@@ -10421,12 +10777,26 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                     const maxToolOut = isRecent ? 4_000 : 800;
                     const maxToolArgs = isRecent ? 1_200 : 320;
                     const maxContent = isRecent ? 120_000 : 12_000;
+                    const truncContent = truncateHT(m.content, maxContent);
+                    const truncReasoning = m.reasoningTrace ? truncateHT(m.reasoningTrace, maxReasoning) : m.reasoningTrace;
                     const keptExchanges = m.timeline?.filter((seg) => seg.kind === "exchange");
+                    const compactTimeline =
+                      keptExchanges && keptExchanges.length > 0
+                        ? [
+                            ...(truncReasoning
+                              ? [{ kind: "reasoning" as const, id: `${m.id}-r0`, text: truncReasoning }]
+                              : []),
+                            ...keptExchanges,
+                            ...(truncContent
+                              ? [{ kind: "text" as const, id: `${m.id}-t0`, text: truncContent }]
+                              : []),
+                          ]
+                        : undefined;
                     return {
                       ...m,
-                      content: truncateHT(m.content, maxContent),
-                      reasoningTrace: m.reasoningTrace ? truncateHT(m.reasoningTrace, maxReasoning) : m.reasoningTrace,
-                      timeline: keptExchanges && keptExchanges.length > 0 ? keptExchanges : undefined,
+                      content: truncContent,
+                      reasoningTrace: truncReasoning,
+                      timeline: compactTimeline,
                       toolCalls: m.toolCalls?.map((tc) => ({
                         ...tc,
                         outputPreview: tc.outputPreview ? truncateHT(tc.outputPreview, maxToolOut) : tc.outputPreview,
@@ -10446,6 +10816,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 return {
                   ...t,
                   messages: keepMsgs.map((m) => {
+                    const truncContent = truncateHT(m.content, isActive ? 24_000 : 2_500);
+                    const truncReasoning = m.reasoningTrace ? truncateHT(m.reasoningTrace, 1_200) : undefined;
                     const keptExchanges = m.timeline
                       ?.filter((seg) => seg.kind === "exchange")
                       .slice(-12)
@@ -10454,11 +10826,23 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                           ? { ...seg, content: truncateHT(seg.content, 600) }
                           : seg
                       );
+                    const compactTimeline =
+                      keptExchanges && keptExchanges.length > 0
+                        ? [
+                            ...(truncReasoning
+                              ? [{ kind: "reasoning" as const, id: `${m.id}-r0`, text: truncReasoning }]
+                              : []),
+                            ...keptExchanges,
+                            ...(truncContent
+                              ? [{ kind: "text" as const, id: `${m.id}-t0`, text: truncContent }]
+                              : []),
+                          ]
+                        : undefined;
                     return {
                       ...m,
-                      content: truncateHT(m.content, isActive ? 24_000 : 2_500),
-                      reasoningTrace: m.reasoningTrace ? truncateHT(m.reasoningTrace, 1_200) : undefined,
-                      timeline: keptExchanges && keptExchanges.length > 0 ? keptExchanges : undefined,
+                      content: truncContent,
+                      reasoningTrace: truncReasoning,
+                      timeline: compactTimeline,
                       toolCalls: m.toolCalls?.slice(-40).map((tc) => ({
                         ...tc,
                         outputPreview: tc.outputPreview ? truncateHT(tc.outputPreview, 600) : undefined,
@@ -11209,13 +11593,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           }
         } else {
           if (ev.toolName === "fs_move_file") {
-            const wsRoot = get().workspaceRoot;
+            const curMoveSt = get();
+            const wsRoot = curMoveSt.workspaceRoot;
             if (wsRoot) {
               const resolvedFrom = extractAgentMoveSourcePath(
                 wsRoot,
                 logicalFilePath,
                 ev.outputPreview,
-                ev.summary
+                ev.summary,
+                curMoveSt.canonicalWorkspaceRoot,
+                curMoveSt.mountedFolders
               );
               if (resolvedFrom) {
                 get().renameOpenFileTab(
@@ -11613,6 +12000,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             get().openSpecialTab("telemetry", "special:telemetry", "Telemetry Hub");
           } else if (view === "processes" && get().shellMode === "harness") {
             get().focusHarnessInspectorTab("changes");
+            void get().refreshBgProcesses();
+          } else if (view === "workspaces" && get().shellMode === "harness") {
+            set({ leftOpen: true });
+          } else if (view === "engagement" && get().shellMode === "harness") {
+            get().focusHarnessInspectorTab("plan");
           } else if (view === "proxy" && get().shellMode === "harness") {
             get().openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
               subtitle: "Proxy, Intercept & HTTP Replay",
@@ -12151,7 +12543,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             preserveRecentCount: 2,
             silent: true,
           })
-          .then((ok) => {
+          .then(async (ok) => {
             const stNow = get();
             if (stNow.workspaceRoot !== startRoot || workspaceLifecycleSeq !== startEpoch) {
               activeTurnRecoveryByThread.delete(ev.threadId);
@@ -12187,7 +12579,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               return;
             }
             if (ok && !stNow.revertingCheckpoints) {
-              stNow.sendUserMessage(recovery.prompt, {
+              const restarted = await stNow.sendUserMessage(recovery.prompt, {
                 targetThreadId: ev.threadId,
                 skipAutoCompact: true,
                 isOverflowRetry: true,
@@ -12197,6 +12589,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 swarmSynthesisId: recovery.swarmSynthesisId,
                 orchestrationModeOverride: recovery.orchestrationModeOverride,
               });
+              if (!restarted && get().workspaceRoot === startRoot && workspaceLifecycleSeq === startEpoch) {
+                applyOverflowTerminalState(preTrimSnapshot);
+              }
             } else {
               // Restore user prompt + failed stub and settle any owning Swarm lane so nothing is lost or wedged
               applyOverflowTerminalState(preTrimSnapshot);
@@ -12534,7 +12929,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const safeNode: IntentNode = {
           ...ev.node,
           parentId: rawParent,
+          model: ev.node.model ?? existingNode?.model,
           linkedThreadId: existingNode?.linkedThreadId ?? ev.node.linkedThreadId ?? ev.threadId,
+          linkedFindingId: ev.node.linkedFindingId ?? existingNode?.linkedFindingId,
           swarmId: existingNode?.swarmId ?? ev.node.swarmId ?? ownerThread?.swarmId,
           laneId: existingNode?.laneId ?? ev.node.laneId ?? ownerThread?.swarmLaneId,
         };
@@ -13097,7 +13494,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         lastFatalCompactionErrorByThread.delete(resolvedThread.id);
         void get()
           .compactActiveThread({ targetThreadId: resolvedThread.id, preserveRecentCount: 4, silent: true })
-          .then((ok) => {
+          .then(async (ok) => {
             const stNow = get();
             if (stNow.workspaceRoot !== startRoot || workspaceLifecycleSeq !== startEpoch) {
               return;
@@ -13106,12 +13503,11 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             lastFatalCompactionErrorByThread.delete(resolvedThread.id);
             const cancelledDuringCompact =
               (lifecycleCancelSeqByThread.get(resolvedThread.id) ?? 0) !== startThreadCancelSeq;
-            if (cancelledDuringCompact || fatalCompactErr) {
+            const restorePreFlightAbort = () => {
               if (opts?.swarmSynthesisId) {
                 activeSynthesisRunIdBySwarm.delete(opts.swarmSynthesisId);
               }
               rollbackSwarmOnAbort(resolvedThread.id);
-              // Restore consumed chips & draft so stopping or fatal auth/billing error never discards the user's prompt
               if (shouldConsumeAttachedChips && chips.length > 0) {
                 set((s) => {
                   const existing = s.attachedChipsByThread[resolvedThread.id] ?? [];
@@ -13126,6 +13522,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               if (opts?.restoreDraftOnAbort !== false && !opts?.targetThreadId) {
                 stNow.seedComposerDraft(trimmed, resolvedThread.id);
               }
+            };
+            if (cancelledDuringCompact || fatalCompactErr) {
+              restorePreFlightAbort();
               if (fatalCompactErr) {
                 stNow.pushToast(
                   "error",
@@ -13145,7 +13544,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 `${resolvedThread.title}: pre-flight compaction skipped — dispatching with budgeted history`
               );
             }
-            stNow.sendUserMessage(trimmed, {
+            const dispatched = await stNow.sendUserMessage(trimmed, {
               targetThreadId: resolvedThread.id,
               skipAutoCompact: true,
               readOnlyOverride: opts?.readOnlyOverride,
@@ -13154,6 +13553,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               swarmSynthesisId: opts?.swarmSynthesisId,
               orchestrationModeOverride: opts?.orchestrationModeOverride,
             });
+            if (!dispatched && get().workspaceRoot === startRoot && workspaceLifecycleSeq === startEpoch) {
+              restorePreFlightAbort();
+            }
           });
         return true;
       }
@@ -15436,8 +15838,6 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const startRoot = st.workspaceRoot;
     const rec = st.turnCheckpointsByThread[threadId];
     if (!rec) return;
-    await get().dismissTurnCheckpoint(threadId);
-    if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
     let summaryHint = "";
     try {
       const parsed = JSON.parse(rec.payloadJson) as {
@@ -15453,7 +15853,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       // ignore invalid checkpoint payload preview
     }
     const resumePrompt = `Resume the interrupted autonomous turn cleanly from round ${rec.roundIdx}. Inspect current workspace state & mission todos to avoid repeating completed actions, then continue to completion.${summaryHint}`;
-    get().sendUserMessage(resumePrompt, { targetThreadId: threadId, skipContextChips: true });
+    const started = await get().sendUserMessage(resumePrompt, { targetThreadId: threadId, skipContextChips: true });
+    if (!started || workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
+    await get().dismissTurnCheckpoint(threadId);
   },
 
   runScannerProfileInStore: async (req) => {
@@ -15726,6 +16128,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     if (!draft.url.trim()) return null;
     const enforceScope = st.settings.mandatoryScopeAttestation ? true : (opts?.enforceScope ?? true);
     const insecureTls = opts?.insecureTls ?? Boolean(st.proxyAllowInsecureTls);
+    repeaterInFlightCount += 1;
     set({ repeaterSending: true });
     try {
       const headers = parseHeadersText(draft.headersText);
@@ -15789,14 +16192,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         summary: `Repeater ${draft.method} ${safeAuditUrl} -> ${resp.blockedByScope ? "BLOCKED" : resp.status || "ERR"}`,
         detail: resp.scopeReason,
       });
-      set({ repeaterSending: false });
       return resp;
     } catch (e) {
       if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
-        set({ repeaterSending: false });
         get().pushToast("error", `Repeater request failed: ${String(e)}`);
       }
       return null;
+    } finally {
+      repeaterInFlightCount = Math.max(0, repeaterInFlightCount - 1);
+      if (repeaterInFlightCount === 0 && workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        set({ repeaterSending: false });
+      }
     }
   },
 
@@ -16404,8 +16810,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   startBgProcess: async (command, opts) => {
     const trimmed = command.trim();
     if (!trimmed) return null;
+    const startEpoch = workspaceLifecycleSeq;
     const st = get();
-    const cwd = (opts?.cwd && opts.cwd.trim()) || st.workspaceRoot;
+    const startRoot = st.workspaceRoot;
+    const cwd = (opts?.cwd && opts.cwd.trim()) || startRoot;
     if (!cwd) {
       st.pushToast("error", "Open a workspace folder before starting a background process.");
       return null;
@@ -16419,9 +16827,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           scrubSecrets: st.settings.defaultScrubWorkerEnv,
           startedBy: "user",
         },
-        st.workspaceRoot || undefined
+        startRoot || undefined
       );
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+        return info;
+      }
       await get().refreshBgProcesses();
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) {
+        return info;
+      }
       set((s) => ({
         selectedBgProcessId: info.id,
         ...(s.shellMode === "ide" ? { bottomOpen: true, activeBottomTab: "processes" as const } : {}),
@@ -16436,7 +16850,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().announce(`Started background process ${info.label}`);
       return info;
     } catch (e) {
-      get().pushToast("error", `Failed starting background process: ${String(e)}`);
+      if (workspaceLifecycleSeq === startEpoch && get().workspaceRoot === startRoot) {
+        get().pushToast("error", `Failed starting background process: ${String(e)}`);
+      }
       return null;
     }
   },

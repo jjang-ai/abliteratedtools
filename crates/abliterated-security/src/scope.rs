@@ -13,6 +13,7 @@ pub struct ScopeRule {
     pub pattern: String,
     pub mode: String, // "allow" | "deny"
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -91,7 +92,24 @@ pub fn evaluate_scope(target: &str, rules: &[ScopeRule]) -> ScopeDecision {
     }
 
     for rule in allow_rules {
-        if matches_pattern(&host, target_scheme.as_deref(), target_port, &norm_path, &rule.pattern, false) {
+        let primary_ok = matches_pattern(
+            &host,
+            target_scheme.as_deref(),
+            target_port,
+            &norm_path,
+            &rule.pattern,
+            false,
+        );
+        let matrix_ok = norm_path_no_matrix == norm_path
+            || matches_pattern(
+                &host,
+                target_scheme.as_deref(),
+                target_port,
+                &norm_path_no_matrix,
+                &rule.pattern,
+                false,
+            );
+        if primary_ok && matrix_ok {
             return ScopeDecision {
                 allowed: true,
                 target: trimmed.to_string(),
@@ -656,13 +674,27 @@ pub fn evaluate_connect_scope_with_policy(
     }
 }
 
-/// Validates every resolved DNS IP against active IP/CIDR (and port-scoped IP) `DENY` rules so
+/// Validates every resolved DNS IP against active IP/CIDR (and port/path-scoped IP) `DENY` rules so
 /// DNS aliases or rebinding domains pointing to denied internal/metadata networks cannot bypass RoE scope.
 pub fn validate_resolved_ips_against_scope(
     ips: &[IpAddr],
     target_port: Option<u16>,
     rules: &[ScopeRule],
 ) -> Result<(), String> {
+    validate_resolved_ips_for_path_against_scope(ips, target_port, "/", rules)
+}
+
+/// Path-aware variant of `validate_resolved_ips_against_scope` so path-scoped IP `DENY` rules
+/// cannot be bypassed via DNS aliases and path-scoped explicit IP `ALLOW` rules (e.g. authorized
+/// metadata endpoints in cloud labs) evaluate against the real request path (both raw and matrix-stripped).
+pub fn validate_resolved_ips_for_path_against_scope(
+    ips: &[IpAddr],
+    target_port: Option<u16>,
+    raw_path: &str,
+    rules: &[ScopeRule],
+) -> Result<(), String> {
+    let norm_path = normalize_path(if raw_path.is_empty() { "/" } else { raw_path });
+    let norm_path_no_matrix = normalize_path_strip_matrix(if raw_path.is_empty() { "/" } else { raw_path });
     let explicit_ip_allow = |ip: IpAddr| -> bool {
         let ip_str = ip.to_string();
         rules.iter().any(|r| {
@@ -678,7 +710,7 @@ pub fn validate_resolved_ips_against_scope(
                     IpNet::V4(v4) => v4.prefix_len() == 32,
                     IpNet::V6(v6) => v6.prefix_len() == 128,
                 };
-                return is_single_host && matches_pattern(&ip_str, None, target_port, "/", pat, true);
+                return is_single_host && matches_pattern(&ip_str, None, target_port, &norm_path, pat, true);
             }
             let host_only = pat
                 .strip_prefix("http://")
@@ -703,7 +735,13 @@ pub fn validate_resolved_ips_against_scope(
                             && p.chars().all(|c| c.is_ascii_digit())
                     })
                     .unwrap_or(false);
-            is_exact_ip && matches_pattern(&ip_str, None, target_port, "/", pat, true)
+            if !is_exact_ip {
+                return false;
+            }
+            let primary_ok = matches_pattern(&ip_str, None, target_port, &norm_path, pat, true);
+            let matrix_ok = norm_path_no_matrix == norm_path
+                || matches_pattern(&ip_str, None, target_port, &norm_path_no_matrix, pat, true);
+            primary_ok && matrix_ok
         })
     };
     for ip in ips {
@@ -727,7 +765,10 @@ pub fn validate_resolved_ips_against_scope(
             if pat.starts_with('/') {
                 continue;
             }
-            if matches_pattern(&ip_str, None, target_port, "/", &rule.pattern, true) {
+            if matches_pattern(&ip_str, None, target_port, &norm_path, &rule.pattern, true)
+                || (norm_path_no_matrix != norm_path
+                    && matches_pattern(&ip_str, None, target_port, &norm_path_no_matrix, &rule.pattern, true))
+            {
                 return Err(format!(
                     "DNS target resolved to '{}', explicitly excluded by RoE deny rule '{}'",
                     ip, rule.pattern
@@ -1607,5 +1648,59 @@ mod tests {
         assert!(!evaluate_connect_scope("api.acme.local:22", &scheme_connect, true).allowed);
         assert!(evaluate_connect_scope("ws.acme.local:443", &scheme_connect, true).allowed);
         assert!(!evaluate_connect_scope("ws.acme.local:8443", &scheme_connect, true).allowed);
+    }
+
+    #[test]
+    fn hardens_matrix_param_allow_bypass_and_path_scoped_resolved_ips() {
+        // Servlet/Spring matrix params on ALLOW rules must NOT allow traversing out of `/public/`
+        let allow_public = vec![ScopeRule {
+            id: "a1".into(),
+            pattern: "https://api.example.com/public/*".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        assert!(evaluate_scope("https://api.example.com/public/info", &allow_public).allowed);
+        assert!(
+            !evaluate_scope("https://api.example.com/public;x=1/../admin", &allow_public).allowed,
+            "matrix param traversal must not bypass path-scoped ALLOW rule"
+        );
+        assert!(
+            !evaluate_scope("https://api.example.com/public/..;v=1/admin", &allow_public).allowed,
+            "dot-dot matrix param traversal must not bypass path-scoped ALLOW rule"
+        );
+
+        // Path-scoped IP DENY blocks /admin while allowing /public on the same resolved IP
+        let ip_path_rules = vec![
+            ScopeRule {
+                id: "ip-allow".into(),
+                pattern: "http://10.20.30.40/*".into(),
+                mode: "allow".into(),
+                enabled: true,
+                note: None,
+            },
+            ScopeRule {
+                id: "ip-deny-admin".into(),
+                pattern: "http://10.20.30.40/admin/*".into(),
+                mode: "deny".into(),
+                enabled: true,
+                note: None,
+            },
+        ];
+        let ip: IpAddr = "10.20.30.40".parse().unwrap();
+        assert!(validate_resolved_ips_for_path_against_scope(&[ip], Some(80), "/public/status", &ip_path_rules).is_ok());
+        assert!(validate_resolved_ips_for_path_against_scope(&[ip], Some(80), "/admin/keys", &ip_path_rules).is_err());
+
+        // Path-scoped IMDS ALLOW only exempts the matched path, not arbitrary paths on 169.254.169.254
+        let imds_path_allow = vec![ScopeRule {
+            id: "imds-meta".into(),
+            pattern: "http://169.254.169.254/latest/meta-data/*".into(),
+            mode: "allow".into(),
+            enabled: true,
+            note: None,
+        }];
+        let imds: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(validate_resolved_ips_for_path_against_scope(&[imds], Some(80), "/latest/meta-data/ami-id", &imds_path_allow).is_ok());
+        assert!(validate_resolved_ips_for_path_against_scope(&[imds], Some(80), "/latest/user-data", &imds_path_allow).is_err());
     }
 }

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import Editor, { DiffEditor, useMonaco } from "@monaco-editor/react";
 import { parseRepeaterPasteInput } from "@/lib/repeaterPaste";
@@ -55,7 +55,7 @@ import {
 } from "lucide-react";
 import { THEMES, buildMonacoTheme, mergeCustomOverridesIntoPalette } from "@abliterated/theme";
 import type { FuzzResultRow, GitFileCommitEntry, IntentNode, Severity } from "@abliterated/contracts";
-import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { isPathInReadOnlyMount, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { ipc, isTauriRuntime, type GitBlameLine, type RoleSessionSummary, type SymbolReference, type WorkspaceSymbol } from "@/lib/ipc";
 import {
   decodeMonacoModelUri,
@@ -5863,21 +5863,129 @@ export const CenterWorkbench: React.FC = () => {
     }
   }, [splitTab]);
 
-  // Execute pending Jump-to-Line ONLY after the matching Monaco editor instance is mounted
+  // Preserve & restore Monaco cursor/scroll/fold viewState across editor-to-editor tab switches
+  // BEFORE @monaco-editor/react swaps the model (`useLayoutEffect` cleanup runs before next effect).
+  const activePrimaryEditorPath = activeTab?.kind === "editor" ? activeTab.filePath : undefined;
+  const activeSplitEditorPath = splitTab?.kind === "editor" ? splitTab.filePath : undefined;
+  const primaryReadOnlyMount = useMemo(
+    () =>
+      Boolean(
+        activePrimaryEditorPath &&
+          isPathInReadOnlyMount(
+            { workspaceRoot, canonicalWorkspaceRoot, mountedFolders },
+            activePrimaryEditorPath
+          )
+      ),
+    [activePrimaryEditorPath, workspaceRoot, canonicalWorkspaceRoot, mountedFolders]
+  );
+  const splitReadOnlyMount = useMemo(
+    () =>
+      Boolean(
+        activeSplitEditorPath &&
+          isPathInReadOnlyMount(
+            { workspaceRoot, canonicalWorkspaceRoot, mountedFolders },
+            activeSplitEditorPath
+          )
+      ),
+    [activeSplitEditorPath, workspaceRoot, canonicalWorkspaceRoot, mountedFolders]
+  );
+
+  useLayoutEffect(() => {
+    const fileKey = activePrimaryEditorPath ? `primary:${activePrimaryEditorPath}` : undefined;
+    return () => {
+      if (fileKey && editorRef.current) {
+        const ed = editorRef.current as unknown as {
+          saveViewState?: () => unknown;
+          getModel?: () => { uri?: { path?: string; toString?: () => string } } | null;
+        };
+        const model = ed.getModel?.();
+        const uriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri as never) : null;
+        if (!uriPath || !activePrimaryEditorPath || pathsEqualCrossPlatform(uriPath, activePrimaryEditorPath)) {
+          saveMonacoViewState(fileKey, ed);
+        }
+      }
+    };
+  }, [activePrimaryEditorPath]);
+
   useEffect(() => {
+    if (!activePrimaryEditorPath || !editorRef.current) return;
+    const key = `primary:${activePrimaryEditorPath}`;
+    const timer = setTimeout(() => {
+      const ed = editorRef.current as unknown as {
+        restoreViewState?: (s: never) => void;
+        getModel?: () => { uri?: { path?: string; toString?: () => string } } | null;
+        getPosition?: () => { lineNumber: number; column: number } | null;
+      } | null;
+      if (!ed) return;
+      const model = ed.getModel?.();
+      const uriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri as never) : null;
+      if (uriPath && !pathsEqualCrossPlatform(uriPath, activePrimaryEditorPath)) return;
+      restoreMonacoViewState(key, ed);
+      const pos = ed.getPosition?.();
+      if (pos) setPrimaryCursorLine(pos.lineNumber);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [activePrimaryEditorPath, editorMountNonce]);
+
+  useLayoutEffect(() => {
+    const fileKey = activeSplitEditorPath ? `split:${activeSplitEditorPath}` : undefined;
+    return () => {
+      if (fileKey && splitEditorRef.current) {
+        const ed = splitEditorRef.current as unknown as {
+          saveViewState?: () => unknown;
+          getModel?: () => { uri?: { path?: string; toString?: () => string } } | null;
+        };
+        const model = ed.getModel?.();
+        const uriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri as never) : null;
+        if (!uriPath || !activeSplitEditorPath || pathsEqualCrossPlatform(uriPath, activeSplitEditorPath)) {
+          saveMonacoViewState(fileKey, ed);
+        }
+      }
+    };
+  }, [activeSplitEditorPath]);
+
+  useEffect(() => {
+    if (!activeSplitEditorPath || !splitEditorRef.current) return;
+    const key = `split:${activeSplitEditorPath}`;
+    const timer = setTimeout(() => {
+      const ed = splitEditorRef.current as unknown as {
+        restoreViewState?: (s: never) => void;
+        getModel?: () => { uri?: { path?: string; toString?: () => string } } | null;
+      } | null;
+      if (!ed) return;
+      const model = ed.getModel?.();
+      const uriPath = typeof model?.uri?.path === "string" ? decodeMonacoModelUri(model.uri as never) : null;
+      if (uriPath && !pathsEqualCrossPlatform(uriPath, activeSplitEditorPath)) return;
+      restoreMonacoViewState(key, ed);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [activeSplitEditorPath, splitMountNonce]);
+
+  // Execute pending Jump-to-Line ONLY after the matching Monaco editor instance is mounted (primary or split)
+  useEffect(() => {
+    if (!pendingJump) return;
+    const isSplitTarget =
+      pendingJump.pane === "split" &&
+      Boolean(
+        splitTab &&
+          splitTab.kind === "editor" &&
+          splitTab.filePath &&
+          pathsEqualCrossPlatform(splitTab.filePath, pendingJump.filePath)
+      );
+    const targetTab = isSplitTarget ? splitTab : activeTab;
+    const targetRef = isSplitTarget ? splitEditorRef : editorRef;
     if (
-      !pendingJump ||
-      !activeTab ||
-      activeTab.kind !== "editor" ||
-      !activeTab.filePath ||
-      !pathsEqualCrossPlatform(activeTab.filePath, pendingJump.filePath)
+      !targetTab ||
+      targetTab.kind !== "editor" ||
+      !targetTab.filePath ||
+      !pathsEqualCrossPlatform(targetTab.filePath, pendingJump.filePath)
     ) {
       return;
     }
-    if (!editorRef.current) return;
-    const expectedPath = activeTab.filePath;
+    if (!targetRef.current) return;
+    const expectedPath = targetTab.filePath;
     const timer = setTimeout(() => {
-      const ed = editorRef.current;
+      const ed = targetRef.current;
       if (!ed) return;
       try {
         const model = ed.getModel?.();
@@ -5898,7 +6006,19 @@ export const CenterWorkbench: React.FC = () => {
       }
     }, 30);
     return () => clearTimeout(timer);
-  }, [pendingJump?.nonce, activeTab?.id, activeTab?.kind, activeTab?.filePath, editorMountNonce, clearPendingJump]);
+  }, [
+    pendingJump?.nonce,
+    pendingJump?.pane,
+    activeTab?.id,
+    activeTab?.kind,
+    activeTab?.filePath,
+    splitTab?.id,
+    splitTab?.kind,
+    splitTab?.filePath,
+    editorMountNonce,
+    splitMountNonce,
+    clearPendingJump,
+  ]);
 
   // Execute pending code snippet insert from Agent Dock into focused Monaco editor (primary or split)
   useEffect(() => {
@@ -12061,22 +12181,32 @@ export const CenterWorkbench: React.FC = () => {
                   setEditorMountNonce((n) => n + 1);
                   primaryEditorDisposablesRef.current.forEach((d) => d.dispose());
                   const dSaveVs = editor.onDidDispose(() => {
-                    const curFile = useWorkbenchStore
-                      .getState()
-                      .openTabs.find((t) => t.id === useWorkbenchStore.getState().activeTabId)?.filePath;
+                    const model = editor.getModel();
+                    const uriPath = model?.uri ? decodeMonacoModelUri(model.uri) : null;
+                    const curFile =
+                      uriPath ??
+                      useWorkbenchStore
+                        .getState()
+                        .openTabs.find((t) => t.id === useWorkbenchStore.getState().activeTabId)?.filePath;
                     saveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
                   });
                   const dScrollVs = editor.onDidScrollChange(() => {
-                    const curFile = useWorkbenchStore
-                      .getState()
-                      .openTabs.find((t) => t.id === useWorkbenchStore.getState().activeTabId)?.filePath;
-                    scheduleSaveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
+                    const st = useWorkbenchStore.getState();
+                    const curFile = st.openTabs.find((t) => t.id === st.activeTabId)?.filePath;
+                    const model = editor.getModel();
+                    const uriPath = model?.uri ? decodeMonacoModelUri(model.uri) : null;
+                    if (!curFile || (uriPath && !pathsEqualCrossPlatform(uriPath, curFile))) return;
+                    scheduleSaveMonacoViewState(`primary:${curFile}`, editor);
                   });
                   const d1 = editor.onDidChangeCursorPosition((ev) => {
                     setPrimaryCursorLine(ev.position.lineNumber);
                     const st = useWorkbenchStore.getState();
                     const curFile = st.openTabs.find((t) => t.id === st.activeTabId)?.filePath;
-                    scheduleSaveMonacoViewState(curFile ? `primary:${curFile}` : undefined, editor);
+                    const model = editor.getModel();
+                    const uriPath = model?.uri ? decodeMonacoModelUri(model.uri) : null;
+                    if (curFile && (!uriPath || pathsEqualCrossPlatform(uriPath, curFile))) {
+                      scheduleSaveMonacoViewState(`primary:${curFile}`, editor);
+                    }
                     if (st.focusedEditorPane !== "split") {
                       st.setCursorPos(ev.position.lineNumber, ev.position.column);
                     }
@@ -12177,6 +12307,7 @@ export const CenterWorkbench: React.FC = () => {
                   primaryEditorDisposablesRef.current = [dSaveVs, dScrollVs, d1, d2, d3, d4, d5, d6];
                 }}
                 options={{
+                  readOnly: primaryReadOnlyMount,
                   fontFamily: settings.editorFontFamily,
                   fontSize: Math.round(settings.editorFontSize * ((settings.uiZoom ?? 100) / 100) * 2) / 2,
                   lineHeight: Math.round(settings.editorFontSize * ((settings.uiZoom ?? 100) / 100) * 1.52),
@@ -12534,19 +12665,29 @@ export const CenterWorkbench: React.FC = () => {
                       setSplitMountNonce((n) => n + 1);
                       splitEditorDisposablesRef.current.forEach((d) => d.dispose());
                       const dSplitSaveVs = editor.onDidDispose(() => {
+                        const model = editor.getModel();
+                        const uriPath = model?.uri ? decodeMonacoModelUri(model.uri) : null;
                         const st = useWorkbenchStore.getState();
-                        const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
+                        const curSplitFile =
+                          uriPath ?? st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
                         saveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
                       });
                       const dSplitScroll = editor.onDidScrollChange(() => {
                         const st = useWorkbenchStore.getState();
                         const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
-                        scheduleSaveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
+                        const model = editor.getModel();
+                        const uriPath = model?.uri ? decodeMonacoModelUri(model.uri) : null;
+                        if (!curSplitFile || (uriPath && !pathsEqualCrossPlatform(uriPath, curSplitFile))) return;
+                        scheduleSaveMonacoViewState(`split:${curSplitFile}`, editor);
                       });
                       const dPos = editor.onDidChangeCursorPosition((e) => {
                         const st = useWorkbenchStore.getState();
                         const curSplitFile = st.openTabs.find((t) => t.id === st.splitTabId)?.filePath;
-                        scheduleSaveMonacoViewState(curSplitFile ? `split:${curSplitFile}` : undefined, editor);
+                        const model = editor.getModel();
+                        const uriPath = model?.uri ? decodeMonacoModelUri(model.uri) : null;
+                        if (curSplitFile && (!uriPath || pathsEqualCrossPlatform(uriPath, curSplitFile))) {
+                          scheduleSaveMonacoViewState(`split:${curSplitFile}`, editor);
+                        }
                         if (st.focusedEditorPane === "split") {
                           st.setCursorPos(e.position.lineNumber, e.position.column);
                         }
@@ -12647,6 +12788,7 @@ export const CenterWorkbench: React.FC = () => {
                       splitEditorDisposablesRef.current = [dSplitSaveVs, dSplitScroll, dPos, dSel, dDef, dPeek, dAskSplit, dAttachSplit];
                     }}
                     options={{
+                      readOnly: splitReadOnlyMount,
                       fontFamily: settings.editorFontFamily,
                       fontSize: Math.round(settings.editorFontSize * ((settings.uiZoom ?? 100) / 100) * 2) / 2,
                       lineHeight: Math.round(settings.editorFontSize * ((settings.uiZoom ?? 100) / 100) * 1.52),
@@ -13054,11 +13196,24 @@ export const CenterWorkbench: React.FC = () => {
                           );
                           return;
                         }
+                        const roMount = isPathInReadOnlyMount(curApplySt, safePath);
+                        if (roMount) {
+                          curApplySt.pushToast(
+                            "warning",
+                            `Cannot apply diff into read-only mount "${pathBasename(roMount.path) || roMount.path}". Re-mount as read_write first.`
+                          );
+                          restoreFocusSafe(
+                            () => applyModifiedBtnRef.current,
+                            () => document.querySelector<HTMLButtonElement>(".tab-item.active .tab-item-btn"),
+                            { onlyIfDropped: true, guardRef: workbenchMountedRef }
+                          );
+                          return;
+                        }
                         busyDiffActionRef.current = true;
                         setBusyDiffAction("apply");
                         try {
                           const modText = activeTab.diffModified ?? "";
-                          await ipc.writeFileText(safePath, modText);
+                          await ipc.writeFileText(safePath, modText, null, startRoot);
                           const cur = useWorkbenchStore.getState();
                           if (!workbenchMountedRef.current || cur.workspaceRoot !== startRoot) return;
                           const existingTab = cur.openTabs.find(

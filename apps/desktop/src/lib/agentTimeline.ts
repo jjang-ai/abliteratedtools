@@ -457,6 +457,18 @@ export function resolveMessageTimeline(msg: AgentMessage): AgentTimelineBlock[] 
     Array.isArray(msg.timeline) && msg.timeline.length > 0
       ? msg.timeline.slice()
       : ensureMutableTimeline(msg);
+  // Defensively recover reasoning / final text if a previously compacted snapshot kept only
+  // exchange or tool segments in `timeline` while preserving `msg.content` / `msg.reasoningTrace`.
+  if (
+    msg.reasoningTrace &&
+    msg.reasoningTrace.trim().length > 0 &&
+    !base.some((b) => b.kind === "reasoning")
+  ) {
+    base.unshift({ kind: "reasoning", id: `${msg.id}-r0`, text: msg.reasoningTrace });
+  }
+  if (msg.content && msg.content.trim().length > 0 && !base.some((b) => b.kind === "text")) {
+    base.push({ kind: "text", id: `${msg.id}-t0`, text: msg.content });
+  }
   if (msg.toolCalls && msg.toolCalls.length > 0) {
     const seen = new Set<string>();
     for (const b of base) {

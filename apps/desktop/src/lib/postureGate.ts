@@ -61,6 +61,7 @@ export interface PostureGateInput {
   sbomInventory: WorkspaceSbomInventory | null | undefined;
   ignoreValidation: AbliteratedIgnoreValidation | null | undefined;
   scopeRules: readonly ScopeRule[];
+  mandatoryScopeAttestation?: boolean;
   generatedAt?: string;
 }
 
@@ -336,8 +337,15 @@ export function evaluateWorkspacePosture(input: PostureGateInput): PostureGateRe
     if (r.mode === "allow") scopeAllowActive += 1;
     else if (r.mode === "deny") scopeDenyActive += 1;
   }
+  const mandatoryAttestation = input.mandatoryScopeAttestation ?? true;
   const scopeStatus: PostureGateStatus =
-    scopeAllowActive > 0 && scopeDenyActive === 0 ? "warn" : "pass";
+    scopeAllowActive === 0
+      ? mandatoryAttestation
+        ? "pass"
+        : "warn"
+      : scopeDenyActive === 0
+        ? "warn"
+        : "pass";
   const scopePenalty = scopeStatus === "warn" ? 5 : 0;
   const scopeCheck: PostureCheckItem = {
     id: "scope",
@@ -345,11 +353,15 @@ export function evaluateWorkspacePosture(input: PostureGateInput): PostureGateRe
     status: scopeStatus,
     summary:
       scopeAllowActive === 0
-        ? "Default deny"
+        ? mandatoryAttestation
+          ? "Default deny"
+          : "Open (attestation off)"
         : `${scopeAllowActive} allow · ${scopeDenyActive} deny`,
     detail:
       scopeAllowActive === 0
-        ? "Fail-closed default deny (0 active allow rules)"
+        ? mandatoryAttestation
+          ? "Fail-closed default deny (0 active allow rules)"
+          : "0 active allow rules with mandatory scope attestation disabled (unrestricted outbound targets)"
         : scopeDenyActive === 0
           ? "Active allow rules without explicit deny guardrails"
           : "Explicit RoE allowlist and deny guardrails enforced",

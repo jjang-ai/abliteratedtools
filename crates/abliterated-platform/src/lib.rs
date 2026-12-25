@@ -373,14 +373,16 @@ pub fn kill_all_active_child_processes() {
         }
         #[cfg(target_os = "windows")]
         {
-            let mut tk = std::process::Command::new("taskkill");
-            configure_no_window_std(&mut tk);
-            let _ = tk
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            if let Some(tk_bin) = resolve_in_path("taskkill.exe") {
+                let mut tk = std::process::Command::new(tk_bin);
+                configure_no_window_std(&mut tk);
+                let _ = tk
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
     }
     // Run container `rm -f` cleanup with a strict bounded deadline so a hung/exited
@@ -1075,8 +1077,8 @@ pub fn detect_os_locale() -> Option<String> {
             }
 
             #[cfg(target_os = "windows")]
-            {
-                let mut reg_cmd = std::process::Command::new("reg.exe");
+            if let Some(reg_bin) = resolve_in_path("reg.exe") {
+                let mut reg_cmd = std::process::Command::new(reg_bin);
                 configure_no_window_std(&mut reg_cmd);
                 if let Ok(out) = reg_cmd
                     .args([

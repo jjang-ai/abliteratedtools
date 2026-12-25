@@ -309,8 +309,13 @@ export function matchesAbliteratedIgnore(
       const ch = cleanPat[i];
       if (ch === "*") {
         if (cleanPat[i + 1] === "*") {
-          rx += ".*";
-          i += 1;
+          if (cleanPat[i + 2] === "/") {
+            rx += "(?:.*/)?";
+            i += 2;
+          } else {
+            rx += ".*";
+            i += 1;
+          }
         } else {
           rx += "[^/]*";
         }

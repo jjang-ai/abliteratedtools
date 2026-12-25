@@ -759,8 +759,22 @@ pub fn rename_entry(old_path: &str, new_path: &str, workspace_root: &str) -> Res
                     }
                     #[cfg(not(unix))]
                     {
-                        let _ = dst_meta;
-                        true
+                        // On Windows, a directory with per-directory case sensitivity enabled
+                        // (`fsutil file setCaseSensitiveInfo`) can hold distinct `Foo` and `foo` files.
+                        // `fs::canonicalize` calls `GetFinalPathNameByHandleW` which returns the exact
+                        // on-disk casing for each entry, so distinct files differ byte-for-byte while
+                        // case-only aliases of the same entry resolve to identical paths.
+                        let src_is_symlink = fs::symlink_metadata(&src)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(true);
+                        if src_is_symlink || dst_meta.file_type().is_symlink() {
+                            false
+                        } else {
+                            match (fs::canonicalize(&src), fs::canonicalize(&dst)) {
+                                (Ok(cs), Ok(cd)) => cs == cd,
+                                _ => false,
+                            }
+                        }
                     }
                 } else {
                     let _ = dst_meta;

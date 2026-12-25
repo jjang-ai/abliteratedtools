@@ -439,7 +439,16 @@ export function extractBlockedScopeHost(tc: ToolCallCard): string | null {
   const hay = `${tc.summary ?? ""}\n${tc.outputPreview ?? ""}`;
   if (!/scope|rules of engagement|out[- ]of[- ]scope|not authorized/i.test(hay)) return null;
   const full = `${hay}\n${tc.argsPreview ?? ""}`;
-  const urlMatch = full.match(/https?:\/\/(\[[0-9a-fA-F:]+\](?::\d+)?|[a-zA-Z0-9._-]+(?::\d+)?)/i);
+  const rawUrlMatch = full.match(/(?:https?|wss?):\/\/[^\s"'<>)}\]]+/i);
+  if (rawUrlMatch?.[0]) {
+    try {
+      const parsed = new URL(rawUrlMatch[0]);
+      if (parsed.host) return parsed.host;
+    } catch {
+      // fall through to regex fallback
+    }
+  }
+  const urlMatch = full.match(/(?:https?|wss?):\/\/(?:[^@\s"'/]+@)?(\[[0-9a-fA-F:]+\](?::\d+)?|[a-zA-Z0-9._-]+(?::\d+)?)/i);
   if (urlMatch?.[1]) return urlMatch[1];
   const hostMatch = full.match(
     /(?:target|host|domain|url)["']?\s*[:=]\s*["']?(\[[0-9a-fA-F:]+\](?::\d+)?|[a-zA-Z0-9._-]+(?::\d+)?)/i

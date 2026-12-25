@@ -273,8 +273,10 @@ fn is_known_httpql_field(field: &str) -> bool {
             | "tag"
             | "tags"
             | "resp.status"
+            | "res.status"
             | "status"
             | "resp.len"
+            | "res.len"
             | "length"
             | "duration"
             | "ms"
@@ -284,7 +286,7 @@ fn is_known_httpql_field(field: &str) -> bool {
 /// Finds the earliest HTTPQL operator outside quoted strings so quoted values like
 /// `req.path ~ "a==b"` never split inside the right-hand operand.
 fn split_first_unquoted_operator(clause: &str) -> Option<(&str, &'static str, &str)> {
-    const TWO_CHAR_OPS: [&str; 4] = ["==", "!=", ">=", "<="];
+    const TWO_CHAR_OPS: [&str; 5] = ["==", "!=", "!~", ">=", "<="];
     const ONE_CHAR_OPS: [(u8, &str); 4] = [(b'>', ">"), (b'<', "<"), (b'~', "~"), (b':', ":")];
     let bytes = clause.as_bytes();
     let mut i = 0usize;
@@ -332,8 +334,20 @@ fn eval_clause(r: &HttpRecordSummary, clause: &str) -> bool {
                 "req.host" | "host" => cmp_str(&r.host.to_lowercase(), op, &val),
                 "req.path" | "path" => cmp_str(&r.path.to_lowercase(), op, &val),
                 "req.url" | "url" => {
-                    let combined = format!("{}{}", r.host.to_lowercase(), r.path.to_lowercase());
-                    cmp_str(&combined, op, &val)
+                    let host_low = r.host.to_lowercase();
+                    let path_low = r.path.to_lowercase();
+                    let bare = format!("{host_low}{path_low}");
+                    let http_u = format!("http://{host_low}{path_low}");
+                    let https_u = format!("https://{host_low}{path_low}");
+                    if op == "!=" || op == "!~" {
+                        cmp_str(&bare, op, &val)
+                            && cmp_str(&http_u, op, &val)
+                            && cmp_str(&https_u, op, &val)
+                    } else {
+                        cmp_str(&bare, op, &val)
+                            || cmp_str(&http_u, op, &val)
+                            || cmp_str(&https_u, op, &val)
+                    }
                 }
                 "req.header" | "req.headers" => cmp_str(&r.req_headers.to_lowercase(), op, &val),
                 "resp.header" | "resp.headers" | "res.header" | "res.headers" => {
@@ -342,7 +356,7 @@ fn eval_clause(r: &HttpRecordSummary, clause: &str) -> bool {
                 "req.body" => cmp_str(&r.req_body.to_lowercase(), op, &val),
                 "resp.body" | "res.body" => cmp_str(&r.res_body.to_lowercase(), op, &val),
                 "body" => {
-                    if op == "!=" {
+                    if op == "!=" || op == "!~" {
                         cmp_str(&r.req_body.to_lowercase(), op, &val)
                             && cmp_str(&r.res_body.to_lowercase(), op, &val)
                     } else {
@@ -353,15 +367,17 @@ fn eval_clause(r: &HttpRecordSummary, clause: &str) -> bool {
                 "tag" | "tags" => {
                     if op == "!=" {
                         !r.tags.iter().any(|t| t.to_lowercase() == val)
+                    } else if op == "!~" {
+                        !r.tags.iter().any(|t| t.to_lowercase().contains(&val))
                     } else {
                         r.tags.iter().any(|t| cmp_str(&t.to_lowercase(), op, &val))
                     }
                 }
-                "resp.status" | "status" => val
+                "resp.status" | "res.status" | "status" => val
                     .parse::<u64>()
                     .map(|n| cmp_num(r.status as u64, op, n))
                     .unwrap_or(false),
-                "resp.len" | "length" => val
+                "resp.len" | "res.len" | "length" => val
                     .parse::<u64>()
                     .map(|n| cmp_num(r.length as u64, op, n))
                     .unwrap_or(false),
@@ -395,6 +411,7 @@ fn cmp_str(actual: &str, op: &str, expected: &str) -> bool {
         "==" => actual == expected,
         "!=" => actual != expected,
         "~" | ":" => actual.contains(expected),
+        "!~" => !actual.contains(expected),
         _ => false,
     }
 }
@@ -493,5 +510,12 @@ mod tests {
             ..unicode_rec
         };
         assert!(matches_httpql(&utf8_esc, r#"req.path ~ "\é" && resp.status >= 400"#));
+
+        // res.status / res.len aliases, !~ negated substring, and scheme-aware req.url / url
+        assert!(matches_httpql(&utf8_esc, r#"res.status == 401 && res.len >= 512"#));
+        assert!(matches_httpql(&utf8_esc, r#"req.path !~ "/admin""#));
+        assert!(!matches_httpql(&utf8_esc, r#"req.path !~ "/search""#));
+        assert!(matches_httpql(&utf8_esc, r#"req.url ~ "127.0.0.1:8080/search""#));
+        assert!(matches_httpql(&utf8_esc, r#"url ~ "https://127.0.0.1:8080/search""#));
     }
 }

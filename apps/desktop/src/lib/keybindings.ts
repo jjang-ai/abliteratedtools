@@ -370,7 +370,12 @@ export function eventMatchesChord(e: KeyboardEvent, chord: string): boolean {
     return keyLower === "," || e.code === "Comma";
   }
   if (targetKey.length === 1 && /^[A-Z]$/.test(targetKey)) {
-    return keyLower === targetLower || e.code === `Key${targetKey}`;
+    if (keyLower === targetLower) return true;
+    // On non-QWERTY Latin layouts (AZERTY, Dvorak, Colemak), `e.key` is already an ASCII letter
+    // reflecting the user's actual layout — never let physical `e.code` hijack another letter!
+    // Only fall back to physical `e.code` for macOS Option dead-keys (`π`/`å`) or non-Latin IMEs (`ㅁ`/`ф`).
+    if (/^[a-z]$/.test(keyLower)) return false;
+    return e.code === `Key${targetKey}`;
   }
   if (/^F([1-9]|1[0-2])$/.test(targetKey)) {
     return keyLower === targetLower || e.code === targetKey;

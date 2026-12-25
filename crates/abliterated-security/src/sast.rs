@@ -22,7 +22,7 @@ fn has_verified_add_checksum(line: &str) -> bool {
     re.is_match(line)
 }
 
-fn is_standalone_comment_line(line: &str) -> bool {
+pub(crate) fn is_standalone_comment_line(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with('#')
         || t.starts_with("//")
@@ -747,7 +747,11 @@ pub fn filter_diagnostics_by_ignore(
     }
     diagnostics
         .into_iter()
-        .filter(|d| !is_suppressed_by_ignore(&ignore_rules, &d.rule_id, &d.relative_path))
+        .filter(|d| {
+            !is_suppressed_by_ignore(&ignore_rules, &d.rule_id, &d.relative_path)
+                && (d.cwe.trim().is_empty()
+                    || !is_suppressed_by_ignore(&ignore_rules, &d.cwe, &d.relative_path))
+        })
         .collect()
 }
 
@@ -1088,6 +1092,8 @@ pub fn scan_workspace_sast_filtered(
             .filter(|(rule, _)| {
                 rule_matches_path(rule.file_scope, &relative)
                     && !is_suppressed_by_ignore(&ignore_rules, rule.rule_id, &relative)
+                    && (rule.cwe.is_empty()
+                        || !is_suppressed_by_ignore(&ignore_rules, rule.cwe, &relative))
             })
             .collect();
 
@@ -1140,12 +1146,14 @@ pub fn scan_workspace_sast_filtered(
                         {
                             continue;
                         }
-                        if is_suppressed_inline(line, rule.rule_id)
-                            || prev_line.is_some_and(|p| {
-                                is_standalone_comment_line(p)
-                                    && is_suppressed_inline(p, rule.rule_id)
-                            })
-                        {
+                        let suppressed_this_line = is_suppressed_inline(line, rule.rule_id)
+                            || (!rule.cwe.is_empty() && is_suppressed_inline(line, rule.cwe));
+                        let suppressed_prev_line = prev_line.is_some_and(|p| {
+                            is_standalone_comment_line(p)
+                                && (is_suppressed_inline(p, rule.rule_id)
+                                    || (!rule.cwe.is_empty() && is_suppressed_inline(p, rule.cwe)))
+                        });
+                        if suppressed_this_line || suppressed_prev_line {
                             continue;
                         }
                         let snippet = line.trim();
@@ -2078,6 +2086,53 @@ resource "aws_db_instance" "safe" {
             );
             let _ = fs::remove_dir_all(&fifo_dir);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_cwe_suppression_and_prevents_trailing_comment_spillover_in_manifests() {
+        let dir = std::env::temp_dir().join(format!("abliterated-sast-cwe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        // .abliteratedignore suppresses CWE-89 on src/db.ts while keeping other CWEs active
+        fs::write(dir.join(".abliteratedignore"), "CWE-89:src/db.ts\n").unwrap();
+        fs::write(
+            dir.join("src/db.ts"),
+            "export function q(id: string) {\n  db.query(`SELECT * FROM users WHERE id = ${id}`);\n  return eval(id);\n}\n",
+        )
+        .unwrap();
+
+        // Trailing inline `# abliterated-ignore: SEC-037` on line 1 must suppress ONLY line 1, NOT line 2;
+        // whereas a standalone comment on line 3 suppresses line 4.
+        fs::write(
+            dir.join("requirements.txt"),
+            "pkg-a @ git+https://github.com/org/a.git # abliterated-ignore: SEC-037\n\
+             pkg-b @ git+https://github.com/org/b.git\n\
+             # abliterated-ignore: SEC-037\n\
+             pkg-c @ git+https://github.com/org/c.git\n",
+        )
+        .unwrap();
+
+        let diags = scan_workspace_sast(&dir.to_string_lossy(), 100).expect("sast scan");
+        let db_cwes: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.relative_path == "src/db.ts")
+            .map(|d| d.cwe.as_str())
+            .collect();
+        assert!(!db_cwes.contains(&"CWE-89"), "CWE-89 should be suppressed by .abliteratedignore: {db_cwes:?}");
+        assert!(db_cwes.contains(&"CWE-95"), "unrelated CWE-95 on src/db.ts must remain reported: {db_cwes:?}");
+
+        let req_lines: Vec<usize> = diags
+            .iter()
+            .filter(|d| d.relative_path == "requirements.txt")
+            .map(|d| d.line_number)
+            .collect();
+        assert_eq!(
+            req_lines,
+            vec![2],
+            "trailing inline ignore on line 1 must not spill over to suppress line 2: {req_lines:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

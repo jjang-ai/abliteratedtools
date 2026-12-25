@@ -275,20 +275,20 @@ impl WorkspaceWatcher {
             return Ok(false);
         };
         let canon_root = normalize_path_for_compare(&canon_raw);
-        let active_seq = {
+        let active_info = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.active.as_ref().and_then(|existing| {
                 if abliterated_platform::paths_equal_platform(&existing.watched_root, &canon_root) {
-                    Some(existing.seq)
+                    Some((existing.seq, existing.display_root.clone()))
                 } else {
                     None
                 }
             })
         };
-        let Some(existing_seq) = active_seq else {
+        let Some((existing_seq, display_root)) = active_info else {
             return Ok(false);
         };
-        self.watch_with_mounts(trimmed, extra_roots, Some(existing_seq), on_change)?;
+        self.watch_with_mounts(&display_root, extra_roots, Some(existing_seq), on_change)?;
         Ok(true)
     }
 
@@ -552,7 +552,7 @@ impl WorkspaceWatcher {
             worker: Some(worker),
             watched_root: canon_root,
             display_root: root_str.clone(),
-            extra_roots: norm_extras,
+            extra_roots: active_extra_roots,
         };
 
         // Short lock #2: install only if no newer watch() or stop() superseded our generation.

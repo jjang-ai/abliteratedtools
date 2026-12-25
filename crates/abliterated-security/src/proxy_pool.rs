@@ -131,6 +131,7 @@ pub struct SelectedProxy {
 fn is_forbidden_proxy_ipv4(v4: Ipv4Addr) -> bool {
     v4.is_link_local()
         || v4.is_unspecified()
+        || v4.octets()[0] == 0
         || v4.is_multicast()
         || v4 == Ipv4Addr::new(100, 100, 100, 200)
 }
@@ -237,9 +238,9 @@ pub fn parse_proxy_line(raw: &str) -> Result<StoredProxyEntry, String> {
     let mut parsed = if trimmed.contains("://") {
         Url::parse(trimmed).map_err(|e| format!("Invalid proxy URL: {e}"))?
     } else {
-        // Handle `host:port` or `host:port:user:pass` (when not bracketed IPv6)
-        let parts: Vec<&str> = trimmed.split(':').collect();
-        if !trimmed.starts_with('[') && parts.len() == 4 {
+        // Handle `host:port` or `host:port:user:pass` (preserving colons inside password)
+        let parts: Vec<&str> = trimmed.splitn(4, ':').collect();
+        if !trimmed.starts_with('[') && parts.len() == 4 && parts[1].parse::<u16>().is_ok() {
             let (h, p, u, pw) = (parts[0], parts[1], parts[2], parts[3]);
             let mut u_url = Url::parse(&format!("http://{h}:{p}"))
                 .map_err(|e| format!("Invalid proxy host:port: {e}"))?;
@@ -1027,5 +1028,26 @@ mod tests {
         assert!(remote_only.select_next_for_target(false, true).is_none());
         let first_remote = remote_only.select_next(false).unwrap();
         assert!(first_remote.masked_url.contains("10.0.0.5:3128"));
+    }
+
+    #[test]
+    fn blocks_zero_slash_8_and_parses_colon_passwords() {
+        let pool = ProxyPoolManager::new();
+        // 0.0.0.0/8 (not just 0.0.0.0) must be rejected as an unspecified/non-routable proxy host
+        let (_, added_zero, skipped_zero) = pool.import_list("http://0.1.2.3:8080\nhttp://0.255.0.1:3128\n", true);
+        assert_eq!(added_zero, 0);
+        assert_eq!(skipped_zero, 2);
+
+        // host:port:user:pass where password contains colons must parse cleanly; non-numeric port must skip
+        let (snap, added_pw, skipped_pw) = pool.import_list(
+            "proxy.example.com:8080:alice:pa:ss:word:1\nproxy.example.com:notaport:alice:secret\n",
+            true,
+        );
+        assert_eq!(added_pw, 1);
+        assert_eq!(skipped_pw, 1);
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.entries[0].has_auth);
+        assert!(snap.entries[0].masked_url.contains("proxy.example.com:8080"));
+        assert!(!snap.entries[0].masked_url.contains("pa:ss"));
     }
 }

@@ -582,9 +582,14 @@ async fn write_file_text(
     path: String,
     content: String,
     expected_sha256: Option<String>,
+    workspace_root: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         assert_not_protected_credential_path(&path)?;
+        if let Some(ws) = workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            assert_not_protected_credential_path(ws)?;
+            abliterated_agent::tools::assert_path_writable_in_workspace_or_mounts(ws, &path)?;
+        }
         fs_ops::write_file_text_cas(&path, &content, expected_sha256.as_deref())
             .map_err(|e| e.to_string())
     })
@@ -2014,6 +2019,10 @@ async fn start_local_proxy(
     mandatory_scope_attestation: Option<bool>,
     seq: Option<u64>,
 ) -> Result<String, String> {
+    if let Some(ws) = workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        assert_not_protected_credential_path(ws)?;
+        abliterated_security::proxy::set_active_proxy_workspace(Some(ws));
+    }
     let effective_mand = mandatory_scope_attestation.unwrap_or_else(|| {
         state
             .agent_runs
@@ -4342,18 +4351,6 @@ fn build_native_app_menu(
                 true,
                 None::<&str>,
             )?,
-            #[cfg(not(target_os = "macos"))]
-            &sep()?,
-            #[cfg(not(target_os = "macos"))]
-            &MenuItem::with_id(app, "open-settings", "Settings…", true, None::<&str>)?,
-            #[cfg(not(target_os = "macos"))]
-            &MenuItem::with_id(
-                app,
-                "app:quit",
-                "Quit abliterated.tools",
-                true,
-                Some("CmdOrCtrl+Q"),
-            )?,
         ],
     )?;
 
@@ -4633,14 +4630,6 @@ fn build_native_app_menu(
                 true,
                 None::<&str>,
             )?,
-            #[cfg(not(target_os = "macos"))]
-            &MenuItem::with_id(
-                app,
-                "open-permissions",
-                "System & Environment Diagnostics…",
-                true,
-                None::<&str>,
-            )?,
             &MenuItem::with_id(
                 app,
                 "open-keybindings",
@@ -4667,25 +4656,10 @@ fn build_native_app_menu(
         ],
     )?;
 
-    #[cfg(target_os = "macos")]
     let menu = Menu::with_items(
         app,
         &[
             &app_submenu,
-            &file_submenu,
-            &edit_submenu,
-            &view_submenu,
-            &agent_submenu,
-            &security_submenu,
-            &window_submenu,
-            &help_submenu,
-        ],
-    )?;
-
-    #[cfg(not(target_os = "macos"))]
-    let menu = Menu::with_items(
-        app,
-        &[
             &file_submenu,
             &edit_submenu,
             &view_submenu,
@@ -4781,11 +4755,6 @@ pub fn run() {
                     tauri::WindowEvent::Destroyed => {
                         save_main_window_state(window);
                         QUIT_GUARD_READY.store(false, Ordering::SeqCst);
-                        // Close auxiliary Lyber auth window if still open so the process doesn't linger
-                        // with a torn-down MCP registry.
-                        if let Some(auth_win) = window.app_handle().get_webview_window("lyber-auth") {
-                            let _ = auth_win.close();
-                        }
                         let state = window.state::<AppState>();
                         {
                             let mut guard = state
@@ -5012,14 +4981,19 @@ pub fn run() {
                 for url in urls {
                     if let Ok(path) = url.to_file_path() {
                         if let Some(ws) = sanitize_launch_workspace_candidate(&path.to_string_lossy()) {
-                            if let Ok(mut slot) = launch_workspace_slot().lock() {
-                                *slot = Some(ws.clone());
+                            let frontend_ready = QUIT_GUARD_READY.load(Ordering::SeqCst);
+                            if !frontend_ready {
+                                if let Ok(mut slot) = launch_workspace_slot().lock() {
+                                    *slot = Some(ws.clone());
+                                }
                             }
                             if let Some(main_win) = app_handle.get_webview_window("main") {
                                 let _ = main_win.unminimize();
                                 let _ = main_win.show();
                                 let _ = main_win.set_focus();
-                                let _ = main_win.emit("workspace:open-request", ws);
+                                if frontend_ready {
+                                    let _ = main_win.emit("workspace:open-request", ws);
+                                }
                             }
                             break;
                         }

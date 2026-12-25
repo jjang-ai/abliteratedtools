@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-import type { SastDiagnostic } from "@abliterated/contracts";
+import type { MountedFolderEntry, SastDiagnostic } from "@abliterated/contracts";
 import {
   pathsEqualCrossPlatform,
   relativeToRoot,
   resolvePathWithinRoot,
+  resolvePathWithinWorkspaceOrMounts,
   stripWindowsVerbatimPrefix,
 } from "./pathUtils";
 import { BUILTIN_SAST_SCANNER } from "./sarifImport";
@@ -219,18 +220,38 @@ export function extractAgentMoveSourcePath(
   workspaceRoot: string,
   destFilePath: string,
   outputPreview?: string,
-  summary?: string
+  summary?: string,
+  canonicalWorkspaceRoot?: string | null,
+  mountedFolders?: readonly MountedFolderEntry[]
 ): string | null {
   const trimmedRoot = workspaceRoot.trim();
   const trimmedDest = destFilePath.trim();
   if (!trimmedRoot || !trimmedDest) return null;
 
-  const resolvedDest = resolvePathWithinRoot(trimmedRoot, trimmedDest);
+  const mounts = mountedFolders ?? [];
+  const resolveAllowed = (candidate: string): string | null =>
+    mounts.length > 0 || canonicalWorkspaceRoot
+      ? resolvePathWithinWorkspaceOrMounts(trimmedRoot, canonicalWorkspaceRoot ?? null, mounts, candidate)
+      : resolvePathWithinRoot(trimmedRoot, candidate);
+
+  const resolvedDest = resolveAllowed(trimmedDest);
   if (!resolvedDest) return null;
   const destCmp = stripWindowsVerbatimPrefix(resolvedDest).replace(/\\/g, "/").replace(/\/+$/, "");
 
+  let confiningBase = trimmedRoot;
+  if (!resolvePathWithinRoot(trimmedRoot, resolvedDest)) {
+    for (const m of mounts) {
+      if (m.path && resolvePathWithinRoot(m.path, resolvedDest)) {
+        confiningBase = m.path;
+        break;
+      }
+    }
+  }
+
   const tryCandidate = (rawFrom: string): string | null => {
-    const resolvedFrom = resolvePathWithinRoot(trimmedRoot, rawFrom);
+    const resolvedFrom =
+      resolveAllowed(rawFrom) ??
+      (confiningBase !== trimmedRoot ? resolvePathWithinRoot(confiningBase, rawFrom) : null);
     if (!resolvedFrom) return null;
     const fromCmp = stripWindowsVerbatimPrefix(resolvedFrom).replace(/\\/g, "/").replace(/\/+$/, "");
     // Compare case-sensitively so case-only renames on Windows (`Old.ts` -> `old.ts`) still remap
@@ -249,9 +270,15 @@ export function extractAgentMoveSourcePath(
   }
 
   if (summary && summary.startsWith("Moved ")) {
-    const relNative = relativeToRoot(trimmedRoot, resolvedDest);
-    const relFwd = relNative.replace(/\\/g, "/");
-    for (const relCandidate of relFwd === relNative ? [relFwd] : [relFwd, relNative]) {
+    const relCandidates = new Set<string>();
+    for (const base of [trimmedRoot, confiningBase]) {
+      const relNative = relativeToRoot(base, resolvedDest);
+      const relFwd = relNative.replace(/\\/g, "/");
+      relCandidates.add(relFwd);
+      relCandidates.add(relNative);
+    }
+    relCandidates.add(resolvedDest);
+    for (const relCandidate of relCandidates) {
       const suffix = ` -> ${relCandidate}`;
       if (summary.endsWith(suffix)) {
         const rawRelFrom = summary.slice("Moved ".length, summary.length - suffix.length);

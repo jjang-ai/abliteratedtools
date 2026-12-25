@@ -25,18 +25,41 @@ const MAX_MCP_DESCRIPTION_CHARS: usize = 512;
 const MAX_MCP_SCHEMA_BYTES: usize = 16 * 1024;
 const MAX_MCP_CALL_OUTPUT_CHARS: usize = 64 * 1024;
 
-struct ProcessGroupGuard(Option<u32>);
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    disarmed: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl ProcessGroupGuard {
     fn new(pid: Option<u32>) -> Self {
         if let Some(p) = pid {
             abliterated_platform::register_active_child_pgid(p);
         }
-        Self(pid)
+        Self {
+            pid,
+            disarmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn disarmed_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.disarmed)
+    }
+
+    /// Disarms the guard after the child has already been reaped by `try_wait()` so neither
+    /// `Drop` nor a racing `CancelPoisonGuard` can ever SIGKILL an OS-recycled PID.
+    fn disarm(&mut self) {
+        self.disarmed.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(pid) = self.pid.take() {
+            abliterated_platform::unregister_active_child_pgid(pid);
+        }
     }
 
     fn kill_now(&mut self) {
-        if let Some(pid) = self.0.take() {
+        if self.disarmed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.pid.take();
+            return;
+        }
+        if let Some(pid) = self.pid.take() {
             abliterated_platform::unregister_active_child_pgid(pid);
             #[cfg(unix)]
             if pid > 0 && pid <= i32::MAX as u32 {
@@ -46,13 +69,16 @@ impl ProcessGroupGuard {
             }
             #[cfg(windows)]
             if pid > 0 {
-                let mut tk = std::process::Command::new("taskkill");
-                abliterated_platform::configure_no_window_std(&mut tk);
-                let _ = tk
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                if let Some(taskkill) = abliterated_platform::resolve_in_path("taskkill.exe") {
+                    let mut tk = std::process::Command::new(taskkill);
+                    abliterated_platform::configure_no_window_std(&mut tk);
+                    let _ = tk
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
             #[cfg(not(any(unix, windows)))]
             let _ = pid;
@@ -436,7 +462,15 @@ impl PooledMcpSession {
     }
 
     fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                // Child already exited and was reaped; disarm PGID guard to prevent PID-reuse SIGKILL.
+                self.pg_guard.disarm();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     async fn request(&mut self, method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {
@@ -1261,6 +1295,7 @@ impl McpRegistry {
                 key: (String, PathBuf),
                 handle: Arc<tokio::sync::Mutex<PooledMcpSession>>,
                 poisoned: Arc<std::sync::atomic::AtomicBool>,
+                pg_disarmed: Option<Arc<std::sync::atomic::AtomicBool>>,
                 child_pid: Option<u32>,
                 armed: bool,
             }
@@ -1270,23 +1305,35 @@ impl McpRegistry {
                         return;
                     }
                     self.poisoned.store(true, std::sync::atomic::Ordering::Release);
-                    if let Some(pid) = self.child_pid {
-                        abliterated_platform::unregister_active_child_pgid(pid);
-                        #[cfg(unix)]
-                        if pid > 0 && pid <= i32::MAX as u32 {
-                            unsafe {
-                                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    let should_kill_pg = self
+                        .pg_disarmed
+                        .as_ref()
+                        .map(|f| !f.swap(true, std::sync::atomic::Ordering::AcqRel))
+                        .unwrap_or(true);
+                    if should_kill_pg {
+                        if let Some(pid) = self.child_pid {
+                            abliterated_platform::unregister_active_child_pgid(pid);
+                            #[cfg(unix)]
+                            if pid > 0 && pid <= i32::MAX as u32 {
+                                unsafe {
+                                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                                }
                             }
-                        }
-                        #[cfg(windows)]
-                        if pid > 0 {
-                            let mut tk = std::process::Command::new("taskkill");
-                            abliterated_platform::configure_no_window_std(&mut tk);
-                            let _ = tk
-                                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
+                            #[cfg(windows)]
+                            if pid > 0 {
+                                if let Some(taskkill) =
+                                    abliterated_platform::resolve_in_path("taskkill.exe")
+                                {
+                                    let mut tk = std::process::Command::new(taskkill);
+                                    abliterated_platform::configure_no_window_std(&mut tk);
+                                    let _ = tk
+                                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                                        .stdin(Stdio::null())
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status();
+                                }
+                            }
                         }
                     }
                     let removed = if let Ok(mut pool) = self.pool.lock() {
@@ -1327,6 +1374,7 @@ impl McpRegistry {
                     key: pool_key.clone(),
                     handle: Arc::clone(&handle),
                     poisoned: Arc::clone(&guard.poisoned),
+                    pg_disarmed: Some(guard.pg_guard.disarmed_flag()),
                     child_pid: guard.child.id(),
                     armed: true,
                 };

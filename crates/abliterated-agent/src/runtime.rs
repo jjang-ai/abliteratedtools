@@ -178,13 +178,14 @@ pub(crate) fn validate_provider_base_url(base_url: &str) -> Result<String, Strin
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Provider base URL must not embed credentials (user:pass@)".to_string());
     }
-    if parsed.query().is_some() {
-        return Err("Provider base URL must not contain a query string".to_string());
-    }
     if parsed.fragment().is_some() {
         return Err("Provider base URL must not contain a URL fragment".to_string());
     }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    if trimmed.contains('?') {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(trimmed.trim_end_matches('/').to_string())
+    }
 }
 
 pub(crate) fn resolve_anthropic_tool_choice(
@@ -1681,6 +1682,27 @@ pub(crate) fn strip_rejected_optional_params_zdr(
         if protect_zdr && (key == "provider" || key == "store") {
             continue;
         }
+        // Never strip `reasoning_content` / `reasoning_details` when upstream is complaining that
+        // the field is *missing* or *required* (e.g. DeepSeek/Kimi intra-turn tool call replay);
+        // only strip when the error actually reports an unknown/unsupported/extra field.
+        if matches!(key, "reasoning_content" | "reasoning_details") {
+            let is_rejection = lower.contains("unknown")
+                || lower.contains("unrecognized")
+                || lower.contains("unsupported")
+                || lower.contains("extra")
+                || lower.contains("not allowed")
+                || lower.contains("not permitted")
+                || lower.contains("additional properties")
+                || lower.contains("unexpected");
+            let is_missing_err = lower.contains("missing")
+                || lower.contains("is required")
+                || lower.contains("must include")
+                || lower.contains("must be present")
+                || lower.contains("cannot be empty");
+            if !is_rejection || is_missing_err {
+                continue;
+            }
+        }
         let mentioned = contains_param_token(&lower, key)
             || (key == "stream_options" && contains_param_token(&lower, "include_usage"))
             || (key == "thinking" && contains_param_token(&lower, "budget_tokens"))
@@ -1976,6 +1998,23 @@ pub(crate) fn is_context_length_error(status: u16, body: &str) -> bool {
         return false;
     }
     let lower = body.to_lowercase();
+    let mentions_output_cap = lower.contains("max_tokens")
+        || lower.contains("max_completion_tokens")
+        || lower.contains("max_output_tokens");
+    let mentions_input_or_context = lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context window")
+        || lower.contains("context size")
+        || lower.contains("context limit")
+        || lower.contains("input length")
+        || lower.contains("input token")
+        || lower.contains("input is too long")
+        || lower.contains("prompt is too long");
+    // Pure output-token cap rejections (e.g. `max_tokens: 32768 exceeds the maximum number of tokens`)
+    // should be handled by `strip_rejected_optional_params_zdr` clamping `max_tokens`, not compaction.
+    if mentions_output_cap && !mentions_input_or_context {
+        return false;
+    }
     lower.contains("context_length_exceeded")
         || lower.contains("maximum context length")
         || lower.contains("context window")
@@ -1983,6 +2022,9 @@ pub(crate) fn is_context_length_error(status: u16, body: &str) -> bool {
         || lower.contains("too many tokens")
         || lower.contains("exceeds the model")
         || lower.contains("input length and max_tokens")
+        || lower.contains("input length and `max_tokens`")
+        || lower.contains("exceed context limit")
+        || lower.contains("exceeds context limit")
         || lower.contains("request too large")
         || lower.contains("exceeds the maximum number of tokens")
         || lower.contains("exceeds the available context size")
@@ -2529,7 +2571,7 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteModelDescriptor {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub ready: bool,
     pub context_length: u64,
@@ -6096,25 +6138,37 @@ where
                 .map(|s| s.trim().to_ascii_uppercase())
                 .filter(|m| matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"))
                 .unwrap_or_else(|| "GET".to_string());
-            let mut headers = match args.get("headers") {
-                Some(Value::String(s)) => abliterated_platform::safe_truncate_prefix(s, 8192),
-                Some(Value::Object(map)) => {
-                    let mut lines: Vec<String> = Vec::with_capacity(map.len());
-                    for (k, v) in map {
-                        let key = k.trim();
-                        if key.is_empty() || key.contains(['\r', '\n']) {
-                            continue;
-                        }
-                        let val = match v {
-                            Value::String(s) => s.replace(['\r', '\n'], " "),
-                            Value::Number(n) => n.to_string(),
-                            Value::Bool(b) => b.to_string(),
-                            _ => continue,
-                        };
-                        lines.push(format!("{key}: {val}"));
+            let format_header_map = |map: &serde_json::Map<String, Value>| -> String {
+                let mut lines: Vec<String> = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    let key = k.trim();
+                    if key.is_empty() || key.contains(['\r', '\n']) {
+                        continue;
                     }
-                    abliterated_platform::safe_truncate_prefix(&lines.join("\n"), 8192)
+                    let val = match v {
+                        Value::String(s) => s.replace(['\r', '\n'], " "),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    lines.push(format!("{key}: {val}"));
                 }
+                abliterated_platform::safe_truncate_prefix(&lines.join("\n"), 8192)
+            };
+            let mut headers = match args.get("headers") {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.starts_with('{') {
+                        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                            format_header_map(&map)
+                        } else {
+                            abliterated_platform::safe_truncate_prefix(s, 8192)
+                        }
+                    } else {
+                        abliterated_platform::safe_truncate_prefix(s, 8192)
+                    }
+                }
+                Some(Value::Object(map)) => format_header_map(map),
                 _ => String::new(),
             };
             let mut injected_session: Option<String> = None;
@@ -6284,6 +6338,24 @@ where
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
             let val = args.get("value").cloned().unwrap_or(Value::Null);
+            let parse_bool_val = |v: &Value| -> Option<bool> {
+                v.as_bool().or_else(|| {
+                    v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => Some(true),
+                        "false" | "0" | "no" | "off" => Some(false),
+                        _ => None,
+                    })
+                })
+            };
+            let parse_u64_val = |v: &Value| -> Option<u64> {
+                v.as_u64()
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 1.0 && *f <= u64::MAX as f64)
+                            .map(|f| f.round() as u64)
+                    })
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            };
             let mut safety_patch = LiveRuntimeSafetyConfig::default();
             let mut has_safety_patch = false;
             let normalized_val: Value;
@@ -6307,7 +6379,7 @@ where
                     normalized_val = Value::String(s);
                 }
                 "mandatory_scope_attestation" => {
-                    let Some(b) = val.as_bool() else {
+                    let Some(b) = parse_bool_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -6329,12 +6401,7 @@ where
                     normalized_val = Value::Bool(b);
                 }
                 "max_agent_rps" => {
-                    let parsed_rps = val.as_u64().or_else(|| {
-                        val.as_f64()
-                            .filter(|f| f.is_finite() && *f >= 1.0)
-                            .map(|f| f.round() as u64)
-                    });
-                    let Some(n) = parsed_rps else {
+                    let Some(n) = parse_u64_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -6346,13 +6413,13 @@ where
                             file_path: None,
                         };
                     };
-                    let clamped = (n as u32).clamp(1, 120);
+                    let clamped = n.clamp(1, 120) as u32;
                     safety_patch.max_agent_rps = Some(clamped);
                     has_safety_patch = true;
                     normalized_val = Value::Number(clamped.into());
                 }
                 "quarantine_target_data" => {
-                    let Some(b) = val.as_bool() else {
+                    let Some(b) = parse_bool_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -6369,7 +6436,7 @@ where
                     normalized_val = Value::Bool(b);
                 }
                 "scrub_worker_env" => {
-                    let Some(b) = val.as_bool() else {
+                    let Some(b) = parse_bool_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -6386,7 +6453,7 @@ where
                     normalized_val = Value::Bool(b);
                 }
                 "proxy_mitm" => {
-                    let Some(b) = val.as_bool() else {
+                    let Some(b) = parse_bool_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -6432,7 +6499,7 @@ where
                     normalized_val = Value::Bool(b);
                 }
                 "proxy_intercept" => {
-                    let Some(b) = val.as_bool() else {
+                    let Some(b) = parse_bool_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -6462,7 +6529,7 @@ where
                     normalized_val = Value::Bool(b);
                 }
                 "proxy_allow_insecure_tls" => {
-                    let Some(b) = val.as_bool() else {
+                    let Some(b) = parse_bool_val(&val) else {
                         return crate::tools::ToolExecutionResult {
                             ok: false,
                             blocked: false,
@@ -7556,6 +7623,29 @@ where
             // Skip assistant stubs with empty content when reasoning_content is not being replayed
             if h.role == "assistant" && h.content.trim().is_empty() && rc_to_emit.is_none() {
                 continue;
+            }
+            // Coalesce consecutive same-role messages (e.g. two user turns when an empty
+            // reasoning-only assistant stub was skipped) so strict chat templates never reject.
+            if let Some(last) = messages.last_mut() {
+                if last.get("role").and_then(Value::as_str) == Some(h.role.as_str()) {
+                    let prev = last.get("content").and_then(Value::as_str).unwrap_or("");
+                    let merged = if prev.trim().is_empty() {
+                        h.content.clone()
+                    } else if h.content.trim().is_empty() {
+                        prev.to_string()
+                    } else {
+                        format!("{prev}\n\n{}", h.content)
+                    };
+                    last["content"] = Value::String(merged);
+                    if let Some(rc) = rc_to_emit {
+                        let merged_rc = match last.get("reasoning_content").and_then(Value::as_str) {
+                            Some(prev_rc) if !prev_rc.trim().is_empty() => format!("{prev_rc}\n{rc}"),
+                            _ => rc,
+                        };
+                        last["reasoning_content"] = Value::String(merged_rc);
+                    }
+                    continue;
+                }
             }
             let mut m = json!({ "role": h.role, "content": h.content });
             if let Some(rc) = rc_to_emit {
@@ -9150,17 +9240,21 @@ where
         messages.push(assistant_msg);
         messages.extend(tool_result_msgs);
         last_round_tool_count = round_tool_result_count;
+        let reached_round_cap = !unlimited_rounds && round + 1 == max_rounds;
         persist_turn_round_checkpoint(
             &db,
             req,
             (round + 1) as u32,
             &accumulated_turn_text,
             round_tool_result_count,
-            "round-progress",
+            if reached_round_cap { "max-rounds" } else { "round-progress" },
         )
         .await;
 
-        if !unlimited_rounds && round + 1 == max_rounds {
+        if reached_round_cap {
+            if req.subagent_depth == 0 {
+                registry.mark_run_paused_for_resume(run_id);
+            }
             emit(AgentStreamEvent::TextDelta {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -14229,11 +14323,19 @@ where
         include_web3_resp,
     );
     let normalized_history = normalize_leading_assistant_history(&req.history);
-    let mut input_items: Vec<Value> = normalized_history
-        .iter()
-        .filter(|h| (h.role == "user" || h.role == "assistant") && !h.content.trim().is_empty())
-        .map(|h| json!({ "role": h.role, "content": h.content }))
-        .collect();
+    let mut input_items: Vec<Value> = Vec::with_capacity(normalized_history.len());
+    for h in &normalized_history {
+        if (h.role == "user" || h.role == "assistant") && !h.content.trim().is_empty() {
+            if let Some(last) = input_items.last_mut() {
+                if last.get("role").and_then(Value::as_str) == Some(h.role.as_str()) {
+                    let prev = last.get("content").and_then(Value::as_str).unwrap_or("");
+                    last["content"] = Value::String(format!("{prev}\n\n{}", h.content));
+                    continue;
+                }
+            }
+            input_items.push(json!({ "role": h.role, "content": h.content }));
+        }
+    }
 
     let (full_user_prompt, mut pending_bb_ids_resp) =
         format_user_prompt_with_runtime_context_deferred(
@@ -15612,17 +15714,21 @@ where
             }));
         }
         last_round_tool_count = round_tool_result_count;
+        let reached_round_cap = !unlimited_rounds && round + 1 == max_rounds;
         persist_turn_round_checkpoint(
             &db,
             req,
             (round + 1) as u32,
             &accumulated_turn_text,
             round_tool_result_count,
-            "round-progress",
+            if reached_round_cap { "max-rounds" } else { "round-progress" },
         )
         .await;
 
-        if !unlimited_rounds && round + 1 == max_rounds {
+        if reached_round_cap {
+            if req.subagent_depth == 0 {
+                registry.mark_run_paused_for_resume(run_id);
+            }
             emit(AgentStreamEvent::TextDelta {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -17469,17 +17575,21 @@ where
         let round_tool_cnt = tool_result_blocks.len();
         msgs.push(json!({ "role": "assistant", "content": assistant_blocks }));
         msgs.push(json!({ "role": "user", "content": tool_result_blocks }));
+        let reached_round_cap = !unlimited_rounds && round + 1 == max_rounds;
         persist_turn_round_checkpoint(
             &db,
             req,
             (round + 1) as u32,
             &accumulated_turn_text,
             round_tool_cnt,
-            "round-progress",
+            if reached_round_cap { "max-rounds" } else { "round-progress" },
         )
         .await;
 
-        if !unlimited_rounds && round + 1 == max_rounds {
+        if reached_round_cap {
+            if req.subagent_depth == 0 {
+                registry.mark_run_paused_for_resume(run_id);
+            }
             emit(AgentStreamEvent::TextDelta {
                 run_id: run_id.to_string(),
                 thread_id: req.thread_id.clone(),
@@ -22584,8 +22694,11 @@ mod live_tests {
 
     #[test]
     fn guard_28_runtime_hardening_guards() {
-        // Reject query strings in provider base URLs
-        assert!(validate_provider_base_url("https://api.lyber.ai/v1?foo=bar").is_err());
+        // Allow safe query parameters (e.g. Azure OpenAI ?api-version=...) while still rejecting fragments/creds
+        assert_eq!(
+            validate_provider_base_url("https://my-resource.openai.azure.com/openai/deployments/gpt-5?api-version=2025-04-01-preview").as_deref(),
+            Ok("https://my-resource.openai.azure.com/openai/deployments/gpt-5?api-version=2025-04-01-preview")
+        );
         assert!(validate_provider_base_url("https://api.lyber.ai/v1").is_ok());
 
         // Coerce Anthropic tool_choice 'required' to 'auto' when extended thinking is active
@@ -27322,5 +27435,84 @@ mod live_tests {
 
         crate::autonomous_tools::cleanup_workspace_disk_artifacts(&ws_str);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn guards_max_tokens_compaction_reasoning_cache_poisoning_and_gemini_tool_schemas() {
+        // 1. Pure output-cap max_tokens rejection must NOT trigger context-length compaction
+        assert!(!is_context_length_error(
+            400,
+            r#"{"error":{"message":"max_tokens: 32768 > 8192, which is the maximum allowed number of output tokens for this model"}}"#
+        ));
+        assert!(!is_context_length_error(
+            400,
+            r#"{"error":{"message":"max_completion_tokens must be <= 16384"}}"#
+        ));
+        // Genuine prompt + max_tokens context overflow MUST still trigger compaction
+        assert!(is_context_length_error(
+            400,
+            r#"{"error":{"message":"input length and `max_tokens` exceed context limit: 195000 + 8192 > 200000"}}"#
+        ));
+
+        // 2. DeepSeek/Kimi "Missing reasoning_content" error must NEVER strip or cache-poison reasoning_content
+        let mut payload = json!({
+            "model": "deepseek-reasoner",
+            "reasoning_content": "step 1",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let stripped = strip_rejected_optional_params_zdr(
+            &mut payload,
+            r#"{"error":{"message":"Missing `reasoning_content` field in the assistant message at message index 1"}}"#,
+            "test-missing-rc-no-poison",
+            false,
+        );
+        assert!(stripped.is_empty(), "missing reasoning_content must not strip: {stripped:?}");
+        assert!(payload.get("reasoning_content").is_some());
+
+        // 3. Every JSON Schema property & array items across all tools must declare a concrete `type`
+        // so strict validators (Gemini Protobuf Schema, OpenAI strict mode) never reject tools.
+        fn assert_concrete_schema_types(tool_name: &str, path: &str, schema: &Value) {
+            let Some(obj) = schema.as_object() else {
+                return;
+            };
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (prop_name, prop_schema) in props {
+                    let prop_path = format!("{path}.{prop_name}");
+                    let has_type = prop_schema.get("type").and_then(Value::as_str).is_some()
+                        || prop_schema.get("anyOf").is_some()
+                        || prop_schema.get("oneOf").is_some();
+                    assert!(
+                        has_type,
+                        "tool `{tool_name}` property `{prop_path}` lacks concrete JSON Schema type: {prop_schema}"
+                    );
+                    assert_concrete_schema_types(tool_name, &prop_path, prop_schema);
+                }
+            }
+            if let Some(items) = obj.get("items") {
+                let items_path = format!("{path}[]");
+                let has_type = items.get("type").and_then(Value::as_str).is_some()
+                    || items.get("anyOf").is_some()
+                    || items.get("oneOf").is_some();
+                assert!(
+                    has_type,
+                    "tool `{tool_name}` array items `{items_path}` lacks concrete JSON Schema type: {items}"
+                );
+                assert_concrete_schema_types(tool_name, &items_path, items);
+            }
+        }
+
+        let all_defs = crate::tools::openai_tool_definitions_for_workspace_web3(
+            &crate::tools::EnabledTools::default(),
+            false,
+            true,
+        );
+        assert!(!all_defs.is_empty());
+        for def in &all_defs {
+            let fn_obj = def.get("function").unwrap_or(def);
+            let name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("unknown");
+            if let Some(params) = fn_obj.get("parameters") {
+                assert_concrete_schema_types(name, "parameters", params);
+            }
+        }
     }
 }

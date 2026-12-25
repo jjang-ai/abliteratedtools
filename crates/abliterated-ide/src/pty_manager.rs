@@ -107,7 +107,9 @@ impl PtyManager {
             let evicted = evict_exited_sessions_locked(&mut map);
             if map.len() >= MAX_PTY_SESSIONS {
                 drop(map);
-                drop(evicted);
+                for evicted_session in evicted {
+            terminate_session(evicted_session);
+        }
                 return Err(format!(
                     "Maximum concurrent terminal sessions ({MAX_PTY_SESSIONS}) reached; close an existing shell first."
                 ));
@@ -249,7 +251,9 @@ impl PtyManager {
                 (None, evicted)
             }
         };
-        drop(evicted);
+        for evicted_session in evicted {
+            terminate_session(evicted_session);
+        }
         if let Some(overflow_session) = rejected {
             drop(reader);
             terminate_session(overflow_session);
@@ -261,22 +265,23 @@ impl PtyManager {
         let sid_clone = session_id.clone();
         let sessions_weak: Weak<Mutex<HashMap<String, PtySession>>> = Arc::downgrade(&self.sessions);
 
-        // Coalesce high-rate PTY floods (e.g. `cat`, `nmap -vv`) over a 12ms / 32 KiB window
-        // while keeping 0ms first-byte latency for interactive typing via a dedicated flusher channel.
-        let (emit_tx, emit_rx) = std::sync::mpsc::channel::<String>();
+        // Bounded channel applies kernel PTY backpressure on high-rate floods (preventing unbounded OOM)
+        // while keeping 0ms first-byte latency for interactive typing via a dedicated flusher thread.
+        let (emit_tx, emit_rx) = std::sync::mpsc::sync_channel::<String>(256);
         let sid_for_emit = session_id.clone();
         let flusher_handle = thread::spawn(move || {
             const COALESCE_WINDOW: Duration = Duration::from_millis(12);
             const COALESCE_MAX_BYTES: usize = 32 * 1024;
             let mut batch = String::new();
-            let mut last_emit = Instant::now() - COALESCE_WINDOW;
+            let mut last_emit: Option<Instant> = None;
             loop {
                 if batch.is_empty() {
                     match emit_rx.recv() {
                         Ok(chunk) => {
-                            if last_emit.elapsed() >= COALESCE_WINDOW || chunk.len() >= COALESCE_MAX_BYTES {
+                            let window_elapsed = last_emit.is_none_or(|t| t.elapsed() >= COALESCE_WINDOW);
+                            if window_elapsed || chunk.len() >= COALESCE_MAX_BYTES {
                                 on_output(sid_for_emit.clone(), chunk);
-                                last_emit = Instant::now();
+                                last_emit = Some(Instant::now());
                             } else {
                                 batch.push_str(&chunk);
                             }
@@ -284,18 +289,21 @@ impl PtyManager {
                         Err(_) => break,
                     }
                 } else {
-                    let wait = COALESCE_WINDOW.saturating_sub(last_emit.elapsed());
+                    let wait = last_emit
+                        .map(|t| COALESCE_WINDOW.saturating_sub(t.elapsed()))
+                        .unwrap_or(Duration::ZERO);
                     match emit_rx.recv_timeout(wait) {
                         Ok(chunk) => {
                             batch.push_str(&chunk);
-                            if batch.len() >= COALESCE_MAX_BYTES || last_emit.elapsed() >= COALESCE_WINDOW {
+                            let window_elapsed = last_emit.is_none_or(|t| t.elapsed() >= COALESCE_WINDOW);
+                            if batch.len() >= COALESCE_MAX_BYTES || window_elapsed {
                                 on_output(sid_for_emit.clone(), std::mem::take(&mut batch));
-                                last_emit = Instant::now();
+                                last_emit = Some(Instant::now());
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_output(sid_for_emit.clone(), std::mem::take(&mut batch));
-                            last_emit = Instant::now();
+                            last_emit = Some(Instant::now());
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                             if !batch.is_empty() {
@@ -519,7 +527,9 @@ impl PtyManager {
         let evicted = evict_exited_sessions_locked(&mut map);
         let n = map.len();
         drop(map);
-        drop(evicted);
+        for evicted_session in evicted {
+            terminate_session(evicted_session);
+        }
         n
     }
 

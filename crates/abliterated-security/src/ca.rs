@@ -365,19 +365,57 @@ pub fn local_ca_spki_sha256_pin() -> Option<String> {
 /// Exports the public Local Root CA certificate (`.pem` / `.crt`) to a user-chosen path.
 /// Never reads or exports the private key.
 pub fn export_local_ca_cert_to(dest: &Path) -> Result<String, String> {
-    if abliterated_platform::is_protected_credential_path(dest) {
+    let clean_dest_str = dest.to_string_lossy();
+    let trimmed_dest = clean_dest_str.trim_end_matches(['/', '\\']);
+    let effective_dest = if trimmed_dest.is_empty() {
+        dest
+    } else {
+        Path::new(trimmed_dest)
+    };
+    if abliterated_platform::is_protected_credential_path(effective_dest) {
         return Err("Refusing to export CA certificate into a protected credential directory.".into());
+    }
+    if effective_dest.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case(".git"))
+    }) {
+        return Err("Refusing to export CA certificate inside .git metadata.".into());
     }
     let (cert_path, _) = ca_paths();
     let cert_bytes = read_regular_file_capped(&cert_path, MAX_CA_PEM_BYTES, "Local CA cert")?;
-    refuse_symlink_or_non_file(dest, "exported CA cert")?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating export directory {}: {e}", parent.display()))?;
+    refuse_symlink_or_non_file(effective_dest, "exported CA cert")?;
+    let parent_raw = effective_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent_raw)
+        .map_err(|e| format!("Failed creating export directory {}: {e}", parent_raw.display()))?;
+    let canon_parent = fs::canonicalize(parent_raw)
+        .map_err(|e| format!("Failed resolving export directory {}: {e}", parent_raw.display()))?;
+    if abliterated_platform::is_protected_credential_path(&canon_parent) {
+        return Err("Refusing to export CA certificate into a protected credential directory.".into());
     }
-    fs::write(dest, &cert_bytes)
-        .map_err(|e| format!("Failed writing exported CA cert to {}: {e}", dest.display()))?;
-    Ok(dest.to_string_lossy().to_string())
+    let file_name = effective_dest
+        .file_name()
+        .ok_or_else(|| "Export destination must include a filename".to_string())?;
+    let final_path = canon_parent.join(file_name);
+    refuse_symlink_or_non_file(&final_path, "exported CA cert")?;
+    let seq = CA_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_parent.join(format!(".abliterated-ca-export-{}-{seq}.tmp", std::process::id()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed creating temporary CA export file: {e}"))?;
+    if let Err(e) = f.write_all(&cert_bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing exported CA cert: {e}"));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed committing exported CA cert to {}: {e}", final_path.display()));
+    }
+    Ok(final_path.to_string_lossy().to_string())
 }
 
 const LEAF_CERT_CACHE_CAP: usize = 256;
@@ -512,9 +550,12 @@ impl LocalCaSigner {
             KeyUsagePurpose::KeyEncipherment,
         ];
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, host.as_str());
+        // RFC 5280 ub-common-name is 64 octets; omit CN for longer DNS names (SAN carries full host).
+        if host.len() <= 64 {
+            leaf_params
+                .distinguished_name
+                .push(DnType::CommonName, host.as_str());
+        }
         if let Ok(ip) = host.parse::<IpAddr>() {
             leaf_params.subject_alt_names = vec![SanType::IpAddress(ip)];
         } else {

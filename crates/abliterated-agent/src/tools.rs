@@ -435,8 +435,11 @@ fn canonical_workspace_mount_key(workspace_root: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let canon = std::fs::canonicalize(trimmed).ok()?;
-    let norm = abliterated_platform::normalize_path_for_compare(&canon);
+    // Fall back to lexical normalization when the directory has already been moved or deleted
+    // so relocate_mounted_workspace_folders / clear_mounted_workspace_folders still find the key.
+    let norm = std::fs::canonicalize(trimmed)
+        .map(|p| abliterated_platform::normalize_path_for_compare(&p))
+        .unwrap_or_else(|_| abliterated_platform::normalize_path_for_compare(Path::new(trimmed)));
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         Some(PathBuf::from(norm.to_string_lossy().to_lowercase()))
@@ -772,6 +775,36 @@ pub fn effective_confining_root_for_read_path(
         }
     }
     workspace_root.to_string()
+}
+
+/// Validates that `target_path` is writable within `workspace_root` or an explicitly mounted
+/// `read_write` folder, rejecting writes inside `read_only` mounts or outside confined roots.
+pub fn assert_path_writable_in_workspace_or_mounts(
+    workspace_root: &str,
+    target_path: &str,
+) -> Result<(), String> {
+    let target_norm = normalize_target_for_mount_check(target_path);
+    if let Ok(canon_ws) = std::fs::canonicalize(workspace_root) {
+        let norm_ws = abliterated_platform::normalize_path_for_compare(&canon_ws);
+        if path_starts_with_platform(&target_norm, &norm_ws) {
+            return Ok(());
+        }
+    }
+    for m in list_mounted_workspace_folders(workspace_root) {
+        if path_starts_with_platform(&target_norm, &m.path) {
+            if m.writable {
+                return Ok(());
+            }
+            return Err(format!(
+                "BLOCKED: mounted folder '{}' is read-only. Re-mount it as read_write to save edits.",
+                m.path.display()
+            ));
+        }
+    }
+    Err(format!(
+        "BLOCKED: path '{}' escapes active workspace and writable mounted folders.",
+        target_path
+    ))
 }
 
 fn file_mutation_lock_key(path: &str) -> String {
@@ -3341,7 +3374,7 @@ fn openai_tool_definitions_with_options(
                     "line": { "type": "integer" },
                     "method": { "type": "string" },
                     "url": { "type": "string" },
-                    "headers": { "description": "HTTP headers for load_repeater (object map or raw 'Name: Value' lines)" },
+                    "headers": { "type": "string", "description": "HTTP headers for load_repeater (raw 'Name: Value' lines or JSON object string)" },
                     "body": { "type": "string" },
                     "session_name": { "type": "string", "description": "Optional role session jar to inject on load_repeater" },
                     "name": { "type": "string" },
@@ -3350,7 +3383,7 @@ fn openai_tool_definitions_with_options(
                         "type": "string",
                         "enum": ["sandbox_mode", "mandatory_scope_attestation", "max_agent_rps", "quarantine_target_data", "scrub_worker_env", "proxy_mitm", "proxy_intercept", "proxy_allow_insecure_tls", "execution_policy", "orchestration_mode"]
                     },
-                    "value": { "description": "New value for update_setting" }
+                    "value": { "type": "string", "description": "New value for update_setting (e.g. 'true', 'false', '20', 'none', 'container', 'auto-in-scope', 'direct', 'swarm')" }
                 },
                 "required": ["action"]
             }
@@ -6296,11 +6329,34 @@ pub async fn execute_tool(
                 .to_string();
             let ws_root = workspace_root.to_string();
             run_blocking_tool(started, move || {
-                let effective_repo = match resolve_confined_workspace_path(&ws_root, &repo_path_raw) {
+                let mut effective_repo = match resolve_confined_workspace_path(&ws_root, &repo_path_raw) {
                     Ok(p) => p,
                     Err(reason) => return blocked_res("local", reason, started),
                 };
-                let res = if let Some(ref p) = rel_path {
+                let normalized_rel = if let Some(ref p) = rel_path {
+                    if let Ok(full) = resolve_confined_workspace_path(&ws_root, p) {
+                        if repo_path_raw.is_empty() {
+                            effective_repo = effective_confining_root_for_read_path(&ws_root, &full);
+                        }
+                        let canon_root = abliterated_platform::normalize_path_for_compare(
+                            &std::fs::canonicalize(&effective_repo)
+                                .unwrap_or_else(|_| PathBuf::from(&effective_repo)),
+                        );
+                        let norm_full = abliterated_platform::normalize_path_for_compare(Path::new(&full));
+                        if paths_equal_platform(&norm_full, &canon_root) {
+                            None
+                        } else {
+                            strip_prefix_platform(&norm_full, &canon_root)
+                                .map(|r| r.to_string_lossy().to_string())
+                                .or_else(|| Some(p.clone()))
+                        }
+                    } else {
+                        Some(p.clone())
+                    }
+                } else {
+                    None
+                };
+                let res = if let Some(ref p) = normalized_rel {
                     git_ops::git_show_file_at_commit(&effective_repo, &hash, p)
                 } else {
                     git_ops::git_show_commit_diff(&effective_repo, &hash)
@@ -7961,11 +8017,15 @@ pub async fn execute_tool(
             } else {
                 (workspace_root.to_string(), None)
             };
-            let max_rate = args
+            let requested_rate = args
                 .get("max_rate")
                 .and_then(Value::as_u64)
-                .map(|r| r.clamp(1, 250) as u32)
-                .or(extras.max_agent_rps);
+                .map(|r| r.clamp(1, 250) as u32);
+            let max_rate = match (requested_rate, extras.max_agent_rps) {
+                (Some(r), Some(cap)) => Some(r.min(cap.max(1))),
+                (Some(r), None) => Some(r),
+                (None, cap) => cap,
+            };
             let effective_proxy_url = args
                 .get("proxy_url")
                 .and_then(Value::as_str)

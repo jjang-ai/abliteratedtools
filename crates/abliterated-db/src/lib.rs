@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -687,7 +688,20 @@ type RecentAgentFindingsMap = std::collections::HashMap<String, Vec<RecentAgentF
 pub struct Database {
     db_path: PathBuf,
     conn: Mutex<Connection>,
+    db_unavailable: AtomicBool,
     recent_agent_findings: Mutex<RecentAgentFindingsMap>,
+}
+
+impl Database {
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        if self.db_unavailable.load(Ordering::Acquire) {
+            return Err(
+                "SQLite database is unavailable after a failed recovery; restart the application or re-run recovery."
+                    .to_string(),
+            );
+        }
+        self.conn.lock().map_err(|_| "DB lock poisoned".to_string())
+    }
 }
 
 const MAX_SNAPSHOT_JSON_BYTES: usize = 25 * 1024 * 1024;
@@ -1031,8 +1045,13 @@ impl Database {
                     Self::refresh_fts_for_workspace_tx(&conn, &ws, &findings, &threads, &http);
                 }
             }
-            conn.execute_batch("PRAGMA user_version = 8;")
-                .map_err(|e| format!("SQLite user_version update failed: {e}"))?;
+            let existing_user_version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if existing_user_version < 8 {
+                conn.execute_batch("PRAGMA user_version = 8;")
+                    .map_err(|e| format!("SQLite user_version update failed: {e}"))?;
+            }
             Ok(())
         })();
         match migrate_res {
@@ -1055,6 +1074,7 @@ impl Database {
         Ok(Self {
             db_path: path,
             conn: Mutex::new(conn),
+            db_unavailable: AtomicBool::new(false),
             recent_agent_findings: Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -1103,7 +1123,7 @@ impl Database {
         // via `/tmp/...` vs `/private/tmp/...` or trailing-slash aliases updates the existing row
         // atomically and removes any legacy duplicate alias rows! (Fixes P1-2 & F-H1)
         let target_variants = workspace_root_variants(trimmed_root);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let now = Utc::now().to_rfc3339();
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting snapshot save transaction: {e}"))?;
@@ -1401,7 +1421,7 @@ impl Database {
         }
         let target_variants = workspace_root_variants_many(&candidates);
 
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting finding upsert transaction: {e}"))?;
 
@@ -1636,7 +1656,7 @@ impl Database {
             return Ok(None);
         }
         let target_variants = workspace_root_variants(trimmed_root);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         if let Ok(pair) = conn.query_row(
             "SELECT findings_json, scope_rules_json FROM workspace_state WHERE workspace_root = ?1",
             params![trimmed_root],
@@ -1669,7 +1689,7 @@ impl Database {
         }
         let target_variants = workspace_root_variants(trimmed_root);
         let threads_json_opt: Option<String> = {
-            let Ok(conn) = self.conn.lock() else {
+            let Ok(conn) = self.lock_conn() else {
                 return Vec::new();
             };
             if let Ok(tj) = conn.query_row(
@@ -1717,7 +1737,7 @@ impl Database {
         }
         // Precompute path variants before locking SQLite so canonicalize never stalls DB mutex.
         let target_variants = workspace_root_variants(trimmed_root);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let fetch_exact = |key: &str| -> Result<Option<WorkspaceSnapshot>, String> {
             let mut stmt = conn
                 .prepare(
@@ -1777,7 +1797,7 @@ impl Database {
         }
 
         let raw_rows: Vec<RawSnapshotRow> = {
-            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let conn = self.lock_conn()?;
             let mut stmt = conn
                 .prepare(
                     "SELECT workspace_root,
@@ -1947,7 +1967,7 @@ impl Database {
         }
         // Precompute canonical/normalized target variants BEFORE acquiring the SQLite mutex.
         let target_variants = workspace_root_variants(trimmed_root);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting delete workspace transaction: {e}"))?;
 
@@ -2069,7 +2089,7 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(workspace_root_variants);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting thread checkpoint delete tx: {e}"))?;
         let tx_res: Result<usize, String> = (|| {
@@ -2529,7 +2549,7 @@ impl Database {
             return Ok(0);
         }
         let variants = workspace_root_variants(trimmed);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting workspace checkpoint delete tx: {e}"))?;
         let tx_res: Result<usize, String> = (|| {
@@ -2619,7 +2639,7 @@ impl Database {
             ));
         }
         let ws_trimmed = workspace_root.trim();
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let rec = CheckpointRecord {
             id: format!("chk-{}", &Uuid::new_v4().simple().to_string()[..16]),
             thread_id: thread_id.to_string(),
@@ -2651,79 +2671,7 @@ impl Database {
             .map_err(|e| format!("Failed to save checkpoint: {e}"))?;
             // Bounded per-workspace auto-retention (Fixes P1-5: editing heavily in Workspace B
             // never evicts Workspace A's undo checkpoints!), plus a global safety ceiling (5000).
-            let ws_chk = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM checkpoints WHERE workspace_root = ?1",
-                    params![ws_trimmed],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as usize;
-            if ws_chk > AUTO_RETENTION_CHECKPOINT_CAP {
-                let excess = ws_chk.saturating_sub(AUTO_RETENTION_CHECKPOINT_CAP) as i64;
-                // Delete oldest reverted checkpoints ONLY when their linked pair partner (if any)
-                // is ALSO reverted, so unreverted fs_move_file halves are never evicted.
-                conn.execute(
-                    "WITH victims AS (
-                        SELECT c.id, c.linked_checkpoint_id FROM checkpoints c
-                        LEFT JOIN checkpoints p ON p.id = c.linked_checkpoint_id
-                        WHERE c.workspace_root = ?1 AND c.reverted = 1
-                          AND (c.linked_checkpoint_id IS NULL OR p.id IS NULL OR p.reverted = 1)
-                        ORDER BY c.rowid ASC LIMIT ?2
-                     )
-                     DELETE FROM checkpoints
-                     WHERE id IN (SELECT id FROM victims)
-                        OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
-                        OR linked_checkpoint_id IN (SELECT id FROM victims)",
-                    params![ws_trimmed, excess],
-                )
-                .map_err(|e| format!("Failed pruning reverted workspace checkpoints: {e}"))?;
-                let remaining_ws = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM checkpoints WHERE workspace_root = ?1",
-                        params![ws_trimmed],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                if remaining_ws > MAX_TOTAL_CHECKPOINTS_HARD_CAP {
-                    let hard_excess =
-                        remaining_ws.saturating_sub(MAX_TOTAL_CHECKPOINTS_HARD_CAP) as i64;
-                    conn.execute(
-                        "WITH victims AS (
-                            SELECT id, linked_checkpoint_id FROM checkpoints
-                            WHERE workspace_root = ?1
-                            ORDER BY rowid ASC LIMIT ?2
-                         )
-                         DELETE FROM checkpoints
-                         WHERE id IN (SELECT id FROM victims)
-                            OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
-                            OR linked_checkpoint_id IN (SELECT id FROM victims)",
-                        params![ws_trimmed, hard_excess],
-                    )
-                    .map_err(|e| format!("Failed enforcing workspace checkpoint hard cap: {e}"))?;
-                }
-            }
-            const GLOBAL_CHECKPOINTS_SAFETY_CAP: usize = 5_000;
-            let global_chk = conn
-                .query_row("SELECT COUNT(*) FROM checkpoints", [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0)
-                .max(0) as usize;
-            if global_chk > GLOBAL_CHECKPOINTS_SAFETY_CAP {
-                let global_excess = global_chk.saturating_sub(GLOBAL_CHECKPOINTS_SAFETY_CAP) as i64;
-                conn.execute(
-                    "WITH victims AS (
-                        SELECT id, linked_checkpoint_id FROM checkpoints
-                        ORDER BY rowid ASC LIMIT ?1
-                     )
-                     DELETE FROM checkpoints
-                     WHERE id IN (SELECT id FROM victims)
-                        OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
-                        OR linked_checkpoint_id IN (SELECT id FROM victims)",
-                    params![global_excess],
-                )
-                .map_err(|e| format!("Failed enforcing global checkpoint safety cap: {e}"))?;
-            }
+            Self::prune_checkpoints_tx(&conn, ws_trimmed)?;
             Ok(())
         })();
         match tx_res {
@@ -2739,6 +2687,83 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    fn prune_checkpoints_tx(conn: &Connection, ws_trimmed: &str) -> Result<(), String> {
+        let ws_chk = conn
+            .query_row(
+                "SELECT COUNT(*) FROM checkpoints WHERE workspace_root = ?1",
+                params![ws_trimmed],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        if ws_chk > AUTO_RETENTION_CHECKPOINT_CAP {
+            let excess = ws_chk.saturating_sub(AUTO_RETENTION_CHECKPOINT_CAP) as i64;
+            // Delete oldest reverted checkpoints ONLY when their linked pair partner (if any)
+            // is ALSO reverted, so unreverted fs_move_file halves are never evicted.
+            conn.execute(
+                "WITH victims AS (
+                    SELECT c.id, c.linked_checkpoint_id FROM checkpoints c
+                    LEFT JOIN checkpoints p ON p.id = c.linked_checkpoint_id
+                    WHERE c.workspace_root = ?1 AND c.reverted = 1
+                      AND (c.linked_checkpoint_id IS NULL OR p.id IS NULL OR p.reverted = 1)
+                    ORDER BY c.rowid ASC LIMIT ?2
+                 )
+                 DELETE FROM checkpoints
+                 WHERE id IN (SELECT id FROM victims)
+                    OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
+                    OR linked_checkpoint_id IN (SELECT id FROM victims)",
+                params![ws_trimmed, excess],
+            )
+            .map_err(|e| format!("Failed pruning reverted workspace checkpoints: {e}"))?;
+            let remaining_ws = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM checkpoints WHERE workspace_root = ?1",
+                    params![ws_trimmed],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
+            if remaining_ws > MAX_TOTAL_CHECKPOINTS_HARD_CAP {
+                let hard_excess =
+                    remaining_ws.saturating_sub(MAX_TOTAL_CHECKPOINTS_HARD_CAP) as i64;
+                conn.execute(
+                    "WITH victims AS (
+                        SELECT id, linked_checkpoint_id FROM checkpoints
+                        WHERE workspace_root = ?1
+                        ORDER BY rowid ASC LIMIT ?2
+                     )
+                     DELETE FROM checkpoints
+                     WHERE id IN (SELECT id FROM victims)
+                        OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
+                        OR linked_checkpoint_id IN (SELECT id FROM victims)",
+                    params![ws_trimmed, hard_excess],
+                )
+                .map_err(|e| format!("Failed enforcing workspace checkpoint hard cap: {e}"))?;
+            }
+        }
+        const GLOBAL_CHECKPOINTS_SAFETY_CAP: usize = 5_000;
+        let global_chk = conn
+            .query_row("SELECT COUNT(*) FROM checkpoints", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        if global_chk > GLOBAL_CHECKPOINTS_SAFETY_CAP {
+            let global_excess = global_chk.saturating_sub(GLOBAL_CHECKPOINTS_SAFETY_CAP) as i64;
+            conn.execute(
+                "WITH victims AS (
+                    SELECT id, linked_checkpoint_id FROM checkpoints
+                    ORDER BY rowid ASC LIMIT ?1
+                 )
+                 DELETE FROM checkpoints
+                 WHERE id IN (SELECT id FROM victims)
+                    OR id IN (SELECT linked_checkpoint_id FROM victims WHERE linked_checkpoint_id IS NOT NULL)
+                    OR linked_checkpoint_id IN (SELECT id FROM victims)",
+                params![global_excess],
+            )
+            .map_err(|e| format!("Failed enforcing global checkpoint safety cap: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Atomically inserts a pre-linked pair of checkpoints (e.g., `fs_move_file` source + destination)
@@ -2792,7 +2817,7 @@ impl Database {
             reverted: false,
             linked_checkpoint_id: Some(src_id.clone()),
         };
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting linked checkpoint tx: {e}"))?;
         let tx_res: Result<(), String> = (|| {
@@ -2828,6 +2853,7 @@ impl Database {
                 ],
             )
             .map_err(|e| format!("Failed inserting destination linked checkpoint: {e}"))?;
+            Self::prune_checkpoints_tx(&conn, ws_trimmed)?;
             Ok(())
         })();
         match tx_res {
@@ -2858,7 +2884,7 @@ impl Database {
         let ws_filter = workspace_root.map(str::trim).filter(|s| !s.is_empty());
         // Precompute canonical/normalized variants BEFORE acquiring the SQLite mutex.
         let target_variants = ws_filter.map(workspace_root_variants);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let mut out = Vec::new();
         if let Some(ref variants) = target_variants {
             // 2-phase query (Fixes P1-7): scan ONLY lightweight metadata (`rowid, workspace_root, file_path`)
@@ -2946,7 +2972,7 @@ impl Database {
     }
 
     pub fn get_checkpoint(&self, id: &str) -> Result<Option<CheckpointRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, thread_id, file_path, tool_name, before_content, after_content, created_at, reverted, linked_checkpoint_id
@@ -2990,7 +3016,7 @@ impl Database {
             }
         }
         let variants = workspace_root_variants_many(&all_roots);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, thread_id, workspace_root, file_path, tool_name, before_content, after_content, created_at, reverted, linked_checkpoint_id
@@ -3026,7 +3052,7 @@ impl Database {
     }
 
     pub fn link_checkpoint_pair(&self, first_id: &str, second_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting link_checkpoint_pair tx: {e}"))?;
         let res = (|| -> Result<(), String> {
@@ -3058,7 +3084,7 @@ impl Database {
     }
 
     pub fn mark_checkpoint_reverted(&self, id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute("UPDATE checkpoints SET reverted = 1 WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -3067,7 +3093,7 @@ impl Database {
     /// Atomically transitions a checkpoint from `reverted = 0` to `reverted = 1`.
     /// Returns `Ok(true)` if claimed by this caller, or `Ok(false)` if already reverted / missing.
     pub fn claim_checkpoint_for_revert(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let changed = conn
             .execute(
                 "UPDATE checkpoints SET reverted = 1 WHERE id = ?1 AND reverted = 0",
@@ -3079,7 +3105,7 @@ impl Database {
 
     /// Atomically transitions a reverted checkpoint from `reverted = 1` back to `reverted = 0` for Redo.
     pub fn claim_checkpoint_for_reapply(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let changed = conn
             .execute(
                 "UPDATE checkpoints SET reverted = 0 WHERE id = ?1 AND reverted = 1",
@@ -3091,7 +3117,7 @@ impl Database {
 
     /// Rolls back `reverted = 0` if a claimed disk revert fails before completion.
     pub fn unmark_checkpoint_reverted(&self, id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute("UPDATE checkpoints SET reverted = 0 WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -3109,7 +3135,7 @@ impl Database {
             reverted_checkpoint_count,
             checkpoint_payload_bytes,
         ) = {
-            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let conn = self.lock_conn()?;
             let ws_stats: (i64, i64, i64, i64, i64, i64) = conn
                 .query_row(
                     "SELECT COUNT(*),
@@ -3228,7 +3254,7 @@ impl Database {
         let ws_filter = workspace_root.map(str::trim).filter(|s| !s.is_empty());
         let variants = ws_filter.map(workspace_root_variants);
         let keep = keep_latest.min(10_000);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting checkpoint prune tx: {e}"))?;
         let tx_res: Result<usize, String> = (|| {
@@ -3347,10 +3373,10 @@ impl Database {
 
     pub fn compact_storage(&self) -> Result<StorageStats, String> {
         {
-            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let conn = self.lock_conn()?;
             let pre_busy: i64 = conn
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-                .unwrap_or(0);
+                .map_err(|e| format!("Failed checkpointing SQLite WAL before compaction: {e}"))?;
             if pre_busy != 0 {
                 return Err(
                     "SQLite WAL is busy (another reader or app instance is active); close other readers and retry compaction."
@@ -3426,38 +3452,56 @@ impl Database {
             payload_json.to_string()
         };
         let variants = workspace_root_variants(ws);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        // Remove any prior alias rows for this (workspace_variants, thread_id) so duplicates cannot accumulate
-        let prior_aliases: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT workspace_root FROM turn_checkpoints WHERE thread_id = ?1")
-                .map_err(|e| e.to_string())?;
-            let rows: Vec<String> = stmt
-                .query_map(params![tid], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .filter(|k| k != ws && workspace_root_matches_variants(k, &variants))
-                .collect();
-            rows
-        };
-        for alias in prior_aliases {
-            let _ = conn.execute(
-                "DELETE FROM turn_checkpoints WHERE workspace_root = ?1 AND thread_id = ?2",
-                params![alias, tid],
-            );
+        let conn = self.lock_conn()?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed starting turn checkpoint tx: {e}"))?;
+        let tx_res: Result<(), String> = (|| {
+            // Remove any prior alias rows for this (workspace_variants, thread_id) so duplicates cannot accumulate
+            let prior_aliases: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT workspace_root FROM turn_checkpoints WHERE thread_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows: Vec<String> = stmt
+                    .query_map(params![tid], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .filter(|k| k != ws && workspace_root_matches_variants(k, &variants))
+                    .collect();
+                rows
+            };
+            for alias in prior_aliases {
+                conn.execute(
+                    "DELETE FROM turn_checkpoints WHERE workspace_root = ?1 AND thread_id = ?2",
+                    params![alias, tid],
+                )
+                .map_err(|e| format!("Failed clearing alias turn checkpoint: {e}"))?;
+            }
+            conn.execute(
+                "INSERT INTO turn_checkpoints (workspace_root, thread_id, round_idx, reason, payload_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(workspace_root, thread_id) DO UPDATE SET
+                   round_idx = excluded.round_idx,
+                   reason = excluded.reason,
+                   payload_json = excluded.payload_json,
+                   updated_at = excluded.updated_at",
+                params![ws, tid, round_idx as i64, reason, capped_payload, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| format!("Failed saving turn checkpoint: {e}"))?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(format!("Failed committing turn checkpoint tx: {e}"));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-        conn.execute(
-            "INSERT INTO turn_checkpoints (workspace_root, thread_id, round_idx, reason, payload_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(workspace_root, thread_id) DO UPDATE SET
-               round_idx = excluded.round_idx,
-               reason = excluded.reason,
-               payload_json = excluded.payload_json,
-               updated_at = excluded.updated_at",
-            params![ws, tid, round_idx as i64, reason, capped_payload, Utc::now().to_rfc3339()],
-        )
-        .map_err(|e| format!("Failed saving turn checkpoint: {e}"))?;
-        Ok(())
     }
 
     pub fn clear_turn_checkpoint(&self, workspace_root: &str, thread_id: &str) -> Result<(), String> {
@@ -3471,7 +3515,7 @@ impl Database {
         } else {
             workspace_root_variants(ws)
         };
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         if ws.is_empty() {
             conn.execute("DELETE FROM turn_checkpoints WHERE thread_id = ?1", params![tid])
                 .map_err(|e| e.to_string())?;
@@ -3521,7 +3565,7 @@ impl Database {
             return Ok(Vec::new());
         }
         let variants = workspace_root_variants(trimmed);
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT workspace_root, thread_id, round_idx, reason, payload_json, updated_at
@@ -3646,7 +3690,7 @@ impl Database {
             .map(workspace_root_variants);
         let kind_clean = kind_filter.map(str::trim).filter(|s| !s.is_empty());
 
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         let mut out = Vec::new();
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<GlobalSearchHit> {
             Ok(GlobalSearchHit {
@@ -3664,7 +3708,7 @@ impl Database {
                 let mut stmt = conn
                     .prepare(
                         "SELECT workspace_root, entity_kind, entity_id, title,
-                                snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                                snippet(abliterated_fts, -1, '[', ']', '…', 18)
                          FROM abliterated_fts
                          WHERE abliterated_fts MATCH ?1 AND entity_kind = ?2
                          ORDER BY bm25(abliterated_fts)",
@@ -3688,7 +3732,7 @@ impl Database {
                 let mut stmt = conn
                     .prepare(
                         "SELECT workspace_root, entity_kind, entity_id, title,
-                                snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                                snippet(abliterated_fts, -1, '[', ']', '…', 18)
                          FROM abliterated_fts
                          WHERE abliterated_fts MATCH ?1 AND entity_kind = ?2
                          ORDER BY bm25(abliterated_fts)
@@ -3706,7 +3750,7 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT workspace_root, entity_kind, entity_id, title,
-                            snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                            snippet(abliterated_fts, -1, '[', ']', '…', 18)
                      FROM abliterated_fts
                      WHERE abliterated_fts MATCH ?1
                      ORDER BY bm25(abliterated_fts)",
@@ -3730,7 +3774,7 @@ impl Database {
             let mut stmt = conn
                 .prepare(
                     "SELECT workspace_root, entity_kind, entity_id, title,
-                            snippet(abliterated_fts, 4, '[', ']', '…', 18)
+                            snippet(abliterated_fts, -1, '[', ']', '…', 18)
                      FROM abliterated_fts
                      WHERE abliterated_fts MATCH ?1
                      ORDER BY bm25(abliterated_fts)
@@ -3770,39 +3814,67 @@ impl Database {
             .to_string();
         let variants = workspace_root_variants(ws_raw);
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        // Remove any stale alias rows for the same file under non-canonical path variants so
-        // older alias copies never shadow newer saves or bypass the 50-draft per-workspace cap.
-        for v in &variants {
-            if v != &canon_ws {
-                let _ = conn.execute(
+        let conn = self.lock_conn()?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Failed starting editor draft tx: {e}"))?;
+        let tx_res: Result<(), String> = (|| {
+            // Remove any stale alias rows matching this workspace under any normalized/case/symlink variant
+            let alias_keys: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT DISTINCT workspace_root FROM editor_drafts WHERE file_path = ?1")
+                    .map_err(|e| format!("Failed querying editor draft aliases: {e}"))?;
+                let rows: Vec<String> = stmt
+                    .query_map(params![fp], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("Failed scanning editor draft aliases: {e}"))?
+                    .flatten()
+                    .filter(|k| k != &canon_ws && workspace_root_matches_variants(k, &variants))
+                    .collect();
+                rows
+            };
+            for alias in alias_keys {
+                conn.execute(
                     "DELETE FROM editor_drafts WHERE workspace_root = ?1 AND file_path = ?2",
-                    params![v, fp],
-                );
+                    params![alias, fp],
+                )
+                .map_err(|e| format!("Failed removing alias editor draft: {e}"))?;
+            }
+            conn.execute(
+                "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(workspace_root, file_path) DO UPDATE SET
+                   content = excluded.content,
+                   saved_at = excluded.saved_at",
+                params![&canon_ws, fp, content, now],
+            )
+            .map_err(|e| format!("Failed saving editor draft: {e}"))?;
+            // Keep at most 50 newest drafts per workspace
+            conn.execute(
+                "DELETE FROM editor_drafts
+                 WHERE workspace_root = ?1
+                   AND file_path NOT IN (
+                     SELECT file_path FROM editor_drafts
+                     WHERE workspace_root = ?1
+                     ORDER BY saved_at DESC
+                     LIMIT 50
+                   )",
+                params![&canon_ws],
+            )
+            .map_err(|e| format!("Failed pruning old editor drafts: {e}"))?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(format!("Failed committing editor draft tx: {e}"));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
-        conn.execute(
-            "INSERT INTO editor_drafts (workspace_root, file_path, content, saved_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(workspace_root, file_path) DO UPDATE SET
-               content = excluded.content,
-               saved_at = excluded.saved_at",
-            params![&canon_ws, fp, content, now],
-        )
-        .map_err(|e| format!("Failed saving editor draft: {e}"))?;
-        // Keep at most 50 newest drafts per workspace
-        let _ = conn.execute(
-            "DELETE FROM editor_drafts
-             WHERE workspace_root = ?1
-               AND file_path NOT IN (
-                 SELECT file_path FROM editor_drafts
-                 WHERE workspace_root = ?1
-                 ORDER BY saved_at DESC
-                 LIMIT 50
-               )",
-            params![&canon_ws],
-        );
-        Ok(())
     }
 
     pub fn list_editor_drafts(&self, workspace_root: &str) -> Result<Vec<EditorDraftRecord>, String> {
@@ -3810,9 +3882,21 @@ impl Database {
         if variants.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
+        let matching_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT workspace_root FROM editor_drafts")
+                .map_err(|e| format!("Failed scanning editor draft workspaces: {e}"))?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("Failed reading editor draft workspaces: {e}"))?
+                .flatten()
+                .filter(|k| workspace_root_matches_variants(k, &variants))
+                .collect();
+            rows
+        };
         let mut all_rows: Vec<EditorDraftRecord> = Vec::new();
-        for v in &variants {
+        for key in matching_keys {
             let mut stmt = conn
                 .prepare(
                     "SELECT workspace_root, file_path, content, saved_at
@@ -3823,7 +3907,7 @@ impl Database {
                 )
                 .map_err(|e| format!("Failed preparing editor drafts query: {e}"))?;
             let rows = stmt
-                .query_map(params![v], |r| {
+                .query_map(params![key], |r| {
                     Ok(EditorDraftRecord {
                         workspace_root: r.get(0)?,
                         file_path: r.get(1)?,
@@ -3857,17 +3941,29 @@ impl Database {
         if variants.is_empty() {
             return Ok(0);
         }
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
+        let matching_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT workspace_root FROM editor_drafts")
+                .map_err(|e| format!("Failed scanning editor draft workspaces: {e}"))?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("Failed reading editor draft workspaces: {e}"))?
+                .flatten()
+                .filter(|k| workspace_root_matches_variants(k, &variants))
+                .collect();
+            rows
+        };
         let mut total = 0usize;
-        for v in &variants {
+        for key in matching_keys {
             let n = if let Some(fp) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
                 conn.execute(
                     "DELETE FROM editor_drafts WHERE workspace_root = ?1 AND file_path = ?2",
-                    params![v, fp],
+                    params![key, fp],
                 )
                 .map_err(|e| format!("Failed deleting editor draft: {e}"))?
             } else {
-                conn.execute("DELETE FROM editor_drafts WHERE workspace_root = ?1", params![v])
+                conn.execute("DELETE FROM editor_drafts WHERE workspace_root = ?1", params![key])
                     .map_err(|e| format!("Failed clearing editor drafts: {e}"))?
             };
             total += n;
@@ -3923,7 +4019,7 @@ impl Database {
             None
         };
 
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("Failed starting workspace relocation tx: {e}"))?;
         let tx_res: Result<usize, String> = (|| {
@@ -4052,11 +4148,50 @@ impl Database {
                 };
                 for ov in old_keys {
                     if tbl == "turn_checkpoints" {
-                        conn.execute(
-                            "UPDATE OR REPLACE turn_checkpoints SET workspace_root = ?1 WHERE workspace_root = ?2",
-                            params![&canon_new, &ov],
-                        )
-                        .map_err(|e| format!("Failed updating turn_checkpoints: {e}"))?;
+                        let tc_rows: Vec<(String, i64, String, String, String)> = {
+                            let mut stmt = conn
+                                .prepare(
+                                    "SELECT thread_id, round_idx, reason, payload_json, updated_at
+                                     FROM turn_checkpoints WHERE workspace_root = ?1",
+                                )
+                                .map_err(|e| format!("Failed querying turn_checkpoints for relocation: {e}"))?;
+                            let mapped = stmt
+                                .query_map(params![&ov], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, String>(3)?,
+                                        r.get::<_, String>(4)?,
+                                    ))
+                                })
+                                .map_err(|e| format!("Failed reading turn_checkpoints for relocation: {e}"))?;
+                            let mut v = Vec::new();
+                            for r in mapped {
+                                v.push(r.map_err(|e| format!("Failed decoding turn_checkpoint row: {e}"))?);
+                            }
+                            v
+                        };
+                        if !tc_rows.is_empty() {
+                            conn.execute(
+                                "DELETE FROM turn_checkpoints WHERE workspace_root = ?1",
+                                params![&ov],
+                            )
+                            .map_err(|e| format!("Failed migrating turn_checkpoints: {e}"))?;
+                            for (tid, round_idx, reason, payload_json, updated_at) in tc_rows {
+                                conn.execute(
+                                    "INSERT INTO turn_checkpoints (workspace_root, thread_id, round_idx, reason, payload_json, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                                     ON CONFLICT(workspace_root, thread_id) DO UPDATE SET
+                                       round_idx = CASE WHEN excluded.updated_at >= turn_checkpoints.updated_at THEN excluded.round_idx ELSE turn_checkpoints.round_idx END,
+                                       reason = CASE WHEN excluded.updated_at >= turn_checkpoints.updated_at THEN excluded.reason ELSE turn_checkpoints.reason END,
+                                       payload_json = CASE WHEN excluded.updated_at >= turn_checkpoints.updated_at THEN excluded.payload_json ELSE turn_checkpoints.payload_json END,
+                                       updated_at = CASE WHEN excluded.updated_at >= turn_checkpoints.updated_at THEN excluded.updated_at ELSE turn_checkpoints.updated_at END",
+                                    params![&canon_new, &tid, round_idx, &reason, &payload_json, &updated_at],
+                                )
+                                .map_err(|e| format!("Failed inserting relocated turn_checkpoint: {e}"))?;
+                            }
+                        }
                     } else if tbl == "abliterated_fts" {
                         conn.execute(
                             "UPDATE abliterated_fts SET workspace_root = ?1 WHERE workspace_root = ?2",
@@ -4190,7 +4325,7 @@ impl Database {
         let staged_str = staged_file.to_string_lossy().to_string();
 
         {
-            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let conn = self.lock_conn()?;
             if let Err(e) = conn.execute("VACUUM INTO ?1", params![staged_str]) {
                 let _ = fs::remove_file(&staged_file);
                 return Err(format!("SQLite VACUUM INTO backup failed: {e}"));
@@ -4297,8 +4432,8 @@ impl Database {
 
         move_one(db_path, &quarantine_path, &mut moved)?;
         for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
-            let q_sidecar = PathBuf::from(format!("{}{suffix}", quarantine_path.display()));
+            let sidecar = sidecar_path(db_path, suffix);
+            let q_sidecar = sidecar_path(&quarantine_path, suffix);
             if let Err(e) = move_one(&sidecar, &q_sidecar, &mut moved) {
                 // Roll back already-moved files so we never leave a split DB + stale WAL on disk!
                 for (orig, q) in moved.iter().rev() {
@@ -4320,19 +4455,22 @@ impl Database {
         let mut conn_guard = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
 
         // Temporarily swap to an in-memory connection so OS file handles on the corrupt DB are closed
-        // (essential on Windows before renaming files).
+        // (essential on Windows before renaming files). Mark `db_unavailable = true` until a real
+        // on-disk DB is opened or restored so callers never silently execute against a schema-less handle.
         let mem_conn = Connection::open_in_memory()
             .map_err(|e| format!("Failed preparing temporary recovery handle: {e}"))?;
+        self.db_unavailable.store(true, Ordering::Release);
         let old_conn = std::mem::replace(&mut *conn_guard, mem_conn);
         drop(old_conn);
 
         let (quarantine_path, moved) = match Self::move_db_files_to_quarantine(&self.db_path) {
             Ok(pair) => pair,
             Err(err) => {
-                // Best-effort reopen previous DB handle so caller doesn't observe a schema-less handle
+                // Best-effort reopen previous DB handle so caller doesn't observe an unavailable DB
                 if let Ok(restored) = Self::open_at(self.db_path.clone()) {
                     if let Ok(c) = restored.conn.into_inner() {
                         *conn_guard = c;
+                        self.db_unavailable.store(false, Ordering::Release);
                     }
                 }
                 return Err(err);
@@ -4349,6 +4487,7 @@ impl Database {
                 if let Ok(restored) = Self::open_at(self.db_path.clone()) {
                     if let Ok(c) = restored.conn.into_inner() {
                         *conn_guard = c;
+                        self.db_unavailable.store(false, Ordering::Release);
                     }
                 }
                 return Err(err);
@@ -4359,6 +4498,7 @@ impl Database {
             .into_inner()
             .map_err(|_| "Reopened DB lock poisoned".to_string())?;
         *conn_guard = fresh_conn;
+        self.db_unavailable.store(false, Ordering::Release);
         if let Ok(mut recent) = self.recent_agent_findings.lock() {
             recent.clear();
         }
@@ -4391,7 +4531,7 @@ impl Database {
     /// Best-effort truncating WAL checkpoint invoked during desktop application exit
     /// so committed transactions are flushed out of `-wal` into the main DB file cleanly.
     pub fn checkpoint_on_exit(&self) {
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.lock_conn() {
             if conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_err() {
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
             }

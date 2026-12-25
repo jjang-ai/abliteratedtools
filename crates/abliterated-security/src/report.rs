@@ -43,7 +43,7 @@ fn report_secret_regex() -> &'static Regex {
 
 fn report_home_path_regex() -> &'static Regex {
     REPORT_HOME_PATH_RE.get_or_init(|| {
-        Regex::new(r"(?:/Users/[^/\s'\x22`]+|/home/[^/\s'\x22`]+|[A-Za-z]:\\Users\\[^\\\s'\x22`]+)")
+        Regex::new(r"(?:/Users/[^/\s'\x22`]+|/home/[^/\s'\x22`]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s'\x22`]+)")
             .expect("valid home path redaction regex")
     })
 }
@@ -120,6 +120,18 @@ fn sanitize_report_request_for_export(req: &ExportReportRequest) -> ExportReport
                 .map(|step| scrub_report_text(step, ws_root, redact))
                 .collect();
             nf
+        })
+        .collect();
+    cloned.scope_rules = req
+        .scope_rules
+        .iter()
+        .map(|r| {
+            let mut nr = r.clone();
+            nr.note = r
+                .note
+                .as_deref()
+                .map(|n| scrub_report_text(n, ws_root, redact));
+            nr
         })
         .collect();
     cloned
@@ -797,7 +809,16 @@ fn render_sarif(req: &ExportReportRequest) -> Result<String, String> {
                 .file_path
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
-                .map(|p| normalize_sarif_uri(p, &req.workspace_root))
+                .map(|p| {
+                    // Only strip workspace_root when it looks like an absolute path; sanitized
+                    // requests replace workspace_root with a bare basename and already relativized `p`.
+                    let ws_is_path = req.workspace_root.contains('/') || req.workspace_root.contains('\\');
+                    if ws_is_path {
+                        normalize_sarif_uri(p, &req.workspace_root)
+                    } else {
+                        strip_windows_verbatim_slashes(p).trim_start_matches('/').to_string()
+                    }
+                })
                 .or_else(|| f.target.clone().filter(|t| !t.trim().is_empty()))
                 .unwrap_or_else(|| "engagement-target".to_string());
             let mut phys = serde_json::json!({

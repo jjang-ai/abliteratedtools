@@ -77,6 +77,15 @@ test("keybindings reject non-primary platform modifiers symmetrically", () => {
   const pureAltF8 = makeEvt({ altKey: true });
   assert.equal(eventMatchesChord(pureAltF8, "Alt+F8"), true);
   assert.equal(chordFromKeyboardEvent(pureAltF8), "Alt+F8");
+
+  // Non-QWERTY Latin layouts (e.g. AZERTY 'a' on physical KeyQ) must NOT be hijacked by e.code
+  const azertyModA = makeEvt({ key: "a", code: "KeyQ", metaKey: true });
+  assert.equal(eventMatchesChord(azertyModA, "Mod+A"), true);
+  assert.equal(eventMatchesChord(azertyModA, "Mod+Q"), false);
+
+  // Non-Latin IME (e.g. Korean 'ㅁ' on physical KeyA) still matches Mod+A via physical e.code fallback
+  const koreanModA = makeEvt({ key: "ㅁ", code: "KeyA", metaKey: true });
+  assert.equal(eventMatchesChord(koreanModA, "Mod+A"), true);
 });
 
 test("sanitizeHydratedSnapshot records wrong-type valid JSON columns in corruptColumns", () => {

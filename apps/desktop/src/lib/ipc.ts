@@ -507,6 +507,7 @@ export interface McpToolInfo {
   serverId: string;
   name: string;
   description: string;
+  inputSchema?: unknown;
 }
 
 export interface McpDiscoveryResult {
@@ -723,12 +724,18 @@ export const ipc = {
     return tauriInvoke("read_file_text", { path });
   },
 
-  async writeFileText(path: string, content: string, expectedSha256?: string | null): Promise<void> {
+  async writeFileText(
+    path: string,
+    content: string,
+    expectedSha256?: string | null,
+    workspaceRoot?: string | null
+  ): Promise<void> {
     if (!isTauriRuntime()) return;
     return tauriInvoke("write_file_text", {
       path,
       content,
       expectedSha256: expectedSha256 ?? null,
+      workspaceRoot: workspaceRoot ?? null,
     });
   },
 
@@ -1247,7 +1254,12 @@ export const ipc = {
       } catch (e) {
         return { operation, output: "", ok: false, error: String(e) };
       }
-      return { operation, output: input, ok: true, error: null };
+      return {
+        operation,
+        output: "",
+        ok: false,
+        error: `Decoder operation '${operation}' requires the desktop runtime.`,
+      };
     }
     return tauriInvoke("run_decoder", { operation, input });
   },
@@ -1737,9 +1749,9 @@ export const ipc = {
     return tauriInvoke("load_workspace_dag", { workspaceRoot });
   },
 
-  async syncWorkspaceDag(workspaceRoot: string, nodes: IntentNode[], syncSeq?: number): Promise<void> {
-    if (!isTauriRuntime() || !workspaceRoot.trim()) return;
-    return tauriInvoke("sync_workspace_dag", {
+  async syncWorkspaceDag(workspaceRoot: string, nodes: IntentNode[], syncSeq?: number): Promise<number> {
+    if (!isTauriRuntime() || !workspaceRoot.trim()) return 0;
+    return tauriInvoke<number>("sync_workspace_dag", {
       workspaceRoot,
       nodesJson: JSON.stringify(nodes),
       syncSeq: typeof syncSeq === "number" ? syncSeq : null,

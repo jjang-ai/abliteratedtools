@@ -48,13 +48,15 @@ pub fn cancel_active_scanners() -> usize {
         }
         #[cfg(windows)]
         if pid > 0 {
-            let mut tk = std::process::Command::new("taskkill");
-            abliterated_platform::configure_no_window_std(&mut tk);
-            let _ = tk
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            if let Some(tk_bin) = abliterated_platform::resolve_in_path("taskkill.exe") {
+                let mut tk = std::process::Command::new(tk_bin);
+                abliterated_platform::configure_no_window_std(&mut tk);
+                let _ = tk
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
     }
     count
@@ -481,22 +483,63 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
     let mut extra_warnings: Vec<String> = Vec::new();
     let mut redacted_header_values: Vec<String> = Vec::new();
     let local_scan_target = if !is_network {
-        req.target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with('-'))
-            .and_then(|sub| {
-                let cand = if Path::new(sub).is_absolute() {
-                    std::path::PathBuf::from(sub)
-                } else {
-                    canon_ws.join(sub)
+        if let Some(sub) = req.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if sub.starts_with('-') {
+                return ScannerRunResult {
+                    tool_id: req.tool_id,
+                    ok: false,
+                    blocked_by_scope: true,
+                    command_preview: String::new(),
+                    duration_ms: 0,
+                    rows: Vec::new(),
+                    raw_summary: String::new(),
+                    partial: false,
+                    error: Some(format!("Invalid scanner target path '{sub}' (leading '-' not permitted).")),
                 };
-                std::fs::canonicalize(&cand)
-                    .ok()
-                    .filter(|p| !is_protected_credential_path(p) && abliterated_platform::path_starts_with_platform(&normalize_path_for_compare(p), &canon_ws))
-                    .map(|p| normalize_path_for_compare(&p).to_string_lossy().to_string())
-            })
-            .unwrap_or_else(|| canon_ws_str.clone())
+            }
+            let cand = if Path::new(sub).is_absolute() {
+                std::path::PathBuf::from(sub)
+            } else {
+                canon_ws.join(sub)
+            };
+            let canon_sub = match std::fs::canonicalize(&cand) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ScannerRunResult {
+                        tool_id: req.tool_id,
+                        ok: false,
+                        blocked_by_scope: false,
+                        command_preview: String::new(),
+                        duration_ms: 0,
+                        rows: Vec::new(),
+                        raw_summary: String::new(),
+                        partial: false,
+                        error: Some(format!("Scanner target path '{sub}' does not exist: {e}")),
+                    };
+                }
+            };
+            let norm_sub = normalize_path_for_compare(&canon_sub);
+            if is_protected_credential_path(&canon_sub)
+                || !abliterated_platform::path_starts_with_platform(&norm_sub, &canon_ws)
+            {
+                return ScannerRunResult {
+                    tool_id: req.tool_id,
+                    ok: false,
+                    blocked_by_scope: true,
+                    command_preview: String::new(),
+                    duration_ms: 0,
+                    rows: Vec::new(),
+                    raw_summary: String::new(),
+                    partial: false,
+                    error: Some(format!(
+                        "Blocked scanner target '{sub}': path escapes active workspace or enters a protected credential directory."
+                    )),
+                };
+            }
+            norm_sub.to_string_lossy().to_string()
+        } else {
+            canon_ws_str.clone()
+        }
     } else {
         canon_ws_str.clone()
     };
@@ -782,11 +825,6 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             ];
             if !req.follow_redirects.unwrap_or(false) {
                 n_args.push("-disable-redirects".into());
-            } else if crate::scope::has_path_or_port_scoped_deny_for_host(&host, &req.scope_rules) {
-                n_args.push("-disable-redirects".into());
-                extra_warnings.push(format!(
-                    "Disabled nuclei redirect-following for '{host}' because path/port-scoped DENY rules are active."
-                ));
             } else {
                 n_args.push("-follow-host-redirects".into());
                 n_args.push("-max-redirects".into());
@@ -1190,13 +1228,15 @@ impl ProcessGroupGuard {
             }
             #[cfg(windows)]
             if pid > 0 {
-                let mut tk = std::process::Command::new("taskkill");
-                abliterated_platform::configure_no_window_std(&mut tk);
-                let _ = tk
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                if let Some(tk_bin) = abliterated_platform::resolve_in_path("taskkill.exe") {
+                    let mut tk = std::process::Command::new(tk_bin);
+                    abliterated_platform::configure_no_window_std(&mut tk);
+                    let _ = tk
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
             }
         }
     }
@@ -1234,14 +1274,16 @@ async fn kill_scanner_process_group(child_pid: Option<u32>, child: &mut tokio::p
     #[cfg(windows)]
     if let Some(pid) = child_pid {
         if pid > 0 {
-            let mut tk = tokio::process::Command::new("taskkill");
-            tk.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
-            let _ = tk
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+            if let Some(tk_bin) = abliterated_platform::resolve_in_path("taskkill.exe") {
+                let mut tk = tokio::process::Command::new(tk_bin);
+                tk.creation_flags(abliterated_platform::WINDOWS_CREATE_NO_WINDOW);
+                let _ = tk
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            }
         }
     }
     #[cfg(not(any(unix, windows)))]

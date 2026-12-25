@@ -346,6 +346,7 @@ export interface BlackboardEntry {
   targetThreadId?: string | null;
   fileRefs: string[];
   severity?: "critical" | "high" | "medium" | "low" | "info" | string | null;
+  consumedByTarget?: boolean;
 }
 
 export interface PeerStreamDescriptor {
@@ -593,7 +594,7 @@ export interface ScopeDecision {
 export interface DetectedTool {
   id: string;
   name: string;
-  category: "scanner" | "recon" | "sast" | "runtime";
+  category: "scanner" | "recon" | "sast" | "runtime" | "web3";
   installed: boolean;
   resolvedPath: string | null;
   description: string;
@@ -1030,4 +1031,5 @@ export interface AppUpdateCheckResult {
 export interface MountedFolderEntry {
   path: string;
   writable: boolean;
+  mode?: "read_only" | "read_write";
 }
