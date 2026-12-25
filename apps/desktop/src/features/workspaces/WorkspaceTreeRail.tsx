@@ -766,7 +766,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
           const childSelected = activeThreadId === child.id;
           const childRunning = Boolean(activeRunIdsByThread[child.id] || compactingThreads[child.id]);
           const childApproval = threadHasPendingApproval(child);
-          const childUnseen = !childSelected && Boolean(agentActivity.threadUnseen[child.id]);
+          const childUnseenEntry = !childSelected ? agentActivity.threadUnseen[child.id] : undefined;
+          const childUnseen = Boolean(childUnseenEntry);
+          const childUnseenTone = childUnseenEntry?.tone;
           const childModel = child.config.customModelOverride.trim() || child.config.modelId;
           const shortModel =
             childModel && childModel !== parentModelId
@@ -818,7 +820,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                       color: childSelected ? "var(--ink-primary)" : "var(--ink-secondary)",
                     }}
                   >
-                    {renderStatusDot(childRunning, childApproval, childUnseen) ?? (
+                    {renderStatusDot(childRunning, childApproval, childUnseen, childUnseenTone) ?? (
                       <CornerDownRight size={9} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.65 }} />
                     )}
                     <span
@@ -1725,16 +1727,30 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                               laneThreads.some((lt) => threadHasPendingApproval(lt.thread)) ||
                               swDescendants.some((d) => threadHasPendingApproval(d));
                             const coordSelected = Boolean(coordinator && activeThreadId === coordinator.id);
-                            const swUnseen = Boolean(
-                              (coordinator && !coordSelected && agentActivity.threadUnseen[coordinator.id]) ||
-                                (!swExpanded &&
-                                  (laneThreads.some(
-                                    (lt) => lt.thread.id !== activeThreadId && agentActivity.threadUnseen[lt.thread.id]
-                                  ) ||
-                                    swDescendants.some(
-                                      (d) => d.id !== activeThreadId && agentActivity.threadUnseen[d.id]
-                                    )))
-                            );
+                            const swUnseenTones: Array<"ok" | "high" | "gold"> = [];
+                            if (coordinator && !coordSelected && agentActivity.threadUnseen[coordinator.id]) {
+                              swUnseenTones.push(agentActivity.threadUnseen[coordinator.id].tone);
+                            }
+                            if (!swExpanded) {
+                              for (const lt of laneThreads) {
+                                if (lt.thread.id !== activeThreadId && agentActivity.threadUnseen[lt.thread.id]) {
+                                  swUnseenTones.push(agentActivity.threadUnseen[lt.thread.id].tone);
+                                }
+                              }
+                              for (const d of swDescendants) {
+                                if (d.id !== activeThreadId && agentActivity.threadUnseen[d.id]) {
+                                  swUnseenTones.push(agentActivity.threadUnseen[d.id].tone);
+                                }
+                              }
+                            }
+                            const swUnseen = swUnseenTones.length > 0;
+                            const swUnseenTone: "ok" | "high" | "gold" | undefined = swUnseenTones.includes("high")
+                              ? "high"
+                              : swUnseenTones.includes("ok")
+                                ? "ok"
+                                : swUnseenTones.length > 0
+                                  ? "gold"
+                                  : undefined;
                             const swTitleMatched =
                               !normalizedQuery ||
                               wsMatchesFilter ||
@@ -1847,7 +1863,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                         color: coordSelected ? "var(--ink-primary)" : "var(--ink-secondary)",
                                       }}
                                     >
-                                      {renderStatusDot(swRunning, swApproval, swUnseen) ?? (
+                                      {renderStatusDot(swRunning, swApproval, swUnseen, swUnseenTone) ?? (
                                         <GitFork size={11} aria-hidden="true" style={{ flexShrink: 0, color: "var(--ink-muted)" }} />
                                       )}
                                       <span
@@ -1947,7 +1963,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                         activeRunIdsByThread[lt.thread.id] || compactingThreads[lt.thread.id]
                                       );
                                       const laneApproval = threadHasPendingApproval(lt.thread);
-                                      const laneUnseen = !laneSelected && Boolean(agentActivity.threadUnseen[lt.thread.id]);
+                                      const laneUnseenEntry = !laneSelected ? agentActivity.threadUnseen[lt.thread.id] : undefined;
+                                      const laneUnseen = Boolean(laneUnseenEntry);
+                                      const laneUnseenTone = laneUnseenEntry?.tone;
                                       const laneModel =
                                         lt.thread.config.customModelOverride.trim() || lt.thread.config.modelId;
                                       const laneMatchedFilter =
@@ -1995,7 +2013,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                                   color: laneSelected ? "var(--ink-primary)" : "var(--ink-secondary)",
                                                 }}
                                               >
-                                                {renderStatusDot(laneRunning, laneApproval, laneUnseen)}
+                                                {renderStatusDot(laneRunning, laneApproval, laneUnseen, laneUnseenTone)}
                                                 <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", flexShrink: 0 }}>
                                                   L{lt.index}
                                                 </span>
@@ -2049,7 +2067,9 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                               activeRunIdsByThread[thread.id] || compactingThreads[thread.id]
                             );
                             const awaitingApproval = threadHasPendingApproval(thread);
-                            const unseen = !isSelected && Boolean(agentActivity.threadUnseen[thread.id]);
+                            const unseenEntry = !isSelected ? agentActivity.threadUnseen[thread.id] : undefined;
+                            const unseen = Boolean(unseenEntry);
+                            const unseenTone = unseenEntry?.tone;
                             const isRenaming = renamingThreadId === thread.id;
                             const threadModel =
                               thread.config.customModelOverride.trim() || thread.config.modelId;
@@ -2099,7 +2119,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                         color: isSelected ? "var(--ink-primary)" : "var(--ink-secondary)",
                                       }}
                                     >
-                                      {renderStatusDot(isRunning, awaitingApproval, unseen) ?? (
+                                      {renderStatusDot(isRunning, awaitingApproval, unseen, unseenTone) ?? (
                                         thread.pinned ? (
                                           <Pin size={10} aria-hidden="true" style={{ flexShrink: 0, color: "var(--accent-gold)" }} />
                                         ) : (

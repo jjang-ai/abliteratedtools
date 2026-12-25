@@ -137,6 +137,14 @@ export const ProcessesTabView: React.FC = () => {
   }, [refreshBgProcesses]);
 
   useEffect(() => {
+    if (!selectedCwd) return;
+    const stillValid = mountedFolders.some((m) => m.path === selectedCwd);
+    if (!stillValid) {
+      setSelectedCwd("");
+    }
+  }, [workspaceRoot, mountedFolders, selectedCwd]);
+
+  useEffect(() => {
     if (!allWorkspaces) {
       setGlobalBgList(null);
       return;

@@ -223,6 +223,21 @@ export function parseShellArgsQuoteAware(raw: string): string[] {
 }
 
 /**
+ * Formats an argv array back into a shell-quoted string that round-trips losslessly
+ * through `parseShellArgsQuoteAware` (preserving spaces, quotes, backslashes, and empty tokens).
+ */
+export function formatShellArgsQuoteAware(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (arg.length === 0) return '""';
+      if (!/[\s"'\\$`]/.test(arg)) return arg;
+      const escaped = arg.replace(/([\\"$`])/g, "\\$1");
+      return `"${escaped}"`;
+    })
+    .join(" ");
+}
+
+/**
  * Writes text to the system clipboard and returns `true` only if the write actually succeeded.
  */
 export async function copyTextToClipboard(text: string): Promise<boolean> {

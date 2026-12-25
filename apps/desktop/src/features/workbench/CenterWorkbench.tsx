@@ -645,6 +645,39 @@ const RepeaterAndDecoderView: React.FC = () => {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [historyViewMode, setHistoryViewMode] = useState<"raw" | "headers" | "body" | "hex">("raw");
+  const [historyHttpqlMatches, setHistoryHttpqlMatches] = useState<Set<string> | null>(null);
+  const [historyHttpqlError, setHistoryHttpqlError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const q = sharedHttpqlFilter.trim();
+    if (!q) {
+      setHistoryHttpqlMatches(null);
+      setHistoryHttpqlError(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      ipc
+        .filterHttpql(httpRecords, q)
+        .then((ids) => {
+          if (!cancelled) {
+            setHistoryHttpqlMatches(new Set(ids));
+            setHistoryHttpqlError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setHistoryHttpqlMatches(null);
+            setHistoryHttpqlError(String(err));
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [historyOpen, httpRecords, sharedHttpqlFilter]);
   const [editingInterceptId, setEditingInterceptId] = useState<string | null>(null);
   const [interceptEditDraft, setInterceptEditDraft] = useState<{
     method: string;
@@ -1809,16 +1842,18 @@ const RepeaterAndDecoderView: React.FC = () => {
       {/* Captured Traffic Inspector (shared HTTPQL filter, accessible in both Pure Harness & IDE modes) */}
       {historyOpen && (() => {
         const q = sharedHttpqlFilter.trim().toLowerCase();
-        const filteredRecs = q
-          ? httpRecords.filter(
-              (r) =>
-                r.url.toLowerCase().includes(q) ||
-                r.method.toLowerCase().includes(q) ||
-                String(r.status).includes(q) ||
-                (r.reqBody ?? "").toLowerCase().includes(q) ||
-                (r.resBody ?? "").toLowerCase().includes(q)
-            )
-          : httpRecords;
+        const filteredRecs = !q
+          ? httpRecords
+          : historyHttpqlMatches !== null
+            ? httpRecords.filter((r) => historyHttpqlMatches.has(r.id))
+            : httpRecords.filter(
+                (r) =>
+                  r.url.toLowerCase().includes(q) ||
+                  r.method.toLowerCase().includes(q) ||
+                  String(r.status).includes(q) ||
+                  (r.reqBody ?? "").toLowerCase().includes(q) ||
+                  (r.resBody ?? "").toLowerCase().includes(q)
+              );
         const activeRec =
           filteredRecs.find((r) => r.id === selectedHistoryId) ?? filteredRecs[0] ?? null;
         const toHexDump = (str: string) => {
@@ -1877,7 +1912,8 @@ const RepeaterAndDecoderView: React.FC = () => {
                 type="text"
                 className="field-input mono"
                 style={{ flex: 1, minWidth: 160, fontSize: "var(--fs-2xs)" }}
-                placeholder="Filter traffic (URL, method, status, body)…"
+                placeholder='HTTPQL or substring (e.g. req.method == "POST" && resp.code >= 400)…'
+                title={historyHttpqlError ? `HTTPQL syntax fallback: ${historyHttpqlError}` : "Supports full HTTPQL expressions or plain text search"}
                 value={sharedHttpqlFilter}
                 onChange={(e) => setSharedHttpqlFilter(e.target.value)}
               />

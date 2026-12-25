@@ -53,7 +53,7 @@ pub fn push_web3_tool_definitions(
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "family": { "type": "string", "enum": ["all", "svm", "evm", "move", "cosmwasm", "economic"] },
+                        "family": { "type": "string", "enum": ["all", "svm", "evm", "cairo", "move", "cosmwasm", "economic"] },
                         "include_tests": { "type": "boolean" },
                         "limit": { "type": "integer", "description": "Default 80, max 200" }
                     }
@@ -1172,7 +1172,7 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
             ),
             (
                 "WEB3-CAIRO-001",
-                "evm",
+                "cairo",
                 "CRITICAL",
                 "CWE-829",
                 &["cairo"],
@@ -1182,7 +1182,7 @@ fn compiled_web3_rules() -> &'static Vec<Web3Rule> {
             ),
             (
                 "WEB3-CAIRO-002",
-                "evm",
+                "cairo",
                 "HIGH",
                 "CWE-862",
                 &["cairo"],
@@ -1737,20 +1737,19 @@ fn keccak_f1600(st: &mut [u64; 25]) {
 pub fn ethereum_keccak256(data: &[u8]) -> [u8; 32] {
     const RATE: usize = 136;
     let mut state = [0u64; 25];
-    let mut chunks = data.chunks_exact(RATE);
-    for block in &mut chunks {
-        for (i, word_bytes) in block.chunks_exact(8).enumerate() {
-            state[i] ^= u64::from_le_bytes(word_bytes.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<RATE>();
+    for block in chunks {
+        for (i, word_bytes) in block.as_chunks::<8>().0.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*word_bytes);
         }
         keccak_f1600(&mut state);
     }
-    let rem = chunks.remainder();
     let mut last = [0u8; RATE];
     last[..rem.len()].copy_from_slice(rem);
     last[rem.len()] = 0x01;
     last[RATE - 1] |= 0x80;
-    for (i, word_bytes) in last.chunks_exact(8).enumerate() {
-        state[i] ^= u64::from_le_bytes(word_bytes.try_into().unwrap());
+    for (i, word_bytes) in last.as_chunks::<8>().0.iter().enumerate() {
+        state[i] ^= u64::from_le_bytes(*word_bytes);
     }
     keccak_f1600(&mut state);
 
@@ -5059,5 +5058,27 @@ mod tests {
 
         // Unknown operation returns None so standard decoder handles it
         assert!(run_web3_decoder_transform("base64_encode", "abc").is_none());
+    }
+
+    #[test]
+    fn cairo_family_filter_triggers_starknet_cairo_rules() {
+        let ws = std::env::temp_dir().join(format!("abliterated-cairo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let cairo_file = ws.join("bridge.cairo");
+        std::fs::write(
+            &cairo_file,
+            "#[l1_handler]\nfn upgrade(new_hash: ClassHash) { replace_class_syscall(new_hash); }\n",
+        )
+        .unwrap();
+        let summary = run_web3_scan_blocking(&ws.to_string_lossy(), "", "cairo", false, 50)
+            .expect("cairo scan ok");
+        assert!(
+            summary.total_hits >= 2,
+            "expected WEB3-CAIRO-001 & WEB3-CAIRO-002 hits under family='cairo', got {}",
+            summary.total_hits
+        );
+        assert!(summary.report.contains("WEB3-CAIRO-001"));
+        assert!(summary.report.contains("WEB3-CAIRO-002"));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

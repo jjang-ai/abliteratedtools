@@ -296,6 +296,7 @@ export type AgentTimelineBlock =
       direction: "sent" | "received" | "steering" | "broadcast";
       peerThreadId?: string;
       peerLabel: string;
+      actorLabel?: string;
       topic: string;
       title: string;
       content: string;

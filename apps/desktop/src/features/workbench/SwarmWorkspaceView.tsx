@@ -265,6 +265,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     setExecutionPolicyEverywhere,
     mergeIntoActiveThread,
     broadcastToSwarmLanes,
+    postBlackboardNote,
     deleteBlackboardEntry,
     clearBlackboard,
     openCheckpointDiff,
@@ -320,6 +321,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       setExecutionPolicyEverywhere: s.setExecutionPolicyEverywhere,
       mergeIntoActiveThread: s.mergeIntoActiveThread,
       broadcastToSwarmLanes: s.broadcastToSwarmLanes,
+      postBlackboardNote: s.postBlackboardNote,
       deleteBlackboardEntry: s.deleteBlackboardEntry,
       clearBlackboard: s.clearBlackboard,
       openCheckpointDiff: s.openCheckpointDiff,
@@ -450,7 +452,31 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
     readSwarmViewMemory(workspaceRoot).inspectorCollapsed = inspectorCollapsed;
   }, [boundWorkspace, workspaceRoot, inspectorCollapsed]);
   const [blackboardOpen, setBlackboardOpen] = useState(false);
+  const [showAllBlackboard, setShowAllBlackboard] = useState(false);
   const [expandedBlackboardIds, setExpandedBlackboardIds] = useState<Record<string, boolean>>({});
+  const [loadedToolOutputs, setLoadedToolOutputs] = useState<Record<string, string>>({});
+  const [loadingToolOutputId, setLoadingToolOutputId] = useState<string | null>(null);
+  const loadFullSwarmToolOutput = async (toolCallId: string): Promise<string | null> => {
+    if (loadedToolOutputs[toolCallId] !== undefined) return loadedToolOutputs[toolCallId];
+    if (!isTauriRuntime()) return null;
+    setLoadingToolOutputId(toolCallId);
+    try {
+      const full = await ipc.getToolCallOutput(toolCallId);
+      if (!mountedRef.current) return null;
+      if (full !== null) {
+        setLoadedToolOutputs((prev) => ({ ...prev, [toolCallId]: full }));
+        return full;
+      }
+      pushToast("info", "Full output is no longer in live session memory");
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (mountedRef.current) {
+        setLoadingToolOutputId((cur) => (cur === toolCallId ? null : cur));
+      }
+    }
+  };
   const blackboardToggleBtnRef = useRef<HTMLButtonElement>(null);
   const broadcastInputRef = useRef<HTMLInputElement>(null);
   const [showTranscriptJumpLatest, setShowTranscriptJumpLatest] = useState(false);
@@ -908,8 +934,17 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   };
 
   const inspectLaneFromDag = (threadId: string) => {
+    // Walk parentThreadId chain so spawned child sub-agents of a Swarm lane stay inline inside Swarm View.
+    const lineage = new Set<string>();
+    let cursor: string | undefined = threadId;
+    while (cursor && !lineage.has(cursor)) {
+      lineage.add(cursor);
+      const match = threads.find((th) => th.id === cursor);
+      cursor = match?.parentThreadId;
+    }
     const owningSwarm = swarmSessions.find(
-      (sw) => sw.coordinatorThreadId === threadId || sw.lanes.some((l) => l.threadId === threadId)
+      (sw) =>
+        lineage.has(sw.coordinatorThreadId) || sw.lanes.some((l) => lineage.has(l.threadId))
     );
     if (owningSwarm) {
       selectSwarmSession(owningSwarm.id);
@@ -2207,6 +2242,167 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                 </button>
               ))}
             </div>
+            {workspaceRoot && (
+              <div
+                style={{
+                  width: "100%",
+                  maxWidth: "min(100%, calc(460px * var(--ui-zoom, 1)))",
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-hairline)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    aria-expanded={blackboardOpen}
+                    onClick={() => setBlackboardOpen((v) => !v)}
+                    style={{ fontSize: "var(--fs-2xs)" }}
+                  >
+                    {blackboardOpen ? <ChevronDown size={10} aria-hidden="true" /> : <ChevronRight size={10} aria-hidden="true" />}
+                    <span>Shared Workspace Blackboard ({blackboardEntries.length})</span>
+                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flex: 1, minWidth: 160, justifyContent: "flex-end" }}>
+                    <input
+                      type="text"
+                      className="field-input"
+                      value={broadcastDraft}
+                      onChange={(e) => setBroadcastDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !isImeComposing(e) && broadcastDraft.trim()) {
+                          e.preventDefault();
+                          const msg = broadcastDraft.trim();
+                          setBroadcastDraft("");
+                          void postBlackboardNote({
+                            topic: "handoff",
+                            title: msg.slice(0, 80),
+                            content: msg,
+                            authorLabel: "Operator",
+                            authorThreadId: activeThreadId || "operator",
+                            deliverLive: true,
+                          });
+                        }
+                      }}
+                      placeholder="Broadcast note to workspace streams…"
+                      aria-label="Broadcast note to shared workspace blackboard"
+                      style={{ flex: 1, minWidth: 120, height: "calc(24px * var(--ui-zoom, 1))", fontSize: "var(--fs-2xs)" }}
+                    />
+                    <button
+                      type="button"
+                      className="code-action-btn gold"
+                      disabled={!broadcastDraft.trim()}
+                      onClick={() => {
+                        const msg = broadcastDraft.trim();
+                        if (!msg) return;
+                        setBroadcastDraft("");
+                        void postBlackboardNote({
+                          topic: "handoff",
+                          title: msg.slice(0, 80),
+                          content: msg,
+                          authorLabel: "Operator",
+                          authorThreadId: activeThreadId || "operator",
+                          deliverLive: true,
+                        });
+                      }}
+                    >
+                      Post
+                    </button>
+                  </div>
+                </div>
+                {blackboardOpen && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: "calc(180px * var(--ui-zoom, 1))", overflowY: "auto" }}>
+                    {blackboardEntries.length === 0 ? (
+                      <div style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                        No shared cross-stream notes yet.
+                      </div>
+                    ) : (
+                      [...blackboardEntries]
+                        .reverse()
+                        .slice(0, showAllBlackboard ? undefined : 20)
+                        .map((entry) => {
+                          const authorThread = entry.authorThreadId
+                            ? threads.find((th) => th.id === entry.authorThreadId)
+                            : undefined;
+                          const targetThread = entry.targetThreadId
+                            ? threads.find((th) => th.id === entry.targetThreadId)
+                            : undefined;
+                          return (
+                            <div
+                              key={entry.id}
+                              style={{
+                                padding: "5px 7px",
+                                borderRadius: 4,
+                                background: "var(--bg-void)",
+                                border: "1px solid var(--border-hairline)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 3,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                                <span className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 600, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
+                                  [{entry.topic.toUpperCase()}] {entry.title}
+                                  <span style={{ color: "var(--ink-muted)", fontWeight: 400 }}>
+                                    {" "}· {entry.authorLabel}
+                                    {targetThread ? ` → ${targetThread.title}` : ""}
+                                  </span>
+                                </span>
+                                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                  {authorThread && (
+                                    <button
+                                      type="button"
+                                      className="code-action-btn"
+                                      onClick={() => openThreadInDock(authorThread.id)}
+                                    >
+                                      From
+                                    </button>
+                                  )}
+                                  {targetThread && (
+                                    <button
+                                      type="button"
+                                      className="code-action-btn"
+                                      onClick={() => openThreadInDock(targetThread.id)}
+                                    >
+                                      To
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    aria-label={`Delete blackboard entry ${entry.title}`}
+                                    onClick={() => void deleteBlackboardEntry(entry.id)}
+                                    style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))" }}
+                                  >
+                                    <Trash2 size={10} aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+                              <div style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-secondary)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                                {entry.content.slice(0, 260)}{entry.content.length > 260 ? "…" : ""}
+                              </div>
+                            </div>
+                          );
+                        })
+                    )}
+                    {blackboardEntries.length > 20 && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        style={{ alignSelf: "flex-start" }}
+                        onClick={() => setShowAllBlackboard((v) => !v)}
+                      >
+                        {showAllBlackboard ? "Show recent 20" : `Show all (${blackboardEntries.length})`}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       ) : (
@@ -3559,8 +3755,17 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         <code className="inline-code">agent_blackboard</code> tool calls publish here automatically so every stream can share and merge findings.
                       </div>
                     ) : (
-                      [...blackboardEntries].reverse().slice(0, 20).map((entry) => {
+                      [...blackboardEntries]
+                        .reverse()
+                        .slice(0, showAllBlackboard ? undefined : 20)
+                        .map((entry) => {
                         const isBbExpanded = Boolean(expandedBlackboardIds[entry.id]);
+                        const authorThread = entry.authorThreadId
+                          ? threads.find((th) => th.id === entry.authorThreadId)
+                          : undefined;
+                        const targetThread = entry.targetThreadId
+                          ? threads.find((th) => th.id === entry.targetThreadId)
+                          : undefined;
                         return (
                         <div
                           key={entry.id}
@@ -3599,10 +3804,33 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                               )}
                               <span className="mono" style={{ fontSize: "var(--fs-2xs)", fontWeight: 600, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 [{entry.topic.toUpperCase()}] {entry.title}
-                                <span style={{ color: "var(--ink-muted)", fontWeight: 400 }}> · {entry.authorLabel}</span>
+                                <span style={{ color: "var(--ink-muted)", fontWeight: 400 }}>
+                                  {" "}· {entry.authorLabel}
+                                  {targetThread ? ` → ${targetThread.title}` : ""}
+                                </span>
                               </span>
                             </button>
                             <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              {authorThread && (
+                                <button
+                                  type="button"
+                                  className="code-action-btn"
+                                  title={`Open author stream: ${authorThread.title}`}
+                                  onClick={() => inspectLaneFromDag(authorThread.id)}
+                                >
+                                  From
+                                </button>
+                              )}
+                              {targetThread && (
+                                <button
+                                  type="button"
+                                  className="code-action-btn"
+                                  title={`Open target stream: ${targetThread.title}`}
+                                  onClick={() => inspectLaneFromDag(targetThread.id)}
+                                >
+                                  To
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="code-action-btn"
@@ -3668,6 +3896,16 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                         </div>
                         );
                       })
+                    )}
+                    {blackboardEntries.length > 20 && (
+                      <button
+                        type="button"
+                        className="code-action-btn"
+                        style={{ alignSelf: "flex-start" }}
+                        onClick={() => setShowAllBlackboard((v) => !v)}
+                      >
+                        {showAllBlackboard ? "Show recent 20" : `Show all (${blackboardEntries.length})`}
+                      </button>
                     )}
                   </div>
                 )}
@@ -4279,7 +4517,9 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                                   minWidth: 0,
                                                 }}
                                               >
-                                                {blk.direction === "steering" ? "Steering" : `${dirVerb} ${blk.peerLabel}`}
+                                                {blk.direction === "steering"
+                                                  ? "Steering"
+                                                  : `${dirVerb} ${blk.peerLabel}${blk.actorLabel && blk.actorLabel !== blk.peerLabel ? ` (${blk.actorLabel})` : ""}`}
                                               </span>
                                               <span className="meta-chip mono" style={{ flexShrink: 0, fontSize: "var(--fs-2xs)" }}>
                                                 {blk.deliveredLive ? "live" : "queued"}
@@ -4295,6 +4535,26 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                               style={{ opacity: 0.65, flexShrink: 0 }}
                                             />
                                           </button>
+                                          {blk.direction === "received" &&
+                                            blk.deliveredLive === false &&
+                                            inspectedThread &&
+                                            !activeRunIdsByThread[inspectedThread.id] &&
+                                            !compactingThreads[inspectedThread.id] && (
+                                              <button
+                                                type="button"
+                                                className="tool-inline-action"
+                                                style={{ flexShrink: 0 }}
+                                                onClick={() => {
+                                                  useWorkbenchStore.getState().sendUserMessage(
+                                                    `Act on the queued peer handoff from ${blk.peerLabel}: "${blk.title}".`,
+                                                    { targetThreadId: inspectedThread.id }
+                                                  );
+                                                }}
+                                                title="Wake this lane now to process the queued handoff"
+                                              >
+                                                Wake
+                                              </button>
+                                            )}
                                           {peerThreadMatch && (
                                             <button
                                               type="button"
@@ -4512,8 +4772,48 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                       </div>
                                       {expandedTimelineKeys[`tc:${tc.id}`] && tc.status !== "awaiting-approval" && (tc.outputPreview || tc.argsPreview) && (
                                         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                                          {tc.outputPreview && (
+                                          {tc.argsPreview && (
+                                            <pre
+                                              role="region"
+                                              tabIndex={0}
+                                              aria-label={`${tc.toolName} arguments`}
+                                              className="mono selectable"
+                                              style={{
+                                                margin: 0,
+                                                padding: "4px 6px",
+                                                borderRadius: 4,
+                                                background: "var(--bg-void)",
+                                                border: "1px solid var(--border-hairline)",
+                                                fontSize: "var(--fs-2xs)",
+                                                color: "var(--ink-muted)",
+                                                whiteSpace: "pre-wrap",
+                                                overflowWrap: "anywhere",
+                                                maxHeight: "calc(100px * var(--ui-zoom, 1))",
+                                                overflowY: "auto",
+                                              }}
+                                            >
+                                              {tc.argsPreview}
+                                            </pre>
+                                          )}
+                                          {tc.outputPreview && (() => {
+                                            const fullLoaded = loadedToolOutputs[tc.id];
+                                            const displayedOutput = fullLoaded ?? tc.outputPreview;
+                                            const canLoadFull = Boolean(tc.outputTruncated && fullLoaded === undefined && isTauriRuntime());
+                                            const isLoadingFull = loadingToolOutputId === tc.id;
+                                            return (
                                             <>
+                                              {canLoadFull && (
+                                                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                                                  <button
+                                                    type="button"
+                                                    className="code-action-btn"
+                                                    disabled={isLoadingFull}
+                                                    onClick={() => void loadFullSwarmToolOutput(tc.id)}
+                                                  >
+                                                    {isLoadingFull ? "Loading…" : "Full"}
+                                                  </button>
+                                                </div>
+                                              )}
                                               <pre
                                                 role="region"
                                                 tabIndex={0}
@@ -4529,17 +4829,19 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                                   color: "var(--ink-secondary)",
                                                   whiteSpace: "pre-wrap",
                                                   overflowWrap: "anywhere",
-                                                  maxHeight: "calc(140px * var(--ui-zoom, 1))",
+                                                  maxHeight: fullLoaded !== undefined
+                                                    ? "calc(300px * var(--ui-zoom, 1))"
+                                                    : "calc(140px * var(--ui-zoom, 1))",
                                                   overflowY: "auto",
                                                 }}
                                               >
-                                                {tc.outputPreview}
+                                                {displayedOutput}
                                               </pre>
                                               {(() => {
                                                 const links = extractUniqueOutputFileLinks(
-                                                  tc.outputPreview,
+                                                  displayedOutput,
                                                   workspaceRoot,
-                                                  { maxLinks: 4, canonicalWorkspaceRoot }
+                                                  { maxLinks: 4, canonicalWorkspaceRoot, mountedFolders }
                                                 );
                                                 if (links.length === 0) return null;
                                                 return (
@@ -4560,7 +4862,8 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                                                 );
                                               })()}
                                             </>
-                                          )}
+                                            );
+                                          })()}
                                           {(() => {
                                             const blockedHost = extractBlockedScopeHost(tc);
                                             if (!blockedHost || !selectedThreadId) return null;

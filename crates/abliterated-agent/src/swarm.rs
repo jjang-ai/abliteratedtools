@@ -761,6 +761,7 @@ where
             tool_call_id: format!("swarm-w-{idx}"),
             tool_name: format!("worker_{}", idx + 1),
             summary: intent.title.clone(),
+            args_preview: Some(clip(&intent.instruction, 240)),
         });
     }
 
@@ -841,16 +842,18 @@ where
                     if !is_from_worker {
                         forward_to_parent.push(env.clone());
                     }
+                    let worker_display_label = format!("Worker #{}: {}", worker_idx + 1, clip(&intent.title, 48));
                     emit(AgentStreamEvent::PeerExchangeRecorded {
                         run_id: run_id.to_string(),
                         thread_id: req.thread_id.clone(),
                         message_id: message_id.to_string(),
                         exchange_id: Some(env.id),
                         is_subagent_mirror: true,
+                        actor_label: Some(worker_display_label),
                         direction: "received".to_string(),
                         from_thread_id: env.from_thread_id,
                         from_label: env.from_label,
-                        to_thread_id: Some(worker_thread_id.clone()),
+                        to_thread_id: Some(req.thread_id.clone()),
                         to_label: env.to_label,
                         topic: env.topic,
                         title: env.title,
@@ -979,18 +982,23 @@ where
             false,
         );
 
+        let worker_tc_id = format!("swarm-w-{idx}");
+        let worker_out_chars = outcome.summary_text.chars().count();
+        if worker_out_chars > 320 {
+            registry.record_tool_output(&worker_tc_id, &outcome.summary_text);
+        }
         emit(AgentStreamEvent::ToolCompleted {
             run_id: run_id.to_string(),
             thread_id: req.thread_id.clone(),
             message_id: message_id.to_string(),
-            tool_call_id: format!("swarm-w-{idx}"),
+            tool_call_id: worker_tc_id,
             tool_name: format!("worker_{}", idx + 1),
             status: if outcome.ok { "success" } else { "error" }.into(),
             scope_status: "local".into(),
             summary: intent.title.clone(),
             output_preview: clip(&outcome.summary_text, 320),
-            output_truncated: outcome.summary_text.chars().count() > 320,
-            output_total_chars: outcome.summary_text.chars().count(),
+            output_truncated: worker_out_chars > 320,
+            output_total_chars: worker_out_chars,
             duration_ms: outcome.duration_ms,
             checkpoint_id: None,
             file_path: None,
@@ -1361,6 +1369,7 @@ where
             tool_call_id: swarm_call_id.clone(),
             tool_name: tool_name.to_string(),
             summary: summary_text.clone(),
+            args_preview: Some(args_preview.clone()),
         });
         emit(AgentStreamEvent::ToolApprovalRequired {
             run_id: run_id.to_string(),
@@ -1473,6 +1482,10 @@ where
         } else {
             "error"
         };
+        let out_chars = res.output.chars().count();
+        if out_chars > 320 {
+            registry.record_tool_output(&swarm_call_id, &res.output);
+        }
         emit(AgentStreamEvent::ToolCompleted {
             run_id: run_id.to_string(),
             thread_id: req.thread_id.clone(),
@@ -1483,8 +1496,8 @@ where
             scope_status: res.scope_status.clone(),
             summary: res.summary.clone(),
             output_preview: clip(&res.output, 320),
-            output_truncated: res.output.chars().count() > 320,
-            output_total_chars: res.output.chars().count(),
+            output_truncated: out_chars > 320,
+            output_total_chars: out_chars,
             duration_ms: res.duration_ms,
             checkpoint_id: res.checkpoint_id.clone(),
             file_path: res.file_path.clone(),
@@ -1535,6 +1548,7 @@ where
                 message_id: message_id.to_string(),
                 exchange_id: Some(env.id.clone()),
                 is_subagent_mirror: false,
+                actor_label: None,
                 direction: "received".to_string(),
                 from_thread_id: env.from_thread_id.clone(),
                 from_label: env.from_label.clone(),
@@ -1675,6 +1689,7 @@ where
                 message_id: message_id.to_string(),
                 exchange_id: Some(env.id.clone()),
                 is_subagent_mirror: false,
+                actor_label: None,
                 direction: "received".to_string(),
                 from_thread_id: env.from_thread_id.clone(),
                 from_label: env.from_label.clone(),
@@ -1727,10 +1742,11 @@ where
                 message_id: message_id.to_string(),
                 exchange_id: Some(env.id.clone()),
                 is_subagent_mirror: true,
+                actor_label: Some(env.to_label.clone()),
                 direction: "received".to_string(),
                 from_thread_id: env.from_thread_id.clone(),
                 from_label: env.from_label.clone(),
-                to_thread_id: Some(worker_thread_id.to_string()),
+                to_thread_id: Some(req.thread_id.clone()),
                 to_label: env.to_label.clone(),
                 topic: env.topic.clone(),
                 title: env.title.clone(),

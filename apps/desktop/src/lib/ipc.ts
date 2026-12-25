@@ -247,6 +247,7 @@ export type AgentStreamEvent =
       toolCallId: string;
       toolName: string;
       summary: string;
+      argsPreview?: string | null;
     }
   | {
       kind: "toolApprovalRequired";
@@ -435,6 +436,13 @@ export type AgentStreamEvent =
       deliveredLive: boolean;
       timestamp: string;
       isSubagentMirror?: boolean;
+      actorLabel?: string | null;
+    }
+  | {
+      kind: "peerExchangesDelivered";
+      runId: string;
+      threadId: string;
+      exchangeIds: string[];
     }
   | {
       kind: "subagentSpawned";
@@ -1550,14 +1558,19 @@ export const ipc = {
     approved: boolean,
     feedback?: string | null,
     alwaysAllowTool = false
-  ): Promise<boolean> {
-    if (!isTauriRuntime()) return true;
+  ): Promise<string[]> {
+    if (!isTauriRuntime()) return [approvalId];
     return tauriInvoke("resolve_tool_approval", {
       approvalId,
       approved,
       feedback: feedback?.trim() ? feedback.trim() : null,
       alwaysAllowTool,
     });
+  },
+
+  async getToolCallOutput(toolCallId: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return tauriInvoke("get_tool_call_output", { toolCallId });
   },
 
   async setThreadLivePolicy(threadId: string, policy: string): Promise<string[]> {

@@ -1063,6 +1063,30 @@ export const BottomDrawer: React.FC = () => {
   const [proxyHttpqlMatches, setProxyHttpqlMatches] = useState<Set<string> | null>(null);
   const [proxyHttpqlError, setProxyHttpqlError] = useState<string | null>(null);
   const [proxyInspectorTab, setProxyInspectorTab] = useState<"raw" | "headers" | "body" | "hex">("raw");
+  const [loadedToolOutputs, setLoadedToolOutputs] = useState<Record<string, string>>({});
+  const [loadingToolOutputId, setLoadingToolOutputId] = useState<string | null>(null);
+
+  const loadFullDrawerToolOutput = async (toolCallId: string): Promise<string | null> => {
+    if (loadedToolOutputs[toolCallId] !== undefined) return loadedToolOutputs[toolCallId];
+    if (!isTauriRuntime()) return null;
+    setLoadingToolOutputId(toolCallId);
+    try {
+      const full = await ipc.getToolCallOutput(toolCallId);
+      if (!mountedRef.current) return null;
+      if (full !== null) {
+        setLoadedToolOutputs((prev) => ({ ...prev, [toolCallId]: full }));
+        return full;
+      }
+      pushToast("info", "Full output is no longer in live session memory");
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (mountedRef.current) {
+        setLoadingToolOutputId((cur) => (cur === toolCallId ? null : cur));
+      }
+    }
+  };
 
   useEffect(() => {
     if (interceptQueue.length <= 1) {
@@ -6233,8 +6257,14 @@ export const BottomDrawer: React.FC = () => {
                                     </div>
                                   )}
                                   {entry.outputPreview && (() => {
+                                    const fullLoaded = loadedToolOutputs[entry.id];
+                                    const displayedOutput = fullLoaded ?? entry.outputPreview;
+                                    const canLoadFull = Boolean(
+                                      entry.outputTruncated && fullLoaded === undefined && isTauriRuntime()
+                                    );
+                                    const isLoadingFull = loadingToolOutputId === entry.id;
                                     const outputLinks = workspaceRoot
-                                      ? extractUniqueOutputFileLinks(entry.outputPreview, workspaceRoot, {
+                                      ? extractUniqueOutputFileLinks(displayedOutput, workspaceRoot, {
                                           maxLinks: 8,
                                           direction: "top-down",
                                           canonicalWorkspaceRoot,
@@ -6244,27 +6274,53 @@ export const BottomDrawer: React.FC = () => {
                                     return (
                                     <div>
                                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 2, flexWrap: "wrap" }}>
-                                        <span className="eyebrow">Output</span>
-                                        <button
-                                          type="button"
-                                          className="code-action-btn"
-                                          aria-label={`Copy ${entry.toolName} output`}
-                                          onClick={() => {
-                                            void copyTextToClipboard(entry.outputPreview ?? "").then((ok) => {
-                                              if (!mountedRef.current) return;
-                                              pushToast(
-                                                ok ? "info" : "error",
-                                                ok
-                                                  ? `Copied ${entry.toolName} output`
-                                                  : `Failed copying ${entry.toolName} output`
-                                              );
-                                              if (ok) announce(`Copied ${entry.toolName} output`);
-                                            });
-                                          }}
-                                        >
-                                          <Copy size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
-                                          <span>Copy</span>
-                                        </button>
+                                        <span className="eyebrow">
+                                          Output
+                                          {entry.outputTruncated && typeof entry.outputTotalChars === "number" && (
+                                            <span className="mono" style={{ marginLeft: 5, fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", textTransform: "none" }}>
+                                              {fullLoaded !== undefined
+                                                ? `(${fullLoaded.length.toLocaleString()} chars)`
+                                                : `(${entry.outputPreview.length.toLocaleString()}/${entry.outputTotalChars.toLocaleString()} chars)`}
+                                            </span>
+                                          )}
+                                        </span>
+                                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                          {canLoadFull && (
+                                            <button
+                                              type="button"
+                                              className="code-action-btn"
+                                              disabled={isLoadingFull}
+                                              aria-label={`Load full ${entry.toolName} output`}
+                                              onClick={() => void loadFullDrawerToolOutput(entry.id)}
+                                            >
+                                              {isLoadingFull ? "Loading…" : "Full"}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className="code-action-btn"
+                                            aria-label={`Copy ${entry.toolName} output`}
+                                            onClick={() => {
+                                              void (async () => {
+                                                const textToCopy = canLoadFull
+                                                  ? (await loadFullDrawerToolOutput(entry.id)) ?? displayedOutput
+                                                  : displayedOutput;
+                                                const ok = await copyTextToClipboard(textToCopy ?? "");
+                                                if (!mountedRef.current) return;
+                                                pushToast(
+                                                  ok ? "info" : "error",
+                                                  ok
+                                                    ? `Copied ${entry.toolName} output`
+                                                    : `Failed copying ${entry.toolName} output`
+                                                );
+                                                if (ok) announce(`Copied ${entry.toolName} output`);
+                                              })();
+                                            }}
+                                          >
+                                            <Copy size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
+                                            <span>Copy</span>
+                                          </button>
+                                        </div>
                                       </div>
                                       {outputLinks.length > 0 && (
                                         <div
@@ -6325,10 +6381,12 @@ export const BottomDrawer: React.FC = () => {
                                           fontSize: "var(--fs-2xs)",
                                           color: "var(--ink-secondary)",
                                           overflow: "auto",
-                                          maxHeight: "calc(140px * var(--ui-zoom, 1))",
+                                          maxHeight: fullLoaded !== undefined
+                                            ? "calc(320px * var(--ui-zoom, 1))"
+                                            : "calc(140px * var(--ui-zoom, 1))",
                                         }}
                                       >
-                                        {entry.outputPreview}
+                                        {displayedOutput}
                                       </pre>
                                     </div>
                                     );

@@ -397,14 +397,18 @@ fn is_forbidden_mount_root(norm: &Path) -> bool {
         "/private/var/db",
         "/private/var/root",
     ];
-    if blocked_prefixes
+    let is_unix_sys = blocked_prefixes
         .iter()
-        .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")))
+        .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")));
+    #[cfg(not(windows))]
     {
-        return true;
+        is_unix_sys
     }
     #[cfg(windows)]
     {
+        if is_unix_sys {
+            return true;
+        }
         for var in [
             "SYSTEMROOT",
             "WINDIR",
@@ -426,8 +430,8 @@ fn is_forbidden_mount_root(norm: &Path) -> bool {
                 return true;
             }
         }
+        false
     }
-    false
 }
 
 fn canonical_workspace_mount_key(workspace_root: &str) -> Option<PathBuf> {

@@ -744,6 +744,21 @@ pub fn unregister_peer_streams(thread_ids: &[String]) {
     }
 }
 
+pub fn cleanup_subagent_ephemeral_state(thread_id: &str) {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    mark_peer_stream_idle(trimmed);
+    crate::tools::clear_thread_shell_state(trimmed);
+    if let Ok(mut todos) = active_todo_projections().lock() {
+        todos.remove(trimmed);
+    }
+    if let Ok(mut events) = pending_ui_events().lock() {
+        events.remove(trimmed);
+    }
+}
+
 pub fn cleanup_thread_tool_state(thread_ids: &[String]) {
     if thread_ids.is_empty() {
         return;
@@ -853,6 +868,30 @@ pub fn read_peer_stream_digest(
     Ok(desc.clone())
 }
 
+fn ephemeral_worker_parent_thread_id(tid: &str) -> Option<&str> {
+    let (parent, suffix) = tid.rsplit_once("-sub-w")?;
+    if !parent.is_empty() && suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        Some(parent)
+    } else {
+        None
+    }
+}
+
+fn resolve_peer_stream_title(thread_id: &str) -> Option<String> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    let bus = match peer_stream_bus().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    bus.streams
+        .get(tid)
+        .map(|s| s.title.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_peer_message(
     workspace_root: &str,
@@ -873,18 +912,18 @@ pub fn deliver_peer_message(
     const MAX_INBOX_ENVELOPES: usize = 16;
 
     let ws_key = canonical_ws_key(workspace_root);
-    let target = target_thread_id.trim();
+    let raw_target = target_thread_id.trim();
     let sender_tid = from_thread_id.trim();
     if ws_key.is_empty() {
         return Err("workspace_root is required for peer delivery".into());
     }
-    if target.is_empty() {
+    if raw_target.is_empty() {
         return Err("target_thread_id is required (pass a peer thread ID or '*' to broadcast)".into());
     }
     if title.trim().is_empty() || content.trim().is_empty() {
         return Err("Both title and content are required for peer messages.".into());
     }
-    if target == sender_tid {
+    if raw_target == sender_tid {
         return Err("Cannot send a peer message to your own thread; use agent_todo_plan or agent_memory instead.".into());
     }
     if !is_operator && hop_depth > 2 {
@@ -898,8 +937,8 @@ pub fn deliver_peer_message(
             .collect()
     });
 
-    let is_broadcast = target == "*" || target.eq_ignore_ascii_case("all");
-    let (resolved_from_label, target_label, live_targets) = {
+    let is_broadcast = raw_target == "*" || raw_target.eq_ignore_ascii_case("all");
+    let (resolved_from_label, resolved_target_tid, target_label, live_targets) = {
         let mut bus = match peer_stream_bus().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -947,8 +986,32 @@ pub fn deliver_peer_message(
             } else {
                 "All Active Streams".to_string()
             };
-            (sender_title, bcast_label, targets)
+            (sender_title, raw_target.to_string(), bcast_label, targets)
         } else {
+            // If targeting an ephemeral planner-worker that already finished and was cleaned up,
+            // fall back cleanly to its persistent parent thread in the same workspace.
+            let target_str: String = if !bus.streams.contains_key(raw_target)
+                && !bus.running_threads.contains_key(raw_target)
+            {
+                if let Some(parent_tid) = ephemeral_worker_parent_thread_id(raw_target) {
+                    if parent_tid != sender_tid
+                        && !bus.deleted_thread_ids.contains(parent_tid)
+                        && bus
+                            .streams
+                            .get(parent_tid)
+                            .is_some_and(|d| d.workspace_root == ws_key)
+                    {
+                        parent_tid.to_string()
+                    } else {
+                        raw_target.to_string()
+                    }
+                } else {
+                    raw_target.to_string()
+                }
+            } else {
+                raw_target.to_string()
+            };
+            let target = target_str.as_str();
             if bus.deleted_thread_ids.contains(target) {
                 return Err(format!("Peer stream '{target}' was deleted"));
             }
@@ -987,8 +1050,26 @@ pub fn deliver_peer_message(
             } else {
                 Vec::new()
             };
-            (sender_title, tgt_lbl, targets)
+            (sender_title, target_str, tgt_lbl, targets)
         }
+    };
+    let target = resolved_target_tid.as_str();
+    // When an ephemeral planner-worker addresses an external workspace stream (not its parent
+    // and not a sibling worker), record its persistent parent thread ID as `author_thread_id`
+    // while keeping its `Worker #N: ...` `author_label` so UI jump links and replies never break
+    // after the worker finishes.
+    let effective_author_tid = match ephemeral_worker_parent_thread_id(sender_tid) {
+        Some(parent_tid) => {
+            let sibling_prefix = format!("{parent_tid}-sub-w");
+            let is_internal_swarm_msg = !is_broadcast
+                && (target == parent_tid || target.starts_with(&sibling_prefix));
+            if is_internal_swarm_msg {
+                sender_tid
+            } else {
+                parent_tid
+            }
+        }
+        None => sender_tid,
     };
 
     // Persist durably to workspace blackboard:
@@ -1008,7 +1089,7 @@ pub fn deliver_peer_message(
         for idle_tid in &idle_scoped {
             let posted = post_workspace_blackboard(
                 workspace_root,
-                sender_tid,
+                effective_author_tid,
                 &resolved_from_label,
                 topic,
                 title,
@@ -1026,7 +1107,7 @@ pub fn deliver_peer_message(
             None => (
                 BlackboardEntry {
                     id: format!("bb-{}", Uuid::new_v4()),
-                    author_thread_id: sender_tid.to_string(),
+                    author_thread_id: effective_author_tid.to_string(),
                     author_label: resolved_from_label.clone(),
                     topic: topic.to_string(),
                     title: safe_truncate_prefix(title.trim(), 160),
@@ -1045,7 +1126,7 @@ pub fn deliver_peer_message(
         (
             post_workspace_blackboard(
                 workspace_root,
-                sender_tid,
+                effective_author_tid,
                 &resolved_from_label,
                 topic,
                 title,
@@ -1378,12 +1459,22 @@ pub fn format_peer_streams_for_turn_context_deferred(
                     format!(" ({})", clean_refs.join(", "))
                 }
             };
+            let author_tid = sanitize_peer_inline_meta(&e.author_thread_id, 96);
+            let from_tag = if author_tid.is_empty() {
+                sanitize_peer_inline_meta(&e.author_label, 64)
+            } else {
+                format!(
+                    "{} (`{}`)",
+                    sanitize_peer_inline_meta(&e.author_label, 64),
+                    author_tid
+                )
+            };
             lines.push(format!(
                 "- From {} [{}]: {} — {}{}",
-                sanitize_peer_inline_meta(&e.author_label, 64),
+                from_tag,
                 sanitize_peer_inline_meta(&e.topic, 24),
                 sanitize_peer_inline_meta(&e.title, 120),
-                sanitize_peer_inline_meta(&e.content, 400),
+                sanitize_peer_inline_meta(&e.content, 2_400),
                 refs
             ));
         }
@@ -1394,7 +1485,7 @@ pub fn format_peer_streams_for_turn_context_deferred(
             "peer_streams_context",
             &joined,
             quarantine_target_data,
-            4_500,
+            12_000,
         )),
         pending_ids,
     )
@@ -3228,9 +3319,17 @@ pub fn prune_workspace_blackboard_for_threads(
         })
     };
     entries.retain(|e| {
-        let author_hit = matches_any(&e.author_thread_id);
         let target_hit = e.target_thread_id.as_deref().is_some_and(matches_any);
-        !author_hit && !target_hit
+        if target_hit {
+            return false;
+        }
+        let author_hit = matches_any(&e.author_thread_id);
+        if !author_hit {
+            return true;
+        }
+        // Preserve unconsumed direct handoffs addressed to still-alive sibling threads so
+        // deleting a sender thread never silently drops queued context already shown in target B.
+        e.target_thread_id.is_some() && !e.consumed_by_target
     });
     let removed = before.saturating_sub(entries.len());
     if removed > 0 {
@@ -3284,6 +3383,19 @@ pub fn format_blackboard_for_system_prompt_for_thread(
     thread_id: Option<&str>,
     quarantine_target_data: bool,
 ) -> Option<String> {
+    format_blackboard_for_system_prompt_for_thread_deferred(
+        workspace_root,
+        thread_id,
+        quarantine_target_data,
+    )
+    .0
+}
+
+pub fn format_blackboard_for_system_prompt_for_thread_deferred(
+    workspace_root: &str,
+    thread_id: Option<&str>,
+    quarantine_target_data: bool,
+) -> (Option<String>, Vec<String>) {
     let tid_opt = thread_id.map(str::trim).filter(|s| !s.is_empty());
     let consumed_set: std::collections::HashSet<String> = tid_opt
         .map(|tid| {
@@ -3297,7 +3409,9 @@ pub fn format_blackboard_for_system_prompt_for_thread(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    let raw = list_workspace_blackboard(workspace_root, None, 32).ok()?;
+    let Ok(raw) = list_workspace_blackboard(workspace_root, None, 32) else {
+        return (None, Vec::new());
+    };
     let mut entries: Vec<BlackboardEntry> = raw
         .into_iter()
         .filter(|e| {
@@ -3310,8 +3424,9 @@ pub fn format_blackboard_for_system_prompt_for_thread(
         entries = entries.split_off(entries.len() - 8);
     }
     if entries.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
+    let rendered_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
     let mut lines = vec![format!(
         "### Shared Cross-Agent Blackboard ({} recent peer/sub-agent note(s))",
         entries.len()
@@ -3338,7 +3453,10 @@ pub fn format_blackboard_for_system_prompt_for_thread(
         ));
     }
     let joined = lines.join("\n");
-    Some(wrap_quarantine("agent_blackboard", &joined, quarantine_target_data))
+    (
+        Some(wrap_quarantine("agent_blackboard", &joined, quarantine_target_data)),
+        rendered_ids,
+    )
 }
 
 fn extract_blackboard_target_thread_id(args: &Value) -> Option<&str> {
@@ -3643,17 +3761,20 @@ fn exec_agent_blackboard(
                     Err(e) => return err_local(e, started),
                 }
             }
-            let effective_label = if !author_label.trim().is_empty() {
-                author_label
+            let resolved_label_owned: String = if !author_label.trim().is_empty() {
+                safe_truncate_prefix(author_label.trim(), 64)
+            } else if let Some(title) = resolve_peer_stream_title(thread_id) {
+                title
             } else if thread_id.contains("-sub-") {
-                "Sub-Agent"
+                "Sub-Agent".to_string()
             } else {
-                "Agent"
+                "Agent".to_string()
             };
+            let effective_author_tid = ephemeral_worker_parent_thread_id(thread_id).unwrap_or(thread_id);
             match post_workspace_blackboard(
                 workspace_root,
-                thread_id,
-                effective_label,
+                effective_author_tid,
+                &resolved_label_owned,
                 topic,
                 title,
                 content,
@@ -7121,6 +7242,75 @@ mod tests {
 
         mark_peer_stream_idle(&tid_dst);
         unregister_peer_streams(&[tid_src, tid_dst]);
+        let _ = clear_workspace_blackboard(&ws_str);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn beta10_blackboard_broadcast_deferred_and_prune_preserves_unconsumed_target_handoff() {
+        let ws = std::env::temp_dir().join(format!("abliterated-b10-bb-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let tid_a = format!("t-a-{}", Uuid::new_v4());
+        let tid_b = format!("t-b-{}", Uuid::new_v4());
+        let tid_c = format!("t-c-{}", Uuid::new_v4());
+
+        // 1. Broadcast is delivered once per thread via deferred IDs (never re-injected infinitely),
+        // while remaining available to other sibling threads.
+        let bcast = post_workspace_blackboard(
+            &ws_str,
+            &tid_a,
+            "Recon",
+            "discovery",
+            "Admin Portal",
+            "Found /admin/login on 8080",
+            None,
+            vec![],
+            None,
+        )
+        .expect("post broadcast");
+        let (bb_b1, ids_b1) =
+            format_blackboard_for_system_prompt_for_thread_deferred(&ws_str, Some(&tid_b), false);
+        assert!(bb_b1.as_deref().unwrap_or("").contains("Admin Portal"));
+        assert_eq!(ids_b1, vec![bcast.id.clone()]);
+        commit_consumed_blackboard_entries(&ws_str, &tid_b, &ids_b1);
+
+        let (bb_b2, ids_b2) =
+            format_blackboard_for_system_prompt_for_thread_deferred(&ws_str, Some(&tid_b), false);
+        assert!(bb_b2.is_none() && ids_b2.is_empty(), "consumed broadcast must not re-inject for tid_b");
+
+        let (bb_c1, ids_c1) =
+            format_blackboard_for_system_prompt_for_thread_deferred(&ws_str, Some(&tid_c), false);
+        assert!(bb_c1.as_deref().unwrap_or("").contains("Admin Portal"));
+        assert_eq!(ids_c1, vec![bcast.id.clone()]);
+
+        // 2. Direct handoff from A -> idle B preserves author_thread_id + >400 chars in Round-0 context,
+        // AND survives pruning when sender thread A is deleted before B wakes up!
+        let long_body = format!("LONG_START_{}_LONG_END", "z".repeat(700));
+        let direct = post_workspace_blackboard(
+            &ws_str,
+            &tid_a,
+            "Recon",
+            "handoff",
+            "SQLi Payload",
+            &long_body,
+            Some(&tid_b),
+            vec![],
+            Some("high"),
+        )
+        .expect("post direct");
+
+        let removed = prune_workspace_blackboard_for_threads(&ws_str, std::slice::from_ref(&tid_a))
+            .expect("prune deleted sender");
+        assert_eq!(removed, 1, "only sender broadcast removed; unconsumed direct handoff to alive B preserved");
+
+        let (peer_ctx, pending_ids) = format_peer_streams_for_turn_context_deferred(&ws_str, &tid_b, false);
+        let ctx_str = peer_ctx.expect("direct handoff still present for B");
+        assert!(ctx_str.contains(&tid_a), "Round-0 handoff must include author_thread_id for replies");
+        assert!(ctx_str.contains("LONG_END"), "Round-0 handoff must not truncate at 400 chars");
+        assert_eq!(pending_ids, vec![direct.id]);
+
+        unregister_peer_streams(&[tid_a, tid_b, tid_c]);
         let _ = clear_workspace_blackboard(&ws_str);
         let _ = std::fs::remove_dir_all(&ws);
     }

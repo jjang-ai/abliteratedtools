@@ -919,11 +919,49 @@ export const AgentDock: React.FC<{
   const [topKDraft, setTopKDraft] = useState<string>(() =>
     cfg.topK === null || cfg.topK === undefined ? "" : String(cfg.topK)
   );
+  const [loadedToolOutputs, setLoadedToolOutputs] = useState<Record<string, string>>({});
+  const [loadingToolOutputId, setLoadingToolOutputId] = useState<string | null>(null);
+  const [replyingExchangeId, setReplyingExchangeId] = useState<string | null>(null);
+  const [replyExchangeDraft, setReplyExchangeDraft] = useState("");
+  const [sendingExchangeReply, setSendingExchangeReply] = useState(false);
+  const pendingDenyThreadRef = useRef<{ threadId: string; approvalId: string } | null>(null);
+
+  const loadFullToolOutput = async (toolCallId: string): Promise<string | null> => {
+    if (loadedToolOutputs[toolCallId] !== undefined) return loadedToolOutputs[toolCallId];
+    if (!isTauriRuntime()) return null;
+    setLoadingToolOutputId(toolCallId);
+    try {
+      const full = await ipc.getToolCallOutput(toolCallId);
+      if (!mountedRef.current) return null;
+      if (full !== null) {
+        setLoadedToolOutputs((prev) => ({ ...prev, [toolCallId]: full }));
+        return full;
+      }
+      pushToast("info", "Full output is no longer in live session memory");
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (mountedRef.current) {
+        setLoadingToolOutputId((cur) => (cur === toolCallId ? null : cur));
+      }
+    }
+  };
+
   useEffect(() => {
     setConfirmDeleteThread(false);
     setCompareThreadOpen(false);
-    setDenyFeedbackApprovalId(null);
-    setDenyFeedbackText("");
+    setReplyingExchangeId(null);
+    setReplyExchangeDraft("");
+    const pendingDeny = pendingDenyThreadRef.current;
+    if (pendingDeny && pendingDeny.threadId === activeThread.id) {
+      pendingDenyThreadRef.current = null;
+      setDenyFeedbackApprovalId(pendingDeny.approvalId);
+      setDenyFeedbackText("");
+    } else {
+      setDenyFeedbackApprovalId(null);
+      setDenyFeedbackText("");
+    }
   }, [activeThread.id]);
   useEffect(() => {
     setMaxTokensDraft(cfg.maxTokens === null || cfg.maxTokens === undefined ? "" : String(cfg.maxTokens));
@@ -2512,16 +2550,21 @@ export const AgentDock: React.FC<{
 
   const handleSteer = async () => {
     const trimmed = composerText.trim();
-    if (!trimmed || !activeRunId || steeringBusyRef.current) return;
+    if (!activeRunId || steeringBusyRef.current) return;
     const targetTid = activeThread.id;
     const currentChips = useWorkbenchStore.getState().attachedChips;
     const textChips = currentChips.filter((c) => c.kind !== "image");
     const hasImages = currentChips.some((c) => c.kind === "image");
+    if (!trimmed && textChips.length === 0) return;
     const chipCtx =
       textChips.length > 0
         ? buildQuarantinedContextSummary(textChips, cfg.quarantineTargetData, 3000) ?? ""
         : "";
-    const steerPayload = chipCtx ? `${trimmed}\n\n${chipCtx}` : trimmed;
+    const steerPayload = trimmed
+      ? chipCtx
+        ? `${trimmed}\n\n${chipCtx}`
+        : trimmed
+      : `Context update:\n\n${chipCtx}`;
     steeringBusyRef.current = true;
     setSteeringBusy(true);
     try {
@@ -2548,7 +2591,7 @@ export const AgentDock: React.FC<{
 
   const handleSend = () => {
     const trimmed = composerText.trim();
-    if (!trimmed) return;
+    if (!trimmed && attachedChips.length === 0) return;
     if (slashMatches.length > 0 && trimmed === slashMatches[safeSlashIdx]?.cmd) {
       runSlashCommand(slashMatches[safeSlashIdx]);
       return;
@@ -3167,11 +3210,18 @@ export const AgentDock: React.FC<{
                   const awaitingApproval = t.messages.some((m) =>
                     m.toolCalls?.some((tc) => tc.status === "awaiting-approval")
                   );
+                  const unseen = t.id !== activeThread.id ? agentActivity.threadUnseen[t.id] : undefined;
                   return {
                     value: t.id,
                     label: t.title,
                     sublabel: `${t.config.provider}/${t.config.customModelOverride.trim() || t.config.modelId || "auto"} (${t.messages.length} messages)`,
-                    badge: awaitingApproval ? "Approval" : undefined,
+                    badge: awaitingApproval
+                      ? "Approval"
+                      : unseen
+                        ? unseen.count > 1
+                          ? `${unseen.count} new`
+                          : "New"
+                        : undefined,
                   };
                 })}
               />
@@ -3751,10 +3801,17 @@ export const AgentDock: React.FC<{
                     type="button"
                     className="code-action-btn"
                     onClick={() => {
-                      if (!isSelf) setActiveThread(targetPaused.id);
+                      if (!isSelf) {
+                        pendingDenyThreadRef.current = {
+                          threadId: targetPaused.id,
+                          approvalId: pausedTc.approvalId!,
+                        };
+                        setActiveThread(targetPaused.id);
+                      } else {
+                        setDenyFeedbackApprovalId(pausedTc.approvalId!);
+                        setDenyFeedbackText("");
+                      }
                       useWorkbenchStore.getState().requestScrollToToolCall(pausedTc.id);
-                      setDenyFeedbackApprovalId(pausedTc.approvalId!);
-                      setDenyFeedbackText("");
                     }}
                   >
                     Deny & Steer…
@@ -6508,7 +6565,12 @@ export const AgentDock: React.FC<{
                                 </pre>
                               </div>
                             )}
-                            {tc.outputPreview && (
+                            {tc.outputPreview && (() => {
+                              const fullLoaded = loadedToolOutputs[tc.id];
+                              const displayedOutput = fullLoaded ?? tc.outputPreview;
+                              const canLoadFull = Boolean(tc.outputTruncated && fullLoaded === undefined && isTauriRuntime());
+                              const isLoadingFull = loadingToolOutputId === tc.id;
+                              return (
                               <div>
                                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 2 }}>
                                   <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -6517,28 +6579,52 @@ export const AgentDock: React.FC<{
                                       <span
                                         className="mono"
                                         style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)", textTransform: "none" }}
-                                        title="Tool output preview is condensed; full bounded result was sent to the model"
+                                        title={
+                                          fullLoaded !== undefined
+                                            ? "Showing full session tool output"
+                                            : "Preview is condensed; click Full to load complete output from session memory"
+                                        }
                                       >
-                                        ({tc.outputPreview.length.toLocaleString()}/{tc.outputTotalChars.toLocaleString()} chars)
+                                        {fullLoaded !== undefined
+                                          ? `(${fullLoaded.length.toLocaleString()} chars)`
+                                          : `(${tc.outputPreview.length.toLocaleString()}/${tc.outputTotalChars.toLocaleString()} chars)`}
                                       </span>
                                     )}
                                   </span>
-                                  <button
-                                    type="button"
-                                    className="icon-btn"
-                                    style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))", flexShrink: 0 }}
-                                    aria-label={`Copy ${tc.toolName} output`}
-                                    title="Copy tool output"
-                                    onClick={() => {
-                                      void copyTextToClipboard(tc.outputPreview ?? "").then((ok) => {
-                                        if (!mountedRef.current) return;
-                                        if (ok) flashCopied(`tc:${tc.id}`, `Copied ${tc.toolName} output`);
-                                        else pushToast("error", `Failed to copy ${tc.toolName} output to clipboard`);
-                                      });
-                                    }}
-                                  >
-                                    {copiedKey === `tc:${tc.id}` ? <Check size={9} aria-hidden="true" color="var(--sev-ok)" /> : <Copy size={9} aria-hidden="true" />}
-                                  </button>
+                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                    {canLoadFull && (
+                                      <button
+                                        type="button"
+                                        className="code-action-btn"
+                                        disabled={isLoadingFull}
+                                        aria-label={`Load full ${tc.toolName} output`}
+                                        title="Load full untruncated tool output from live session"
+                                        onClick={() => void loadFullToolOutput(tc.id)}
+                                      >
+                                        {isLoadingFull ? "Loading…" : "Full"}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      style={{ width: "calc(18px * var(--ui-zoom, 1))", height: "calc(18px * var(--ui-zoom, 1))", flexShrink: 0 }}
+                                      aria-label={`Copy ${tc.toolName} output`}
+                                      title={canLoadFull ? "Copy full tool output" : "Copy tool output"}
+                                      onClick={() => {
+                                        void (async () => {
+                                          const textToCopy = canLoadFull
+                                            ? (await loadFullToolOutput(tc.id)) ?? displayedOutput
+                                            : displayedOutput;
+                                          const ok = await copyTextToClipboard(textToCopy ?? "");
+                                          if (!mountedRef.current) return;
+                                          if (ok) flashCopied(`tc:${tc.id}`, `Copied ${tc.toolName} output`);
+                                          else pushToast("error", `Failed to copy ${tc.toolName} output to clipboard`);
+                                        })();
+                                      }}
+                                    >
+                                      {copiedKey === `tc:${tc.id}` ? <Check size={9} aria-hidden="true" color="var(--sev-ok)" /> : <Copy size={9} aria-hidden="true" />}
+                                    </button>
+                                  </div>
                                 </div>
                                 <pre
                                   className="mono selectable"
@@ -6554,16 +6640,18 @@ export const AgentDock: React.FC<{
                                     fontSize: "var(--fs-2xs)",
                                     color: "var(--ink-secondary)",
                                     overflowX: "auto",
-                                    maxHeight: "calc(180px * var(--ui-zoom, 1))",
+                                    maxHeight: fullLoaded !== undefined
+                                      ? "calc(340px * var(--ui-zoom, 1))"
+                                      : "calc(180px * var(--ui-zoom, 1))",
                                   }}
                                 >
-                                  {tc.outputPreview}
+                                  {displayedOutput}
                                 </pre>
                                 {(() => {
                                   const outLinks = extractUniqueOutputFileLinks(
-                                    tc.outputPreview,
+                                    displayedOutput,
                                     workspaceRoot,
-                                    { maxLinks: 5, canonicalWorkspaceRoot }
+                                    { maxLinks: 5, canonicalWorkspaceRoot, mountedFolders }
                                   );
                                   if (outLinks.length === 0) return null;
                                   return (
@@ -6584,7 +6672,8 @@ export const AgentDock: React.FC<{
                                   );
                                 })()}
                               </div>
-                            )}
+                              );
+                            })()}
                             {(() => {
                               const blockedHost = extractBlockedScopeHost(tc);
                               if (!blockedHost) return null;
@@ -6896,7 +6985,9 @@ export const AgentDock: React.FC<{
                                         minWidth: 0,
                                       }}
                                     >
-                                      {ex.direction === "steering" ? "Steering" : `${dirVerb} ${ex.peerLabel}`}
+                                      {ex.direction === "steering"
+                                        ? "Steering"
+                                        : `${dirVerb} ${ex.peerLabel}${ex.actorLabel && ex.actorLabel !== ex.peerLabel ? ` (${ex.actorLabel})` : ""}`}
                                     </span>
                                     <span
                                       style={{
@@ -6925,6 +7016,25 @@ export const AgentDock: React.FC<{
                                     />
                                   </span>
                                 </button>
+                                {ex.direction === "received" &&
+                                  ex.deliveredLive === false &&
+                                  !activeRunId &&
+                                  !compactingThreadId && (
+                                    <button
+                                      type="button"
+                                      className="tool-inline-action"
+                                      style={{ flexShrink: 0 }}
+                                      onClick={() => {
+                                        sendUserMessage(
+                                          `Act on the queued peer handoff from ${ex.peerLabel}: "${ex.title}".`
+                                        );
+                                      }}
+                                      title="Wake this chat now to process the queued peer handoff"
+                                      aria-label={`Wake chat to process handoff ${ex.title}`}
+                                    >
+                                      Wake
+                                    </button>
+                                  )}
                                 {peerExists && ex.peerThreadId && (
                                   <button
                                     type="button"
@@ -6948,26 +7058,98 @@ export const AgentDock: React.FC<{
                                 >
                                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
                                     <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
-                                      [{ex.topic}] {ex.peerLabel}{ex.timestamp ? ` · ${ex.timestamp}` : ""}
+                                      [{ex.topic}] {ex.peerLabel}
+                                      {ex.actorLabel && ex.actorLabel !== ex.peerLabel ? ` via ${ex.actorLabel}` : ""}
+                                      {ex.timestamp ? ` · ${ex.timestamp}` : ""}
                                     </span>
-                                    <button
-                                      type="button"
-                                      className="code-action-btn"
-                                      aria-label={`Copy ${dirVerb.toLowerCase()} handoff from ${ex.peerLabel}`}
-                                      onClick={() =>
-                                        void copyTextToClipboard(`[${ex.topic}] ${ex.title}\n${ex.content}`).then((ok) => {
-                                          if (!mountedRef.current) return;
-                                          const msg = ok ? "Copied handoff note" : "Clipboard write failed";
-                                          pushToast(ok ? "info" : "error", msg);
-                                          announce(msg);
-                                        })
-                                      }
-                                    >
-                                      <Copy size={9} aria-hidden="true" />
-                                      Copy
-                                    </button>
+                                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                      {peerExists && ex.peerThreadId && ex.peerThreadId !== activeThread.id && (
+                                        <button
+                                          type="button"
+                                          className="code-action-btn"
+                                          aria-label={`Reply to ${ex.peerLabel}`}
+                                          onClick={() => {
+                                            setReplyingExchangeId((cur) => (cur === ex.id ? null : ex.id));
+                                            setReplyExchangeDraft("");
+                                          }}
+                                        >
+                                          Reply
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        className="code-action-btn"
+                                        aria-label={`Copy ${dirVerb.toLowerCase()} handoff from ${ex.peerLabel}`}
+                                        onClick={() =>
+                                          void copyTextToClipboard(`[${ex.topic}] ${ex.title}\n${ex.content}`).then((ok) => {
+                                            if (!mountedRef.current) return;
+                                            const msg = ok ? "Copied handoff note" : "Clipboard write failed";
+                                            pushToast(ok ? "info" : "error", msg);
+                                            announce(msg);
+                                          })
+                                        }
+                                      >
+                                        <Copy size={9} aria-hidden="true" />
+                                        Copy
+                                      </button>
+                                    </div>
                                   </div>
                                   <div>{ex.content}</div>
+                                  {replyingExchangeId === ex.id && ex.peerThreadId && (
+                                    <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 6 }}>
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        className="field-input"
+                                        value={replyExchangeDraft}
+                                        onChange={(e) => setReplyExchangeDraft(e.target.value)}
+                                        placeholder={`Reply to ${ex.peerLabel}…`}
+                                        aria-label={`Reply note to ${ex.peerLabel}`}
+                                        style={{ flex: 1, fontSize: "var(--fs-2xs)", height: "calc(24px * var(--ui-zoom, 1))" }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Escape") {
+                                            e.preventDefault();
+                                            setReplyingExchangeId(null);
+                                            setReplyExchangeDraft("");
+                                          } else if (e.key === "Enter" && !isImeComposing(e) && replyExchangeDraft.trim() && !sendingExchangeReply) {
+                                            e.preventDefault();
+                                            const noteText = replyExchangeDraft.trim();
+                                            setSendingExchangeReply(true);
+                                            void useWorkbenchStore
+                                              .getState()
+                                              .sendNoteToThread(ex.peerThreadId!, `Re: ${ex.title}`, noteText)
+                                              .finally(() => {
+                                                if (!mountedRef.current) return;
+                                                setSendingExchangeReply(false);
+                                                setReplyingExchangeId(null);
+                                                setReplyExchangeDraft("");
+                                              });
+                                          }
+                                        }}
+                                      />
+                                      <button
+                                        type="button"
+                                        className="code-action-btn gold"
+                                        disabled={!replyExchangeDraft.trim() || sendingExchangeReply}
+                                        onClick={() => {
+                                          const noteText = replyExchangeDraft.trim();
+                                          if (!noteText || sendingExchangeReply) return;
+                                          setSendingExchangeReply(true);
+                                          void useWorkbenchStore
+                                            .getState()
+                                            .sendNoteToThread(ex.peerThreadId!, `Re: ${ex.title}`, noteText)
+                                            .finally(() => {
+                                              if (!mountedRef.current) return;
+                                              setSendingExchangeReply(false);
+                                              setReplyingExchangeId(null);
+                                              setReplyExchangeDraft("");
+                                            });
+                                        }}
+                                      >
+                                        Send
+                                      </button>
+                                    </div>
+                                  )}
                                   {ex.fileRefs && ex.fileRefs.length > 0 && (
                                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
                                       {ex.fileRefs.map((refPath) => (
@@ -7603,7 +7785,10 @@ export const AgentDock: React.FC<{
                 {isLastAssistant &&
                   !activeRunId &&
                   !compactingThreadId &&
-                  /(?:^|\n)\*\*(?:Runtime )?Error:\*\*/.test(msg.content) && (
+                  (/(?:^|\n)\*\*(?:Runtime )?Error:\*\*/.test(msg.content) ||
+                    /(?:^|\n)\*\*Context Limit Reached:\*\*/.test(msg.content)) && (() => {
+                    const isContextLimit = /(?:^|\n)\*\*Context Limit Reached:\*\*/.test(msg.content);
+                    return (
                     <div
                       role="alert"
                       style={{
@@ -7621,12 +7806,24 @@ export const AgentDock: React.FC<{
                       }}
                     >
                       <span style={{ color: "var(--sev-critical)", fontWeight: 500 }}>
-                        Turn failed
+                        {isContextLimit ? "Context limit reached" : "Turn failed"}
                       </span>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                        {isContextLimit && (
+                          <button
+                            type="button"
+                            className="code-action-btn gold"
+                            onClick={() => {
+                              void compactActiveThread();
+                              restoreFocusRaf(() => composerRef.current);
+                            }}
+                          >
+                            <span>Compact</span>
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className="code-action-btn gold"
+                          className={isContextLimit ? "code-action-btn" : "code-action-btn gold"}
                           onClick={() => {
                             regenerateLastTurn();
                             restoreFocusRaf(() => composerRef.current);
@@ -7642,16 +7839,19 @@ export const AgentDock: React.FC<{
                         >
                           Switch Model
                         </button>
-                        <button
-                          type="button"
-                          className="code-action-btn"
-                          onClick={() => openSettingsAtSection("providers")}
-                        >
-                          Providers
-                        </button>
+                        {!isContextLimit && (
+                          <button
+                            type="button"
+                            className="code-action-btn"
+                            onClick={() => openSettingsAtSection("providers")}
+                          >
+                            Providers
+                          </button>
+                        )}
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
               </div>
             );
           })
@@ -9465,6 +9665,7 @@ export const AgentDock: React.FC<{
                 >
                   {activeQueuedItems.length > 1 ? `${qIdx + 1}. ` : ""}
                   {qItem.text}
+                  {qItem.chips && qItem.chips.length > 0 ? ` (+${qItem.chips.length})` : ""}
                 </span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                   <button
@@ -9473,7 +9674,11 @@ export const AgentDock: React.FC<{
                     aria-label="Edit queued follow-up prompt"
                     onClick={() => {
                       const textToEdit = qItem.text;
+                      const chipsToRestore = qItem.chips ? [...qItem.chips] : [];
                       removeQueuedThreadPrompt(activeThread.id, qItem.id);
+                      for (const chip of chipsToRestore) {
+                        attachContextChip(chip);
+                      }
                       draftsByThreadRef.current[activeThread.id] = textToEdit;
                       setComposerText(textToEdit);
                       const zoomScale = (settings.uiZoom ?? 100) / 100;
@@ -9923,23 +10128,25 @@ export const AgentDock: React.FC<{
             if (activeRunId || compactingThreadId) {
               return (
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", maxWidth: "100%", flexShrink: 0 }}>
-                  {activeRunId && composerText.trim() && (
+                  {activeRunId && (composerText.trim() || attachedChips.length > 0) && (
                     <>
-                      <button
-                        type="button"
-                        className="pill-btn gold-outline"
-                        disabled={steeringBusy}
-                        aria-label="Steer active agent run mid-turn"
-                        style={{ flexShrink: 0 }}
-                        onClick={() => {
-                          void handleSteer();
-                          restoreFocusRaf(() => composerRef.current);
-                        }}
-                        title="Inject live mid-turn steering note into the running agent at the next round boundary (does not cancel)"
-                      >
-                        <CornerDownRight size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
-                        <span>{steeringBusy ? `${tI18n("agent.steer")}…` : tI18n("agent.steer")}</span>
-                      </button>
+                      {(composerText.trim() || attachedChips.some((c) => c.kind !== "image")) && (
+                        <button
+                          type="button"
+                          className="pill-btn gold-outline"
+                          disabled={steeringBusy}
+                          aria-label="Steer active agent run mid-turn"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => {
+                            void handleSteer();
+                            restoreFocusRaf(() => composerRef.current);
+                          }}
+                          title="Inject live mid-turn steering note into the running agent at the next round boundary (does not cancel)"
+                        >
+                          <CornerDownRight size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
+                          <span>{steeringBusy ? `${tI18n("agent.steer")}…` : tI18n("agent.steer")}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="pill-btn"

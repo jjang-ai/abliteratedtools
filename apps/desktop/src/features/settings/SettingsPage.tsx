@@ -80,6 +80,7 @@ import {
   copyTextToClipboard,
   formatProxyUrlForShell,
   isProxyAddrDiverged,
+  formatShellArgsQuoteAware,
   parseShellArgsQuoteAware,
   sanitizeMarkdownTableCell,
 } from "@/lib/agentSecurity";
@@ -5719,7 +5720,7 @@ export const SettingsPage: React.FC = () => {
                               setEditingMcpId(srv.id);
                               setMcpName(srv.name);
                               setMcpCmd(srv.command);
-                              setMcpArgs(srv.args.join(" "));
+                              setMcpArgs(formatShellArgsQuoteAware(srv.args));
                               setMcpEnvDraft(
                                 srv.env
                                   ? Object.entries(srv.env)

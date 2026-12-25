@@ -2056,8 +2056,23 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         detail: "Chromium CDP",
         run: () => {
           const st = useWorkbenchStore.getState();
+          if (!st.proxyRunning) {
+            pushToast("warning", "Start the Local HTTP Proxy first before launching the Lab Browser.");
+            return;
+          }
+          let effectiveHost = st.settings.proxyHost;
+          let effectivePort = st.settings.proxyPort;
+          if (st.activeProxyAddr) {
+            const v6 = /^\[([^\]]+)\]:(\d+)$/.exec(st.activeProxyAddr);
+            const v4 = /^([^:]+):(\d+)$/.exec(st.activeProxyAddr);
+            const match = v6 ?? v4;
+            if (match) {
+              effectiveHost = match[1];
+              effectivePort = Number.parseInt(match[2], 10) || st.settings.proxyPort;
+            }
+          }
           void ipc
-            .launchLabBrowser(st.settings.proxyHost, st.settings.proxyPort)
+            .launchLabBrowser(effectiveHost, effectivePort, "about:blank")
             .then((res) => {
               if (res.ok) pushToast("success", `Launched ${res.browserName} routed via ${res.proxyUrl}`);
               else pushToast("error", res.error || "Failed launching lab browser");
@@ -2071,10 +2086,15 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: "Web3: Run Static Multi-Chain Security Scan (EVM/Solana/Move/Cairo/CosmWasm)",
         detail: "abliterated-web3",
         run: () => {
-          void useWorkbenchStore
-            .getState()
+          const st = useWorkbenchStore.getState();
+          if (!st.workspaceRoot) {
+            pushToast("info", "Open a workspace folder first to run a Web3 scan");
+            return;
+          }
+          void st
             .runWeb3SecurityScanInStore({ family: "all" })
             .then((diags) => {
+              if (diags === null) return;
               pushToast(diags.length > 0 ? "info" : "success", `Web3 static scan finished: ${diags.length} findings`);
             });
         },

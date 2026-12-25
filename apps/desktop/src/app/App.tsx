@@ -440,7 +440,7 @@ export const App: React.FC = () => {
               ipc.readFileText(tab.filePath).catch(() => ""),
             ]).then(([orig, mod]) => {
               if (cancelled || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
-              useWorkbenchStore.getState().openDiffTab(tab.title, tab.filePath!, orig, mod);
+              useWorkbenchStore.getState().refreshOpenDiffTab(tab.id, orig, mod);
             });
           }
         }

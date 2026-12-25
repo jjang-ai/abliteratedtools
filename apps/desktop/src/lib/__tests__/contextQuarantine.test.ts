@@ -14,6 +14,7 @@ import {
   clampTopK,
   formatProxyUrlForShell,
   normalizePathDedupKey,
+  formatShellArgsQuoteAware,
   parseShellArgsQuoteAware,
   sanitizeMarkdownInline,
   sanitizeMarkdownTableCell,
@@ -89,6 +90,14 @@ test("parseShellArgsQuoteAware preserves quoted paths with spaces", () => {
     ["server", "--msg", 'hello "world"', "plain arg"]
   );
   assert.deepEqual(parseShellArgsQuoteAware("   "), []);
+
+  const roundTripCases = [
+    ["-y", "@modelcontextprotocol/server-filesystem", "/Users/dev/My Project", "--msg", 'say "hi" $HOME'],
+    ["--empty", "", "--slash", "C:\\Program Files\\Tool\\bin"],
+  ];
+  for (const argv of roundTripCases) {
+    assert.deepEqual(parseShellArgsQuoteAware(formatShellArgsQuoteAware(argv)), argv);
+  }
 });
 
 test("Markdown sanitizers and cross-platform path dedup key", () => {

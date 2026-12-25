@@ -8220,7 +8220,14 @@ const HttpSidebarView: React.FC = () => {
                   {rec.tags.length > 0 && <span>{rec.tags.join(", ")}</span>}
                 </div>
                 <div style={{ display: "flex", gap: 4, marginTop: 2, flexWrap: "wrap" }}>
-                  <button type="button" className="code-action-btn" onClick={() => loadIntoRepeater(rec)}>
+                  <button
+                    type="button"
+                    className="code-action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      loadIntoRepeater(rec);
+                    }}
+                  >
                     <Globe size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                     Repeater
                   </button>
@@ -8229,7 +8236,10 @@ const HttpSidebarView: React.FC = () => {
                     aria-pressed={compareBaseHttpId === rec.id}
                     title="Compare two HTTP records side-by-side"
                     className={`code-action-btn ${compareBaseHttpId === rec.id ? "gold" : ""}`}
-                    onClick={() => selectHttpForCompare(rec)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selectHttpForCompare(rec);
+                    }}
                   >
                     <GitCompare size={10} aria-hidden="true" style={{ flexShrink: 0 }} />
                     {compareBaseHttpId === rec.id ? "Base" : "Diff"}
@@ -8239,7 +8249,8 @@ const HttpSidebarView: React.FC = () => {
                     className="code-action-btn"
                     aria-label={`Attach ${rec.method} ${rec.path} to Agent context`}
                     title={`Attach ${rec.method} ${rec.url} to Agent Dock`}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       attachContextChip(buildHttpContextChip(rec));
                       useWorkbenchStore.getState().focusAgentStage();
                       pushToast("info", `Attached @${rec.id.toUpperCase()} (full request/response) to Agent Dock`);
@@ -8450,6 +8461,7 @@ const ScannersView: React.FC = () => {
     runScannerProfileInStore,
     clearScannerOutput,
     sastScanRunning,
+    web3ScanRunning,
     auditRadarRunning,
     auditRadarReviewsVersion,
     runAuditRadarScanInStore,
@@ -8492,6 +8504,7 @@ const ScannersView: React.FC = () => {
       runScannerProfileInStore: s.runScannerProfileInStore,
       clearScannerOutput: s.clearScannerOutput,
       sastScanRunning: s.sastScanRunning,
+      web3ScanRunning: s.web3ScanRunning,
       auditRadarRunning: s.auditRadarRunning,
       auditRadarReviewsVersion: s.auditRadarReviewsVersion,
       runAuditRadarScanInStore: s.runAuditRadarScanInStore,
@@ -8902,16 +8915,17 @@ const ScannersView: React.FC = () => {
             <button
               type="button"
               className="code-action-btn gold"
-              disabled={!workspaceRoot || useWorkbenchStore.getState().web3ScanRunning}
+              disabled={!workspaceRoot || web3ScanRunning}
               onClick={async () => {
                 const diags = await useWorkbenchStore
                   .getState()
                   .runWeb3SecurityScanInStore({ family: web3Family, includeTests: web3IncludeTests });
+                if (diags === null) return;
                 setActiveBottomTab("problems");
                 pushToast(diags.length > 0 ? "info" : "success", `Web3 scan (${web3Family}): ${diags.length} findings`);
               }}
             >
-              Scan Web3
+              {web3ScanRunning ? "Scanning…" : "Scan Web3"}
             </button>
           </div>
           <button

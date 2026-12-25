@@ -1114,6 +1114,7 @@ function clearThreadPromptQueue(
   threadId: string
 ): {
   rescued: string | null;
+  rescuedChips: ContextChip[];
   queuedPromptsByThread: Record<string, string>;
   queuedPromptItemsByThread: Record<string, QueuedPromptItem[]>;
 } {
@@ -1121,10 +1122,56 @@ function clearThreadPromptQueue(
   const nextItems = { ...queuedPromptItemsByThread };
   const items = nextItems[threadId];
   const rescued =
-    (items && items.length > 0 ? items.map((it) => it.text).join("\n\n") : nextQueued[threadId]) ?? null;
+    (items && items.length > 0
+      ? items
+          .map((it) => it.text.trim())
+          .filter(Boolean)
+          .join("\n\n") || null
+      : nextQueued[threadId]) ?? null;
+  const rescuedChips: ContextChip[] = [];
+  const seenChipIds = new Set<string>();
+  if (items && items.length > 0) {
+    for (const it of items) {
+      if (!it.chips) continue;
+      for (const c of it.chips) {
+        if (!seenChipIds.has(c.id)) {
+          seenChipIds.add(c.id);
+          rescuedChips.push({ ...c });
+        }
+      }
+    }
+  }
   delete nextQueued[threadId];
   delete nextItems[threadId];
-  return { rescued, queuedPromptsByThread: nextQueued, queuedPromptItemsByThread: nextItems };
+  return {
+    rescued,
+    rescuedChips,
+    queuedPromptsByThread: nextQueued,
+    queuedPromptItemsByThread: nextItems,
+  };
+}
+
+function mergeRescuedChipsForThread(
+  attachedChipsByThread: Record<string, ContextChip[]>,
+  activeThreadId: string,
+  threadId: string,
+  rescuedChips: ContextChip[]
+): { attachedChipsByThread: Record<string, ContextChip[]>; attachedChips: ContextChip[] } | null {
+  if (rescuedChips.length === 0) return null;
+  const existing = attachedChipsByThread[threadId] ?? [];
+  const seen = new Set(existing.map((c) => c.id));
+  const merged = [...existing];
+  for (const c of rescuedChips) {
+    if (!seen.has(c.id)) {
+      seen.add(c.id);
+      merged.push(c);
+    }
+  }
+  const nextMap = { ...attachedChipsByThread, [threadId]: merged };
+  return {
+    attachedChipsByThread: nextMap,
+    attachedChips: nextMap[activeThreadId] ?? [],
+  };
 }
 
 function notifyDesktopIfUnfocused(
@@ -2191,7 +2238,7 @@ export interface WorkbenchState {
   clearScannerOutput: () => void;
   sastScanRunning: boolean;
   web3ScanRunning: boolean;
-  runWeb3SecurityScanInStore: (opts?: { subPath?: string; family?: string; includeTests?: boolean }) => Promise<SastDiagnostic[]>;
+  runWeb3SecurityScanInStore: (opts?: { subPath?: string; family?: string; includeTests?: boolean }) => Promise<SastDiagnostic[] | null>;
   auditRadarRunning: boolean;
   auditRadarReviewsVersion: number;
   runAuditRadarScanInStore: (opts?: { includeTests?: boolean }) => Promise<Array<{ categoryId: AuditRadarCategoryId; matches: SearchMatch[] }>>;
@@ -2319,7 +2366,7 @@ export interface WorkbenchState {
   focusAgentStage: (opts?: { threadId?: string; scrollToToolCallId?: string }) => void;
   focusNextAwaitingApproval: () => boolean;
   setGitSummary: (g: GitSummary) => void;
-  openFileTab: (path: string, content: string, opts?: { skipNavHistory?: boolean }) => void;
+  openFileTab: (path: string, content: string, opts?: { skipNavHistory?: boolean; background?: boolean }) => void;
   openFileAtLine: (
     path: string,
     lineNumber: number,
@@ -2369,9 +2416,16 @@ export interface WorkbenchState {
     checkpointId?: string,
     languageOverride?: string
   ) => void;
+  refreshOpenDiffTab: (tabId: string, original: string, modified: string) => void;
   compareTabWithClipboard: (tabId?: string) => Promise<boolean>;
   compareEditorTabs: (baseTabId: string, activeTabId?: string) => boolean;
-  openSpecialTab: (kind: WorkbenchTab["kind"], id: string, title: string, extra?: Partial<WorkbenchTab>) => void;
+  openSpecialTab: (
+    kind: WorkbenchTab["kind"],
+    id: string,
+    title: string,
+    extra?: Partial<WorkbenchTab>,
+    opts?: { background?: boolean }
+  ) => void;
   closeTab: (id: string) => void;
   closeOtherTabs: (keepId: string) => void;
   closeAllTabs: () => void;
@@ -4355,39 +4409,56 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             : {}),
         };
       });
-      // Re-open persisted editor/special tabs + pinned & split layout asynchronously without blocking hydration
+      // Re-open persisted editor/special tabs + pinned & split layout asynchronously in the background
+      // so switching workspaces in Pure Harness never slams Peek Sheet open or clobbers postSwitchAction tabs.
       if (Array.isArray(savedUi.openTabRefs) && savedUi.openTabRefs.length > 0) {
         const refs = savedUi.openTabRefs.slice(0, 16);
         const savedActId = savedUi.activeTabId ?? null;
         const savedSplId = savedUi.splitTabId ?? null;
+        const hasPostSwitchAction = Boolean(opts?.postSwitchAction);
         void (async () => {
+          const restoredIds = new Set<string>();
           for (const ref of refs) {
             if (workspaceLifecycleSeq !== openEpoch || get().workspaceRoot !== root) return;
             if (ref.kind === "editor" && ref.filePath) {
               try {
                 const text = await ipc.readFileText(ref.filePath);
                 if (workspaceLifecycleSeq !== openEpoch || get().workspaceRoot !== root) return;
-                get().openFileTab(ref.filePath, text, { skipNavHistory: true });
-                if (ref.pinned) {
-                  const found = get().openTabs.find(
-                    (t) => t.kind === "editor" && t.filePath && pathsEqualCrossPlatform(t.filePath, ref.filePath!)
-                  );
-                  if (found && !found.pinned) get().togglePinTab(found.id);
+                get().openFileTab(ref.filePath, text, { skipNavHistory: true, background: true });
+                const found = get().openTabs.find(
+                  (t) => t.kind === "editor" && t.filePath && pathsEqualCrossPlatform(t.filePath, ref.filePath!)
+                );
+                if (found) {
+                  restoredIds.add(found.id);
+                  if (ref.pinned && !found.pinned) get().togglePinTab(found.id);
                 }
               } catch {
                 // File was deleted on disk — gracefully skip
               }
             } else if (ref.kind === "telemetry") {
-              get().openSpecialTab("telemetry", ref.id, ref.title, {
-                subtitle: ref.subtitle,
-                pinned: ref.pinned,
-              });
+              get().openSpecialTab(
+                "telemetry",
+                ref.id,
+                ref.title,
+                {
+                  subtitle: ref.subtitle,
+                  pinned: ref.pinned,
+                },
+                { background: true }
+              );
+              restoredIds.add(ref.id);
             }
           }
           if (workspaceLifecycleSeq !== openEpoch || get().workspaceRoot !== root) return;
           set((s) => {
             const ids = new Set(s.openTabs.map((t) => t.id));
-            const nextAct = savedActId && ids.has(savedActId) ? savedActId : s.activeTabId;
+            const preserveCurrentActive =
+              hasPostSwitchAction || (Boolean(s.activeTabId) && !restoredIds.has(s.activeTabId!));
+            const nextAct = preserveCurrentActive
+              ? s.activeTabId
+              : savedActId && ids.has(savedActId)
+                ? savedActId
+                : s.activeTabId;
             const nextSpl =
               savedSplId && savedSplId !== nextAct && ids.has(savedSplId) ? savedSplId : s.splitTabId;
             return {
@@ -4434,6 +4505,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         recordWorkspaceRecentFile(st.workspaceRoot, resolvedPath);
       }
       if (existing.id === st.activeTabId) {
+        if (opts?.background) return;
         set((s) => ({
           focusedEditorPane: "primary",
           harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
@@ -4441,6 +4513,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }));
         return;
       }
+      if (opts?.background) return;
       set((s) => {
         let nav = s.editorNavHistory;
         if (!opts?.skipNavHistory) {
@@ -4501,9 +4574,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       }
       return {
         openTabs: [...s.openTabs, tab],
-        activeTabId: id,
-        focusedEditorPane: "primary",
-        harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
+        activeTabId: opts?.background ? (s.activeTabId ?? id) : id,
+        focusedEditorPane: opts?.background ? s.focusedEditorPane : "primary",
+        harnessPeekOpen: opts?.background
+          ? s.harnessPeekOpen
+          : s.shellMode === "harness"
+            ? true
+            : s.harnessPeekOpen,
         editorNavHistory: nav,
         recentFilesVersion: s.workspaceRoot ? s.recentFilesVersion + 1 : s.recentFilesVersion,
       };
@@ -6546,6 +6623,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }));
   },
 
+  refreshOpenDiffTab: (tabId, original, modified) => {
+    set((s) => {
+      if (!s.openTabs.some((t) => t.id === tabId && t.kind === "diff")) return {};
+      return {
+        openTabs: s.openTabs.map((t) =>
+          t.id === tabId && t.kind === "diff"
+            ? { ...t, diffOriginal: original, diffModified: modified }
+            : t
+        ),
+      };
+    });
+  },
+
   compareTabWithClipboard: async (tabId) => {
     const st = get();
     const startRoot = st.workspaceRoot;
@@ -6633,8 +6723,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     return true;
   },
 
-  openSpecialTab: (kind, id, title, extra) => {
+  openSpecialTab: (kind, id, title, extra, opts) => {
     const clearTabActivity = (s: WorkbenchState): AgentActivityState => {
+      if (opts?.background) return s.agentActivity;
       let next = s.agentActivity;
       if (kind === "repeater") {
         if ("http" in next.railUnseen) {
@@ -6664,16 +6755,24 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               ),
             }
           : {}),
-        activeTabId: id,
-        harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
+        activeTabId: opts?.background ? (s.activeTabId ?? id) : id,
+        harnessPeekOpen: opts?.background
+          ? s.harnessPeekOpen
+          : s.shellMode === "harness"
+            ? true
+            : s.harnessPeekOpen,
         agentActivity: clearTabActivity(s),
       }));
       return;
     }
     set((s) => ({
       openTabs: [...s.openTabs, { id, kind, title, ...extra }],
-      activeTabId: id,
-      harnessPeekOpen: s.shellMode === "harness" ? true : s.harnessPeekOpen,
+      activeTabId: opts?.background ? (s.activeTabId ?? id) : id,
+      harnessPeekOpen: opts?.background
+        ? s.harnessPeekOpen
+        : s.shellMode === "harness"
+          ? true
+          : s.harnessPeekOpen,
       agentActivity: clearTabActivity(s),
     }));
   },
@@ -7107,11 +7206,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             }
           : { ...tc, approvalId: undefined, checkpointId: undefined }
       );
+      const sanitizedTimeline = m.timeline?.map((b) =>
+        b.kind === "exchange" && b.deliveredLive === false ? { ...b, deliveredLive: true } : b
+      );
       return finalizeMessageTimeline(
         {
           ...m,
           retryNotice: undefined,
           ...(sanitizedTools ? { toolCalls: sanitizedTools } : {}),
+          ...(sanitizedTimeline ? { timeline: sanitizedTimeline } : {}),
         },
         nowForkMs
       );
@@ -7459,6 +7562,30 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           ),
         });
       }
+      const tailExchangeIds = new Set<string>();
+      for (const tm of keptTail) {
+        for (const b of tm.timeline ?? []) {
+          if (b.kind === "exchange") tailExchangeIds.add(b.id);
+        }
+      }
+      const pendingQueuedExchanges: Extract<
+        NonNullable<AgentMessage["timeline"]>[number],
+        { kind: "exchange" }
+      >[] = [];
+      for (const sm of toSummarize) {
+        for (const b of sm.timeline ?? []) {
+          if (
+            b.kind === "exchange" &&
+            b.direction === "received" &&
+            b.deliveredLive === false &&
+            !tailExchangeIds.has(b.id)
+          ) {
+            tailExchangeIds.add(b.id);
+            pendingQueuedExchanges.push({ ...b });
+          }
+        }
+      }
+      const compactContent = `**Compacted Thread Briefing** *(${toSummarize.length} earlier message${toSummarize.length === 1 ? "" : "s"} summarized)*\n\n${summary}`;
       const compactedMsg: AgentMessage = {
         id: generateClientId("compact"),
         role: "assistant",
@@ -7467,7 +7594,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         modelUsed: effectiveModel,
         isCompactionBriefing: true,
         compactedArchive: archivedMsgs.slice(-60),
-        content: `**Compacted Thread Briefing** *(${toSummarize.length} earlier message${toSummarize.length === 1 ? "" : "s"} summarized)*\n\n${summary}`,
+        content: compactContent,
+        ...(pendingQueuedExchanges.length > 0
+          ? {
+              timeline: [
+                { kind: "text" as const, id: generateClientId("txt"), text: compactContent },
+                ...pendingQueuedExchanges,
+              ],
+            }
+          : {}),
       };
       let nextMsgs: AgentMessage[];
       if (keptTail.length > 0) {
@@ -8871,6 +9006,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       if (qClearedStop.rescued) {
         rescuedStopPrompt = qClearedStop.rescued;
       }
+      const rescuedStopChips = mergeRescuedChipsForThread(
+        s.attachedChipsByThread,
+        s.activeThreadId,
+        threadId,
+        qClearedStop.rescuedChips
+      );
       const nowStopMs = Date.now();
       const remainingRuns = Object.keys(runState.activeRunIdsByThread).length;
       const nextProbes =
@@ -8882,6 +9023,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             );
       return {
         ...runState,
+        ...(rescuedStopChips ?? {}),
         compactingThreads: nextCompacting,
         compactingThreadId: nextCompacting[s.activeThreadId] ? s.activeThreadId : null,
         queuedPromptsByThread: qClearedStop.queuedPromptsByThread,
@@ -8939,9 +9081,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   enqueueThreadPrompt: (threadId, prompt, chips) => {
     const clean = prompt.trim();
-    if (!clean) return false;
-    let enqueued = false;
     const savedChips = chips && chips.length > 0 ? chips.map((c) => ({ ...c })) : undefined;
+    if (!clean && !savedChips) return false;
+    const displayPrompt =
+      clean ||
+      (savedChips!.every((c) => c.kind === "image")
+        ? "Analyze the attached image(s)."
+        : "Analyze the attached context.");
+    let enqueued = false;
     set((s) => {
       const existing = s.queuedPromptItemsByThread[threadId] ?? (
         s.queuedPromptsByThread[threadId]
@@ -8952,7 +9099,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       enqueued = true;
       const updated = [
         ...existing,
-        { id: generateClientId("qp"), text: clean, ...(savedChips ? { chips: savedChips } : {}) },
+        { id: generateClientId("qp"), text: displayPrompt, ...(savedChips ? { chips: savedChips } : {}) },
       ];
       return {
         queuedPromptItemsByThread: { ...s.queuedPromptItemsByThread, [threadId]: updated },
@@ -10142,21 +10289,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
 
   resolveToolApproval: (approvalId, approved, opts) => {
     let matchedToolCallId: string | null = null;
-    let matchedThreadId: string | null = null;
-    let matchedToolName: string | null = null;
     for (const t of get().threads) {
       for (const m of t.messages) {
         const hit = m.toolCalls?.find((tc) => tc.approvalId === approvalId);
         if (hit) {
           matchedToolCallId = hit.id;
-          matchedThreadId = t.id;
-          matchedToolName = hit.toolName;
           break;
         }
       }
       if (matchedToolCallId) break;
     }
     const alwaysAllowTool = Boolean(approved && opts?.alwaysAllowTool);
+    // Only optimistically update the clicked primary approval; sibling approvals are updated
+    // strictly from the exact IDs returned by Rust so drastic-downgrade siblings stay actionable.
     set((s) => ({
       threads: s.threads.map((t) => ({
         ...t,
@@ -10165,16 +10310,6 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           toolCalls: m.toolCalls?.map((tc) => {
             if (tc.approvalId === approvalId && tc.status === "awaiting-approval") {
               return { ...tc, status: approved ? "running" : "blocked", approvalId: undefined };
-            }
-            if (
-              alwaysAllowTool &&
-              matchedThreadId &&
-              matchedToolName &&
-              t.id === matchedThreadId &&
-              tc.toolName === matchedToolName &&
-              tc.status === "awaiting-approval"
-            ) {
-              return { ...tc, status: "running", approvalId: undefined };
             }
             return tc;
           }),
@@ -10200,13 +10335,31 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     };
     void ipc
       .resolveToolApproval(approvalId, approved, opts?.feedback ?? null, alwaysAllowTool)
-      .then((resolved) => {
-        if (!resolved && isTauriRuntime() && !opts?.silentIfAlreadyResolved) {
+      .then((resolvedIds) => {
+        const ids = Array.isArray(resolvedIds) ? resolvedIds : [];
+        if (ids.length === 0 && isTauriRuntime() && !opts?.silentIfAlreadyResolved) {
           markExpired("Approval request expired or agent turn ended");
           get().pushToast(
             "warning",
             "Approval request already expired or the agent turn had ended."
           );
+          return;
+        }
+        const siblingIds = new Set(ids.filter((id) => id !== approvalId));
+        if (siblingIds.size > 0 && approved) {
+          set((s) => ({
+            threads: s.threads.map((t) => ({
+              ...t,
+              messages: t.messages.map((m) => ({
+                ...m,
+                toolCalls: m.toolCalls?.map((tc) =>
+                  tc.approvalId && siblingIds.has(tc.approvalId) && tc.status === "awaiting-approval"
+                    ? { ...tc, status: "running" as const, approvalId: undefined }
+                    : tc
+                ),
+              })),
+            })),
+          }));
         }
       })
       .catch((err) => {
@@ -11517,100 +11670,188 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         !ev.deliveredLive;
       const shouldMirrorBroadcastToIdle =
         dir === "broadcast" && !ev.isSubagentMirror && !ev.toThreadId;
+      const actorLabel =
+        typeof ev.actorLabel === "string" && ev.actorLabel.trim() ? ev.actorLabel.trim() : undefined;
+      let idleTargetToast: { threadId: string; targetTitle: string; fromLabel: string; title: string } | null = null;
       set((s) => {
         let agentActivity = withHarnessTabUnseen(s, "swarm", "gold");
         if (dir === "sent" && !ev.isSubagentMirror && ev.toThreadId && !ev.deliveredLive) {
           agentActivity = withThreadUnseen({ ...s, agentActivity }, ev.toThreadId, "gold");
+          if (ev.toThreadId !== s.activeThreadId) {
+            agentActivity = withRailUnseen({ ...s, agentActivity }, "workspaces", "gold");
+            const tgt = s.threads.find((th) => th.id === ev.toThreadId);
+            if (tgt) {
+              idleTargetToast = {
+                threadId: tgt.id,
+                targetTitle: tgt.title,
+                fromLabel: ev.fromLabel || "Peer",
+                title: ev.title,
+              };
+            }
+          }
         } else if (dir === "received" && ev.threadId !== s.activeThreadId) {
           agentActivity = withThreadUnseen({ ...s, agentActivity }, ev.threadId, "gold");
+          agentActivity = withRailUnseen({ ...s, agentActivity }, "workspaces", "gold");
         }
         const nowStamp = nowHHMM();
+        const nextThreads = s.threads.map((t) => {
+          if (t.id === ev.threadId) {
+            return {
+              ...t,
+              messages: t.messages.map((m) => {
+                if (m.id !== ev.messageId) return m;
+                const nextBlock = {
+                  kind: "exchange" as const,
+                  id: exId,
+                  direction: dir,
+                  peerThreadId,
+                  peerLabel,
+                  ...(actorLabel ? { actorLabel } : {}),
+                  topic: ev.topic,
+                  title: ev.title,
+                  content: ev.content,
+                  fileRefs: ev.fileRefs?.length ? ev.fileRefs : undefined,
+                  deliveredLive: ev.deliveredLive,
+                  timestamp: nowStamp,
+                };
+                const matchingIdx = m.timeline
+                  ? m.timeline.findIndex(
+                      (b) =>
+                        b.kind === "exchange" &&
+                        (b.id === `${baseExId}-sent` ||
+                          b.id === `${baseExId}-received` ||
+                          b.id === `${baseExId}-broadcast`)
+                    )
+                  : -1;
+                if (matchingIdx >= 0) {
+                  // Sub-agent mirror never duplicates an existing card; authoritative live
+                  // parent receipt replaces an earlier mirrored card in-place cleanly.
+                  if (ev.isSubagentMirror) {
+                    return m;
+                  }
+                  const nextTimeline = [...(m.timeline ?? [])];
+                  nextTimeline[matchingIdx] = nextBlock;
+                  return { ...m, timeline: nextTimeline };
+                }
+                return appendExchangeToMessageTimeline(m, nextBlock, nowMs);
+              }),
+            };
+          }
+          const mirrorForDirect = shouldMirrorToIdleTarget && t.id === ev.toThreadId;
+          const mirrorForBroadcast =
+            shouldMirrorBroadcastToIdle &&
+            t.id !== ev.fromThreadId &&
+            t.id !== ev.threadId &&
+            !t.parentThreadId &&
+            (t.messages.length > 0 || Boolean(t.swarmId)) &&
+            !s.activeRunIdsByThread[t.id];
+          if (mirrorForDirect || mirrorForBroadcast) {
+            if (mirrorForBroadcast && t.id !== s.activeThreadId) {
+              agentActivity = withThreadUnseen({ ...s, agentActivity }, t.id, "gold");
+              agentActivity = withRailUnseen({ ...s, agentActivity }, "workspaces", "gold");
+            }
+            const recvBlock = {
+              kind: "exchange" as const,
+              id: `${baseExId}-received`,
+              direction: "received" as const,
+              peerThreadId: ev.fromThreadId,
+              peerLabel: ev.fromLabel,
+              topic: ev.topic,
+              title: ev.title,
+              content: ev.content,
+              fileRefs: ev.fileRefs?.length ? ev.fileRefs : undefined,
+              deliveredLive: false,
+              timestamp: nowStamp,
+            };
+            const msgs = [...t.messages];
+            const last = msgs[msgs.length - 1];
+            if (last && last.role === "assistant") {
+              msgs[msgs.length - 1] = appendExchangeToMessageTimeline(last, recvBlock, nowMs);
+            } else {
+              msgs.push({
+                id: generateClientId("peermsg"),
+                role: "assistant",
+                content: "",
+                timestamp: nowStamp,
+                timeline: [recvBlock],
+              });
+            }
+            return { ...t, messages: msgs };
+          }
+          return t;
+        });
         return {
           agentActivity,
-          threads: s.threads.map((t) => {
-            if (t.id === ev.threadId) {
-              return {
-                ...t,
-                messages: t.messages.map((m) => {
-                  if (m.id !== ev.messageId) return m;
-                  const nextBlock = {
-                    kind: "exchange" as const,
-                    id: exId,
-                    direction: dir,
-                    peerThreadId,
-                    peerLabel,
-                    topic: ev.topic,
-                    title: ev.title,
-                    content: ev.content,
-                    fileRefs: ev.fileRefs?.length ? ev.fileRefs : undefined,
-                    deliveredLive: ev.deliveredLive,
-                    timestamp: nowStamp,
-                  };
-                  const matchingIdx = m.timeline
-                    ? m.timeline.findIndex(
-                        (b) =>
-                          b.kind === "exchange" &&
-                          (b.id === `${baseExId}-sent` ||
-                            b.id === `${baseExId}-received` ||
-                            b.id === `${baseExId}-broadcast`)
-                      )
-                    : -1;
-                  if (matchingIdx >= 0) {
-                    // Sub-agent mirror never duplicates an existing card; authoritative live
-                    // parent receipt replaces an earlier mirrored card in-place cleanly.
-                    if (ev.isSubagentMirror) {
-                      return m;
-                    }
-                    const nextTimeline = [...(m.timeline ?? [])];
-                    nextTimeline[matchingIdx] = nextBlock;
-                    return { ...m, timeline: nextTimeline };
-                  }
-                  return appendExchangeToMessageTimeline(m, nextBlock, nowMs);
-                }),
-              };
-            }
-            const mirrorForDirect = shouldMirrorToIdleTarget && t.id === ev.toThreadId;
-            const mirrorForBroadcast =
-              shouldMirrorBroadcastToIdle &&
-              t.id !== ev.fromThreadId &&
-              t.id !== ev.threadId &&
-              !t.parentThreadId &&
-              (t.messages.length > 0 || Boolean(t.swarmId)) &&
-              !s.activeRunIdsByThread[t.id];
-            if (mirrorForDirect || mirrorForBroadcast) {
-              const recvBlock = {
-                kind: "exchange" as const,
-                id: `${baseExId}-received`,
-                direction: "received" as const,
-                peerThreadId: ev.fromThreadId,
-                peerLabel: ev.fromLabel,
-                topic: ev.topic,
-                title: ev.title,
-                content: ev.content,
-                fileRefs: ev.fileRefs?.length ? ev.fileRefs : undefined,
-                deliveredLive: false,
-                timestamp: nowStamp,
-              };
-              const msgs = [...t.messages];
-              const last = msgs[msgs.length - 1];
-              if (last && last.role === "assistant") {
-                msgs[msgs.length - 1] = appendExchangeToMessageTimeline(last, recvBlock, nowMs);
-              } else {
-                msgs.push({
-                  id: generateClientId("peermsg"),
-                  role: "assistant",
-                  content: "",
-                  timestamp: nowStamp,
-                  timeline: [recvBlock],
-                });
-              }
-              return { ...t, messages: msgs };
-            }
-            return t;
-          }),
+          threads: nextThreads,
         };
       });
+      if (idleTargetToast) {
+        const toastTarget = idleTargetToast as {
+          threadId: string;
+          targetTitle: string;
+          fromLabel: string;
+          title: string;
+        };
+        get().pushToast(
+          "info",
+          `Handoff queued for "${toastTarget.targetTitle}" from ${toastTarget.fromLabel}: ${toastTarget.title.slice(0, 60)}`,
+          {
+            actionLabel: "Open",
+            onAction: () => get().focusAgentStage({ threadId: toastTarget.threadId }),
+            durationMs: 6500,
+          }
+        );
+      }
       void get().persistToSqlite();
+      return;
+    }
+
+    if (ev.kind === "peerExchangesDelivered") {
+      if (!ownsRun(ev.runId, ev.threadId) || !Array.isArray(ev.exchangeIds) || ev.exchangeIds.length === 0) {
+        return;
+      }
+      const idSet = new Set(ev.exchangeIds.map((id) => id.trim()).filter(Boolean));
+      if (idSet.size === 0) return;
+      const matchesDelivered = (blockId: string) => {
+        if (idSet.has(blockId)) return true;
+        for (const base of idSet) {
+          if (
+            blockId === `${base}-received` ||
+            blockId === `${base}-sent` ||
+            blockId === `${base}-broadcast`
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      let changedAny = false;
+      set((s) => {
+        const nextThreads = s.threads.map((t) => {
+          let threadChanged = false;
+          const nextMsgs = t.messages.map((m) => {
+            if (!m.timeline || m.timeline.length === 0) return m;
+            let msgChanged = false;
+            const nextTl = m.timeline.map((b) => {
+              if (b.kind === "exchange" && b.deliveredLive === false && matchesDelivered(b.id)) {
+                msgChanged = true;
+                return { ...b, deliveredLive: true };
+              }
+              return b;
+            });
+            if (!msgChanged) return m;
+            threadChanged = true;
+            return { ...m, timeline: nextTl };
+          });
+          if (!threadChanged) return t;
+          changedAny = true;
+          return { ...t, messages: nextMsgs };
+        });
+        return changedAny ? { threads: nextThreads } : {};
+      });
+      if (changedAny) {
+        void get().persistToSqlite();
+      }
       return;
     }
 
@@ -11635,6 +11876,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         const subEffort =
           (ev.reasoningEffort as AgentConfig["reasoningEffort"] | undefined) ??
           parent.config.reasoningEffort;
+        const modelChanged = providerChanged || ev.modelId !== parent.config.modelId;
         const subCfg: AgentConfig = {
           ...parent.config,
           provider: subProvider,
@@ -11643,15 +11885,13 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           modelId: ev.modelId,
           customModelOverride: "",
           orchestrationMode: "direct",
-          ...(providerChanged
+          ...(modelChanged
             ? {
                 chatTemplateKwargsJson: "",
                 thinkingTokenBudget: null,
                 temperature: null,
                 topP: null,
                 topK: null,
-                sendStoreFalse: false,
-                maxCostMicroUsdc: null,
               }
             : {}),
         };
@@ -11788,6 +12028,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                                 toolName: ev.toolName,
                                 summary: ev.summary,
                                 status: "running",
+                                ...(ev.argsPreview ? { argsPreview: ev.argsPreview } : {}),
                               },
                             ],
                           },
@@ -12410,7 +12651,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           } else if (view === "workspaces" && get().shellMode === "harness") {
             set({ leftOpen: true });
           } else if (view === "engagement" && get().shellMode === "harness") {
-            get().focusHarnessInspectorTab("plan");
+            get().focusHarnessInspectorTab("swarm");
           } else if (view === "proxy" && get().shellMode === "harness") {
             get().openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder", {
               subtitle: "Proxy, Intercept & HTTP Replay",
@@ -12834,6 +13075,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           if (qCleared.rescued) {
             rescuedOverflowPrompt = qCleared.rescued;
           }
+          const rescuedOverflowChips = mergeRescuedChipsForThread(
+            s.attachedChipsByThread,
+            s.activeThreadId,
+            ev.threadId,
+            qCleared.rescuedChips
+          );
           const nowOverflowMs = Date.now();
           const remainingRuns = clearRun
             ? Object.keys(s.activeRunIdsByThread).filter((tid) => tid !== ev.threadId).length
@@ -12849,6 +13096,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
                 );
           return {
             ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
+            ...(rescuedOverflowChips ?? {}),
             queuedPromptsByThread: qCleared.queuedPromptsByThread,
             queuedPromptItemsByThread: qCleared.queuedPromptItemsByThread,
             swarmSessions: nextSessions,
@@ -13069,6 +13317,12 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         if (qCleared.rescued) {
           rescuedErrPrompt = qCleared.rescued;
         }
+        const rescuedErrChips = mergeRescuedChipsForThread(
+          s.attachedChipsByThread,
+          s.activeThreadId,
+          ev.threadId,
+          qCleared.rescuedChips
+        );
         const nowErrMs = Date.now();
         const remainingRuns = clearRun
           ? Object.keys(s.activeRunIdsByThread).filter((tid) => tid !== ev.threadId).length
@@ -13093,6 +13347,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         }
         return {
           ...(clearRun ? withThreadRun(s, ev.threadId, null) : {}),
+          ...(rescuedErrChips ?? {}),
           queuedPromptsByThread: qCleared.queuedPromptsByThread,
           queuedPromptItemsByThread: qCleared.queuedPromptItemsByThread,
           swarmSessions: nextSessions,
@@ -13745,10 +14000,22 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   sendUserMessage: (prompt, opts) => {
-    const trimmed = prompt.trim();
-    if (!trimmed) return false;
     const state = get();
     const targetThreadId = opts?.targetThreadId ?? state.activeThreadId;
+    const shouldConsumeAttachedChips = !opts?.skipContextChips && opts?.chipsOverride === undefined;
+    const capturedChips: ContextChip[] =
+      opts?.chipsOverride !== undefined
+        ? [...opts.chipsOverride]
+        : opts?.skipContextChips
+          ? []
+          : [...(state.attachedChipsByThread[targetThreadId] ?? [])];
+    const rawTrimmed = prompt.trim();
+    if (!rawTrimmed && capturedChips.length === 0) return false;
+    const trimmed =
+      rawTrimmed ||
+      (capturedChips.every((c) => c.kind === "image")
+        ? "Analyze the attached image(s)."
+        : "Analyze the attached context.");
     if (state.activeRunIdsByThread[targetThreadId] || state.compactingThreads[targetThreadId]) {
       if (!opts?.targetThreadId) {
         state.pushToast("info", "Wait for the current agent operation on this thread to finish before sending another turn.");
@@ -13770,14 +14037,6 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       );
       return false;
     }
-
-    const shouldConsumeAttachedChips = !opts?.skipContextChips && opts?.chipsOverride === undefined;
-    const capturedChips: ContextChip[] =
-      opts?.chipsOverride !== undefined
-        ? [...opts.chipsOverride]
-        : opts?.skipContextChips
-          ? []
-          : [...(state.attachedChipsByThread[targetThreadId] ?? [])];
 
     const rollbackSwarmOnAbort = (abortedThreadId: string) => {
       set((s) => {
@@ -14369,11 +14628,30 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             todoItems: freshThread.todoItems ?? [],
             todoNotes: freshThread.todoNotes ?? null,
             defaultSandboxRuntime: freshState.settings.sandboxMode || "none",
-            availableReadyModels: (
-              freshState.remoteModelsByProvider[freshThread.config.provider] ?? []
-            )
-              .filter((m) => m.ready)
-              .map((m) => m.id),
+            availableReadyModels: (() => {
+              const parentProv = freshThread.config.provider;
+              const ownReady = (freshState.remoteModelsByProvider[parentProv] ?? [])
+                .filter((m) => m.ready)
+                .slice(0, 16)
+                .map((m) => m.id);
+              const crossReady: string[] = [];
+              for (const presetItem of PROVIDER_PRESETS) {
+                const pid = presetItem.id;
+                if (pid === parentProv) continue;
+                const isKeyless = pid === "ollama" || pid === "lmstudio";
+                const isConfiguredCustom =
+                  pid === "custom" && Boolean((freshState.providerBaseUrls[pid] ?? "").trim());
+                const hasKey = Boolean(freshState.providerKeyStatuses[pid]?.hasKey);
+                if (!isKeyless && !isConfiguredCustom && !hasKey) continue;
+                const others = (freshState.remoteModelsByProvider[pid] ?? [])
+                  .filter((m) => m.ready)
+                  .slice(0, 6);
+                for (const m of others) {
+                  crossReady.push(`${pid}/${m.id}`);
+                }
+              }
+              return [...ownReady, ...crossReady].slice(0, 32);
+            })(),
           });
         })
         .then((runId) => {
@@ -14473,10 +14751,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
             if (qCleared.rescued) {
               rescuedCatchPrompt = qCleared.rescued;
             }
+            const rescuedCatchChips = mergeRescuedChipsForThread(
+              s.attachedChipsByThread,
+              s.activeThreadId,
+              resolvedThread.id,
+              qCleared.rescuedChips
+            );
             return {
               ...(s.activeRunIdsByThread[resolvedThread.id] === clientRunId
                 ? withThreadRun(s, resolvedThread.id, null)
                 : {}),
+              ...(rescuedCatchChips ?? {}),
               queuedPromptsByThread: qCleared.queuedPromptsByThread,
               queuedPromptItemsByThread: qCleared.queuedPromptItemsByThread,
               swarmSessions: nextSessions,
@@ -16601,7 +16886,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   runWeb3SecurityScanInStore: async (opts) => {
     const startEpoch = workspaceLifecycleSeq;
     const startRoot = get().workspaceRoot;
-    if (!startRoot) return [];
+    if (!startRoot) return null;
     set({ web3ScanRunning: true });
     try {
       const diags = await ipc.runWeb3SecurityScan(
@@ -16610,9 +16895,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         opts?.family,
         opts?.includeTests
       );
-      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
       const filtered = await ipc.filterDiagnosticsByIgnore(startRoot, diags).catch(() => diags);
-      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return [];
+      if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return null;
       set((s) => {
         const nonWeb3 = s.sastDiagnostics.filter(
           (d) => d.scanner !== "abliterated-web3" && d.scanner !== "web3-security-scan"
@@ -16625,7 +16910,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         set({ web3ScanRunning: false });
         get().pushToast("error", `Web3 scan failed: ${String(e)}`);
       }
-      return [];
+      return null;
     }
   },
 
@@ -17056,10 +17341,16 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
         if (out?.entry) {
           blackboardSeq += 1;
-          set((s) => ({
-            blackboardEntries: [...s.blackboardEntries.filter((b) => b.id !== out.entry.id), out.entry].slice(-120),
-            agentActivity: withThreadUnseen(s, targetThreadId, "gold"),
-          }));
+          set((s) => {
+            let nextActivity = withThreadUnseen(s, targetThreadId, "gold");
+            if (targetThreadId !== s.activeThreadId) {
+              nextActivity = withRailUnseen({ ...s, agentActivity: nextActivity }, "workspaces", "gold");
+            }
+            return {
+              blackboardEntries: [...s.blackboardEntries.filter((b) => b.id !== out.entry.id), out.entry].slice(-120),
+              agentActivity: nextActivity,
+            };
+          });
           recordVisibleExchange(out.entry.id, Boolean(out.deliveredLive), out.entry.timestamp);
           void get().persistToSqlite();
         }
@@ -17104,7 +17395,19 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     let deliveredLiveCount = 0;
     const deliveredLiveIds = new Set<string>();
     let queuedCount = 0;
-    if (isTauriRuntime() && startRoot) {
+    // Exclude paused lanes that will be immediately woken via `resumeSwarmLane` from the
+    // disk blackboard fan-out so they don't receive BOTH `[Peer Broadcast]` user prompt AND
+    // a duplicate Round-0 direct blackboard handoff.
+    const immediateWakeThreadIds = new Set<string>();
+    if (!sess.budgetExceeded) {
+      for (const lane of sess.lanes) {
+        if ((lane.status === "running" || lane.status === "paused") && !st.activeRunIdsByThread[lane.threadId]) {
+          immediateWakeThreadIds.add(lane.threadId);
+        }
+      }
+    }
+    const peerBusTargetIds = swarmLaneThreadIds.filter((tid) => !immediateWakeThreadIds.has(tid));
+    if (isTauriRuntime() && startRoot && peerBusTargetIds.length > 0) {
       try {
         await syncPeerDirectoryToBackend(st);
         if (workspaceLifecycleSeq !== startEpoch || get().workspaceRoot !== startRoot) return;
@@ -17113,7 +17416,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           fromThreadId: sess.coordinatorThreadId,
           fromLabel: "Operator Broadcast",
           targetThreadId: "*",
-          targetThreadIds: swarmLaneThreadIds,
+          targetThreadIds: peerBusTargetIds,
           topic: "handoff",
           title: `Swarm Broadcast · ${sess.title}`,
           content: clean,
@@ -17124,6 +17427,8 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           set((s) => ({
             blackboardEntries: [...s.blackboardEntries.filter((b) => b.id !== out.entry.id), out.entry].slice(-120),
           }));
+          // Refresh full workspace blackboard so entries 2..N of multi-lane idle fan-out stay synced.
+          void get().refreshBlackboard();
         }
         for (const tid of out?.deliveredLiveTargets ?? []) {
           deliveredLiveIds.add(tid);
@@ -17138,7 +17443,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           authorThreadId: sess.coordinatorThreadId,
         });
       }
-    } else {
+    } else if (!isTauriRuntime()) {
       await st.postBlackboardNote({
         topic: "handoff",
         title: `Swarm Broadcast · ${sess.title}`,

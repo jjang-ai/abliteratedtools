@@ -2731,13 +2731,18 @@ fn resolve_tool_approval(
     approved: bool,
     feedback: Option<String>,
     always_allow_tool: Option<bool>,
-) -> bool {
-    state.agent_runs.resolve_approval_with_options(
+) -> Vec<String> {
+    state.agent_runs.resolve_approval_with_options_ids(
         &approval_id,
         approved,
         feedback,
         always_allow_tool.unwrap_or(false),
     )
+}
+
+#[tauri::command]
+fn get_tool_call_output(state: State<'_, AppState>, tool_call_id: String) -> Option<String> {
+    state.agent_runs.get_tool_output(&tool_call_id)
 }
 
 #[tauri::command]
@@ -5068,6 +5073,7 @@ pub fn run() {
             cancel_agent_turn,
             cancel_thread_compaction,
             resolve_tool_approval,
+            get_tool_call_output,
             set_thread_live_policy,
             set_thread_live_orchestration,
             update_live_runtime_safety,

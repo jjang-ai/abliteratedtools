@@ -30,6 +30,8 @@ export interface ToolWaterfallEntry {
   checkpointId?: string;
   argsPreview?: string;
   outputPreview?: string;
+  outputTruncated?: boolean;
+  outputTotalChars?: number;
   /** Cumulative start percentage (0..96) within the assistant turn */
   offsetPct: number;
   /** Bar width percentage (2..100 - offsetPct) within the assistant turn */
@@ -304,6 +306,8 @@ export function buildToolExecutionWaterfall(
           checkpointId: tc.checkpointId,
           argsPreview: tc.argsPreview,
           outputPreview: tc.outputPreview,
+          outputTruncated: tc.outputTruncated,
+          outputTotalChars: tc.outputTotalChars,
           offsetPct,
           widthPct,
           globalWidthPct: 4,

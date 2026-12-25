@@ -45,7 +45,7 @@ import { WorkspaceTreeRail } from "@/features/workspaces/WorkspaceTreeRail";
 import { ipc } from "@/lib/ipc";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
 import { formatChordForDisplay, resolveChord } from "@/lib/keybindings";
-import { pathBasename, pathsEqualCrossPlatform, relativeToRoot } from "@/lib/pathUtils";
+import { joinPath, pathBasename, pathsEqualCrossPlatform, relativeToRoot } from "@/lib/pathUtils";
 import { extractUniqueOutputFileLinks } from "@/lib/terminalFileLinks";
 import { buildBgProcessContextChip } from "@/lib/contextChips";
 import {
@@ -99,6 +99,8 @@ export const PureHarnessWorkspace: React.FC = () => {
     mountedFolders,
     scopeRules,
     checkpoints,
+    gitSummary,
+    auditRadarBatches,
     bgProcesses,
     workspaceMemories,
     blackboardEntries,
@@ -114,6 +116,7 @@ export const PureHarnessWorkspace: React.FC = () => {
     requestScrollToToolCall,
     mergeIntoActiveThread,
     postBlackboardNote,
+    sendNoteToThread,
     deleteBlackboardEntry,
     clearBlackboard,
     openWorkspace,
@@ -185,6 +188,8 @@ export const PureHarnessWorkspace: React.FC = () => {
       mountedFolders: s.mountedFolders,
       scopeRules: s.scopeRules,
       checkpoints: s.checkpoints,
+      gitSummary: s.gitSummary,
+      auditRadarBatches: s.auditRadarBatches,
       bgProcesses: s.bgProcesses,
       workspaceMemories: s.workspaceMemories,
       blackboardEntries: s.blackboardEntries,
@@ -200,6 +205,7 @@ export const PureHarnessWorkspace: React.FC = () => {
       requestScrollToToolCall: s.requestScrollToToolCall,
       mergeIntoActiveThread: s.mergeIntoActiveThread,
       postBlackboardNote: s.postBlackboardNote,
+      sendNoteToThread: s.sendNoteToThread,
       deleteBlackboardEntry: s.deleteBlackboardEntry,
       clearBlackboard: s.clearBlackboard,
       openWorkspace: s.openWorkspace,
@@ -290,10 +296,13 @@ export const PureHarnessWorkspace: React.FC = () => {
   const [confirmClearBlackboard, setConfirmClearBlackboard] = useState(false);
   const [expandedBlackboardIds, setExpandedBlackboardIds] = useState<Record<string, boolean>>({});
   const [addingBbNote, setAddingBbNote] = useState(false);
+  const [bbTargetThreadId, setBbTargetThreadId] = useState<string>("*");
   const [bbTopicDraft, setBbTopicDraft] = useState("finding");
   const [bbTitleDraft, setBbTitleDraft] = useState("");
   const [bbContentDraft, setBbContentDraft] = useState("");
   const [postingBbNote, setPostingBbNote] = useState(false);
+  const [gitChangesOpen, setGitChangesOpen] = useState(true);
+  const [auditRadarOpen, setAuditRadarOpen] = useState(true);
   const [confirmDeleteSwarmId, setConfirmDeleteSwarmId] = useState<string | null>(null);
   const swarmDeleteBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [bgCmdDraft, setBgCmdDraft] = useState("");
@@ -656,8 +665,24 @@ export const PureHarnessWorkspace: React.FC = () => {
 
   const threadCheckpoints = useMemo(() => {
     if (!activeThread) return [];
-    return checkpoints.filter((c) => c.threadId === activeThread.id).slice(0, 40);
-  }, [checkpoints, activeThread]);
+    const familyIds = new Set<string>([activeThread.id]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const th of threads) {
+        if (th.parentThreadId && familyIds.has(th.parentThreadId) && !familyIds.has(th.id)) {
+          familyIds.add(th.id);
+          grew = true;
+        }
+      }
+    }
+    return checkpoints.filter((c) => familyIds.has(c.threadId)).slice(0, 60);
+  }, [checkpoints, activeThread, threads]);
+
+  const auditRadarTotalMatches = useMemo(
+    () => auditRadarBatches.reduce((sum, b) => sum + b.matches.length, 0),
+    [auditRadarBatches]
+  );
 
   const capturedScreenshots = useMemo(() => {
     if (!activeThread) return [];
@@ -1797,7 +1822,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     const outLinks = extractUniqueOutputFileLinks(
                                       tc.outputPreview,
                                       workspaceRoot,
-                                      { maxLinks: 4, canonicalWorkspaceRoot }
+                                      { maxLinks: 4, canonicalWorkspaceRoot, mountedFolders }
                                     );
                                     if (outLinks.length === 0) return null;
                                     return (
@@ -2612,6 +2637,200 @@ export const PureHarnessWorkspace: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                {/* 1a. Git Working Tree Changes (shown when repository has modified/untracked files) */}
+                {workspaceRoot && gitSummary && gitSummary.files.length > 0 && (
+                  <div
+                    style={{
+                      padding: "8px",
+                      borderRadius: 5,
+                      background: "var(--bg-void)",
+                      border: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="search-hit-row"
+                      aria-expanded={gitChangesOpen}
+                      onClick={() => setGitChangesOpen((v) => !v)}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        padding: 0,
+                        width: "100%",
+                      }}
+                    >
+                      <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        {gitChangesOpen ? (
+                          <ChevronDown size={10} aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={10} aria-hidden="true" />
+                        )}
+                        <span>
+                          Git Changes ({gitSummary.files.length})
+                          {gitSummary.branch ? ` · ${gitSummary.branch}` : ""}
+                        </span>
+                      </span>
+                    </button>
+                    {gitChangesOpen && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        {gitSummary.files.slice(0, 30).map((gf) => {
+                          const fullPath = joinPath(workspaceRoot, gf.path);
+                          const statusCode = gf.worktreeStatus || gf.indexStatus || gf.status;
+                          return (
+                            <div
+                              key={`${gf.path}:${gf.staged ? "s" : "u"}`}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 5,
+                                padding: "3px 6px",
+                                borderRadius: 4,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border-hairline)",
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="search-hit-row"
+                                onClick={() => void openWorkspaceFileRef(fullPath)}
+                                title={`Open ${gf.path}`}
+                                style={{
+                                  flex: 1,
+                                  minWidth: 0,
+                                  padding: "1px 2px",
+                                  fontSize: "var(--fs-xs)",
+                                  color: "var(--ink-primary)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  textAlign: "left",
+                                }}
+                              >
+                                <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 5 }}>
+                                  {statusCode}
+                                </span>
+                                {gf.path}
+                              </button>
+                              <button
+                                type="button"
+                                className="code-action-btn"
+                                onClick={() => {
+                                  void Promise.all([
+                                    ipc.getGitHeadFile(workspaceRoot, gf.path).catch(() => ""),
+                                    ipc.readFileText(fullPath).catch(() => ""),
+                                  ]).then(([orig, mod]) => {
+                                    if (!mountedRef.current) return;
+                                    openDiffTab(`Git Diff: ${pathBasename(gf.path)}`, fullPath, orig, mod);
+                                  });
+                                }}
+                              >
+                                Diff
+                              </button>
+                            </div>
+                          );
+                        })}
+                        {gitSummary.files.length > 30 && (
+                          <div className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
+                            +{gitSummary.files.length - 30} more changed files
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 1a-2. Audit Radar Hits (only visible when radar scan returned matches) */}
+                {auditRadarTotalMatches > 0 && (
+                  <div
+                    style={{
+                      padding: "8px",
+                      borderRadius: 5,
+                      background: "var(--bg-void)",
+                      border: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="search-hit-row"
+                      aria-expanded={auditRadarOpen}
+                      onClick={() => setAuditRadarOpen((v) => !v)}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        padding: 0,
+                        width: "100%",
+                      }}
+                    >
+                      <span className="eyebrow" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        {auditRadarOpen ? (
+                          <ChevronDown size={10} aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={10} aria-hidden="true" />
+                        )}
+                        <ShieldAlert size={11} aria-hidden="true" color="var(--sev-high)" />
+                        <span>Audit Radar ({auditRadarTotalMatches})</span>
+                      </span>
+                    </button>
+                    {auditRadarOpen && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        {auditRadarBatches
+                          .filter((b) => b.matches.length > 0)
+                          .flatMap((b) =>
+                            b.matches.slice(0, 6).map((m, idx) => ({
+                              key: `${b.categoryId}:${m.filePath}:${m.lineNumber}:${idx}`,
+                              categoryId: b.categoryId,
+                              match: m,
+                            }))
+                          )
+                          .slice(0, 24)
+                          .map(({ key, categoryId, match }) => {
+                            const rel = match.relativePath || relativeToRoot(workspaceRoot, match.filePath);
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                className="search-hit-row"
+                                onClick={() => void openWorkspaceFileRef(match.filePath, match.lineNumber)}
+                                title={`${categoryId} — ${rel}:${match.lineNumber}`}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 6,
+                                  padding: "3px 6px",
+                                  borderRadius: 4,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-hairline)",
+                                  fontSize: "var(--fs-2xs)",
+                                  color: "var(--ink-primary)",
+                                  textAlign: "left",
+                                }}
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
+                                  {rel}:{match.lineNumber}
+                                </span>
+                                <span className="mono" style={{ color: "var(--ink-muted)", flexShrink: 0 }}>
+                                  {categoryId}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* 1b. Mounted External Folders */}
                 {workspaceRoot && (
@@ -3766,6 +3985,22 @@ export const PureHarnessWorkspace: React.FC = () => {
                       }}
                     >
                       <div style={{ display: "flex", gap: 4 }}>
+                        <select
+                          aria-label="Target stream"
+                          className="field-input"
+                          value={bbTargetThreadId}
+                          onChange={(e) => setBbTargetThreadId(e.target.value)}
+                          style={{ width: "42%", fontSize: "var(--fs-2xs)", padding: "2px 4px" }}
+                        >
+                          <option value="*">All streams</option>
+                          {threads
+                            .filter((th) => th.id !== activeThreadId)
+                            .map((th) => (
+                              <option key={th.id} value={th.id}>
+                                {th.title}
+                              </option>
+                            ))}
+                        </select>
                         <input
                           type="text"
                           className="field-input mono"
@@ -3773,7 +4008,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                           placeholder="topic"
                           value={bbTopicDraft}
                           onChange={(e) => setBbTopicDraft(e.target.value)}
-                          style={{ width: "36%", fontSize: "var(--fs-2xs)" }}
+                          style={{ width: "26%", fontSize: "var(--fs-2xs)" }}
                         />
                         <input
                           type="text"
@@ -3790,7 +4025,11 @@ export const PureHarnessWorkspace: React.FC = () => {
                         className="field-input"
                         rows={2}
                         aria-label="Blackboard note content"
-                        placeholder="Share finding, endpoint, or constraint with all running lanes…"
+                        placeholder={
+                          bbTargetThreadId === "*"
+                            ? "Share finding, endpoint, or constraint with all running lanes…"
+                            : "Send a targeted handoff note directly to the selected stream…"
+                        }
                         value={bbContentDraft}
                         onChange={(e) => setBbContentDraft(e.target.value)}
                         style={{ resize: "vertical", padding: "4px 6px", fontSize: "var(--fs-2xs)" }}
@@ -3801,6 +4040,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                           className="code-action-btn"
                           onClick={() => {
                             setAddingBbNote(false);
+                            setBbTargetThreadId("*");
                             restoreHarnessFocus(() => addBbNoteBtnRef.current);
                           }}
                         >
@@ -3813,28 +4053,46 @@ export const PureHarnessWorkspace: React.FC = () => {
                           onClick={async () => {
                             if (postingBbNote) return;
                             const postedTitle = bbTitleDraft.trim();
+                            const postedContent = bbContentDraft.trim();
+                            const postedTopic = bbTopicDraft.trim() || "note";
                             setPostingBbNote(true);
                             try {
-                              const created = await postBlackboardNote({
-                                topic: bbTopicDraft.trim() || "note",
-                                title: postedTitle,
-                                content: bbContentDraft.trim(),
-                                authorLabel: "Operator",
-                                authorThreadId: "operator",
-                                deliverLive: true,
-                              });
-                              if (!mountedRef.current || !created) return;
-                              setBbTitleDraft("");
-                              setBbContentDraft("");
-                              setAddingBbNote(false);
-                              announce(`Posted blackboard note ${postedTitle}`);
-                              restoreHarnessFocus(() => addBbNoteBtnRef.current);
+                              if (bbTargetThreadId !== "*" && threads.some((th) => th.id === bbTargetThreadId)) {
+                                await sendNoteToThread(bbTargetThreadId, postedTitle, postedContent, postedTopic);
+                                if (!mountedRef.current) return;
+                                setBbTitleDraft("");
+                                setBbContentDraft("");
+                                setBbTargetThreadId("*");
+                                setAddingBbNote(false);
+                                announce(`Sent handoff note ${postedTitle}`);
+                                restoreHarnessFocus(() => addBbNoteBtnRef.current);
+                              } else {
+                                const created = await postBlackboardNote({
+                                  topic: postedTopic,
+                                  title: postedTitle,
+                                  content: postedContent,
+                                  authorLabel: "Operator",
+                                  authorThreadId: "operator",
+                                  deliverLive: true,
+                                });
+                                if (!mountedRef.current || !created) return;
+                                setBbTitleDraft("");
+                                setBbContentDraft("");
+                                setBbTargetThreadId("*");
+                                setAddingBbNote(false);
+                                announce(`Posted blackboard note ${postedTitle}`);
+                                restoreHarnessFocus(() => addBbNoteBtnRef.current);
+                              }
                             } finally {
                               if (mountedRef.current) setPostingBbNote(false);
                             }
                           }}
                         >
-                          {postingBbNote ? "Posting…" : "Post note"}
+                          {postingBbNote
+                            ? "Sending…"
+                            : bbTargetThreadId === "*"
+                              ? "Post note"
+                              : "Send note"}
                         </button>
                       </div>
                     </div>
