@@ -226,11 +226,15 @@ fn is_app_install_or_bundle_dir(norm: &std::path::Path, exe_dir: Option<&std::pa
         }
     }
     let lowered = norm.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
-    if lowered.contains(".app/contents") {
-        return true;
+    #[cfg(not(windows))]
+    {
+        lowered.contains(".app/contents")
     }
     #[cfg(windows)]
     {
+        if lowered.contains(".app/contents") {
+            return true;
+        }
         for var in ["SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
             if let Ok(sys_dir) = std::env::var(var) {
                 let sys_norm = abliterated_platform::normalize_path_for_compare(
@@ -244,12 +248,10 @@ fn is_app_install_or_bundle_dir(norm: &std::path::Path, exe_dir: Option<&std::pa
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let programs = std::path::Path::new(&local_app_data).join("Programs");
             let prog_norm = abliterated_platform::normalize_path_for_compare(&programs);
-            if abliterated_platform::path_starts_with_platform(norm, &prog_norm) {
-                return true;
-            }
+            return abliterated_platform::path_starts_with_platform(norm, &prog_norm);
         }
+        false
     }
-    false
 }
 
 fn default_scratch_workspace(home_dir: &str) -> String {
