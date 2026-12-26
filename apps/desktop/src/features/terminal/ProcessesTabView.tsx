@@ -150,14 +150,19 @@ export const ProcessesTabView: React.FC = () => {
       return;
     }
     let cancelled = false;
-    ipc
-      .listBgProcesses(workspaceRoot || undefined, true)
-      .then((list) => {
-        if (!cancelled) setGlobalBgList(list);
-      })
-      .catch(() => {});
+    const fetchAll = () => {
+      ipc
+        .listBgProcesses(workspaceRoot || undefined, true)
+        .then((list) => {
+          if (!cancelled) setGlobalBgList(list);
+        })
+        .catch(() => {});
+    };
+    fetchAll();
+    const timer = setInterval(fetchAll, 2000);
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
   }, [allWorkspaces, workspaceRoot, bgProcesses, bgLogRefreshNonce]);
 
@@ -395,13 +400,13 @@ export const ProcessesTabView: React.FC = () => {
       id: "prune",
       label: "Prune All Exited Processes",
       icon: <Trash2 size={12} />,
-      disabled: !bgProcesses.some((p) => p.status === "exited"),
+      disabled: !displayedProcesses.some((p) => p.status === "exited"),
       onSelect: () => void pruneExitedBgProcesses(),
     },
   ];
 
-  const runningCount = bgProcesses.filter((p) => p.status === "running").length;
-  const exitedCount = bgProcesses.length - runningCount;
+  const runningCount = displayedProcesses.filter((p) => p.status === "running").length;
+  const exitedCount = displayedProcesses.length - runningCount;
 
   return (
     <div

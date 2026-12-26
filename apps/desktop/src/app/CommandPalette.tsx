@@ -8,7 +8,7 @@ import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { PROVIDER_PRESETS } from "@abliterated/contracts";
 import { ipc, type GlobalSearchHit, type WorkspaceSymbol } from "@/lib/ipc";
 import { dispatchWorkbenchMenuAction } from "@/lib/menuActions";
-import { joinPath, pathsEqualCrossPlatform, relativeToRoot } from "@/lib/pathUtils";
+import { joinPath, pathsEqualCrossPlatform, relativeToRoot, resolvePathWithinRoot } from "@/lib/pathUtils";
 import { isMacPlatform } from "@/lib/platform";
 import { parseAbliteratedIgnore } from "@/lib/policyAndReports";
 import { useI18n } from "@/hooks/useI18n";
@@ -1211,6 +1211,17 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
             pushToast("info", "Open an editor file to format its buffer");
             return;
           }
+          if (
+            activeEditorTab.filePath &&
+            useWorkbenchStore
+              .getState()
+              .mountedFolders.some(
+                (m) => !m.writable && Boolean(resolvePathWithinRoot(m.path, activeEditorTab.filePath!))
+              )
+          ) {
+            pushToast("warning", `${activeEditorTab.title} is inside a Read-Only mounted folder — switch the mount to RW to edit`);
+            return;
+          }
           const res = formatEditorBuffer(
             activeEditorTab.content ?? "",
             activeEditorTab.language ?? "plaintext",
@@ -2133,14 +2144,23 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: "Git: Fetch Remotes (--prune)",
         detail: "Source Control",
         run: () => {
-          if (!workspaceRoot) return;
+          if (!workspaceRoot) {
+            pushToast("info", "Open a workspace folder first to fetch Git remotes");
+            return;
+          }
+          const targetRoot = workspaceRoot;
           void ipc
-            .gitFetchRemotes(workspaceRoot)
+            .gitFetchRemotes(targetRoot)
             .then(() => {
+              if (useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
               void useWorkbenchStore.getState().refreshGitSummary();
               pushToast("success", "Fetched Git remotes");
             })
-            .catch((e) => pushToast("error", `Git fetch failed: ${String(e)}`));
+            .catch((e) => {
+              if (useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                pushToast("error", `Git fetch failed: ${String(e)}`);
+              }
+            });
         },
       },
       {
@@ -2149,15 +2169,24 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: "Git: Pull Remote Changes (--ff-only)",
         detail: "Source Control",
         run: () => {
-          if (!workspaceRoot) return;
+          if (!workspaceRoot) {
+            pushToast("info", "Open a workspace folder first to pull Git changes");
+            return;
+          }
+          const targetRoot = workspaceRoot;
           void ipc
-            .gitPullChanges(workspaceRoot)
+            .gitPullChanges(targetRoot)
             .then(() => {
+              if (useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
               void useWorkbenchStore.getState().refreshGitSummary();
               useWorkbenchStore.getState().bumpExplorerRefresh();
               pushToast("success", "Pulled latest changes");
             })
-            .catch((e) => pushToast("error", `Git pull failed: ${String(e)}`));
+            .catch((e) => {
+              if (useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                pushToast("error", `Git pull failed: ${String(e)}`);
+              }
+            });
         },
       },
       {
@@ -2166,14 +2195,23 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: "Git: Push Current Branch to Remote",
         detail: "Source Control",
         run: () => {
-          if (!workspaceRoot) return;
+          if (!workspaceRoot) {
+            pushToast("info", "Open a workspace folder first to push Git commits");
+            return;
+          }
+          const targetRoot = workspaceRoot;
           void ipc
-            .gitPushChanges(workspaceRoot, false)
+            .gitPushChanges(targetRoot, false)
             .then(() => {
+              if (useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
               void useWorkbenchStore.getState().refreshGitSummary();
               pushToast("success", "Pushed branch to remote");
             })
-            .catch((e) => pushToast("error", `Git push failed: ${String(e)}`));
+            .catch((e) => {
+              if (useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                pushToast("error", `Git push failed: ${String(e)}`);
+              }
+            });
         },
       },
       {
@@ -2182,14 +2220,23 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         label: "Git: Initialize Repository in Active Workspace",
         detail: "Source Control",
         run: () => {
-          if (!workspaceRoot) return;
+          if (!workspaceRoot) {
+            pushToast("info", "Open a workspace folder first to initialize a Git repository");
+            return;
+          }
+          const targetRoot = workspaceRoot;
           void ipc
-            .gitInitRepo(workspaceRoot)
+            .gitInitRepo(targetRoot)
             .then(() => {
+              if (useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
               void useWorkbenchStore.getState().refreshGitSummary();
               pushToast("success", "Initialized Git repository");
             })
-            .catch((e) => pushToast("error", `Git init failed: ${String(e)}`));
+            .catch((e) => {
+              if (useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                pushToast("error", `Git init failed: ${String(e)}`);
+              }
+            });
         },
       },
       {
@@ -2669,8 +2716,15 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
         detail: "Swarm Halt",
         restoreFocus: true,
         run: () => {
-          useWorkbenchStore.getState().stopAllActiveSwarms();
-          pushToast("info", "Stopped all running Swarm sessions");
+          const st = useWorkbenchStore.getState();
+          const hasLive = st.swarmSessions.some(
+            (sw) => sw.status === "running" || sw.status === "planning" || sw.status === "synthesizing"
+          );
+          if (!hasLive) {
+            pushToast("info", "No running Swarm sessions to stop");
+            return;
+          }
+          st.stopAllActiveSwarms();
         },
       },
       {
@@ -3001,6 +3055,8 @@ const CommandPaletteBody: React.FC<{ onFocusRestoreDone: () => void }> = ({
     settings.editorInsertSpaces,
     settings.sandboxMode,
     settings.keybindingOverrides,
+    settings.uiLanguage,
+    t,
     activeThreadProvider,
     remoteModelsByProvider,
     syncProviderModels,

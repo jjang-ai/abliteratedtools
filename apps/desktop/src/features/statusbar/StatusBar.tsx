@@ -436,6 +436,28 @@ export const StatusBar: React.FC = () => {
     setStatusCtx({ x: e.clientX, y: e.clientY, items });
   };
 
+  const [containerRuntimeReady, setContainerRuntimeReady] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (settings.sandboxMode !== "container") {
+      setContainerRuntimeReady(null);
+      return;
+    }
+    let cancelled = false;
+    void ipc
+      .getSandboxBrowserStatus(workspaceRoot || undefined)
+      .then((st) => {
+        if (!cancelled) {
+          setContainerRuntimeReady(Boolean(st?.dockerRunning || st?.podmanRunning));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setContainerRuntimeReady(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.sandboxMode, workspaceRoot]);
+
   return (
     <footer
       className="statusbar"
@@ -517,20 +539,30 @@ export const StatusBar: React.FC = () => {
           );
         })()}
 
-        {settings.sandboxMode !== "none" && (
-          <button
-            type="button"
-            className="status-item"
-            onClick={() => openSettingsAtSection("safety")}
-            aria-label={`Sandbox runtime enabled (${settings.sandboxMode === "container" ? "Container" : "macOS"}). Click to configure`}
-            title={`Sandbox runtime: ${settings.sandboxMode === "container" ? "Container" : "macOS"} — click to configure`}
-            style={{ color: "var(--sev-ok)" }}
-          >
-            <span>
-              {settings.sandboxMode === "container" ? "Sandbox: Container" : "Sandbox: macOS"}
-            </span>
-          </button>
-        )}
+        {settings.sandboxMode !== "none" && (() => {
+          const isContainer = settings.sandboxMode === "container";
+          const containerUnavailable = isContainer && containerRuntimeReady === false;
+          const pillLabel = containerUnavailable
+            ? "Sandbox: Container unavailable"
+            : isContainer
+              ? "Sandbox: Container"
+              : "Sandbox: macOS";
+          const pillTip = containerUnavailable
+            ? "Container sandbox selected, but neither Docker nor Podman daemon is running. Click to configure."
+            : `Sandbox runtime: ${isContainer ? "Container" : "macOS"} — click to configure`;
+          return (
+            <button
+              type="button"
+              className="status-item"
+              onClick={() => openSettingsAtSection("safety")}
+              aria-label={pillTip}
+              title={pillTip}
+              style={{ color: containerUnavailable ? "var(--sev-medium)" : "var(--sev-ok)" }}
+            >
+              <span>{pillLabel}</span>
+            </button>
+          );
+        })()}
 
         {(critCount > 0 || highCount > 0) && (
           <button
@@ -538,11 +570,7 @@ export const StatusBar: React.FC = () => {
             className="status-item"
             onClick={() => {
               if (shellMode === "harness") {
-                if (activeFindingsSevereCount > 0) {
-                  focusHarnessInspectorTab("swarm");
-                } else {
-                  focusHarnessInspectorTab("changes");
-                }
+                focusHarnessInspectorTab("changes");
               } else {
                 setBottomOpen(true);
                 setActiveBottomTab("problems");
@@ -892,7 +920,7 @@ export const StatusBar: React.FC = () => {
             position: "fixed",
             right: 10,
             bottom: "calc(22px * var(--ui-zoom, 1) + 8px)",
-            zIndex: 500,
+            zIndex: 900,
             width: "min(calc(320px * var(--ui-zoom, 1)), calc(100vw - 20px))",
             maxHeight: "calc(100vh - (22px * var(--ui-zoom, 1) + 24px))",
             overflowY: "auto",
@@ -1056,7 +1084,7 @@ export const StatusBar: React.FC = () => {
             position: "fixed",
             right: 10,
             bottom: "calc(22px * var(--ui-zoom, 1) + 8px)",
-            zIndex: 500,
+            zIndex: 900,
             width: "min(calc(324px * var(--ui-zoom, 1)), calc(100vw - 20px))",
             maxHeight: "calc(100vh - (22px * var(--ui-zoom, 1) + 24px))",
             overflowY: "auto",

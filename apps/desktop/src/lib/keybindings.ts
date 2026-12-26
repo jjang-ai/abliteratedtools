@@ -303,7 +303,8 @@ export function chordFromKeyboardEvent(e: KeyboardEvent): string | null {
   else if (e.code.startsWith("Digit") && e.code.length === 6) keyName = e.code.slice(5);
   else if (e.code.startsWith("Numpad") && e.code.length === 7 && /^[0-9]$/.test(e.code.slice(6))) {
     keyName = e.code.slice(6);
-  } else if (e.code.startsWith("Key") && e.code.length === 4) keyName = e.code.slice(3);
+  } else if (/^[a-z]$/i.test(keyName)) keyName = keyName.toUpperCase();
+  else if (e.code.startsWith("Key") && e.code.length === 4) keyName = e.code.slice(3);
   else if (/^F([1-9]|1[0-2])$/.test(e.code)) keyName = e.code;
   else if (keyName.length === 1) keyName = keyName.toUpperCase();
 

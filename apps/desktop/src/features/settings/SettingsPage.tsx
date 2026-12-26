@@ -541,6 +541,7 @@ export const SettingsPage: React.FC = () => {
   const [matrixCancelling, setMatrixCancelling] = useState(false);
   const [matrixSort, setMatrixSort] = useState<"recent" | "ttft" | "tps">("recent");
   const matrixAbortRef = useRef(false);
+  const singleProbeSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const focusRafRef = useRef<number | null>(null);
   const scrollJumpRafRef = useRef<number | null>(null);
@@ -577,6 +578,9 @@ export const SettingsPage: React.FC = () => {
   const [ignoreDraft, setIgnoreDraft] = useState("");
   const [ignoreSaved, setIgnoreSaved] = useState("");
   const [ignoreSaving, setIgnoreSaving] = useState(false);
+  const ignoreLoadedRootRef = useRef<string | null>(null);
+  const ignoreDirtyRef = useRef(false);
+  ignoreDirtyRef.current = ignoreDraft !== ignoreSaved;
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "unsupported"
   );
@@ -1502,24 +1506,30 @@ export const SettingsPage: React.FC = () => {
           if (!cancelled) setMcpCachedTools(cached);
         })
         .catch(() => {});
-      if (workspaceRoot) {
-        ipc
-          .readFileText(joinPath(workspaceRoot, ".abliteratedignore"))
-          .then((txt) => {
-            if (!cancelled) {
-              setIgnoreDraft(txt);
-              setIgnoreSaved(txt);
-            }
-          })
-          .catch(() => {
-            if (!cancelled) {
-              setIgnoreDraft("");
-              setIgnoreSaved("");
-            }
-          });
-      } else {
-        setIgnoreDraft("");
-        setIgnoreSaved("");
+      const ignoreWorkspaceChanged = ignoreLoadedRootRef.current !== workspaceRoot;
+      if (ignoreWorkspaceChanged || !ignoreDirtyRef.current) {
+        if (workspaceRoot) {
+          ipc
+            .readFileText(joinPath(workspaceRoot, ".abliteratedignore"))
+            .then((txt) => {
+              if (!cancelled) {
+                ignoreLoadedRootRef.current = workspaceRoot;
+                setIgnoreDraft(txt);
+                setIgnoreSaved(txt);
+              }
+            })
+            .catch(() => {
+              if (!cancelled) {
+                ignoreLoadedRootRef.current = workspaceRoot;
+                setIgnoreDraft("");
+                setIgnoreSaved("");
+              }
+            });
+        } else {
+          ignoreLoadedRootRef.current = workspaceRoot;
+          setIgnoreDraft("");
+          setIgnoreSaved("");
+        }
       }
       // Preserve unsaved .abliteratedrules drafts across internal Settings section switches;
       // only reload from disk when the workspace changes or no local edits exist!
@@ -1583,6 +1593,7 @@ export const SettingsPage: React.FC = () => {
     setMcpConnecting(true);
     try {
       const envEntries: Record<string, string> = {};
+      let malformedEnvLines = 0;
       for (const rawLine of mcpEnvDraft.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith("#")) continue;
@@ -1591,19 +1602,30 @@ export const SettingsPage: React.FC = () => {
           const k = line.slice(0, eq).trim();
           const v = line.slice(eq + 1).trim();
           if (k) envEntries[k] = v;
+          else malformedEnvLines += 1;
+        } else {
+          malformedEnvLines += 1;
         }
       }
-      const startupSecs = Number.parseInt(mcpStartupTimeoutDraft.trim(), 10);
-      const callSecs = Number.parseInt(mcpCallTimeoutDraft.trim(), 10);
+      if (malformedEnvLines > 0) {
+        pushToast(
+          "warning",
+          `Skipped ${malformedEnvLines} malformed MCP env line${malformedEnvLines === 1 ? "" : "s"} (expected KEY=VALUE)`
+        );
+      }
+      const startupSecsRaw = Number.parseInt(mcpStartupTimeoutDraft.trim(), 10);
+      const callSecsRaw = Number.parseInt(mcpCallTimeoutDraft.trim(), 10);
+      const existingMcp = editingMcpId ? mcpServers.find((s) => s.id === editingMcpId) : undefined;
+      const keepEnabled = existingMcp ? existingMcp.enabled : true;
       const cfg: McpServerConfig = {
         id: editingMcpId || cleanName.toLowerCase().replace(/[^a-z0-9_-]/g, "-"),
         name: cleanName,
         command: mcpCmd.trim(),
         args: parseShellArgsQuoteAware(mcpArgs),
         env: Object.keys(envEntries).length > 0 ? envEntries : undefined,
-        startupTimeoutSecs: Number.isFinite(startupSecs) && startupSecs >= 1 ? startupSecs : undefined,
-        callTimeoutSecs: Number.isFinite(callSecs) && callSecs >= 1 ? callSecs : undefined,
-        enabled: true,
+        startupTimeoutSecs: Number.isFinite(startupSecsRaw) ? Math.max(5, Math.min(120, startupSecsRaw)) : undefined,
+        callTimeoutSecs: Number.isFinite(callSecsRaw) ? Math.max(5, Math.min(300, callSecsRaw)) : undefined,
+        enabled: keepEnabled,
       };
       const res = await ipc.discoverMcpServer(cfg, workspaceRoot || null);
       if (!mountedRef.current) return;
@@ -1624,7 +1646,7 @@ export const SettingsPage: React.FC = () => {
           if (mountedRef.current) setMcpCachedTools(cached);
         })
         .catch(() => {});
-      if (res.ok && useWorkbenchStore.getState().workspaceRoot === startRoot) {
+      if (res.ok && keepEnabled && useWorkbenchStore.getState().workspaceRoot === startRoot) {
         const curThread = useWorkbenchStore.getState().threads.find(
           (t) => t.id === useWorkbenchStore.getState().activeThreadId
         );
@@ -1761,20 +1783,31 @@ export const SettingsPage: React.FC = () => {
         ["editor.background", "--bg-canvas"],
         ["sideBar.background", "--bg-surface"],
         ["activityBar.background", "--bg-void"],
+        ["titleBar.activeBackground", "--chrome-bar-bg"],
+        ["editorWidget.background", "--bg-elevated"],
+        ["list.hoverBackground", "--bg-hover"],
         ["editor.foreground", "--ink-primary"],
+        ["descriptionForeground", "--ink-secondary"],
         ["focusBorder", "--accent-gold"],
       ];
       let applied = 0;
       const appliedOverrides: Record<string, string> = {};
+      let baseBgLuminance: number | null = null;
       for (const [k, cssVar] of mappings) {
         const val = colors[k];
         if (typeof val === "string") {
           const parsedColor = parseCssColor(val);
           if (parsedColor) {
             const formatted = formatCssColor(parsedColor);
-            root.style.setProperty(cssVar, formatted);
             appliedOverrides[cssVar] = formatted;
             applied += 1;
+            if (baseBgLuminance === null && (k === "editor.background" || k === "sideBar.background")) {
+              const lin = (c: number) => {
+                const s = c / 255;
+                return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+              };
+              baseBgLuminance = 0.2126 * lin(parsedColor.r) + 0.7152 * lin(parsedColor.g) + 0.0722 * lin(parsedColor.b);
+            }
           }
         }
       }
@@ -1782,9 +1815,19 @@ export const SettingsPage: React.FC = () => {
         pushToast("error", "No valid hex/rgb theme colors found in 'colors' object");
         return;
       }
+      const targetBaseTheme: ThemeId | undefined =
+        baseBgLuminance !== null
+          ? baseBgLuminance > 0.42
+            ? "carbon-polar"
+            : "carbon-obsidian"
+          : undefined;
+      for (const [cssVar, formatted] of Object.entries(appliedOverrides)) {
+        root.style.setProperty(cssVar, formatted);
+      }
       const themeName =
         typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 64) : "Custom JSON";
       updateSettings({
+        ...(targetBaseTheme ? { themeId: targetBaseTheme } : {}),
         customThemeName: themeName,
         customThemeOverrides: appliedOverrides,
       });
@@ -1877,12 +1920,15 @@ export const SettingsPage: React.FC = () => {
     const wire = preferred?.recommendedWireFormat ?? preset?.wireFormat ?? "openai-chat";
     const supported = preset?.supportedWireFormats;
     const safeWire = supported && !supported.includes(wire) ? supported[0] : wire;
-    updateActiveAgentConfig({
-      provider: providerId,
-      wireFormat: safeWire,
-      modelId: preferred?.id ?? "",
-      customModelOverride: "",
-    });
+    updateActiveAgentConfig(
+      {
+        provider: providerId,
+        wireFormat: safeWire,
+        modelId: preferred?.id ?? "",
+        customModelOverride: "",
+      },
+      { syncDefault: false }
+    );
     setLabProvider(providerId);
     if (preferred?.id) setLabModel(preferred.id);
     setLabWireFormat(safeWire);
@@ -2095,13 +2141,17 @@ export const SettingsPage: React.FC = () => {
       return;
     }
     const preset = PROVIDER_PRESETS.find((p) => p.id === labProvider);
+    const probeSeq = ++singleProbeSeqRef.current;
+    matrixAbortRef.current = false;
+    setMatrixCancelling(false);
     setLabRunning(true);
+    setMatrixProgress(`Running live probe (${labModel.trim() || labProvider})…`);
     try {
       let modelToRun = labModel.trim();
       let catalogForProvider = remoteModelsByProvider[labProvider] ?? [];
       if (!modelToRun) {
         const synced = await syncProviderModels(labProvider);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || singleProbeSeqRef.current !== probeSeq || matrixAbortRef.current) return;
         catalogForProvider = synced;
         const pref = synced.find((m) => m.ready);
         if (!pref) {
@@ -2127,15 +2177,17 @@ export const SettingsPage: React.FC = () => {
         reasoningEffortOptions: selectedLabDesc?.reasoningEffortOptions ?? [],
         reasoningEffortAliases: selectedLabDesc?.reasoningEffortAliases ?? {},
       });
-      if (mountedRef.current) {
+      if (mountedRef.current && singleProbeSeqRef.current === probeSeq && !matrixAbortRef.current) {
         setLabResults((prev) => [res, ...prev.slice(0, 29)]);
       }
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && singleProbeSeqRef.current === probeSeq && !matrixAbortRef.current) {
         pushToast("error", `Diagnostic probe failed: ${String(e)}`);
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && singleProbeSeqRef.current === probeSeq) {
+        setMatrixProgress(null);
+        setMatrixCancelling(false);
         setLabRunning(false);
         restoreFocusSafe(
           () => labRunBtnRef.current,
@@ -2563,37 +2615,59 @@ export const SettingsPage: React.FC = () => {
             }}
           >
             <div className="eyebrow" role="status" aria-live="polite" style={{ padding: "0 4px" }}>
-              {catalogSearch.matches.length > visibleMatches.length
-                ? `Matches (showing ${visibleMatches.length} of ${catalogSearch.matches.length})`
-                : `Matches (${catalogSearch.matches.length})`}
+              {visibleMatches.length > 0
+                ? catalogSearch.matches.length > visibleMatches.length
+                  ? `Matches (showing ${visibleMatches.length} of ${catalogSearch.matches.length})`
+                  : `Matches (${catalogSearch.matches.length})`
+                : visibleSections.length > 0
+                  ? `Matching Sections (${visibleSections.length})`
+                  : "Matches (0)"}
             </div>
             {visibleMatches.length === 0 ? (
-              <div
-                className="mono"
-                role="status"
-                aria-live="polite"
-                style={{
-                  fontSize: "var(--fs-2xs)",
-                  color: "var(--ink-muted)",
-                  padding: "4px 6px",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 6,
-                }}
-              >
-                <span>No matching settings</span>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => {
-                    setFilter("");
-                    restoreFocusSafe(() => searchInputRef.current);
+              visibleSections.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  {visibleSections.map((sec) => (
+                    <button
+                      key={`loc-hit-${sec.id}`}
+                      type="button"
+                      className="settings-nav-btn"
+                      onClick={() => {
+                        setSection(sec.id);
+                        setFilter("");
+                      }}
+                    >
+                      <span>{t(sec.labelKey)}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  className="mono"
+                  role="status"
+                  aria-live="polite"
+                  style={{
+                    fontSize: "var(--fs-2xs)",
+                    color: "var(--ink-muted)",
+                    padding: "4px 6px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
                   }}
                 >
-                  Clear
-                </button>
-              </div>
+                  <span>No matching settings</span>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => {
+                      setFilter("");
+                      restoreFocusSafe(() => searchInputRef.current);
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
+              )
             ) : (
               <div
                 id="settings-search-listbox"
@@ -3010,6 +3084,8 @@ export const SettingsPage: React.FC = () => {
               >
                 {(() => {
                   const isDefaultStudio =
+                    settings.themeId === "carbon-obsidian" &&
+                    !settings.customThemeOverrides &&
                     settings.accentIntensity === "standard" &&
                     settings.uiFontSize === 12 &&
                     settings.uiZoom === 100 &&
@@ -4039,11 +4115,14 @@ export const SettingsPage: React.FC = () => {
                               className="pill-btn"
                               aria-label={`Use ${m.id} from ${preset.name}`}
                               onClick={() => {
-                                updateActiveAgentConfig({
-                                  provider: preset.id,
-                                  modelId: m.id,
-                                  customModelOverride: "",
-                                });
+                                updateActiveAgentConfig(
+                                  {
+                                    provider: preset.id,
+                                    modelId: m.id,
+                                    customModelOverride: "",
+                                  },
+                                  { syncDefault: false }
+                                );
                                 setLabProvider(preset.id);
                                 setLabModel(m.id);
                                 if (m.recommendedWireFormat) setLabWireFormat(m.recommendedWireFormat);
@@ -4222,13 +4301,16 @@ export const SettingsPage: React.FC = () => {
                       aria-label={`${p.name} API Key`}
                     />
                     <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", flexShrink: 0 }}>
-                      {((isKeylessProvider || (p.id in baseUrlDrafts && baseUrlDrafts[p.id] !== (providerBaseUrls[p.id] ?? p.baseUrl))) &&
+                      {((isKeylessProvider ||
+                        (p.id in baseUrlDrafts && baseUrlDrafts[p.id] !== (providerBaseUrls[p.id] ?? p.baseUrl)) ||
+                        Boolean(providerBaseUrls[p.id] && providerBaseUrls[p.id] !== p.baseUrl)) &&
                         !(keyDrafts[p.id] ?? "").trim()) ? (
                         <button
                           type="button"
                           className="pill-btn gold-outline"
                           disabled={syncingCatalog === p.id || !!syncingProviders[p.id]}
                           title={`Save ${p.name} Base URL and discover live models`}
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => void handleSaveUrlAndTest(p.id)}
                         >
                           <RefreshCw
@@ -4345,16 +4427,15 @@ export const SettingsPage: React.FC = () => {
                           value={
                             activeThreadConfig?.provider === "custom"
                               ? activeThreadConfig.wireFormat
-                              : "openai-chat"
+                              : (settings.customWireFormat ?? "openai-chat")
                           }
                           onChange={(v) => {
                             const wf = v as WireFormat;
+                            updateSettings({ customWireFormat: wf });
                             if (activeThreadConfig?.provider === "custom") {
-                              updateActiveAgentConfig({ wireFormat: wf });
-                            } else {
-                              activateProviderOnThread("custom");
-                              updateActiveAgentConfig({ wireFormat: wf });
+                              updateActiveAgentConfig({ wireFormat: wf }, { syncDefault: false });
                             }
+                            pushToast("info", `Saved Custom endpoint wire format (${wf})`);
                           }}
                           options={[
                             { value: "openai-chat", label: "OpenAI Chat Completions" },
@@ -4412,10 +4493,22 @@ export const SettingsPage: React.FC = () => {
                         <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
                           {(customHeaderSummaries[p.id]?.length ?? 0) > 0 &&
                             (confirmClearHeadersProvider === p.id ? (
-                              <>
+                              <span
+                                role="alertdialog"
+                                aria-label={`Confirm clear all custom headers for ${p.name}`}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setConfirmClearHeadersProvider(null);
+                                  }
+                                }}
+                                style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}
+                              >
                                 <button
                                   type="button"
                                   className="pill-btn"
+                                  autoFocus
                                   onClick={() => setConfirmClearHeadersProvider(null)}
                                 >
                                   Keep
@@ -4428,7 +4521,7 @@ export const SettingsPage: React.FC = () => {
                                 >
                                   Confirm Clear All
                                 </button>
-                              </>
+                              </span>
                             ) : (
                               <button
                                 type="button"
@@ -5210,7 +5303,7 @@ export const SettingsPage: React.FC = () => {
                     className="pill-btn"
                     onClick={() => {
                       const p = joinPath(workspaceRoot, ".abliteratedignore");
-                      openFileTab(p, ignoreDraft);
+                      openFileTab(p, ignoreSaved);
                     }}
                   >
                     Open in Editor
@@ -5596,7 +5689,7 @@ export const SettingsPage: React.FC = () => {
                   />
                 </label>
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: 7 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(150px, 100%), 1fr))", gap: 7 }}>
                 <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
                   <span className="eyebrow">Environment Variables (KEY=VALUE)</span>
                   <textarea
@@ -5609,25 +5702,25 @@ export const SettingsPage: React.FC = () => {
                   />
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                  <span className="eyebrow">Startup Timeout (s)</span>
+                  <span className="eyebrow">Startup Timeout (5–120s)</span>
                   <input
                     type="number"
-                    min={1}
-                    max={300}
+                    min={5}
+                    max={120}
                     className="field-input"
-                    placeholder="15"
+                    placeholder="20"
                     value={mcpStartupTimeoutDraft}
                     onChange={(e) => setMcpStartupTimeoutDraft(e.target.value)}
                   />
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                  <span className="eyebrow">Call Timeout (s)</span>
+                  <span className="eyebrow">Call Timeout (5–300s)</span>
                   <input
                     type="number"
-                    min={1}
-                    max={600}
+                    min={5}
+                    max={300}
                     className="field-input"
-                    placeholder="45"
+                    placeholder="60"
                     value={mcpCallTimeoutDraft}
                     onChange={(e) => setMcpCallTimeoutDraft(e.target.value)}
                   />
@@ -5879,6 +5972,15 @@ export const SettingsPage: React.FC = () => {
                                   const nextList = await refreshMcpServers();
                                   if (!mountedRef.current) return;
                                   setMcpServers(nextList);
+                                  if (editingMcpId === srv.id) {
+                                    setEditingMcpId(null);
+                                    setMcpName("");
+                                    setMcpCmd("npx");
+                                    setMcpArgs("");
+                                    setMcpEnvDraft("");
+                                    setMcpStartupTimeoutDraft("");
+                                    setMcpCallTimeoutDraft("");
+                                  }
                                   delete mcpRemoveBtnRefs.current[srv.id];
                                   if (useWorkbenchStore.getState().workspaceRoot === startRoot) {
                                     removeMcpServerFromAllThreads(srv.id);
@@ -6062,10 +6164,22 @@ export const SettingsPage: React.FC = () => {
                         {rule.pattern}
                       </span>
                       {pendingDeleteScopeRuleId === rule.id ? (
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                        <div
+                          role="alertdialog"
+                          aria-label={`Confirm remove scope rule ${rule.pattern}`}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setPendingDeleteScopeRuleId(null);
+                            }
+                          }}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}
+                        >
                           <button
                             type="button"
                             className="code-action-btn"
+                            autoFocus
                             onClick={() => setPendingDeleteScopeRuleId(null)}
                           >
                             Cancel
@@ -6189,13 +6303,25 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 {mountedFolders.length > 0 && (
                   confirmUnmountAll ? (
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <div
+                      role="alertdialog"
+                      aria-label={`Confirm unmount all ${mountedFolders.length} external folders`}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setConfirmUnmountAll(false);
+                        }
+                      }}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                    >
                       <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)" }}>
                         Unmount all {mountedFolders.length}?
                       </span>
                       <button
                         type="button"
                         className="pill-btn"
+                        autoFocus
                         onClick={() => setConfirmUnmountAll(false)}
                       >
                         Cancel
@@ -6338,11 +6464,22 @@ export const SettingsPage: React.FC = () => {
                             ? "Docker Running"
                             : sandboxBrowserStatus?.podmanRunning
                               ? "Podman Running"
-                              : "Docker/Podman"
+                              : sandboxBrowserStatus
+                                ? "Daemon Not Running"
+                                : "Docker/Podman"
                         })`,
                       },
                     ]}
                   />
+                  {settings.sandboxMode === "container" &&
+                    sandboxBrowserStatus &&
+                    !sandboxBrowserStatus.dockerRunning &&
+                    !sandboxBrowserStatus.podmanRunning && (
+                      <span role="alert" style={{ fontSize: "var(--fs-2xs)", color: "var(--sev-medium)" }}>
+                        Docker/Podman daemon is not running — start Docker Desktop or Podman before running{" "}
+                        <code>sandbox_exec</code>, or switch back to Off / macOS Seatbelt.
+                      </span>
+                    )}
                   <span style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
                     Applies to the optional <code>sandbox_exec</code> tool for untrusted scripts; host <code>pty_exec</code> remains available unless Terminal tools are disabled.
                   </span>
@@ -7201,13 +7338,25 @@ export const SettingsPage: React.FC = () => {
                       <span>Append Proxies</span>
                     </button>
                     {confirmReplaceProxyPool && proxyPool.total > 0 ? (
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <div
+                        role="alertdialog"
+                        aria-label={`Confirm replace ${proxyPool.total} existing proxies`}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setConfirmReplaceProxyPool(false);
+                          }
+                        }}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                      >
                         <span style={{ fontSize: "var(--fs-xs)", color: "var(--sev-high)" }}>
                           Replace {proxyPool.total} existing prox{proxyPool.total === 1 ? "y" : "ies"}?
                         </span>
                         <button
                           type="button"
                           className="pill-btn"
+                          autoFocus
                           onClick={() => setConfirmReplaceProxyPool(false)}
                         >
                           Cancel
@@ -7300,7 +7449,7 @@ export const SettingsPage: React.FC = () => {
                     )}
                   </div>
 
-                  {proxyPool.entries.length > 0 && (
+                  {Array.isArray(proxyPool?.entries) && proxyPool.entries.length > 0 && (
                     <div
                       role="region"
                       aria-label="Configured upstream proxies"
@@ -8150,10 +8299,22 @@ export const SettingsPage: React.FC = () => {
                   <span>Back Up Database…</span>
                 </button>
                 {confirmQuarantineDb ? (
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <span
+                    role="alertdialog"
+                    aria-label="Confirm quarantine and reset SQLite database"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setConfirmQuarantineDb(false);
+                      }
+                    }}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  >
                     <button
                       type="button"
                       className="pill-btn"
+                      autoFocus
                       disabled={storageBusy}
                       onClick={() => setConfirmQuarantineDb(false)}
                     >
@@ -8949,19 +9110,22 @@ export const SettingsPage: React.FC = () => {
                 </h2>
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap", maxWidth: "100%" }}>
-                {matrixProgress && (
+                {(labRunning || matrixProgress) && (
                   <button
                     type="button"
                     className="pill-btn"
                     disabled={matrixCancelling}
                     onClick={() => {
                       matrixAbortRef.current = true;
-                      setMatrixCancelling(true);
-                      setMatrixProgress("Cancelling after current probe…");
+                      singleProbeSeqRef.current += 1;
+                      setMatrixCancelling(false);
+                      setMatrixProgress(null);
+                      setLabRunning(false);
+                      pushToast("info", "Cancelled active benchmark probe");
                       restoreFocusSafe(() => labRunBtnRef.current, () => searchInputRef.current);
                     }}
                   >
-                    {matrixCancelling ? "Cancelling…" : "Cancel"}
+                    Cancel
                   </button>
                 )}
                 <button ref={labBenchmarkBtnRef} type="button" className="pill-btn" onClick={runActiveProviderMatrix} disabled={labRunning || Boolean(labKwargsError)}>

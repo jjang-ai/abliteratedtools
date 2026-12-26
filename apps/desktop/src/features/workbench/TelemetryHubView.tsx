@@ -77,6 +77,7 @@ export const TelemetryHubView: React.FC = () => {
     sastLastScannedAt,
     sastBaselineVersion,
     refreshWorkspaceSastDiagnostics,
+    sastScanRunning,
     setPendingToolRunsFilter,
     bumpSastBaselineVersion,
     sbomInventory,
@@ -119,6 +120,7 @@ export const TelemetryHubView: React.FC = () => {
       sastLastScannedAt: s.sastLastScannedAt,
       sastBaselineVersion: s.sastBaselineVersion,
       refreshWorkspaceSastDiagnostics: s.refreshWorkspaceSastDiagnostics,
+      sastScanRunning: s.sastScanRunning,
       setPendingToolRunsFilter: s.setPendingToolRunsFilter,
       bumpSastBaselineVersion: s.bumpSastBaselineVersion,
       sbomInventory: s.sbomInventory,
@@ -1328,10 +1330,20 @@ export const TelemetryHubView: React.FC = () => {
                 <button
                   type="button"
                   className="code-action-btn gold"
-                  onClick={() => void refreshWorkspaceSastDiagnostics()}
+                  disabled={sastScanRunning}
+                  onClick={() => {
+                    void refreshWorkspaceSastDiagnostics({ throwOnError: true })
+                      .then(() => {
+                        const count = useWorkbenchStore.getState().sastDiagnostics.length;
+                        pushToast("info", `SAST & Web3 scan complete (${count} diagnostics)`);
+                      })
+                      .catch((err) => {
+                        pushToast("error", `SAST & Web3 scan failed: ${String(err)}`);
+                      });
+                  }}
                   title="Run SAST & Web3 security sweep to verify workspace posture"
                 >
-                  Run SAST &amp; Web3 Sweep
+                  {sastScanRunning ? "Scanning…" : "Run SAST & Web3 Sweep"}
                 </button>
               )}
               <button
@@ -2352,7 +2364,12 @@ export const TelemetryHubView: React.FC = () => {
                 {funnelStages.map((st) => {
                   const val = summary.findingsFunnel[st.key];
                   const pct = Math.round((val / Math.max(1, summary.findingsFunnel.total)) * 100);
-                  const firstInStage = findings.find((f) => f.status === st.key);
+                  const firstInStage = findings.find((f) => {
+                    if (f.status === st.key) return true;
+                    if (st.key === "draft" && f.status === "triaged") return true;
+                    if (st.key === "confirmed" && f.status === "validated") return true;
+                    return false;
+                  });
                   return (
                     <button
                       key={st.key}
@@ -2368,7 +2385,7 @@ export const TelemetryHubView: React.FC = () => {
                             { findingId: firstInStage.id, subtitle: `CVSS ${firstInStage.cvss}` }
                           );
                         } else if (shellMode === "harness") {
-                          focusHarnessInspectorTab("swarm");
+                          focusHarnessInspectorTab("changes");
                         } else {
                           setLeftOpen(true);
                           setActiveView("engagement");
@@ -2448,10 +2465,19 @@ export const TelemetryHubView: React.FC = () => {
                   <button
                     type="button"
                     className="code-action-btn gold"
-                    disabled={!workspaceRoot}
-                    onClick={() => void refreshWorkspaceSastDiagnostics()}
+                    disabled={!workspaceRoot || sastScanRunning}
+                    onClick={() => {
+                      void refreshWorkspaceSastDiagnostics({ throwOnError: true })
+                        .then(() => {
+                          const count = useWorkbenchStore.getState().sastDiagnostics.length;
+                          pushToast("info", `SAST & Web3 scan complete (${count} diagnostics)`);
+                        })
+                        .catch((err) => {
+                          pushToast("error", `SAST & Web3 scan failed: ${String(err)}`);
+                        });
+                    }}
                   >
-                    Run SAST &amp; Web3 Sweep
+                    {sastScanRunning ? "Scanning…" : "Run SAST & Web3 Sweep"}
                   </button>
                   <button
                     type="button"

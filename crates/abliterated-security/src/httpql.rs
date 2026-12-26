@@ -231,6 +231,13 @@ fn eval_httpql_expr(record: &HttpRecordSummary, expr: &str, depth: usize, clause
     if *clause_budget > MAX_HTTPQL_CLAUSES {
         return false;
     }
+    if let Some(inner) = current.strip_prefix('!') {
+        let trimmed_inner = inner.trim();
+        if trimmed_inner.is_empty() {
+            return false;
+        }
+        return !eval_httpql_expr(record, trimmed_inner, depth + 1, clause_budget);
+    }
     eval_clause(record, current)
 }
 
@@ -650,6 +657,16 @@ mod tests {
         assert!(!matches_httpql(&utf8_esc, r#"req.path !~ "/search""#));
         assert!(matches_httpql(&utf8_esc, r#"req.url ~ "127.0.0.1:8080/search""#));
         assert!(matches_httpql(&utf8_esc, r#"url ~ "https://127.0.0.1:8080/search""#));
+
+        // Unary ! negation parity with validate_httpql_syntax
+        assert!(validate_httpql_syntax(r#"!req.method == "GET""#).is_ok());
+        assert!(validate_httpql_syntax(r#"!(resp.status == 200)"#).is_ok());
+        assert!(matches_httpql(&utf8_esc, r#"!req.method == "GET""#));
+        assert!(!matches_httpql(&utf8_esc, r#"!req.method == "POST""#));
+        assert!(matches_httpql(&utf8_esc, r#"!(resp.status == 200)"#));
+        assert!(!matches_httpql(&utf8_esc, r#"!(resp.status == 401)"#));
+        assert!(matches_httpql(&utf8_esc, r#"!req.method == "GET" && resp.status >= 400"#));
+        assert!(!matches_httpql(&utf8_esc, "!"));
 
         // resp.code / res.code aliases + syntax validation errors
         assert!(matches_httpql(&utf8_esc, r#"resp.code == 401 && res.code >= 400"#));

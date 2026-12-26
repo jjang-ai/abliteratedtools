@@ -138,16 +138,49 @@ function writeMapToStorage(map: Record<string, CodeBookmark[]>): void {
   }
 }
 
-function confineAndDedupBookmarks(rootPath: string, list: readonly CodeBookmark[]): CodeBookmark[] {
+function resolveBookmarkFilePath(
+  rootPath: string,
+  filePath: string,
+  extraRoots?: readonly string[]
+): { confined: string; rel: string } | null {
+  const direct = resolvePathWithinRoot(rootPath, filePath);
+  if (direct) {
+    return {
+      confined: direct,
+      rel: relativeToRoot(rootPath, direct).replace(/\\/g, "/") || pathBasename(direct),
+    };
+  }
+  if (extraRoots && extraRoots.length > 0) {
+    for (const extra of extraRoots) {
+      if (!extra) continue;
+      const hit = resolvePathWithinRoot(extra, filePath);
+      if (hit) {
+        const mountLabel = pathBasename(extra) || "mount";
+        const subRel = relativeToRoot(extra, hit).replace(/\\/g, "/") || pathBasename(hit);
+        return {
+          confined: hit,
+          rel: `[${mountLabel}]/${subRel}`,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function confineAndDedupBookmarks(
+  rootPath: string,
+  list: readonly CodeBookmark[],
+  extraRoots?: readonly string[]
+): CodeBookmark[] {
   const confinedList: CodeBookmark[] = [];
   for (const entry of list) {
     if (confinedList.length >= MAX_BOOKMARKS_PER_WORKSPACE) break;
-    const confined = resolvePathWithinRoot(rootPath, entry.filePath);
-    if (!confined) continue;
+    const resolved = resolveBookmarkFilePath(rootPath, entry.filePath, extraRoots);
+    if (!resolved) continue;
+    const { confined, rel } = resolved;
     if (confinedList.some((e) => e.line === entry.line && pathsEqualCrossPlatform(e.filePath, confined))) {
       continue;
     }
-    const rel = relativeToRoot(rootPath, confined).replace(/\\/g, "/") || pathBasename(confined);
     const title = pathBasename(confined);
     confinedList.push({
       ...entry,
@@ -173,13 +206,16 @@ export function clampLineToBuffer(content: string | undefined, line: number): { 
   };
 }
 
-export function loadWorkspaceBookmarks(rootPath: string): CodeBookmark[] {
+export function loadWorkspaceBookmarks(
+  rootPath: string,
+  extraRoots?: readonly string[]
+): CodeBookmark[] {
   const key = normalizeBookmarkWorkspaceKey(rootPath);
   if (!key || FORBIDDEN_KEYS.has(key)) return [];
   const map = readMapFromStorage();
   const list = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : [];
-  // Enforce workspace confinement, deduplication, and canonical relativePath/title on read
-  return confineAndDedupBookmarks(rootPath, list);
+  // Enforce workspace (and mounted external folder) confinement, deduplication, and canonical relativePath/title on read
+  return confineAndDedupBookmarks(rootPath, list, extraRoots);
 }
 
 export interface ToggleBookmarkResult {
@@ -194,22 +230,25 @@ export function toggleWorkspaceBookmark(
   filePath: string,
   line: number,
   label?: string,
-  createdAt = new Date().toISOString()
+  createdAt = new Date().toISOString(),
+  extraRoots?: readonly string[]
 ): ToggleBookmarkResult {
   const key = normalizeBookmarkWorkspaceKey(rootPath);
   const normLine = normalizeBookmarkLine(line);
   if (!key || FORBIDDEN_KEYS.has(key) || normLine === null) {
     return { added: false, bookmark: null, bookmarks: [] };
   }
-  const confined = resolvePathWithinRoot(rootPath, filePath);
-  if (!confined || /[\u0000-\u001f\u007f-\u009f]/.test(confined)) {
-    return { added: false, bookmark: null, bookmarks: loadWorkspaceBookmarks(rootPath) };
+  const resolved = resolveBookmarkFilePath(rootPath, filePath, extraRoots);
+  if (!resolved || /[\u0000-\u001f\u007f-\u009f]/.test(resolved.confined)) {
+    return { added: false, bookmark: null, bookmarks: loadWorkspaceBookmarks(rootPath, extraRoots) };
   }
+  const { confined, rel } = resolved;
 
   const map = readMapFromStorage();
   const prev = confineAndDedupBookmarks(
     rootPath,
-    Object.prototype.hasOwnProperty.call(map, key) ? map[key] : []
+    Object.prototype.hasOwnProperty.call(map, key) ? map[key] : [],
+    extraRoots
   );
   const existingIdx = prev.findIndex(
     (e) => e.line === normLine && pathsEqualCrossPlatform(e.filePath, confined)
@@ -230,7 +269,6 @@ export function toggleWorkspaceBookmark(
     return { added: false, capped: true, bookmark: null, bookmarks: sortBookmarks(prev) };
   }
 
-  const rel = relativeToRoot(rootPath, confined).replace(/\\/g, "/") || pathBasename(confined);
   const title = pathBasename(confined);
   const created: CodeBookmark = {
     id: `bm:${rel}:${normLine}`,

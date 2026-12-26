@@ -591,10 +591,8 @@ export const Titlebar: React.FC = () => {
       </button>
 
       {/* Right: Contextual Active Pills (ONLY when live) + IDE/Harness + Layout + Settings */}
-      <div
-        className="titlebar-nodrag"
-        style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-      >
+      <div className="titlebar-nodrag titlebar-right">
+        <div className="titlebar-right-pills">
         {/* Contextual Proxy Intercept Pill — only shown when intercept is armed or requests are held (ambient MITM lives in StatusBar) */}
         {(interceptQueue.length > 0 || (proxyRunning && proxyIntercepting)) && (
           <button
@@ -682,10 +680,12 @@ export const Titlebar: React.FC = () => {
         )}
 
         {/* Ambient running BG process count lives in StatusBar to keep Titlebar uncluttered */}
+        </div>
 
         {/* Seamless 1-Click Dual-Mode Switcher: IDE <-> Harness */}
         <div
           className="mode-segmented-pill titlebar-nodrag"
+          style={{ flexShrink: 0 }}
           role="group"
           aria-label="Shell Mode Switcher (IDE Workbench or Pure Agentic Harness)"
         >
@@ -860,6 +860,7 @@ export const Titlebar: React.FC = () => {
         <button
           type="button"
           className={`icon-btn ${isSettingsActive ? "active" : ""}`}
+          style={{ flexShrink: 0 }}
           aria-pressed={isSettingsActive}
           aria-label={`Open Settings (${settingsKey})`}
           title={`Settings & Preferences (${settingsKey})`}

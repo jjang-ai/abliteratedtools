@@ -9,7 +9,7 @@ export function isVirtualDiffPath(filePath: string | undefined | null): boolean 
   if (!filePath) return false;
   const clean = filePath.trim();
   if (!clean || clean.includes("/") || clean.includes("\\")) return false;
-  return /^(?:http-compare-|swarm-compare-|thread-compare-|clipboard-compare-|tab-compare-)/i.test(clean);
+  return /^(?:http-compare-|swarm-compare-|thread-compare-|clipboard-compare-|tab-compare-|git-commit:)/i.test(clean);
 }
 
 /**

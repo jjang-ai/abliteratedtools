@@ -515,6 +515,7 @@ export interface WorkbenchTab {
   httpId?: string;
   diffOriginal?: string;
   diffModified?: string;
+  diffMode?: "working" | "staged" | "revision" | "saved" | "conflict" | "checkpoint" | "virtual";
   checkpointId?: string;
   imageDataUrl?: string;
 }
@@ -830,6 +831,7 @@ export interface AppSettings {
   defaultSendStoreFalse?: boolean;
   defaultProvider?: ProviderId;
   defaultModelByProvider?: Partial<Record<ProviderId, string>>;
+  customWireFormat?: WireFormat;
   desktopNotificationsEnabled?: boolean;
   mandatoryScopeAttestation: boolean;
   maxAgentRps: number;

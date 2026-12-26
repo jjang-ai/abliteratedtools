@@ -110,7 +110,7 @@ const SWARM_PRESETS: Array<{ label: string; lanes: number; readOnly: boolean; ob
   {
     label: "Smart Contract & DeFi Audit",
     lanes: 3,
-    readOnly: true,
+    readOnly: false,
     objective:
       "Audit smart contracts across EVM/Solana/Move/Cairo/CosmWasm: run web3_detect_stack and web3_security_scan, inspect access controls, oracle freshness, reentrancy, integer/rounding edge cases, and build executable PoCs or Foundry/Kani invariants",
   },
@@ -358,13 +358,23 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
   } | null>(null);
   const syncModelBtnRef = useRef<HTMLButtonElement>(null);
 
+  const pendingGraphRoute = useWorkbenchStore((s) => s.pendingGraphRoute);
+  const clearPendingGraphRoute = useWorkbenchStore((s) => s.clearPendingGraphRoute);
   const [viewMode, setViewMode] = useState<"lanes" | "compare" | "dag">(() => {
+    if (pendingGraphRoute?.viewMode) return pendingGraphRoute.viewMode;
     const saved = readSwarmViewMemory(workspaceRoot).viewMode;
     if (saved === "lanes" && swarmSessions.length === 0 && intentNodes.length > 0) {
       return "dag";
     }
     return saved;
   });
+  useEffect(() => {
+    if (!pendingGraphRoute?.viewMode) return;
+    setViewMode(pendingGraphRoute.viewMode);
+    if (!pendingGraphRoute.nodeFilter) {
+      clearPendingGraphRoute();
+    }
+  }, [pendingGraphRoute, clearPendingGraphRoute]);
   const [compareSelection, setCompareSelection] = useState<{ leftId: string; rightId: string }>({
     leftId: "",
     rightId: "",
@@ -844,12 +854,13 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
       });
       if (mountedRef.current && id) {
         setObjectiveInput("");
+        setLauncherOpen(false);
         setViewMode("lanes");
       }
     } finally {
       if (mountedRef.current) {
         setLaunching(false);
-        restoreFocusRaf(() => objectiveInputRef.current, () => lanesTabRef.current, true);
+        restoreFocusRaf(() => lanesTabRef.current, () => launcherToggleBtnRef.current, true);
       }
     }
   };
@@ -2283,7 +2294,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                             title: msg.slice(0, 80),
                             content: msg,
                             authorLabel: "Operator",
-                            authorThreadId: activeThreadId || "operator",
+                            authorThreadId: "operator",
                             deliverLive: true,
                           });
                         }
@@ -2305,7 +2316,7 @@ export const SwarmWorkspaceView: React.FC<SwarmWorkspaceViewProps> = ({ renderDa
                           title: msg.slice(0, 80),
                           content: msg,
                           authorLabel: "Operator",
-                          authorThreadId: activeThreadId || "operator",
+                          authorThreadId: "operator",
                           deliverLive: true,
                         });
                       }}

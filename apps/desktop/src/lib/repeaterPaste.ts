@@ -282,6 +282,64 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
   if (lines.length === 0) return null;
 
   const first = lines[0].trim();
+  // Support raw HTTP/2 pseudo-header request blocks copied from Chrome/Firefox DevTools
+  // (e.g. `:authority: api.example.com\n:method: POST\n:path: /v2/login\n:scheme: https\n...`)
+  if (/^:[a-z-]+:\s*.+/i.test(first)) {
+    let h2Method = "";
+    let h2Path = "";
+    let h2Authority = "";
+    let h2Scheme = "";
+    const h2Headers: string[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmedLine = lines[i].trim();
+      const colon = trimmedLine.startsWith(":") ? trimmedLine.indexOf(":", 1) : trimmedLine.indexOf(":");
+      if (colon <= 0) continue;
+      const key = trimmedLine.slice(0, colon).trim();
+      const val = trimmedLine.slice(colon + 1).trim();
+      if (!key) continue;
+      const lowerKey = key.toLowerCase();
+      if (lowerKey === ":method") {
+        h2Method = val.toUpperCase();
+        continue;
+      }
+      if (lowerKey === ":path") {
+        h2Path = val;
+        continue;
+      }
+      if (lowerKey === ":authority" || lowerKey === "host") {
+        if (!h2Authority) h2Authority = val;
+        if (lowerKey === "host" && h2Authority && val.toLowerCase() !== h2Authority.toLowerCase()) {
+          h2Headers.push(`${key}: ${val}`);
+        }
+        continue;
+      }
+      if (lowerKey === ":scheme") {
+        h2Scheme = val.toLowerCase();
+        continue;
+      }
+      if (lowerKey === "content-length" || lowerKey.startsWith(":")) {
+        continue;
+      }
+      h2Headers.push(`${key}: ${val}`);
+    }
+    if (!h2Method || !HTTP_METHODS.has(h2Method) || !h2Authority) return null;
+    const isPlainLocal =
+      /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(h2Authority) ||
+      h2Authority.endsWith(":80") ||
+      h2Authority.endsWith(":8080") ||
+      h2Authority.endsWith(":3000") ||
+      h2Authority.endsWith(":5000");
+    const scheme = h2Scheme === "http" || h2Scheme === "https" ? h2Scheme : isPlainLocal ? "http" : "https";
+    const cleanPath = !h2Path ? "/" : h2Path.startsWith("/") ? h2Path : `/${h2Path}`;
+    return {
+      source: "raw-http",
+      method: h2Method,
+      url: `${scheme}://${h2Authority}${cleanPath}`,
+      headersText: h2Headers.join("\n"),
+      body,
+    };
+  }
+
   const hasRealHeaderLine = lines
     .slice(1)
     .some((l) => /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+:\s*.+/.test(l) || /^:[a-z-]+:\s*.+/i.test(l));
@@ -299,6 +357,7 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
   const method = rawMethodToken.toUpperCase();
   if (!HTTP_METHODS.has(method)) return null;
   const rawTarget = reqLineMatch[2].trim();
+  const isAbsoluteTarget = /^https?:\/\//i.test(rawTarget);
 
   let hostHeader = "";
   let schemeHint = "";
@@ -313,6 +372,11 @@ function parseRawHttpRequest(raw: string): ParsedRepeaterRequest | null {
     const lowerKey = key.toLowerCase();
     if (lowerKey === "host" || lowerKey === ":authority") {
       hostHeader = val;
+      // Preserve explicit Host header when the request line already specifies an absolute URL
+      // (critical for Host Header Injection testing in Repeater).
+      if (isAbsoluteTarget && lowerKey === "host" && val) {
+        headers.push(`${key}: ${val}`);
+      }
       continue;
     }
     if (lowerKey === ":scheme") {

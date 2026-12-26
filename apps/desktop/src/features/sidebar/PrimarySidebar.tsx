@@ -73,6 +73,7 @@ import {
   pathBasename,
   pathsEqualCrossPlatform,
   relativeToRoot,
+  resolvePathWithinRoot,
   resolvePathWithinWorkspace,
   resolvePathWithinWorkspaceOrMounts,
   stripWindowsVerbatimPrefix,
@@ -344,6 +345,7 @@ const ExplorerView: React.FC = () => {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showHidden, setShowHidden] = useState(false);
   const [createMode, setCreateMode] = useState<"file" | "folder" | null>(null);
+  const [createBaseRoot, setCreateBaseRoot] = useState<string | null>(null);
   const [newEntryName, setNewEntryName] = useState("");
   const [renamingEntry, setRenamingEntry] = useState<FileEntry | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -367,8 +369,14 @@ const ExplorerView: React.FC = () => {
   const bookmarksToggleBtnRef = useRef<HTMLButtonElement>(null);
   const bookmarkRowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const workspaceBookmarks = React.useMemo(
-    () => (workspaceRoot ? loadWorkspaceBookmarks(workspaceRoot) : []),
-    [workspaceRoot, bookmarksVersion]
+    () =>
+      workspaceRoot
+        ? loadWorkspaceBookmarks(
+            workspaceRoot,
+            mountedFolders.map((m) => m.path)
+          )
+        : [],
+    [workspaceRoot, bookmarksVersion, mountedFolders]
   );
   const treeFilterRef = useRef<HTMLInputElement>(null);
   const newFileBtnRef = useRef<HTMLButtonElement>(null);
@@ -672,7 +680,7 @@ const ExplorerView: React.FC = () => {
     }
   };
 
-  const handleOpenFile = async (entry: FileEntry) => {
+  const handleOpenFile = async (entry: FileEntry, opts?: { background?: boolean }) => {
     if (isImageFilePath(entry.path)) {
       await openFileAtLine(entry.path, 1, 1);
       return;
@@ -681,7 +689,7 @@ const ExplorerView: React.FC = () => {
     try {
       const content = await ipc.readFileText(entry.path);
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-      openFileTab(entry.path, content);
+      openFileTab(entry.path, content, opts);
     } catch (err) {
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       const msg = `Could not open ${entry.name}: ${String(err)}`;
@@ -698,6 +706,7 @@ const ExplorerView: React.FC = () => {
     }
     if (!clean || !createMode || creatingEntryRef.current) return;
     const startRoot = workspaceRoot;
+    const effectiveRoot = createBaseRoot || startRoot;
     const wasFile = createMode === "file";
     if (
       clean.includes(":") ||
@@ -707,12 +716,14 @@ const ExplorerView: React.FC = () => {
         .split(/[\\/]+/)
         .some((seg) => !seg || seg === "." || seg === ".." || seg.toLowerCase() === ".git")
     ) {
-      pushToast("error", "Invalid path — must be a safe path inside the active workspace (not .git)");
+      pushToast("error", "Invalid path — must be a safe path inside the active workspace or RW mounted folder (not .git)");
       return;
     }
-    const full = resolvePathWithinWorkspace(startRoot, useWorkbenchStore.getState().canonicalWorkspaceRoot, clean);
+    const full = createBaseRoot
+      ? resolvePathWithinRoot(effectiveRoot, clean)
+      : resolvePathWithinWorkspace(startRoot, useWorkbenchStore.getState().canonicalWorkspaceRoot, clean);
     if (!full) {
-      pushToast("error", "Blocked: target path escapes the active workspace root");
+      pushToast("error", "Blocked: target path escapes the active workspace or mounted folder root");
       return;
     }
     creatingEntryRef.current = true;
@@ -723,6 +734,7 @@ const ExplorerView: React.FC = () => {
       await ipc.createEntry(full, !wasFile, startRoot);
       if (!explorerMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       setCreateMode(null);
+      setCreateBaseRoot(null);
       setNewEntryName("");
       await refreshExpandedDirs();
       if (!explorerMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
@@ -957,7 +969,7 @@ const ExplorerView: React.FC = () => {
               label: "Open to Side (Split)",
               icon: <Columns2 size={12} />,
               onSelect: async () => {
-                await handleOpenFile(entry);
+                await handleOpenFile(entry, { background: true });
                 const latestTab = useWorkbenchStore
                   .getState()
                   .openTabs.find(
@@ -1000,8 +1012,15 @@ const ExplorerView: React.FC = () => {
                     label: "New File in Folder…",
                     icon: <FilePlus size={12} />,
                     onSelect: () => {
-                      const relDir = relativeToRoot(workspaceRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
+                      const matchedMount = mountedFolders.find((m) =>
+                        Boolean(resolvePathWithinRoot(m.path, entry.path))
+                      );
+                      const baseRoot = matchedMount ? matchedMount.path : workspaceRoot;
+                      const relDir = pathsEqualCrossPlatform(baseRoot, entry.path)
+                        ? ""
+                        : relativeToRoot(baseRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
                       setExpanded((prev) => ({ ...prev, [entry.path]: true }));
+                      setCreateBaseRoot(matchedMount ? matchedMount.path : null);
                       setCreateMode("file");
                       setNewEntryName(relDir ? `${relDir}/` : "");
                       restoreSidebarFocusSafe(() => createEntryInputRef.current, () => newFileBtnRef.current, {
@@ -1014,8 +1033,15 @@ const ExplorerView: React.FC = () => {
                     label: "New Folder…",
                     icon: <FolderPlus size={12} />,
                     onSelect: () => {
-                      const relDir = relativeToRoot(workspaceRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
+                      const matchedMount = mountedFolders.find((m) =>
+                        Boolean(resolvePathWithinRoot(m.path, entry.path))
+                      );
+                      const baseRoot = matchedMount ? matchedMount.path : workspaceRoot;
+                      const relDir = pathsEqualCrossPlatform(baseRoot, entry.path)
+                        ? ""
+                        : relativeToRoot(baseRoot, entry.path).replace(/\\/g, "/").replace(/\/+$/, "");
                       setExpanded((prev) => ({ ...prev, [entry.path]: true }));
+                      setCreateBaseRoot(matchedMount ? matchedMount.path : null);
                       setCreateMode("folder");
                       setNewEntryName(relDir ? `${relDir}/` : "");
                       restoreSidebarFocusSafe(() => createEntryInputRef.current, () => newFolderBtnRef.current, {
@@ -1032,8 +1058,9 @@ const ExplorerView: React.FC = () => {
               onSelect: () => {
                 setBottomOpen(true);
                 setActiveBottomTab("terminal");
-                requestTerminalPaste(`cd ${JSON.stringify(entry.path)}\n`);
-                pushToast("info", `Switched terminal to ${entry.name}`);
+                const quotedPath = `'${entry.path.replace(/'/g, "'\\''")}'`;
+                requestTerminalPaste(`cd ${quotedPath}`);
+                pushToast("info", `Staged cd to ${entry.name} in terminal — press Enter to run`);
               },
             },
             ...(!isRootOrMountRoot ? [{ id: "div-dir-new", divider: true }] : []),
@@ -1070,12 +1097,17 @@ const ExplorerView: React.FC = () => {
                   ) ?? rawDupPath;
                 await refreshExpandedDirs();
                 if (!entry.isDir) {
-                  if (isImageFilePath(dupPath)) {
-                    await openFileAtLine(dupPath, 1, 1);
-                  } else {
-                    const content = await ipc.readFileText(dupPath);
-                    if (!explorerMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                    openFileTab(dupPath, content);
+                  try {
+                    if (isImageFilePath(dupPath)) {
+                      await openFileAtLine(dupPath, 1, 1);
+                    } else {
+                      const content = await ipc.readFileText(dupPath);
+                      if (explorerMountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
+                        openFileTab(dupPath, content);
+                      }
+                    }
+                  } catch {
+                    // Duplicated binary or >4 MiB file succeeded on disk; skip auto-opening in UTF-8 editor
                   }
                   void useWorkbenchStore.getState().refreshFileSastDiagnostics(dupPath);
                 }
@@ -1132,7 +1164,7 @@ const ExplorerView: React.FC = () => {
         }
       },
     },
-    ...(!(workspaceRoot && pathsEqualCrossPlatform(entry.path, workspaceRoot))
+    ...(!isRootOrMountRoot && !roMount
       ? [
           { id: "div-3", divider: true },
           {
@@ -1423,6 +1455,7 @@ const ExplorerView: React.FC = () => {
                 pushToast("info", "Open a workspace folder first.");
                 return;
               }
+              setCreateBaseRoot(null);
               setCreateMode((m) => (m === "file" ? null : "file"));
             }}
             aria-label="New file in workspace root"
@@ -1443,6 +1476,7 @@ const ExplorerView: React.FC = () => {
                 pushToast("info", "Open a workspace folder first.");
                 return;
               }
+              setCreateBaseRoot(null);
               setCreateMode((m) => (m === "folder" ? null : "folder"));
             }}
             aria-label="New folder in workspace root"
@@ -1812,9 +1846,18 @@ const ExplorerView: React.FC = () => {
         {workspaceRoot &&
           (() => {
             const rootEntries = treeCache[workspaceRoot] ?? [];
+            const mountedHasMatches = mountedFolders.some((m) => {
+              if (!normalizedTreeFilter && !modifiedOnly && !issuesOnly) return true;
+              const mName = (pathBasename(m.path) || m.path).toLowerCase();
+              if (normalizedTreeFilter && !modifiedOnly && !issuesOnly && mName.includes(normalizedTreeFilter)) {
+                return true;
+              }
+              return (treeCache[m.path] ?? []).some((entry) => matchesFilterTree(entry, normalizedTreeFilter));
+            });
             const hasMatches =
               (!normalizedTreeFilter && !modifiedOnly && !issuesOnly) ||
-              rootEntries.some((entry) => matchesFilterTree(entry, normalizedTreeFilter));
+              rootEntries.some((entry) => matchesFilterTree(entry, normalizedTreeFilter)) ||
+              mountedHasMatches;
             if (!hasMatches) {
               const emptyMsg =
                 issuesOnly && explorerHeatmap.totalDiagnostics === 0
@@ -1992,6 +2035,22 @@ const ExplorerView: React.FC = () => {
                           <div key={m.path} style={{ display: "flex", flexDirection: "column" }}>
                             <div
                               className="tree-row"
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const mountEntry: FileEntry = {
+                                  name: pathBasename(m.path) || m.path,
+                                  path: m.path,
+                                  isDir: true,
+                                  size: 0,
+                                  extension: null,
+                                };
+                                setCtxMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  entry: mountEntry,
+                                });
+                              }}
                               style={{
                                 display: "flex",
                                 alignItems: "center",
@@ -3102,7 +3161,7 @@ const SearchView: React.FC = () => {
           </div>
         )}
         {!loading && groupByFile && groupedResults.length > 1 && (() => {
-          const allCollapsed = groupedResults.every((g) => !!collapsedFiles[g.relativePath]);
+          const allCollapsed = groupedResults.every((g) => !!collapsedFiles[g.filePath || g.relativePath]);
           return (
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
               <span className="mono" style={{ fontSize: "var(--fs-2xs)", color: "var(--ink-muted)" }}>
@@ -3116,7 +3175,7 @@ const SearchView: React.FC = () => {
                     setCollapsedFiles({});
                   } else {
                     const next: Record<string, boolean> = {};
-                    for (const g of groupedResults) next[g.relativePath] = true;
+                    for (const g of groupedResults) next[g.filePath || g.relativePath] = true;
                     setCollapsedFiles(next);
                   }
                 }}
@@ -3145,14 +3204,15 @@ const SearchView: React.FC = () => {
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           {groupByFile
             ? groupedResults.map((grp, grpIdx) => {
-                const isCollapsed = !!collapsedFiles[grp.relativePath];
+                const grpKey = grp.filePath || grp.relativePath;
+                const isCollapsed = !!collapsedFiles[grpKey];
                 const normRel = grp.relativePath.replace(/\\/g, "/");
                 const fileName = pathBasename(normRel);
                 const dirPart = normRel.includes("/") ? normRel.slice(0, normRel.lastIndexOf("/")) : "";
                 const groupHitsId = `search-group-hits-${grpIdx}`;
                 return (
                   <div
-                    key={grp.relativePath}
+                    key={grpKey}
                     style={{
                       borderRadius: 4,
                       border: "1px solid var(--border-hairline)",
@@ -3178,7 +3238,7 @@ const SearchView: React.FC = () => {
                         aria-controls={!isCollapsed ? groupHitsId : undefined}
                         aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${grp.hits.length} match${grp.hits.length === 1 ? "" : "es"} in ${normRel}`}
                         onClick={() =>
-                          setCollapsedFiles((prev) => ({ ...prev, [grp.relativePath]: !prev[grp.relativePath] }))
+                          setCollapsedFiles((prev) => ({ ...prev, [grpKey]: !prev[grpKey] }))
                         }
                         title={normRel}
                         style={{
@@ -3475,6 +3535,7 @@ const GitView: React.FC = () => {
   const [gitCtx, setGitCtx] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [refreshingGit, setRefreshingGit] = useState(false);
   const [pendingDiscard, setPendingDiscard] = useState<string | null>(null);
+  const [pendingDeleteBranch, setPendingDeleteBranch] = useState<string | null>(null);
   const [pendingRemoveWorktree, setPendingRemoveWorktree] = useState<GitWorktreeInfo | null>(null);
   const [pendingRevertCheckpointId, setPendingRevertCheckpointId] = useState<string | null>(null);
   const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
@@ -4150,7 +4211,7 @@ const GitView: React.FC = () => {
       ) {
         return null;
       }
-      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
+      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics({ throwOnError: true });
       if (
         !mountedRef.current ||
         guardScanSeqRef.current !== seq ||
@@ -4288,7 +4349,7 @@ const GitView: React.FC = () => {
         }
         if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
         if (staged.stagedFiles.length > 0 || staged.truncated || staged.diff.length > 0) {
-          await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
+          await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics({ throwOnError: true });
           if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
           const st = useWorkbenchStore.getState();
           const report = scanStagedPreCommitGuard(
@@ -4479,17 +4540,23 @@ const GitView: React.FC = () => {
                     compact
                     disabled={switchingBranch || gitBusy}
                     ariaLabel="Switch active Git branch"
-                    value={gitSummary.branch}
+                    placeholder={gitSummary.branch === "HEAD" ? "HEAD (detached)" : gitSummary.branch || "Branch…"}
+                    value={branches.some((b) => b.name === gitSummary.branch) ? gitSummary.branch : ""}
                     onChange={(nextBranch) => {
-                      if (nextBranch !== gitSummary.branch && !switchingBranch && !gitBusyRef.current) {
+                      if (nextBranch && nextBranch !== gitSummary.branch && !switchingBranch && !gitBusyRef.current) {
                         void handleCheckoutBranch(nextBranch, false);
                       }
                     }}
-                    options={branches.map((b) => ({
-                      value: b.name,
-                      label: b.name,
-                      badge: b.current ? "Current" : undefined,
-                    }))}
+                    options={[
+                      ...(!branches.some((b) => b.name === gitSummary.branch)
+                        ? [{ value: "", label: gitSummary.branch === "HEAD" ? "HEAD (detached)" : gitSummary.branch || "Detached HEAD" }]
+                        : []),
+                      ...branches.map((b) => ({
+                        value: b.name,
+                        label: b.name,
+                        badge: b.current ? "Current" : undefined,
+                      })),
+                    ]}
                   />
                 </div>
               ) : (
@@ -4547,10 +4614,13 @@ const GitView: React.FC = () => {
                   setGitBusy(true);
                   try {
                     await ipc.gitInitRepo(targetRoot);
+                    if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
                     await refresh(targetRoot);
                     pushToast("success", "Initialized Git repository");
                   } catch (e) {
-                    pushToast("error", `Git init failed: ${String(e)}`);
+                    if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                      pushToast("error", `Git init failed: ${String(e)}`);
+                    }
                   } finally {
                     gitBusyRef.current = false;
                     if (mountedRef.current) setGitBusy(false);
@@ -4575,10 +4645,13 @@ const GitView: React.FC = () => {
                   setGitBusy(true);
                   try {
                     await ipc.gitFetchRemotes(targetRoot);
+                    if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
                     await refresh(targetRoot);
                     pushToast("success", "Fetched remotes");
                   } catch (e) {
-                    pushToast("error", `Git fetch failed: ${String(e)}`);
+                    if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                      pushToast("error", `Git fetch failed: ${String(e)}`);
+                    }
                   } finally {
                     gitBusyRef.current = false;
                     if (mountedRef.current) setGitBusy(false);
@@ -4600,11 +4673,14 @@ const GitView: React.FC = () => {
                   setGitBusy(true);
                   try {
                     const out = await ipc.gitPullChanges(targetRoot);
+                    if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
                     await refresh(targetRoot);
                     bumpExplorerRefresh();
                     pushToast("success", out.trim() ? `Pull: ${out.trim().slice(0, 80)}` : "Pulled latest changes");
                   } catch (e) {
-                    pushToast("error", `Git pull failed: ${String(e)}`);
+                    if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                      pushToast("error", `Git pull failed: ${String(e)}`);
+                    }
                   } finally {
                     gitBusyRef.current = false;
                     if (mountedRef.current) setGitBusy(false);
@@ -4626,10 +4702,13 @@ const GitView: React.FC = () => {
                   setGitBusy(true);
                   try {
                     const out = await ipc.gitPushChanges(targetRoot, false);
+                    if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
                     await refresh(targetRoot);
                     pushToast("success", out.trim() ? `Push: ${out.trim().slice(0, 80)}` : "Pushed to remote");
                   } catch (e) {
-                    pushToast("error", `Git push failed: ${String(e)}`);
+                    if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                      pushToast("error", `Git push failed: ${String(e)}`);
+                    }
                   } finally {
                     gitBusyRef.current = false;
                     if (mountedRef.current) setGitBusy(false);
@@ -4642,22 +4721,12 @@ const GitView: React.FC = () => {
               {branches.length > 1 && (
                 <Dropdown
                   compact
+                  disabled={gitBusy}
                   ariaLabel="Delete a non-current local branch"
                   value=""
-                  onChange={async (brName) => {
+                  onChange={(brName) => {
                     if (!brName || !workspaceRoot || gitBusyRef.current) return;
-                    gitBusyRef.current = true;
-                    setGitBusy(true);
-                    try {
-                      await ipc.gitDeleteBranch(workspaceRoot, brName, false);
-                      await refresh(workspaceRoot);
-                      pushToast("info", `Deleted branch ${brName}`);
-                    } catch (e) {
-                      pushToast("error", `Delete branch failed: ${String(e)}`);
-                    } finally {
-                      gitBusyRef.current = false;
-                      if (mountedRef.current) setGitBusy(false);
-                    }
+                    setPendingDeleteBranch(brName);
                   }}
                   options={[
                     { value: "", label: "Delete Branch…" },
@@ -4669,6 +4738,66 @@ const GitView: React.FC = () => {
               )}
             </div>
           ) : null}
+          {pendingDeleteBranch && (
+            <div
+              role="alertdialog"
+              aria-label={`Confirm delete branch ${pendingDeleteBranch}`}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setPendingDeleteBranch(null);
+                }
+              }}
+              style={{
+                padding: "6px 7px",
+                borderRadius: 4,
+                background: "color-mix(in srgb, var(--sev-critical) 12%, var(--bg-elevated))",
+                border: "1px solid color-mix(in srgb, var(--sev-critical) 42%, transparent)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 5,
+                fontSize: "var(--fs-xs)",
+              }}
+            >
+              <span style={{ color: "var(--ink-primary)", wordBreak: "break-word" }}>
+                Delete local branch <strong>{pendingDeleteBranch}</strong>?
+              </span>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 5 }}>
+                <button type="button" className="pill-btn" autoFocus disabled={gitBusy} onClick={() => setPendingDeleteBranch(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn sev-high"
+                  disabled={gitBusy}
+                  onClick={async () => {
+                    const brName = pendingDeleteBranch;
+                    const targetRoot = workspaceRoot;
+                    if (!brName || !targetRoot || gitBusyRef.current) return;
+                    gitBusyRef.current = true;
+                    setGitBusy(true);
+                    try {
+                      await ipc.gitDeleteBranch(targetRoot, brName, false);
+                      if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== targetRoot) return;
+                      setPendingDeleteBranch(null);
+                      await refresh(targetRoot);
+                      pushToast("info", `Deleted branch ${brName}`);
+                    } catch (e) {
+                      if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === targetRoot) {
+                        pushToast("error", `Delete branch failed: ${String(e)}`);
+                      }
+                    } finally {
+                      gitBusyRef.current = false;
+                      if (mountedRef.current) setGitBusy(false);
+                    }
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          )}
 
           {creatingBranch && (
             <div id="git-create-branch-row" style={{ display: "flex", gap: 4, marginTop: 2, minWidth: 0 }}>
@@ -5162,9 +5291,13 @@ const GitView: React.FC = () => {
           {gitSummary.files.length === 0 ? (
             <div role="status" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>Working tree clean.</div>
           ) : (() => {
+            // git_ops.rs encodes untracked (`??`) as worktreeStatus="U" (single char) and real unmerged
+            // conflicts as 2-char porcelain codes ("UU", "AA", "DD", "AU", "UA", "DU", "UD").
+            const UNMERGED_CODES = new Set(["UU", "AA", "DD", "AU", "UA", "DU", "UD"]);
             const isConflictFile = (f: (typeof gitSummary.files)[number]) =>
-              f.indexStatus === "U" ||
-              f.worktreeStatus === "U" ||
+              UNMERGED_CODES.has(f.worktreeStatus ?? "") ||
+              UNMERGED_CODES.has(f.indexStatus ?? "") ||
+              UNMERGED_CODES.has(f.status ?? "") ||
               (f.indexStatus === "A" && f.worktreeStatus === "A") ||
               (f.indexStatus === "D" && f.worktreeStatus === "D");
             const conflictFiles = gitSummary.files.filter(isConflictFile);
@@ -5203,7 +5336,13 @@ const GitView: React.FC = () => {
                   const displayCode = isStagedSection
                     ? (f.indexStatus && f.indexStatus !== " " ? f.indexStatus : f.status)
                     : (f.worktreeStatus && f.worktreeStatus !== " " ? f.worktreeStatus : f.status);
-                  const canDiscard = !isConflict && !isStagedSection && displayCode !== "U" && displayCode !== "?" && f.status !== "A";
+                  const canDiscard =
+                    !isConflict &&
+                    !isStagedSection &&
+                    displayCode !== "U" &&
+                    displayCode !== "?" &&
+                    f.status !== "A" &&
+                    f.indexStatus !== "A";
                   return (
                   <React.Fragment key={rowKey}>
                     <div
@@ -5444,7 +5583,9 @@ const GitView: React.FC = () => {
                         }}
                       >
                         <span style={{ color: "var(--ink-primary)", wordBreak: "break-word" }}>
-                          Discard working changes in <strong>{f.path}</strong>?
+                          {f.staged
+                            ? <>Discard <strong>staged &amp; working</strong> changes in <strong>{f.path}</strong> (reverts to HEAD)?</>
+                            : <>Discard working changes in <strong>{f.path}</strong>?</>}
                         </span>
                         <div style={{ display: "flex", justifyContent: "flex-end", gap: 5, flexWrap: "wrap" }}>
                           <button
@@ -7170,19 +7311,42 @@ const EngagementView: React.FC = () => {
                         };
                         const inc = parsed?.target?.scope?.include ?? [];
                         const exc = parsed?.target?.scope?.exclude ?? [];
+                        const normalizeBurpPattern = (item: { host?: string; file?: string; protocol?: string }): string | null => {
+                          let h = (item.host ?? "")
+                            .trim()
+                            .replace(/^\^|\$$/g, "")
+                            .replace(/\\\./g, ".")
+                            .replace(/^\.\*\./, "*.")
+                            .replace(/^\(\?:\.\*\.\)\?/, "*.")
+                            .replace(/^\.\*/, "*");
+                          let f = (item.file ?? "")
+                            .trim()
+                            .replace(/^\^|\$$/g, "")
+                            .replace(/\\\//g, "/")
+                            .replace(/\\\./g, ".")
+                            .replace(/\.\*$/, "");
+                          if (f && !f.startsWith("/")) f = `/${f}`;
+                          if (h && f && f !== "/") {
+                            const proto = item.protocol === "http" ? "http" : "https";
+                            return `${proto}://${h}${f}`;
+                          }
+                          if (h) return h;
+                          if (f && f !== "/") return f;
+                          return null;
+                        };
                         for (const item of inc) {
                           if (item.enabled === false) continue;
-                          const h = (item.host ?? "").replace(/^\^|\$$/g, "").replace(/\\\./g, ".");
-                          if (h) {
-                            addScopeRule(h, "allow", "Burp import");
+                          const pat = normalizeBurpPattern(item);
+                          if (pat) {
+                            addScopeRule(pat, "allow", "Burp import");
                             added += 1;
                           }
                         }
                         for (const item of exc) {
                           if (item.enabled === false) continue;
-                          const h = (item.host ?? "").replace(/^\^|\$$/g, "").replace(/\\\./g, ".");
-                          if (h) {
-                            addScopeRule(h, "deny", "Burp exclude");
+                          const pat = normalizeBurpPattern(item);
+                          if (pat) {
+                            addScopeRule(pat, "deny", "Burp exclude");
                             added += 1;
                           }
                         }
@@ -7194,7 +7358,7 @@ const EngagementView: React.FC = () => {
                       for (const line of raw.split(/\r?\n/)) {
                         const t = line.trim();
                         if (!t || t.startsWith("#")) continue;
-                        if (t.startsWith("!") || t.startsWith("- ")) {
+                        if (t.startsWith("!") || (t.startsWith("-") && !t.startsWith("--"))) {
                           const pat = t.replace(/^[!-]\s*/, "").trim();
                           if (pat) {
                             addScopeRule(pat, "deny");
@@ -8031,7 +8195,8 @@ const HttpSidebarView: React.FC = () => {
               : `${proxyMitmEnabled ? "MITM" : "Proxy"} :${settings.proxyPort} Off`}
           </button>
           {(() => {
-            const enabledEntries = proxyPoolSnapshot.entries.filter((e) => e.enabled);
+            const poolEntries = Array.isArray(proxyPoolSnapshot?.entries) ? proxyPoolSnapshot.entries : [];
+            const enabledEntries = poolEntries.filter((e) => e.enabled);
             const poolAllDead =
               proxyPoolSnapshot.strategy !== "off" &&
               proxyPoolSnapshot.enabledCount > 0 &&
@@ -8725,7 +8890,7 @@ const ScannersView: React.FC = () => {
     if (scanningSastRef.current || sastScanRunning) return;
     scanningSastRef.current = true;
     try {
-      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
+      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics({ throwOnError: true });
       if (!scannersMountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       const totalDiags = useWorkbenchStore.getState().sastDiagnostics.length;
       setActiveBottomTab("problems");

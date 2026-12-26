@@ -125,6 +125,7 @@ interface PtyHandle {
   clearSelection: () => void;
   focus: () => void;
   getDetectedLinks: (root: string) => TerminalFileLinkSpan[];
+  getRecentOutput: () => string;
 }
 
 const InterceptCountdown: React.FC<{
@@ -453,6 +454,7 @@ const SinglePtyView: React.FC<{
           canonicalWorkspaceRoot: useWorkbenchStore.getState().canonicalWorkspaceRoot,
           mountedFolders: useWorkbenchStore.getState().mountedFolders,
         }),
+      getRecentOutput: () => extractRecentLogicalBuffer(term),
     });
 
     const linkDisp = term.registerLinkProvider({
@@ -569,6 +571,8 @@ const SinglePtyView: React.FC<{
       } catch (err) {
         if (!disposed) {
           term.writeln(`\r\n\x1b[31m[PTY Error]\x1b[0m ${String(err)}`);
+          onSessionExited(tab.id);
+          setShellExitState({ exited: true, exitCode: null });
           scheduleSnapshotSync();
         }
       }
@@ -1664,7 +1668,7 @@ export const BottomDrawer: React.FC = () => {
     const scanSeq = ++sastScanSeqRef.current;
     setScanningSast(true);
     try {
-      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics();
+      await useWorkbenchStore.getState().refreshWorkspaceSastDiagnostics({ throwOnError: true });
       if (
         !mountedRef.current ||
         workspaceEpochRef.current !== opEpoch ||
@@ -2047,7 +2051,8 @@ export const BottomDrawer: React.FC = () => {
       }
       if (!snippet) {
         const snap = useWorkbenchStore.getState().terminalSnapshots[pty.id];
-        snippet = snap?.recentOutput?.slice(-4000) || "(terminal buffer empty)";
+        const liveBuf = ptyHandlesRef.current[pty.id]?.getRecentOutput() || "";
+        snippet = snap?.recentOutput?.slice(-4000) || liveBuf.slice(-4000) || "(terminal buffer empty)";
       }
       if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
       attachContextChip({
@@ -3082,6 +3087,32 @@ export const BottomDrawer: React.FC = () => {
                       ))
                     )}
                   </div>
+                </div>
+              )}
+              {terminalEverOpened && ptyTabs.length === 0 && (
+                <div
+                  role="status"
+                  style={{
+                    flex: 1,
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 8,
+                    padding: 16,
+                    color: "var(--ink-muted)",
+                    fontSize: "var(--fs-xs)",
+                  }}
+                >
+                  <span>No active terminal shell in this session.</span>
+                  <button
+                    type="button"
+                    className="pill-btn gold-outline"
+                    onClick={addShell}
+                  >
+                    <Plus size={11} aria-hidden="true" />
+                    <span>New Terminal Shell</span>
+                  </button>
                 </div>
               )}
               {terminalEverOpened &&
@@ -5241,7 +5272,29 @@ export const BottomDrawer: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {(proxyHttpqlMatches ? httpRecords.filter((r) => proxyHttpqlMatches.has(r.id)) : httpRecords).map((r) => {
+                  {(() => {
+                    const filteredRows = proxyHttpqlMatches
+                      ? httpRecords.filter((r) => proxyHttpqlMatches.has(r.id))
+                      : httpRecords;
+                    if (filteredRows.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={7} style={{ textAlign: "center", padding: "14px 8px", color: "var(--ink-muted)" }}>
+                            <span>No captured HTTP exchanges match the current filter. </span>
+                            {sharedHttpqlFilter.trim() && (
+                              <button
+                                type="button"
+                                className="code-action-btn"
+                                onClick={() => setSharedHttpqlFilter("")}
+                              >
+                                Clear Filter
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    }
+                    return filteredRows.map((r) => {
                     const isSelected = selectedHttpRecordId === r.id;
                     return (
                     <tr
@@ -5318,7 +5371,9 @@ export const BottomDrawer: React.FC = () => {
                         </div>
                       </td>
                     </tr>
-                  );})}
+                  );
+                    });
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -5356,7 +5411,7 @@ export const BottomDrawer: React.FC = () => {
                     padding: 8,
                     borderRadius: 5,
                     background: "var(--bg-canvas)",
-                    border: "1px solid var(--border-subtle)",
+                    border: "1px solid var(--border-hairline)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 6,

@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Eric Jang (eric@dealign.ai) — https://abliterated.tools · https://dealign.ai · @dealignai
 // Proprietary — All Rights Reserved. See LICENSE for terms.
 
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight, Code2, Copy, ExternalLink, FileCode, Terminal } from "lucide-react";
 import { copyTextToClipboard } from "@/lib/agentSecurity";
 import { ipc } from "@/lib/ipc";
@@ -27,7 +28,9 @@ const ExternalLinkChip: React.FC<{ label: string; target: string }> = ({ label, 
   const [copied, setCopied] = useState(false);
   const [opening, setOpening] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const wrapRef = useRef<HTMLSpanElement>(null);
+  const dialogRef = useRef<HTMLSpanElement>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -37,10 +40,40 @@ const ExternalLinkChip: React.FC<{ label: string; target: string }> = ({ label, 
     };
   }, []);
 
+  useLayoutEffect(() => {
+    if (!open || !wrapRef.current) {
+      setPos(null);
+      return;
+    }
+    const updatePos = () => {
+      const anchor = wrapRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const dialogW = Math.min(340, Math.max(220, vw - 16));
+      const dialogH = dialogRef.current?.offsetHeight || 96;
+      const left = Math.max(8, Math.min(rect.left, vw - dialogW - 8));
+      const belowTop = rect.bottom + 4;
+      const top = belowTop + dialogH > vh - 8 && rect.top - dialogH - 4 >= 8 ? rect.top - dialogH - 4 : Math.max(8, Math.min(belowTop, vh - dialogH - 8));
+      setPos({ top, left });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", updatePos, true);
+    return () => {
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", updatePos, true);
+    };
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
+      const node = e.target as Node;
+      if (!wrapRef.current?.contains(node) && !dialogRef.current?.contains(node)) {
+        setOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -49,11 +82,14 @@ const ExternalLinkChip: React.FC<{ label: string; target: string }> = ({ label, 
         setOpen(false);
       }
     };
+    const onDismiss = () => setOpen(false);
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
+    window.addEventListener("abliterated:dismiss-portals", onDismiss);
     return () => {
       document.removeEventListener("mousedown", onDown, true);
       document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("abliterated:dismiss-portals", onDismiss);
     };
   }, [open]);
 
@@ -74,27 +110,32 @@ const ExternalLinkChip: React.FC<{ label: string; target: string }> = ({ label, 
         <ExternalLink size={10} style={{ flexShrink: 0 }} aria-hidden="true" />
         <span>{label}</span>
       </button>
-      {open && (
-        <span
-          role="dialog"
-          aria-label={`External link options for ${label}`}
-          style={{
-            position: "absolute",
-            left: 0,
-            top: "calc(100% + 4px)",
-            zIndex: 500,
-            minWidth: 220,
-            maxWidth: "min(340px, 80vw)",
-            padding: "8px 9px",
-            borderRadius: 6,
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-strong)",
-            boxShadow: "var(--shadow-popover)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-          }}
-        >
+      {open &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <span
+            ref={dialogRef}
+            role="dialog"
+            data-dropdown-portal="true"
+            aria-label={`External link options for ${label}`}
+            style={{
+              position: "fixed",
+              left: pos ? pos.left : 8,
+              top: pos ? pos.top : 8,
+              zIndex: 1450,
+              minWidth: 220,
+              maxWidth: "min(340px, calc(100vw - 16px))",
+              padding: "8px 9px",
+              borderRadius: 6,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-popover)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              visibility: pos ? "visible" : "hidden",
+            }}
+          >
           <span
             className="mono"
             style={{
@@ -157,22 +198,22 @@ const ExternalLinkChip: React.FC<{ label: string; target: string }> = ({ label, 
               <span>{opening ? "Opening…" : "Open in Browser"}</span>
             </button>
           </span>
-        </span>
-      )}
+          </span>,
+          document.body
+        )}
     </span>
   );
 };
 
-function renderInlineCodeOrText(
+function renderInlineEmphasisBody(
   text: string,
   onOpenFileRef?: OpenFileRefHandler
 ): React.ReactNode {
-  if (!text.includes("`")) return text;
-  const parts = text.split(/(`[^`]+`)/g);
-  return parts.map((part, idx) => {
-    if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
-      const inner = part.slice(1, -1);
-      const parsed = onOpenFileRef ? parseFileReferenceToken(inner) : null;
+  if (!text.includes("`") && !text.includes("[")) return text;
+  const subTokens = tokenizeInlineMarkdown(text);
+  return subTokens.map((tok, idx) => {
+    if (tok.kind === "link") {
+      const parsed = onOpenFileRef ? parseFileReferenceToken(tok.target) : null;
       if (parsed && onOpenFileRef) {
         const lineSuffix = parsed.line ? `:${parsed.line}` : "";
         return (
@@ -185,17 +226,44 @@ function renderInlineCodeOrText(
             onClick={() => onOpenFileRef(parsed.path, parsed.line, parsed.column)}
           >
             <FileCode size={10} style={{ flexShrink: 0 }} aria-hidden="true" />
-            <span>{inner}</span>
+            <span>{tok.label}</span>
+          </button>
+        );
+      }
+      if (SAFE_HTTP_URL_RE.test(tok.target.trim())) {
+        return <ExternalLinkChip key={idx} label={tok.label} target={tok.target.trim()} />;
+      }
+      return (
+        <span key={idx} title={tok.target} style={{ color: "var(--ink-secondary)" }}>
+          {tok.label}
+        </span>
+      );
+    }
+    if (tok.kind === "code") {
+      const parsed = onOpenFileRef ? parseFileReferenceToken(tok.text) : null;
+      if (parsed && onOpenFileRef) {
+        const lineSuffix = parsed.line ? `:${parsed.line}` : "";
+        return (
+          <button
+            key={idx}
+            type="button"
+            className="chat-file-link"
+            title={`Open ${parsed.path}${lineSuffix}`}
+            aria-label={`Open ${parsed.path}${parsed.line ? ` at line ${parsed.line}` : ""}`}
+            onClick={() => onOpenFileRef(parsed.path, parsed.line, parsed.column)}
+          >
+            <FileCode size={10} style={{ flexShrink: 0 }} aria-hidden="true" />
+            <span>{tok.text}</span>
           </button>
         );
       }
       return (
         <code key={idx} className="inline-code">
-          {inner}
+          {tok.text}
         </code>
       );
     }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
+    return <React.Fragment key={idx}>{tok.text}</React.Fragment>;
   });
 }
 
@@ -235,7 +303,7 @@ export function renderInlineMarkdown(
     if (tok.kind === "bold") {
       return (
         <strong key={i} style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
-          {renderInlineCodeOrText(tok.text, onOpenFileRef)}
+          {renderInlineEmphasisBody(tok.text, onOpenFileRef)}
         </strong>
       );
     }
@@ -266,7 +334,7 @@ export function renderInlineMarkdown(
     if (tok.kind === "italic") {
       return (
         <em key={i} style={{ color: "var(--ink-secondary)", fontStyle: "italic" }}>
-          {renderInlineCodeOrText(tok.text, onOpenFileRef)}
+          {renderInlineEmphasisBody(tok.text, onOpenFileRef)}
         </em>
       );
     }
@@ -677,18 +745,20 @@ const MarkdownTextBlock: React.FC<{
       elements.push(<div key={li} style={{ height: 3 }} />);
       return;
     }
-    if (trimmed.startsWith("### ")) {
+    const hSubMatch = /^(#{3,6})\s+(.+)$/.exec(trimmed);
+    if (hSubMatch) {
+      const level = hSubMatch[1].length;
       elements.push(
         <h4
           key={li}
           style={{
-            margin: "5px 0 1px",
-            fontWeight: 700,
-            fontSize: "var(--fs-md)",
-            color: "var(--ink-primary)",
+            margin: level === 3 ? "5px 0 1px" : "4px 0 1px",
+            fontWeight: level === 3 ? 700 : 600,
+            fontSize: level === 3 ? "var(--fs-md)" : "var(--fs-sm)",
+            color: level <= 4 ? "var(--ink-primary)" : "var(--ink-secondary)",
           }}
         >
-          {renderInlineMarkdown(trimmed.slice(4), onOpenFileRef)}
+          {renderInlineMarkdown(hSubMatch[2], onOpenFileRef)}
         </h4>
       );
       return;

@@ -289,6 +289,38 @@ html[data-focus-rings="true"] .theme-card-btn:focus {
   }
 }
 
+.titlebar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.titlebar-right-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 1180px) {
+  .titlebar-right {
+    gap: 4px;
+  }
+  .titlebar-right-pills {
+    gap: 4px;
+  }
+  .titlebar .pill-btn {
+    padding: 2px 6px;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 .titlebar-nodrag {
   -webkit-app-region: no-drag;
 }
@@ -1506,7 +1538,17 @@ html[data-focus-rings="true"] .agent-composer-card:focus-within {
   border-color: var(--accent-gold);
 }
 
-/* Segmented Mode Tabs (Agent Dock Direct / Swarm) */
+/* Segmented Mode Tabs (Agent Dock Direct / Swarm / Settings Startup Mode) */
+.segmented-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
 .segmented-opt {
   padding: 4px 6px;
   border-radius: 3px;

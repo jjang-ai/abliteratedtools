@@ -804,9 +804,16 @@ async fn search_workspace(mut query: SearchQuery) -> Result<Vec<SearchMatch>, St
                 let mut mq = query.clone();
                 mq.root_path = m.path.to_string_lossy().to_string();
                 mq.max_results = Some(rem);
+                let mount_label = m
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mount");
                 if let Ok(extra) = search::search_workspace(&mq) {
-                    for hit in extra {
+                    for mut hit in extra {
                         if seen.insert((hit.file_path.clone(), hit.line_number, hit.column)) {
+                            hit.relative_path = format!("[{mount_label}]/{}", hit.relative_path);
                             matches.push(hit);
                             if matches.len() >= max_res {
                                 break;

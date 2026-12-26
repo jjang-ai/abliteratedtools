@@ -1716,6 +1716,7 @@ export const AgentDock: React.FC<{
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (isImeComposing(e)) return;
         // If a portaled Dropdown, ContextMenu, or Modal is open, let that higher-priority overlay close first
         if (
           document.querySelector(
@@ -1779,14 +1780,16 @@ export const AgentDock: React.FC<{
     setMentionDismissed(true);
   }, [harnessPeekOpen]);
 
-  // Move keyboard focus cleanly into floating dialogs when opened; preserve custom model editor if active
+  // Move keyboard focus cleanly into floating dialogs ONLY when opened (not on every customModelOverride keystroke)
+  const customModelOverrideSnapshotRef = useRef(cfg.customModelOverride);
+  customModelOverrideSnapshotRef.current = cfg.customModelOverride;
   useEffect(() => {
     if (!configOpen) {
       return;
     }
-    setEditingCustomModel(Boolean(cfg.customModelOverride.trim()));
+    setEditingCustomModel(Boolean(customModelOverrideSnapshotRef.current.trim()));
     restoreFocusRaf(() => configCloseBtnRef.current);
-  }, [configOpen, cfg.customModelOverride, restoreFocusRaf]);
+  }, [configOpen, restoreFocusRaf]);
 
   useEffect(() => {
     if (!ctxBreakdownOpen) return;
@@ -2873,7 +2876,7 @@ export const AgentDock: React.FC<{
       return Boolean(workspaceRoot && sym);
     }
     if (chip.id.startsWith("paste:")) {
-      return false;
+      return true;
     }
     if (chip.kind === "file") {
       return !isVirtualDiffPath(chip.detail);
@@ -2898,7 +2901,22 @@ export const AgentDock: React.FC<{
     );
   };
 
-  const handleOpenContextChip = (chip: { id: string; kind: string; label: string; detail: string }) => {
+  const handleOpenContextChip = (chip: { id: string; kind: string; label: string; detail: string; payload?: string }) => {
+    if (chip.id.startsWith("paste:")) {
+      const fullChip = attachedChips.find((c) => c.id === chip.id);
+      const rawPayload = fullChip?.payload ?? chip.payload ?? "";
+      const fencedMatch = /^\[Pasted text[^\]]*\]\n```\n([\s\S]*)\n```$/.exec(rawPayload);
+      const expandedText = fencedMatch ? fencedMatch[1] : rawPayload;
+      if (expandedText) {
+        const nextText = composerText ? `${composerText}\n${expandedText}` : expandedText;
+        draftsByThreadRef.current[activeThread.id] = nextText;
+        setComposerText(nextText);
+        removeContextChip(chip.id);
+        pushToast("info", "Expanded pasted text into composer for editing");
+        restoreFocusRaf(() => composerRef.current);
+      }
+      return;
+    }
     if (chip.id.startsWith("bookmarks:")) {
       if (workspaceRoot) setCommandPaletteOpen(true, "bm:");
       return;
@@ -5414,8 +5432,9 @@ export const AgentDock: React.FC<{
             </div>
             {(() => {
               const anyCloudKey = Object.values(providerKeyStatuses).some((st) => st?.hasKey);
+              const lyberConnected = Boolean(lyberAccountStatus?.connected);
               const isLocalSelected = cfg.provider === "ollama" || cfg.provider === "lmstudio" || cfg.provider === "custom";
-              if (anyCloudKey || isLocalSelected || liveModels.length > 0) return null;
+              if (anyCloudKey || lyberConnected || isLocalSelected) return null;
               const quickProviders: Array<{ id: ProviderId; label: string }> = [
                 { id: "lyber", label: "Lyber" },
                 { id: "openai", label: "OpenAI" },
@@ -5436,8 +5455,8 @@ export const AgentDock: React.FC<{
                         type="button"
                         className="code-action-btn"
                         onClick={() => {
-                          if (qp.id === "ollama" || qp.id === "custom") {
-                            updateActiveAgentConfig({ provider: qp.id });
+                          if (qp.id !== cfg.provider) {
+                            updateActiveAgentConfig({ provider: qp.id }, { syncDefault: false });
                           }
                           openSettingsAtSection("providers");
                         }}
@@ -7737,13 +7756,16 @@ export const AgentDock: React.FC<{
                                   )}
                                   {(() => {
                                     if (f.checkpointIdsLifo.length > 0) {
+                                      const fileRevKey = `file:${msg.id}:${f.filePath}`;
                                       return (
                                         <button
                                           type="button"
                                           className="code-action-btn"
                                           disabled={anyAgentRunning || anyRevertBusy}
                                           title={`Revert turn changes to ${f.basename}`}
-                                          onClick={() => void revertCheckpointsBatchLifo(f.checkpointIdsLifo)}
+                                          onClick={() =>
+                                            void handleRevertTurnCheckpoints(msg.id, f.checkpointIdsLifo, fileRevKey)
+                                          }
                                         >
                                           <RotateCcw size={9} aria-hidden="true" style={{ flexShrink: 0 }} />
                                           <span>Revert</span>
@@ -7751,20 +7773,24 @@ export const AgentDock: React.FC<{
                                       );
                                     }
                                     if (f.allReverted) {
-                                      const revertedCp = checkpoints.find(
-                                        (cp) =>
-                                          cp.threadId === activeThread.id &&
-                                          cp.reverted &&
-                                          normalizePathDedupKey(cp.filePath) === normalizePathDedupKey(f.filePath)
-                                      );
-                                      if (revertedCp) {
+                                      const turnRevertedIdsFifo = [...f.allCheckpointIdsLifo]
+                                        .reverse()
+                                        .filter((cid) => checkpoints.some((cp) => cp.id === cid && cp.reverted));
+                                      if (turnRevertedIdsFifo.length > 0) {
                                         return (
                                           <button
                                             type="button"
                                             className="code-action-btn"
                                             disabled={anyAgentRunning || anyRevertBusy}
-                                            title={`Re-apply reverted edit to ${f.basename}`}
-                                            onClick={() => void reapplyCheckpointById(revertedCp.id)}
+                                            title={`Re-apply reverted turn edit${turnRevertedIdsFifo.length === 1 ? "" : "s"} to ${f.basename}`}
+                                            onClick={() => {
+                                              void (async () => {
+                                                for (const cid of turnRevertedIdsFifo) {
+                                                  const ok = await reapplyCheckpointById(cid);
+                                                  if (!ok) break;
+                                                }
+                                              })();
+                                            }}
                                           >
                                             <span>Re-apply</span>
                                           </button>
@@ -9675,7 +9701,13 @@ export const AgentDock: React.FC<{
                     onClick={() => {
                       const textToEdit = qItem.text;
                       const chipsToRestore = qItem.chips ? [...qItem.chips] : [];
+                      const existingDraft = composerText.trim();
                       removeQueuedThreadPrompt(activeThread.id, qItem.id);
+                      if (existingDraft) {
+                        enqueueThreadPrompt(activeThread.id, existingDraft, attachedChips.length > 0 ? [...attachedChips] : undefined);
+                        for (const c of attachedChips) removeContextChip(c.id);
+                        pushToast("info", "Moved current draft to queue so you can edit the selected prompt");
+                      }
                       for (const chip of chipsToRestore) {
                         attachContextChip(chip);
                       }
@@ -9964,7 +9996,7 @@ export const AgentDock: React.FC<{
                 }
                 return;
               }
-              if (e.key === "Escape") {
+              if (e.key === "Escape" && !isImeComposing(e)) {
                 e.preventDefault();
                 e.stopPropagation();
                 e.nativeEvent.stopPropagation();
@@ -9988,7 +10020,7 @@ export const AgentDock: React.FC<{
                 selectMentionCandidate(mentionMatches[safeMentionIdx] ?? mentionMatches[0]);
                 return;
               }
-              if (e.key === "Escape") {
+              if (e.key === "Escape" && !isImeComposing(e)) {
                 e.preventDefault();
                 e.stopPropagation();
                 e.nativeEvent.stopPropagation();

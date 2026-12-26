@@ -424,6 +424,13 @@ export function sanitizeAppSettings(raw: unknown, base: AppSettings): AppSetting
           ),
         }
       : {}),
+    ...(p.customWireFormat === "openai-chat" ||
+    p.customWireFormat === "openai-responses" ||
+    p.customWireFormat === "anthropic-messages"
+      ? { customWireFormat: p.customWireFormat }
+      : base.customWireFormat
+        ? { customWireFormat: base.customWireFormat }
+        : {}),
   };
 }
 

@@ -949,6 +949,100 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
             }
             ("katana", k_args)
         }
+        "echidna" => {
+            let mut e_args = vec![local_scan_target.clone(), "--format".into(), "text".into()];
+            if let Some(cfg) = req.config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !cfg.starts_with('-') && !cfg.contains("://") && !cfg.contains("..") {
+                    let cand = canon_ws.join(cfg);
+                    if let Ok(canon_cfg) = std::fs::canonicalize(&cand) {
+                        let norm = normalize_path_for_compare(&canon_cfg);
+                        if canon_cfg.is_file()
+                            && !is_protected_credential_path(&canon_cfg)
+                            && abliterated_platform::path_starts_with_platform(&norm, &canon_ws)
+                        {
+                            e_args.push("--config".into());
+                            e_args.push(norm.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+            ("echidna", e_args)
+        }
+        "medusa" => ("medusa", vec!["fuzz".into()]),
+        "halmos" => {
+            let mut h_args = Vec::new();
+            if let Some(cfg) = sanitize_flag_token(req.config.as_deref(), false) {
+                h_args.push("--contract".into());
+                h_args.push(cfg);
+            }
+            ("halmos", h_args)
+        }
+        "anchor" => {
+            let subcmd = match req.config.as_deref().map(str::trim) {
+                Some("test") => vec!["test".into(), "--skip-local-validator".into()],
+                _ => vec!["build".into()],
+            };
+            ("anchor", subcmd)
+        }
+        "kani" => {
+            let mut k_args = Vec::new();
+            if let Some(harness) = sanitize_flag_token(req.config.as_deref(), false) {
+                k_args.push("--harness".into());
+                k_args.push(harness);
+            }
+            ("kani", k_args)
+        }
+        "sui" => {
+            let mut s_args = vec!["move".into(), "test".into()];
+            if local_scan_target != canon_ws_str && Path::new(&local_scan_target).is_dir() {
+                s_args.push("--path".into());
+                s_args.push(local_scan_target.clone());
+            }
+            ("sui", s_args)
+        }
+        "aptos" => {
+            let mut a_args = vec!["move".into(), "test".into()];
+            if local_scan_target != canon_ws_str && Path::new(&local_scan_target).is_dir() {
+                a_args.push("--package-dir".into());
+                a_args.push(local_scan_target.clone());
+            }
+            ("aptos", a_args)
+        }
+        "snforge" => ("snforge", vec!["test".into()]),
+        "cosmwasm-check" => {
+            let mut wasm_targets: Vec<String> = Vec::new();
+            if local_scan_target != canon_ws_str && local_scan_target.ends_with(".wasm") {
+                wasm_targets.push(local_scan_target.clone());
+            } else {
+                for rel_dir in ["artifacts", "target/wasm32-unknown-unknown/release"] {
+                    let dir = canon_ws.join(rel_dir);
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if p.is_file()
+                                && p.extension().and_then(|e| e.to_str()) == Some("wasm")
+                            {
+                                wasm_targets.push(p.to_string_lossy().to_string());
+                                if wasm_targets.len() >= 16 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !wasm_targets.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if wasm_targets.is_empty() {
+                return err_run(
+                    "cosmwasm-check",
+                    started,
+                    "No compiled .wasm artifacts found in artifacts/ or target/wasm32-unknown-unknown/release/. Build contracts first or specify a .wasm target path.",
+                );
+            }
+            ("cosmwasm-check", wasm_targets)
+        }
         other => return err_run(other, started, &format!("Unsupported scanner profile '{other}'")),
     };
 
@@ -965,6 +1059,15 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
                 "slither" => "Install via `pipx install slither-analyzer` or `pip install slither-analyzer`.",
                 "aderyn" => "Install via `cargo install aderyn` or `curl -L https://raw.githubusercontent.com/Cyfrin/aderyn/dev/cyfrinup/install | bash`.",
                 "forge" => "Install Foundry via `curl -L https://foundry.paradigm.xyz | bash && foundryup`.",
+                "echidna" => "Install Echidna via `brew install echidna` or GitHub releases (crytic/echidna).",
+                "medusa" => "Install Medusa via `go install github.com/crytic/medusa@latest`.",
+                "halmos" => "Install Halmos via `pipx install halmos` or `uv tool install halmos`.",
+                "anchor" => "Install Anchor CLI via `cargo install --git https://github.com/coral-xyz/anchor avm --force && avm install latest`.",
+                "kani" => "Install Kani Rust Verifier via `cargo install --locked kani-verifier && cargo kani setup`.",
+                "sui" => "Install Sui CLI via `brew install sui` or `cargo install --locked --git https://github.com/MystenLabs/sui.git sui`.",
+                "aptos" => "Install Aptos CLI via `brew install aptos`.",
+                "snforge" => "Install Starknet Foundry via `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh`.",
+                "cosmwasm-check" => "Install cosmwasm-check via `cargo install cosmwasm-check`.",
                 "nmap" => "Install via `brew install nmap` or OS package manager.",
                 "nuclei" => "Install via `brew install nuclei` or `go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest`.",
                 "httpx" => "Install via `go install github.com/projectdiscovery/httpx/cmd/httpx@latest`.",
@@ -1120,6 +1223,8 @@ pub async fn run_structured_scanner(req: ScannerRunRequest) -> ScannerRunResult 
         "httpx" => parse_httpx_jsonl(&stdout),
         "subfinder" => parse_subfinder_jsonl(&stdout),
         "katana" => parse_katana_jsonl(&stdout),
+        "echidna" | "medusa" | "halmos" | "anchor" | "kani" | "sui" | "aptos" | "snforge"
+        | "cosmwasm-check" => parse_web3_cli_output(&req.tool_id, &stdout, &stderr),
         _ => Vec::new(),
     };
 
@@ -1865,6 +1970,86 @@ fn parse_katana_jsonl(raw: &str) -> Vec<ScannerFindingRow> {
     out
 }
 
+fn parse_web3_cli_output(tool_id: &str, stdout: &str, stderr: &str) -> Vec<ScannerFindingRow> {
+    let mut out = Vec::new();
+    let combined = if stderr.trim().is_empty() {
+        stdout.to_string()
+    } else if stdout.trim().is_empty() {
+        stderr.to_string()
+    } else {
+        format!("{stdout}\n{stderr}")
+    };
+    for raw_line in combined.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.len() < 4 {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        let severity = if low.contains("falsified")
+            || low.contains("counterexample")
+            || low.contains("failed:")
+            || low.contains("failed!")
+            || low.contains("[fail]")
+            || (low.contains("invariant") && low.contains("broken"))
+            || low.contains("panic")
+            || low.contains("assertion failed")
+            || low.contains("verification:- failed")
+            || low.contains("verification: - failed")
+            || low.starts_with("fail ")
+            || low.starts_with("error:")
+            || low.contains("error[")
+            || low.contains("failed checks:")
+        {
+            "high"
+        } else if low.starts_with("warning:") || low.contains("warning[") || low.contains("unverified") {
+            "medium"
+        } else {
+            continue;
+        };
+        let mut file_path: Option<String> = None;
+        let mut line_number: Option<usize> = None;
+        for token in line.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() >= 2
+                && (parts[0].ends_with(".sol")
+                    || parts[0].ends_with(".rs")
+                    || parts[0].ends_with(".move")
+                    || parts[0].ends_with(".cairo")
+                    || parts[0].ends_with(".wasm")
+                    || parts[0].ends_with(".vy"))
+            {
+                file_path = Some(clip_scanner_field(parts[0], 512));
+                if let Ok(ln) = parts[1].parse::<usize>() {
+                    if ln > 0 {
+                        line_number = Some(ln);
+                    }
+                }
+                break;
+            }
+        }
+        let target = match (&file_path, line_number) {
+            (Some(f), Some(ln)) => format!("{f}:{ln}"),
+            (Some(f), None) => f.clone(),
+            _ => tool_id.to_string(),
+        };
+        out.push(ScannerFindingRow {
+            id: format!("{tool_id}-{}", out.len()),
+            tool: tool_id.to_string(),
+            severity: severity.to_string(),
+            title: clip_scanner_field(line, 512),
+            target: clip_scanner_field(&target, 512),
+            detail: clip_scanner_field(line, 2048),
+            file_path,
+            line_number,
+        });
+        if out.len() >= MAX_SCANNER_ROWS {
+            break;
+        }
+    }
+    out
+}
+
 fn err_run(tool_id: &str, started: Instant, msg: &str) -> ScannerRunResult {
     ScannerRunResult {
         ok: false,
@@ -1882,6 +2067,28 @@ fn err_run(tool_id: &str, started: Instant, msg: &str) -> ScannerRunResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_web3_cli_outputs_for_all_profiles() {
+        let echidna = "echidna_balance_invariant: failed!💥\n  Call sequence: withdraw(100)\n";
+        let erows = parse_web3_cli_output("echidna", echidna, "");
+        assert_eq!(erows.len(), 1);
+        assert_eq!(erows[0].severity, "high");
+
+        let halmos = "[FAIL] check_vault_solvency() (paths: 2, time: 0.14s)\nCounterexample: src/Vault.sol:42 amount=1\n";
+        let hrows = parse_web3_cli_output("halmos", halmos, "");
+        assert_eq!(hrows.len(), 2);
+        assert_eq!(hrows[1].file_path.as_deref(), Some("src/Vault.sol"));
+        assert_eq!(hrows[1].line_number, Some(42));
+
+        let kani = "VERIFICATION:- FAILED\nwarning: unused variable in src/lib.rs:19\n";
+        let krows = parse_web3_cli_output("kani", kani, "");
+        assert_eq!(krows.len(), 2);
+        assert_eq!(krows[0].severity, "high");
+        assert_eq!(krows[1].severity, "medium");
+        assert_eq!(krows[1].file_path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(krows[1].line_number, Some(19));
+    }
 
     #[test]
     fn parses_nmap_and_nuclei_structured_output() {

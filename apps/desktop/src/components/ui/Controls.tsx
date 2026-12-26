@@ -207,10 +207,12 @@ export function Dropdown<T extends string = string>({
       }
       updatePosition();
     };
+    const onDismiss = () => setOpen(false);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", onResize);
     window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("abliterated:dismiss-portals", onDismiss);
     const mo =
       typeof MutationObserver !== "undefined"
         ? new MutationObserver(() => updatePosition())
@@ -221,6 +223,7 @@ export function Dropdown<T extends string = string>({
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("abliterated:dismiss-portals", onDismiss);
       mo?.disconnect();
     };
   }, [open, updatePosition, restoreTriggerFocus]);

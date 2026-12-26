@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { ChevronDown, Eye, Search, Star, X } from "lucide-react";
 import type { RemoteModelDescriptor } from "@abliterated/contracts";
+import { isImeComposing } from "@/lib/ime";
 
 const PINNED_MODELS_STORAGE_KEY = "abliterated.pinnedModels.v1";
 
@@ -225,6 +226,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     // Capture-phase Escape prevents parent popovers (e.g., #agent-config-panel) from closing too!
     const onWinKeyCapture = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (isImeComposing(e)) return;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -232,12 +234,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         triggerRef.current?.focus();
       }
     };
+    const onDismiss = () => setOpen(false);
     document.addEventListener("mousedown", onDocPointer);
     window.addEventListener("keydown", onWinKeyCapture, true);
+    window.addEventListener("abliterated:dismiss-portals", onDismiss);
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener("mousedown", onDocPointer);
       window.removeEventListener("keydown", onWinKeyCapture, true);
+      window.removeEventListener("abliterated:dismiss-portals", onDismiss);
     };
   }, [open, disabled]);
 

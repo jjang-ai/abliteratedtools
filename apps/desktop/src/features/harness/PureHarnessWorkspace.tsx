@@ -943,11 +943,19 @@ export const PureHarnessWorkspace: React.FC = () => {
           </div>
 
           {/* Inline Workbench Peek Sheet (Files, Diffs, Settings, Swarm DAG, Repeater, New File) */}
-          {peekSheetVisible && (
+          {peekSheetVisible && (() => {
+            const peekTitle =
+              activePeekTab?.title ??
+              (newFilePromptOpen
+                ? "Create New File"
+                : pendingCloseConfirm
+                  ? "Confirm Action"
+                  : "Workbench");
+            return (
             <div
               id="harness-peek-sheet"
               role="region"
-              aria-label={`Workbench Peek: ${activePeekTab?.title ?? "New File"}`}
+              aria-label={`Workbench Peek: ${peekTitle}`}
               className="harness-peek-sheet"
               style={{
                 position: "absolute",
@@ -976,7 +984,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                   <FileCode size={13} aria-hidden="true" color="var(--accent-gold)" style={{ flexShrink: 0 }} />
                   <span
-                    title={activePeekTab?.title ?? "Create New File"}
+                    title={peekTitle}
                     style={{
                       fontSize: "var(--fs-xs)",
                       fontWeight: 600,
@@ -988,7 +996,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                       flexShrink: 1,
                     }}
                   >
-                    {activePeekTab?.title ?? "Create New File"}
+                    {peekTitle}
                   </span>
                   {activePeekTab?.subtitle && (
                     <span
@@ -1078,7 +1086,8 @@ export const PureHarnessWorkspace: React.FC = () => {
                 <CenterWorkbench />
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
       </div>
 
@@ -1643,6 +1652,21 @@ export const PureHarnessWorkspace: React.FC = () => {
                                     >
                                       <Check size={10} aria-hidden="true" />
                                       <span>Allow once</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="pill-btn"
+                                      title={`Always allow ${tc.toolName} in this session`}
+                                      onClick={() => {
+                                        resolveToolApproval(tc.approvalId!, true, { alwaysAllowTool: true });
+                                        setDenyFeedbackApprovalId(null);
+                                        setDenyFeedbackText("");
+                                        pushToast("info", `Always allowing ${tc.toolName} for this session`);
+                                        restoreHarnessFocus(() => tabBtnRefs.current.trajectory);
+                                      }}
+                                    >
+                                      <Check size={10} aria-hidden="true" />
+                                      <span>Always allow {tc.toolName}</span>
                                     </button>
                                     <button
                                       type="button"
@@ -3396,10 +3420,14 @@ export const PureHarnessWorkspace: React.FC = () => {
                         const startRoot = workspaceRoot;
                         setScanningHarnessSast(true);
                         try {
-                          await refreshWorkspaceSastDiagnostics();
+                          await refreshWorkspaceSastDiagnostics({ throwOnError: true });
                           if (!mountedRef.current || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
                           const count = useWorkbenchStore.getState().sastDiagnostics.length;
                           pushToast("info", `SAST & Web3 scan complete (${count} diagnostics)`);
+                        } catch (err) {
+                          if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
+                            pushToast("error", `SAST & Web3 scan failed: ${String(err)}`);
+                          }
                         } finally {
                           if (mountedRef.current && useWorkbenchStore.getState().workspaceRoot === startRoot) {
                             setScanningHarnessSast(false);
@@ -3571,11 +3599,12 @@ export const PureHarnessWorkspace: React.FC = () => {
                             className="code-action-btn"
                             title="Inspect discovered assets in Dual-Graph"
                             style={{ color: "var(--agent-think)" }}
-                            onClick={() =>
+                            onClick={() => {
+                              useWorkbenchStore.getState().requestGraphRoute({ viewMode: "dag", nodeFilter: "assets" });
                               openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                                 subtitle: "Multi-Lane Harness & DAG",
-                              })
-                            }
+                              });
+                            }}
                           >
                             Assets {assetCount}
                           </button>
@@ -3586,11 +3615,12 @@ export const PureHarnessWorkspace: React.FC = () => {
                             className="code-action-btn"
                             title="Inspect refuted dead-ends in Dual-Graph"
                             style={{ color: "var(--ink-muted)" }}
-                            onClick={() =>
+                            onClick={() => {
+                              useWorkbenchStore.getState().requestGraphRoute({ viewMode: "dag", nodeFilter: "refuted" });
                               openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                                 subtitle: "Multi-Lane Harness & DAG",
-                              })
-                            }
+                              });
+                            }}
                           >
                             Refuted {refutedCount}
                           </button>
@@ -3626,6 +3656,7 @@ export const PureHarnessWorkspace: React.FC = () => {
                                 icon: <ExternalLink size={12} />,
                                 onSelect: () => {
                                   selectSwarmSession(sw.id);
+                                  useWorkbenchStore.getState().requestGraphRoute({ viewMode: "lanes" });
                                   openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                                     subtitle: "Multi-Lane Harness & DAG",
                                   });

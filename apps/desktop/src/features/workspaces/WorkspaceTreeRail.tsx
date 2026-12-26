@@ -528,6 +528,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
               icon: <GitFork size={12} />,
               onSelect: () => {
                 useWorkbenchStore.getState().selectSwarmSession(swarm.id);
+                useWorkbenchStore.getState().requestGraphRoute({ viewMode: "lanes" });
                 openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                   subtitle: "Multi-Lane Harness & DAG",
                 });
@@ -1782,6 +1783,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                             icon: <GitFork size={12} />,
                                             onSelect: () => {
                                               useWorkbenchStore.getState().selectSwarmSession(swarm.id);
+                                              useWorkbenchStore.getState().requestGraphRoute({ viewMode: "lanes" });
                                               openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                                                 subtitle: "Multi-Lane Harness & DAG",
                                               });
@@ -1838,6 +1840,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                           focusAgentStage({ threadId: coordinator.id });
                                         } else {
                                           useWorkbenchStore.getState().selectSwarmSession(swarm.id);
+                                          useWorkbenchStore.getState().requestGraphRoute({ viewMode: "lanes" });
                                           openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                                             subtitle: "Multi-Lane Harness & DAG",
                                           });
@@ -1901,6 +1904,7 @@ export const WorkspaceTreeRail: React.FC<WorkspaceTreeRailProps> = ({ host, acti
                                                   icon: <GitFork size={12} />,
                                                   onSelect: () => {
                                                     useWorkbenchStore.getState().selectSwarmSession(swarm.id);
+                                                    useWorkbenchStore.getState().requestGraphRoute({ viewMode: "lanes" });
                                                     openSpecialTab("graph", "special:graph", "Agent Swarm & DAG", {
                                                       subtitle: "Multi-Lane Harness & DAG",
                                                     });

@@ -432,6 +432,11 @@ export const App: React.FC = () => {
             tab.kind === "diff" &&
             !tab.checkpointId &&
             tab.filePath &&
+            (tab.diffMode === "working" ||
+              (!tab.diffMode &&
+                !tab.title.startsWith("Staged Diff:") &&
+                !tab.title.includes("↔") &&
+                !tab.filePath.startsWith("git-commit:"))) &&
             doesWatchedEventMatchTab(targetRoot, ev.paths, tab.filePath)
           ) {
             const rel = relativeToRoot(targetRoot, tab.filePath);
@@ -764,17 +769,32 @@ export const App: React.FC = () => {
             const droppedOverAgent =
               !el?.closest("#harness-peek-sheet") &&
               Boolean(el?.closest(".agent-dock, .pure-harness-shell, .agent-composer-card"));
+            const droppedOverWorkspaceRail = Boolean(
+              el?.closest(".workspace-tree-rail, [data-mounted-folders-drop='true']")
+            );
             const st = useWorkbenchStore.getState();
             const startRoot = st.workspaceRoot;
             const startThreadId = st.activeThreadId;
             const pathsToHandle = rawPaths.slice(0, 6);
-            if (droppedOverAgent) {
-              void (async () => {
-                let attached = 0;
-                const imgExtRe = /\.(png|jpe?g|gif|webp)$/i;
-                for (const filePath of pathsToHandle) {
+            void (async () => {
+              let attached = 0;
+              let failedFiles = 0;
+              const imgExtRe = /\.(png|jpe?g|gif|webp)$/i;
+              for (const filePath of pathsToHandle) {
+                if (disposed) return;
+                const dirCheck = await ipc.checkWorkspaceDir(filePath).catch(() => null);
+                if (dirCheck?.exists) {
+                  const cur = useWorkbenchStore.getState();
+                  if (cur.workspaceRoot !== startRoot) return;
+                  if (!cur.workspaceRoot) {
+                    await cur.openWorkspace(filePath);
+                  } else {
+                    await cur.mountExternalFolder(filePath, false);
+                  }
+                  continue;
+                }
+                if (droppedOverAgent && !droppedOverWorkspaceRail) {
                   try {
-                    if (disposed) return;
                     const preSt = useWorkbenchStore.getState();
                     if (preSt.workspaceRoot !== startRoot || preSt.activeThreadId !== startThreadId) return;
                     const rel = startRoot ? relativeToRoot(startRoot, filePath) : pathBasename(filePath);
@@ -817,39 +837,25 @@ export const App: React.FC = () => {
                     });
                     attached += 1;
                   } catch {
-                    // skip directories or unreadable/oversized binary files silently
+                    failedFiles += 1;
                   }
-                }
-                if (disposed) return;
-                const finalSt = useWorkbenchStore.getState();
-                if (finalSt.workspaceRoot !== startRoot || finalSt.activeThreadId !== startThreadId) return;
-                if (attached > 0) {
-                  finalSt.pushToast("info", `Attached ${attached} dropped item${attached === 1 ? "" : "s"} to agent context`);
                 } else {
-                  finalSt.pushToast(
-                    "warning",
-                    "Dropped item(s) could not be attached (directory, oversized image >6 MiB, or unreadable binary)."
-                  );
-                }
-              })();
-            } else {
-              void (async () => {
-                for (const filePath of pathsToHandle) {
-                  if (disposed || useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
-                  const dirCheck = await ipc.checkWorkspaceDir(filePath).catch(() => null);
-                  if (dirCheck?.exists) {
-                    const cur = useWorkbenchStore.getState();
-                    if (!cur.workspaceRoot) {
-                      await cur.openWorkspace(filePath);
-                    } else {
-                      await cur.mountExternalFolder(filePath, false);
-                    }
-                    continue;
-                  }
+                  if (useWorkbenchStore.getState().workspaceRoot !== startRoot) return;
                   await useWorkbenchStore.getState().openFileAtLine(filePath, 1);
                 }
-              })();
-            }
+              }
+              if (disposed) return;
+              const finalSt = useWorkbenchStore.getState();
+              if (finalSt.workspaceRoot !== startRoot || finalSt.activeThreadId !== startThreadId) return;
+              if (attached > 0) {
+                finalSt.pushToast("info", `Attached ${attached} dropped item${attached === 1 ? "" : "s"} to agent context`);
+              } else if (failedFiles > 0) {
+                finalSt.pushToast(
+                  "warning",
+                  "Dropped file(s) could not be attached (oversized image >6 MiB or unreadable binary)."
+                );
+              }
+            })();
           });
           if (disposed) unDrop();
           else unlistenDragDrop = unDrop;
@@ -1126,6 +1132,7 @@ export const App: React.FC = () => {
         eventMatchesChord(e, "Mod+Shift+P")
       ) {
         e.preventDefault();
+        window.dispatchEvent(new CustomEvent("abliterated:dismiss-portals"));
         st.setSymbolOutlineOpen(false);
         st.setCommandPaletteOpen(true, ">");
       } else if (
@@ -1137,10 +1144,12 @@ export const App: React.FC = () => {
             eventMatchesChord(e, "Mod+P")))
       ) {
         e.preventDefault();
+        window.dispatchEvent(new CustomEvent("abliterated:dismiss-portals"));
         st.setSymbolOutlineOpen(false);
         st.setCommandPaletteOpen(true);
       } else if (!st.pendingCloseConfirm && !closeGuardOpenRef.current && matches("goToSymbol")) {
         e.preventDefault();
+        window.dispatchEvent(new CustomEvent("abliterated:dismiss-portals"));
         st.setCommandPaletteOpen(false);
         dispatchWorkbenchMenuAction("go-to-symbol");
       } else if (modalBlocking) {

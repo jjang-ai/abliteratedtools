@@ -50,6 +50,7 @@ export interface RepeaterTabItem {
   response: RepeaterResponse | null;
   previousResponse?: RepeaterResponse | null;
   enforceScope?: boolean;
+  allowInsecureTls?: boolean;
   followRedirects?: boolean;
   preserveRawPath?: boolean;
   http1Only?: boolean;
@@ -304,6 +305,7 @@ interface PersistedRepeaterTabRef {
   headersText: string;
   body: string;
   enforceScope?: boolean;
+  allowInsecureTls?: boolean;
   followRedirects?: boolean;
   preserveRawPath?: boolean;
   http1Only?: boolean;
@@ -1736,6 +1738,8 @@ function loadInitialLayout(): PersistedLayout {
   }
 }
 
+let harnessRightOpenMemory: boolean | null = null;
+
 function scheduleLayoutPersist(
   getState: () => PersistedLayout & {
     zenMode?: boolean;
@@ -1940,8 +1944,9 @@ export function createDefaultAgentConfig(
     | "defaultPreserveReasoningInHistory"
     | "defaultIncludeStreamUsage"
     | "defaultSendStoreFalse"
-    | "defaultProvider"
-    | "defaultModelByProvider"
+  | "defaultProvider"
+  | "defaultModelByProvider"
+  | "customWireFormat"
   >
 ): AgentConfig {
   const thresholdRaw = defaults?.defaultAutoCompactThresholdPct;
@@ -1955,7 +1960,10 @@ export function createDefaultAgentConfig(
     orchestrationMode: defaults?.defaultOrchestrationMode ?? "direct",
     engine: "native-api",
     provider,
-    wireFormat: preset?.wireFormat ?? "openai-chat",
+    wireFormat:
+      provider === "custom" && defaults?.customWireFormat
+        ? defaults.customWireFormat
+        : (preset?.wireFormat ?? "openai-chat"),
     modelId: defaults?.defaultModelByProvider?.[provider]?.trim() || "",
     customModelOverride: "",
     reasoningEffort: "default",
@@ -2102,6 +2110,11 @@ export interface WorkbenchState {
   } | null;
   pendingTerminalPaste: { text: string; nonce: number } | null;
   pendingDecoderSeed: { text: string; op?: string; nonce: number } | null;
+  pendingGraphRoute: {
+    viewMode?: "lanes" | "compare" | "dag";
+    nodeFilter?: "all" | "assets" | "refuted" | "finding" | "open" | "verified";
+    nonce: number;
+  } | null;
   composerDraftSeed: { threadId: string; text: string; nonce: number } | null;
   explorerRefreshNonce: number;
   pendingPreCommitGuardScan: boolean;
@@ -2403,6 +2416,11 @@ export interface WorkbenchState {
   clearTerminalPaste: () => void;
   sendToDecoder: (text: string, op?: string) => void;
   clearPendingDecoderSeed: () => void;
+  requestGraphRoute: (route: {
+    viewMode?: "lanes" | "compare" | "dag";
+    nodeFilter?: "all" | "assets" | "refuted" | "finding" | "open" | "verified";
+  }) => void;
+  clearPendingGraphRoute: () => void;
   seedComposerDraft: (text: string, threadId?: string) => void;
   clearComposerDraftSeed: () => void;
   bumpExplorerRefresh: () => void;
@@ -2414,7 +2432,8 @@ export interface WorkbenchState {
     original: string,
     modified: string,
     checkpointId?: string,
-    languageOverride?: string
+    languageOverride?: string,
+    diffMode?: WorkbenchTab["diffMode"]
   ) => void;
   refreshOpenDiffTab: (tabId: string, original: string, modified: string) => void;
   compareTabWithClipboard: (tabId?: string) => Promise<boolean>;
@@ -2628,7 +2647,7 @@ export interface WorkbenchState {
   sastBaselineVersion: number;
   bumpSastBaselineVersion: () => void;
   refreshFileSastDiagnostics: (filePath: string) => Promise<void>;
-  refreshWorkspaceSastDiagnostics: () => Promise<void>;
+  refreshWorkspaceSastDiagnostics: (opts?: { throwOnError?: boolean }) => Promise<void>;
   revalidateSastAfterIgnoreChange: () => Promise<void>;
   openOrCreateWorkspacePolicyFile: (kind: "rules" | "ignore") => Promise<boolean>;
   exportExecutiveDefensiveReport: (
@@ -2651,7 +2670,15 @@ export interface WorkbenchState {
     patch: Partial<
       Pick<
         RepeaterTabItem,
-        "method" | "url" | "headersText" | "body" | "followRedirects" | "preserveRawPath" | "http1Only"
+        | "method"
+        | "url"
+        | "headersText"
+        | "body"
+        | "enforceScope"
+        | "allowInsecureTls"
+        | "followRedirects"
+        | "preserveRawPath"
+        | "http1Only"
       >
     >
   ) => void;
@@ -3124,6 +3151,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   pendingEditorAction: null,
   pendingTerminalPaste: null,
   pendingDecoderSeed: null,
+  pendingGraphRoute: null,
   composerDraftSeed: null,
   explorerRefreshNonce: 0,
   pendingPreCommitGuardScan: false,
@@ -3295,6 +3323,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     scheduleLayoutPersist(get);
   },
   setRightOpen: (rightOpen) => {
+    if (get().shellMode === "harness") {
+      harnessRightOpenMemory = rightOpen;
+    }
     set((s) => {
       let agentActivity = s.agentActivity;
       if (rightOpen && s.shellMode === "harness") {
@@ -3895,6 +3926,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           pendingEditorAction: null,
           pendingTerminalPaste: null,
           pendingDecoderSeed: null,
+  pendingGraphRoute: null,
           composerDraftSeed: null,
           newFilePromptOpen: false,
           symbolOutlineOpen: false,
@@ -4243,6 +4275,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         pendingEditorAction: null,
         pendingTerminalPaste: null,
         pendingDecoderSeed: null,
+  pendingGraphRoute: null,
         composerDraftSeed: null,
         closedTabsHistory: [],
         editorNavHistory: createEmptyEditorNavState(),
@@ -5240,6 +5273,9 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     get().openSpecialTab("repeater", "special:repeater", "HTTP Repeater & Decoder");
   },
   clearPendingDecoderSeed: () => set({ pendingDecoderSeed: null }),
+  requestGraphRoute: (route) =>
+    set({ pendingGraphRoute: { ...route, nonce: Date.now() + Math.random() } }),
+  clearPendingGraphRoute: () => set({ pendingGraphRoute: null }),
   seedComposerDraft: (text, threadId) =>
     set((s) => ({
       composerDraftSeed: {
@@ -6589,15 +6625,36 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     }
   },
 
-  openDiffTab: (title, filePath, original, modified, checkpointId, languageOverride) => {
-    const id = checkpointId ? `diff:${checkpointId}` : `diff:${filePath}`;
+  openDiffTab: (title, filePath, original, modified, checkpointId, languageOverride, diffModeOverride) => {
+    const inferredMode: NonNullable<WorkbenchTab["diffMode"]> =
+      diffModeOverride ??
+      (checkpointId
+        ? "checkpoint"
+        : /^(?:http-compare-|swarm-compare-|thread-compare-|clipboard-compare-|tab-compare-|git-commit:)/i.test(
+              filePath.trim()
+            )
+          ? "virtual"
+          : title.startsWith("Staged Diff:")
+            ? "staged"
+            : title.startsWith("Saved ↔")
+              ? "saved"
+              : title.startsWith("Disk ↔")
+                ? "conflict"
+                : title.includes("↔")
+                  ? "revision"
+                  : "working");
+    const id = checkpointId
+      ? `diff:${checkpointId}`
+      : inferredMode === "working" || inferredMode === "virtual"
+        ? `diff:${filePath}`
+        : `diff:${inferredMode}:${filePath}`;
     const lang = languageOverride || detectEditorLanguage(filePath);
     const existing = get().openTabs.find((t) => t.id === id);
     if (existing) {
       set((s) => ({
         openTabs: s.openTabs.map((t) =>
           t.id === id
-            ? { ...t, title, language: lang, diffOriginal: original, diffModified: modified }
+            ? { ...t, title, language: lang, diffOriginal: original, diffModified: modified, diffMode: inferredMode }
             : t
         ),
         activeTabId: id,
@@ -6614,6 +6671,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       language: lang,
       diffOriginal: original,
       diffModified: modified,
+      diffMode: inferredMode,
       checkpointId,
     };
     set((s) => ({
@@ -6969,14 +7027,15 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       get().pushToast("info", "Open a workspace folder before pinning bookmarks");
       return { added: false };
     }
-    const res = toggleWorkspaceBookmark(root, filePath, line, label);
+    const extraRoots = get().mountedFolders.map((m) => m.path);
+    const res = toggleWorkspaceBookmark(root, filePath, line, label, new Date().toISOString(), extraRoots);
     if (res.capped) {
       get().pushToast("info", "Bookmark limit (100) reached — remove an existing bookmark first");
       get().announce("Workspace bookmark limit reached");
       return { added: false, capped: true };
     }
     if (!res.bookmark) {
-      get().pushToast("error", "Cannot bookmark a file outside the active workspace");
+      get().pushToast("error", "Cannot bookmark a file outside the active workspace or mounted folders");
       return { added: false };
     }
     set((s) => ({ bookmarksVersion: s.bookmarksVersion + 1 }));
@@ -7006,6 +7065,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   },
 
   updateTabContent: (id, content) => {
+    const curState = get();
+    const targetTab = curState.openTabs.find((t) => t.id === id);
+    if (
+      targetTab?.kind === "editor" &&
+      targetTab.filePath &&
+      curState.mountedFolders.some(
+        (m) => !m.writable && Boolean(resolvePathWithinRoot(m.path, targetTab.filePath!))
+      )
+    ) {
+      return;
+    }
     let draftFilePath: string | null = null;
     let isDirty = false;
     set((s) => {
@@ -8247,6 +8317,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           }
           if (patch.chatTemplateKwargsJson === undefined) nextConfig.chatTemplateKwargsJson = "";
 
+          const presetWire =
+            nextProv === "custom" && s.settings.customWireFormat
+              ? s.settings.customWireFormat
+              : preset?.wireFormat;
           const requestedModel = patch.modelId?.trim() || s.settings.defaultModelByProvider?.[nextProv]?.trim();
           const matched = pickPreferredReadyModel(s.remoteModelsByProvider[nextProv], requestedModel);
           if (matched) {
@@ -8255,12 +8329,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
               ...applied,
               ...(patch.wireFormat && preset?.supportedWireFormats.includes(patch.wireFormat)
                 ? { wireFormat: patch.wireFormat }
-                : {}),
+                : presetWire && nextProv === "custom"
+                  ? { wireFormat: presetWire }
+                  : {}),
               ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
             };
             nextMaxCtx = matched.contextLength > 0 ? matched.contextLength : 131072;
             nextMaxOut = matched.maxOutputTokens > 0 ? matched.maxOutputTokens : undefined;
           } else {
+            if (presetWire && nextProv === "custom" && !patch.wireFormat) {
+              nextConfig.wireFormat = presetWire;
+            }
             nextConfig.modelId = requestedModel || "";
             nextMaxCtx = 131072;
             nextMaxOut = undefined;
@@ -13353,32 +13432,45 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           swarmSessions: nextSessions,
           intentNodes: nextNodes,
           agentActivity: errActivity,
-          threads: s.threads.map((t) =>
-            t.id === ev.threadId
-              ? {
-                  ...t,
-                  ...(t.parentThreadId ? { subagentStatus: "error" as const } : {}),
-                  messages: cancelInFlightToolCalls(
-                    t.messages.map((m, idx, arr) => {
-                      const matchesMsg =
-                        ev.messageId
-                          ? m.id === ev.messageId
-                          : m.role === "assistant" && idx === arr.length - 1;
-                      if (!matchesMsg) return m;
-                      const errText = `**Error:** ${ev.message}`;
-                      const withErr = applyStreamOpsToMessage(
-                        { ...m, retryNotice: undefined },
-                        [{ kind: "text", delta: m.content ? `\n\n${errText}` : errText }],
-                        nowErrMs
-                      );
-                      return finalizeMessageTimeline(withErr, nowErrMs);
-                    }),
-                    ev.messageId,
-                    "Aborted due to turn error"
-                  ),
-                }
-              : t
-          ),
+          threads: s.threads.map((t) => {
+            if (t.id !== ev.threadId) return t;
+            const errText = `**Error:** ${ev.message}`;
+            let matchedAny = false;
+            const mapped = cancelInFlightToolCalls(
+              t.messages.map((m, idx, arr) => {
+                const matchesMsg = ev.messageId
+                  ? m.id === ev.messageId
+                  : m.role === "assistant" && idx === arr.length - 1;
+                if (!matchesMsg) return m;
+                matchedAny = true;
+                const withErr = applyStreamOpsToMessage(
+                  { ...m, retryNotice: undefined },
+                  [{ kind: "text", delta: m.content ? `\n\n${errText}` : errText }],
+                  nowErrMs
+                );
+                return finalizeMessageTimeline(withErr, nowErrMs);
+              }),
+              ev.messageId,
+              "Aborted due to turn error"
+            );
+            const finalMessages = matchedAny
+              ? mapped
+              : [
+                  ...mapped,
+                  {
+                    id: ev.messageId || `err-${nowErrMs}-${Math.random().toString(36).slice(2, 7)}`,
+                    role: "assistant" as const,
+                    content: errText,
+                    timestamp: new Date(nowErrMs).toISOString(),
+                    toolCalls: [],
+                  },
+                ];
+            return {
+              ...t,
+              ...(t.parentThreadId ? { subagentStatus: "error" as const } : {}),
+              messages: finalMessages,
+            };
+          }),
         };
       });
       if (rescuedErrPrompt) {
@@ -13478,6 +13570,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           get().pushToast("error", `${bgPrefix}${(ev.message || "Agent turn failed").slice(0, 140)}`, {
             actionLabel: "Open Thread",
             onAction: jumpToFailedThread,
+            durationMs: 8000,
+          });
+        } else if (!ev.messageId) {
+          get().pushToast("error", `${(ev.message || "Agent turn terminated unexpectedly").slice(0, 140)}`, {
             durationMs: 8000,
           });
         }
@@ -15295,7 +15391,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
   sastBaselineVersion: 0,
   bumpSastBaselineVersion: () => set((s) => ({ sastBaselineVersion: s.sastBaselineVersion + 1 })),
 
-  refreshWorkspaceSastDiagnostics: async () => {
+  refreshWorkspaceSastDiagnostics: async (opts) => {
     const startRoot = get().workspaceRoot;
     const startEpoch = workspaceLifecycleSeq;
     if (!startRoot || !isTauriRuntime()) return;
@@ -15330,7 +15426,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         sastDiagnostics: combined.length > 2000 ? combined.slice(0, 2000) : combined,
         sastLastScannedAt: Date.now(),
       });
-    } catch {
+    } catch (err) {
+      if (opts?.throwOnError) {
+        throw err;
+      }
       // Non-fatal background workspace SAST refresh failure
     } finally {
       if (sastFullScanSeq === myFullSeq && workspaceLifecycleSeq === startEpoch) {
@@ -16181,7 +16280,7 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const capturedPreview: RepeaterResponse | null =
       rec.status > 0 || rec.resBody || Object.keys(rec.resHeaders || {}).length > 0
         ? {
-            ok: rec.status >= 200 && rec.status < 400,
+            ok: rec.status > 0,
             blockedByScope: false,
             scopeReason: "Captured from HTTP History (click Send to replay live)",
             status: rec.status || 0,
@@ -16323,16 +16422,25 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       // ignore storage failure
     }
     set((s) => {
+      if (s.shellMode === "harness" && shellMode === "ide") {
+        harnessRightOpenMemory = s.rightOpen;
+      }
       let agentActivity = s.agentActivity;
       if (s.activeThreadId in agentActivity.threadUnseen) {
         const nextThreadUnseen = { ...agentActivity.threadUnseen };
         delete nextThreadUnseen[s.activeThreadId];
         agentActivity = { ...agentActivity, threadUnseen: nextThreadUnseen };
       }
+      const nextRightOpen =
+        shellMode === "ide"
+          ? true
+          : shellMode === "harness" && harnessRightOpenMemory !== null
+            ? harnessRightOpenMemory
+            : s.rightOpen;
       return {
         shellMode,
         agentActivity,
-        ...(shellMode === "ide" && !s.rightOpen ? { rightOpen: true } : {}),
+        rightOpen: nextRightOpen,
         ...(shellMode === "ide" && s.zenMode ? { zenMode: false, zenRestoreSnapshot: null } : {}),
         ...(shellMode === "harness" ? { focusedEditorPane: "primary" as const, zenMode: false, zenRestoreSnapshot: null } : {}),
         harnessPeekOpen: false,
@@ -17154,6 +17262,21 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
       set({ fuzzStatusMsg: "Enter a URL (with §FUZZ§ marker) and at least one payload." });
       return [];
     }
+    const MAX_BATCH_PAYLOADS = 64;
+    const hasFuzzMarker =
+      draft.url.includes("§FUZZ§") ||
+      draft.headersText.includes("§FUZZ§") ||
+      draft.body.includes("§FUZZ§");
+    if (!hasFuzzMarker && payloads.length > 1) {
+      set({
+        fuzzStatusMsg:
+          "Add a §FUZZ§ marker to the URL, Headers, or Body before running multi-payload fuzzing (avoids sending identical requests).",
+      });
+      get().pushToast("warning", "Add a §FUZZ§ marker in URL, Headers, or Body first.");
+      return [];
+    }
+    const cappedPayloads = payloads.slice(0, MAX_BATCH_PAYLOADS);
+    const truncatedCount = Math.max(0, payloads.length - cappedPayloads.length);
     const seq = ++fuzzBatchSeq;
     fuzzBatchCancelRequested = false;
     const enforceScope = st.settings.mandatoryScopeAttestation ? true : (opts?.enforceScope ?? true);
@@ -17162,7 +17285,14 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
     const preserveRawPath = opts?.preserveRawPath ?? Boolean(activeRepTab?.preserveRawPath);
     const http1Only = opts?.http1Only ?? Boolean(activeRepTab?.http1Only);
     const orderedHeaders = opts?.orderedHeaders ?? parseOrderedHeadersText(draft.headersText);
-    set({ fuzzRunning: true, fuzzStatusMsg: `Running ${payloads.length} payloads…`, fuzzResults: [] });
+    set({
+      fuzzRunning: true,
+      fuzzStatusMsg:
+        truncatedCount > 0
+          ? `Running first ${cappedPayloads.length} of ${payloads.length} payloads (max ${MAX_BATCH_PAYLOADS} per batch)…`
+          : `Running ${cappedPayloads.length} payload${cappedPayloads.length === 1 ? "" : "s"}…`,
+      fuzzResults: [],
+    });
     try {
       const rows = await ipc.runHttpBatch(
         {
@@ -17171,10 +17301,10 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
           headers: parseHeadersText(draft.headersText),
           orderedHeaders,
           bodyTemplate: draft.body || null,
-          payloads,
+          payloads: cappedPayloads,
           enforceScope,
           scopeRules: st.scopeRules,
-          insecureTls: opts?.insecureTls ?? Boolean(st.proxyAllowInsecureTls),
+          insecureTls: opts?.insecureTls ?? Boolean(activeRepTab?.allowInsecureTls ?? st.proxyAllowInsecureTls),
           followRedirects,
           preserveRawPath,
           http1Only,
@@ -17187,14 +17317,17 @@ export const useWorkbenchStore = create<WorkbenchState>((rawSet, get) => {
         return [];
       }
       const wasCancelled = fuzzBatchCancelRequested || rows.some((r) => r.payload === "(cancelled)");
-      const completedRows = rows.filter((r) => r.payload !== "(cancelled)");
+      const completedRows = rows.filter(
+        (r) => r.payload !== "(cancelled)" && !/^\(\+\d+\s+truncated\)$/i.test(r.payload)
+      );
       const blocked = completedRows.filter((r) => r.blockedByScope).length;
+      const capSuffix = truncatedCount > 0 ? ` (${truncatedCount} beyond ${MAX_BATCH_PAYLOADS}-payload cap omitted)` : "";
       set({
         fuzzRunning: false,
         fuzzResults: rows,
         fuzzStatusMsg: wasCancelled
-          ? `Stopped after ${completedRows.length}/${payloads.length} request${completedRows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`
-          : `Completed ${completedRows.length} request${completedRows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`,
+          ? `Stopped after ${completedRows.length}/${cappedPayloads.length} request${completedRows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}`
+          : `Completed ${completedRows.length} request${completedRows.length === 1 ? "" : "s"}${blocked > 0 ? ` (${blocked} blocked by scope)` : ""}${capSuffix}`,
       });
       return rows;
     } catch (e) {

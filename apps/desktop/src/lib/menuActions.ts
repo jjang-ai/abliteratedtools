@@ -342,12 +342,17 @@ export function dispatchWorkbenchMenuAction(actionId: string): void {
         return;
       }
       ensureIdeMode();
-      void st.refreshWorkspaceSastDiagnostics().then(() => {
-        const count = useWorkbenchStore.getState().sastDiagnostics.length;
-        useWorkbenchStore.getState().setBottomOpen(true);
-        useWorkbenchStore.getState().setActiveBottomTab("problems");
-        useWorkbenchStore.getState().pushToast("info", `SAST sweep finished (${count} finding${count === 1 ? "" : "s"})`);
-      });
+      void st
+        .refreshWorkspaceSastDiagnostics({ throwOnError: true })
+        .then(() => {
+          const count = useWorkbenchStore.getState().sastDiagnostics.length;
+          useWorkbenchStore.getState().setBottomOpen(true);
+          useWorkbenchStore.getState().setActiveBottomTab("problems");
+          useWorkbenchStore.getState().pushToast("info", `SAST sweep finished (${count} finding${count === 1 ? "" : "s"})`);
+        })
+        .catch((err) => {
+          useWorkbenchStore.getState().pushToast("error", `SAST sweep failed: ${String(err)}`);
+        });
       return;
     case "sec:audit-radar":
       if (!st.workspaceRoot) {
